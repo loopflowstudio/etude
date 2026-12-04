@@ -51,14 +51,14 @@ from etude.launch.storage import download as downloads
 from etude.launch.storage.bucket import BucketJournal
 from etude.launch.storage.disk import DirectoryJournal
 from etude.launch.storage.download import Download, download
-from etude.launch.storage.files import RESULT, select_output
+from etude.launch.storage.files import select_output
 from etude.launch.storage.s3 import Bucket, Grant, PostForm, _send, read
 from etude.launch.storage.transport import HTTPReply, attribute, observe
 from etude.launch.usage import Transfer, Usage
 from etude.launch.worker.courier import Courier, _cache
 from etude.out import OutFile, OutFiles
+from etude.records import RESULT, RunRecord
 from etude.records import RunProgress as Result
-from etude.records import RunRecord
 from etude.run import RunFiles, StorageDestination, ship
 from etude.spec import Job
 from etude.storage import S3Storage

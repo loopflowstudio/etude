@@ -240,6 +240,8 @@ const lineMember = line => ({kind: "line", name: line, key: "line:" + line});
 const runMark = (run, ordinal) => JSON.stringify(["run", run, ordinal]);
 const lineMark = (line, at) => JSON.stringify(["line", line, splitKey(at)]);
 function model(D) {
+  const runNames = new Map(D.training.runs.map(r => [r.key ?? r.name, r.name]));
+  const runName = key => runNames.get(key) ?? key;
   const T = D.training, R = D.report;
   const indices = D.players.map((a, i) => i);
   const placed = i => D.players[i].placed;
@@ -262,8 +264,8 @@ function model(D) {
   const JOBS = curves.map((j, i) => {
     // A full-name label wins; a launch-name label keeps the config digest ("PPO 1a2b3c").
     const shown = R.labels?.[j.name] ?? (R.labels?.[j.launch] == null ? null : R.labels[j.launch] + j.name.slice(j.launch.length));
-    const seeds = j.line == null ? ` · ${j.runs.length} seed${j.runs.length === 1 ? "" : "s"}` : "";
-    return {...j, label: shown == null ? j.label : shown + seeds,
+    const suffix = j.line == null && j.label?.startsWith(j.name) ? j.label.slice(j.name.length) : "";
+    return {...j, label: shown == null ? j.label : shown + suffix,
       index: i, color: `--j${i % 8 + 1}`, baseline: names(j, R.baseline)};
   });
   // Marks by member key: a run's checkpoints, and a line's positions, one mark per position.
@@ -375,7 +377,7 @@ function model(D) {
     return variants.get(a.name).size > 1 ? `${a.name} ${a.config}` : a.name;
   };
   const playerName = i => {
-    const a = D.players[i], prefix = a.run ?? a.line, name = playerLabel(i);
+    const a = D.players[i], prefix = a.run != null ? runName(a.run) : a.line, name = playerLabel(i);
     return prefix != null ? `${prefix} ${name}` : name;
   };
   function subjectAt(m, played) {
@@ -497,7 +499,7 @@ function model(D) {
     };
   };
   const evaluated = pts => pts.filter(p => !p.missing && !p.skip);
-  return {T, R, JOBS, marks, markOf, jobPoints, cellOf, subjectAt, placed, positioned, atClocks, alignClock, unplacedPlayers, isAnchorCell, usesSelection, panelSelection, seated, references, coverage, memberJobs, jobOfRun, linesOf, lineMembers, playerLabel, playerName, selName, choices, opponents, evalValue, evaluated};
+  return {T, R, JOBS, marks, markOf, jobPoints, cellOf, subjectAt, placed, positioned, atClocks, alignClock, unplacedPlayers, isAnchorCell, usesSelection, panelSelection, seated, references, coverage, memberJobs, jobOfRun, linesOf, lineMembers, playerLabel, playerName, runName, selName, choices, opponents, evalValue, evaluated};
 }
 
 function panelScore(D, panel, selected) {
@@ -589,7 +591,7 @@ function scorecardRows(D, M, score, view, clock, visible) {
     const at = player.at[clock] ?? mark?.at[clock], align = mark?.align ?? player.at[M.alignClock];
     const position = at != null ? `${clock} ${num(at)}` : align != null ? `${M.alignClock} ${num(align)}` : "";
     const row = {name, position, at, align, ordinal: player.ordinal, environment, config: player.config,
-      member: member.name, overall: new ScorecardCell(), cells: new Map()};
+      member: player.run != null ? M.runName(player.run) : member.name, overall: new ScorecardCell(), cells: new Map()};
     policies.set(subject, row);
     groups.get(key).rows.push(row);
     return row;
@@ -689,7 +691,7 @@ const trained = D => D.training.runs.reduce((t, r) => t + r.writers.reduce((a, s
 function latestActivity(D) {
   const times = [D.latest_result_ms ?? 0];
   for (const r of D.training.runs) for (const s of r.writers) times.push((r.started + (s.last_row ?? s.started)) * 1000);
-  const started = new Map(D.training.runs.map(r => [r.name, r.started]));
+  const started = new Map(D.training.runs.map(r => [r.key ?? r.name, r.started]));
   for (const m of D.training.checkpoints) times.push(((started.get(m.run) ?? 0) + m.elapsed) * 1000);
   return Math.max(...times) || null;
 }
@@ -757,7 +759,7 @@ function drawExperimentCurves(root) {
       plot.setAttribute("aria-label", latest.join(", "));
       figure.append(caption, plot);
       host.appendChild(figure);
-      line(plot, lines, {compact: true, height: detail ? 156 : 116, xLabel: panel.clock, log: panel.log});
+      line(plot, lines, {compact: true, height: detail ? 156 : 116, xLabel: panel.clock, log: panel.log, range: panel.range, ref: panel.reference});
     }
   }
 }

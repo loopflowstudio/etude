@@ -1,15 +1,15 @@
 """Querying an experiment's eval runs: `statsdb` opens its database; `compare` asks one question.
 
 `statsdb` gives one table per author table, holding the rows of every eval
-run of the experiment (a match's rows from the latest file holding them),
+run of the experiment (each match's rows from its winning sealed block),
 beside Etude's own tables:
 
 | table | columns |
 |---|---|
-| `runs` | run, experiment, environment (identity), environment_name, environment_config, tournament, state (`finished` or `failed` from its `outcome.json`; null while it has not ended, so its results are partial) |
+| `runs` | run (UID or historical address), name, experiment, environment (identity), environment_name, environment_config, tournament, state (`finished`, `failed` or `stopped` from the current `outcome.json`; null while results are partial) |
 | `players` | player (its key, encoded), name (the latest its seats give), names (every one, the latest first), kind (`model`, `composition` or `code`), checkpoint (its key), artifact (digest), uri, config, seated_at, lines, and `config.KEY` per scalar config key |
 | `matches` | run, match, config, games, seed, state, retry, error, wall_ms, execution (result provenance), newest (of the match's done records in its environment, 1 for the latest recorded, the one that counts; null for a failure) |
-| `seats` | run, match, seat, player, name (what the record calls it), the version that played: commit, source (digest), at (where its checkpoint stood, or null) and line (the learner it belongs to, or null) |
+| `seats` | run, match, seat, player, name (what the record calls it), the version that played: commit, source (digest), checkpoint (key), artifact (digest), at (where its checkpoint stood) and line (its learner) |
 | `groups` | run, match, group, seat |
 | `tournaments` | tournament, format (`benchmark` or `round_robin`), environment, conflict |
 | `schedule` | tournament, match, seating, checkpoint (its key, the one held) and the seating's tags of a benchmark's match; no checkpoint for a seating of fixed players |
@@ -21,10 +21,10 @@ A tournament is assembled from the experiment's eval runs naming it in their
 `tournament.json`. `schedule` holds every match it calls for, held or not.
 When its eval runs disagree, `conflict` names how (`tournament_conflict`,
 `seating_conflict`) and it has no schedule.
-`training_checkpoints` holds every checkpoint the experiment's training runs
-recorded, read from their stored JSON, so a model joins to where its
-run's clocks stood by key (`players.checkpoint = training_checkpoints.checkpoint`),
-never by its bytes. A seat may say where its checkpoint stood itself
+`training_checkpoints` holds each producer's retained checkpoint versions,
+including distinct checkpoints that share an ordinal. A model joins to where
+its run's clocks stood by checkpoint key and artifact digest when those name
+one producer. A seat may say where its checkpoint stood itself
 (`etude.eval.records.CheckpointRef.at`): `players.seated_at` lists every distinct
 `at` match records give it, the latest record's first, and `players.lines` every
 learner they say it belongs to (`CheckpointRef.line`), and `players.names` every
@@ -34,16 +34,20 @@ played it: the latest done record holding it, `matches.newest = 1`
 
 The database is a DuckDB file under `ETUDE_HOME/statsdb`, one per experiment
 and store, derived from the store and never the authority. Opening it lists
-the store once and reads only the files it has not read before: an eval
-run's blocks (`etude.eval.block`), tournament and checkpoint files are
-written once, so nothing already held is read again. A block costs one read
-of its index and one of each table and rollup; its blobs are read only by
-`read_blobs`. A rollup's totals are added to as blocks arrive (`_rollup`),
-never summed again from earlier blocks or raw rows.
-A failed match's record is replaced by the done record that follows it
-(`etude.eval.records.outcomes`). An
-eval run still kept a file per match raises `eval_run_not_converted`. The few tables that summarize the rest
-(`runs`, `players`, `tournaments`, `schedule`) are rebuilt from what the
+the store once. An eval run's sealed blocks (`etude.eval.block`) and tournament
+files are read once.
+Changes to a held folder, outcome or checkpoint descriptor can rebuild the cache.
+A block costs one read of its index and one of each table and rollup. Its blobs are read only by
+`read_blobs`. Within one run, success wins over failure, then the greater
+portable block name wins. The match record, seats, blobs, tables and rollups
+all follow that choice. Rollups add and remove only the affected partials.
+A rollup's `sums` and `where` are SQL. A caller that names `approved` rollup
+digests (a report build, whose blocks come from workers) evaluates only those
+and ignores other rollups' partials; catch-up writers may touch only the store,
+the cache and temporary files, and every arriving column must be an
+identifier of a known type.
+An eval run still kept a file per match raises `eval_run_not_converted`. The
+summary tables (`runs`, `players`, `tournaments`, `schedule`) are rebuilt from what the
 database holds whenever something arrives. Etude's bookkeeping lives in the
 `kept` schema, out of `show tables`.
 
@@ -74,7 +78,7 @@ import time
 import warnings
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import closing, contextmanager
 from contextvars import copy_context
 from dataclasses import dataclass, field
@@ -86,7 +90,13 @@ import numpy.typing as npt
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from etude.cache import lock_file
-from etude.carriage import EVAL_BLOCK_INDEX, EVAL_BLOCK_PACK, EVAL_BLOCKS
+from etude.carriage import (
+    CHECKPOINTS,
+    EVAL_BLOCK_INDEX,
+    EVAL_BLOCK_PACK,
+    EVAL_BLOCKS,
+    OUTCOME_FILES,
+)
 from etude.checkpoints import CheckpointRecord
 from etude.errors import EtudeError
 from etude.eval.block import (
@@ -120,7 +130,7 @@ from etude.eval.run import ETUDE_TABLES
 from etude.home import home
 from etude.identity import SAFE_NAME
 from etude.records import TABLE_IDENTIFIER, Digest, Record, RunOutcome
-from etude.run import RunListing, as_storage
+from etude.run import RunListing, as_storage, run_key
 from etude.storage import DirectoryStorage, Storage, default_root, store_identity
 
 __all__ = ("statsdb", "read_blobs", "estimate", "compare", "Estimate", "Comparison")
@@ -141,18 +151,20 @@ NUMERIC = ("BOOLEAN", "BIGINT", "DOUBLE")
 # Keys and coordinates of an author table's rows: never a value.
 KEYS = ("seat", "group", "game", "run", "match")
 # A kept database of another schema is deleted and read again from its store.
-SCHEMA = 16
+SCHEMA = 21
 # New blocks ingested per transaction and checkpoint during catch-up.
 _CATCH_UP_CHUNK = 64
 # Bounded object fetch pool, inside botocore's default 10-connection pool.
 _FETCH_WORKERS = 8
 
-# How a match's records order, newest first: by when each was recorded, then by run name.
+# How a match's records order, newest first: by when each was recorded, then by run identity.
 # `matches.newest` ranks done records so; `etude.eval.tournament.played` orders runs alike.
 _NEWEST_FIRST = "m.wall_ms desc, m.run desc"
 
 _ENVIRONMENT_FILE = "environment.json"
-_OUTCOME_FILES = ("outcome.json", "state.json")
+# What a table or rollup's Parquet columns may be: author column types, Etude's
+# keys, `opponents` and a column no row gave (INTEGER nulls).
+_ARRIVED_TYPES = frozenset(("BOOLEAN", "BIGINT", "DOUBLE", "VARCHAR", "VARCHAR[]", "INTEGER"))
 # mypy reports this alias as an arg-type error or not depending on its cache; pydantic accepts it.
 _PLAYER: TypeAdapter[Player] = TypeAdapter(Player)  # type: ignore[arg-type, unused-ignore]
 
@@ -185,10 +197,16 @@ def _open_statsdb(
     *,
     rebuild: bool = False,
     rollups: Sequence[Rollup] = (),
+    approved: frozenset[Digest] | None = None,
     extra_experiments: Sequence[str] = (),
     cache_suffix: str = "",
 ) -> duckdb.DuckDBPyConnection:
-    """Open a read-only snapshot, ingesting new files from this listing when needed."""
+    """Open a read-only snapshot, ingesting new files from this listing when needed.
+
+    With `approved`, only rollups of those digests are held or summed: a
+    block's other rollups are untrusted SQL and their partial totals are ignored.
+    The projection is scoped to those digests because it remembers which blocks it saw.
+    """
     if not SAFE_NAME.match(experiment):
         raise EtudeError("unsafe_run_or_experiment_name", 422)
     allowed = frozenset((experiment, *extra_experiments))
@@ -197,8 +215,8 @@ def _open_statsdb(
         if isinstance(store, RunListing)
         else RunListing.read(as_storage(default_root() if store is None else store))
     )
-    path = _kept_path(experiment, listing.storage, suffix=cache_suffix)
-    # DuckDB is the optional eval dependency.
+    path = _kept_path(experiment, listing.storage, suffix=cache_suffix, approved=approved)
+    # Load DuckDB only when opening an evaluation database.
     import duckdb  # noqa: PLC0415
 
     def current() -> duckdb.DuckDBPyConnection | None:
@@ -206,7 +224,7 @@ def _open_statsdb(
             return None
         db = duckdb.connect(path.resolve(), read_only=True)
         try:
-            if not _needs_catch_up(db, allowed, listing, rollups):
+            if not _needs_catch_up(db, listing, rollups, approved):
                 return db
         except BaseException:
             db.close()
@@ -227,7 +245,9 @@ def _open_statsdb(
                 return db
         except (duckdb.IOException, duckdb.ConnectionException) as locked:
             raise EtudeError("statsdb_in_use", 409) from locked
-        _write_catch_up(path, experiment, allowed, listing, rollups, rebuild=rebuild)
+        _write_catch_up(
+            path, experiment, allowed, listing, rollups, approved=approved, rebuild=rebuild
+        )
         return duckdb.connect(path.resolve(), read_only=True)
 
 
@@ -255,31 +275,57 @@ def _write_catch_up(
     listing: RunListing,
     rollups: Sequence[Rollup],
     *,
+    approved: frozenset[Digest] | None,
     rebuild: bool,
 ) -> None:
     """Catch `path` up in place when uncontested, or publish a new generation when readers hold it."""
-    # Imported here: DuckDB is the optional `eval` extra.
+    # Load DuckDB when opening the evaluation query database.
     import duckdb  # noqa: PLC0415
+
+    def can_keep(db: duckdb.DuckDBPyConnection) -> bool:
+        nonlocal rollups
+        if _schema(db) != SCHEMA:
+            return False
+        kept = _Ingested.read(db)
+        if not _source_changed(listing, allowed, kept):
+            return True
+        # The source supplies the rows. Rollups requested by a reader live here.
+        rollups = (
+            *(
+                Rollup.model_validate_json(raw)
+                for (raw,) in db.execute("select rollup from kept.rollups").fetchall()
+            ),
+            *rollups,
+        )
+        return False
 
     current = path.resolve() if path.exists() else None
     if not rebuild and current is None:
         # Cold start: publish an empty-schema generation under `.lock` so in-place
         # catch-up below preserves committed chunks across an interrupt.
         def seed_empty(target: Path) -> None:
-            with closing(duckdb.connect(target)) as writer:
+            with closing(_writer(target, listing.storage)) as writer:
                 _ensure_schema(writer, experiment, listing.storage, rollups, summarize=True)
 
         current = _publish_generation(path, seed_empty).resolve()
     if not rebuild and current is not None:
         try:
-            db = duckdb.connect(current)
+            db = _writer(current, listing.storage)
         except (duckdb.IOException, duckdb.ConnectionException):
             db = None
         if db is not None:
             try:
-                rebuild = _schema(db) not in (None, SCHEMA)
+                rebuild = not can_keep(db)
                 if not rebuild:
-                    _catch_up(db, experiment, allowed, listing, rollups, per_chunk_summaries=True)
+                    _catch_up(
+                        db,
+                        experiment,
+                        allowed,
+                        listing,
+                        rollups,
+                        approved,
+                        per_chunk_summaries=True,
+                    )
                     _sweep_stale_generations(path, current)
                     return
             finally:
@@ -293,15 +339,17 @@ def _write_catch_up(
         if current is not None and not rebuild:
             try:
                 with closing(duckdb.connect(current, read_only=True)) as reader:
-                    if _schema(reader) == SCHEMA:
+                    if can_keep(reader):
                         shutil.copy2(current, target)
                         wal = Path(f"{current}.wal")
                         if wal.exists():
                             shutil.copy2(wal, Path(f"{target}.wal"))
             except (duckdb.IOException, duckdb.ConnectionException) as locked:
                 raise EtudeError("statsdb_in_use", 409) from locked
-        with closing(duckdb.connect(target)) as writer:
-            _catch_up(writer, experiment, allowed, listing, rollups, per_chunk_summaries=False)
+        with closing(_writer(target, listing.storage)) as writer:
+            _catch_up(
+                writer, experiment, allowed, listing, rollups, approved, per_chunk_summaries=False
+            )
             writer.execute("checkpoint")
 
     generation = _publish_generation(path, build_generation)
@@ -310,6 +358,35 @@ def _write_catch_up(
         Path(f"{old_generation}.wal").unlink(missing_ok=True)
     Path(f"{path}.wal").unlink(missing_ok=True)
     _sweep_stale_generations(path, generation.resolve())
+
+
+def _writer(path: Path, storage: Storage) -> duckdb.DuckDBPyConnection:
+    """A catch-up connection that can reach only the store's directory, the cache and temporary files.
+
+    Rollup SQL runs here; locking the configuration keeps it from widening its own reach.
+    """
+    # Load DuckDB when opening the evaluation query database.
+    import duckdb  # noqa: PLC0415
+
+    places = {path.parent, Path(tempfile.gettempdir())}
+    if isinstance(storage, DirectoryStorage):
+        places.add(storage.root)
+    # DuckDB compares path text, so name each place as given and as resolved.
+    allowed = sorted({str(form) for place in places for form in (place, place.resolve())})
+    db = duckdb.connect(path)
+    try:
+        db.execute("set allowed_directories = ?", [allowed])
+        for setting in (
+            "set enable_external_access = false",
+            "set autoinstall_known_extensions = false",
+            "set autoload_known_extensions = false",
+            "set lock_configuration = true",
+        ):
+            db.execute(setting)
+    except BaseException:
+        db.close()
+        raise
+    return db
 
 
 def _sweep_stale_generations(path: Path, keep: Path | None, *, min_age_s: float = 60.0) -> None:
@@ -327,14 +404,33 @@ def _sweep_stale_generations(path: Path, keep: Path | None, *, min_age_s: float 
         Path(f"{candidate}.wal").unlink(missing_ok=True)
 
 
+@dataclass(frozen=True)
+class _RunFolder:
+    run: str
+    experiment: str
+
+
+class _DeclaredFolder(NamedTuple):
+    version: str | None
+    run: str | None
+
+
+@dataclass(frozen=True)
+class _RunDeclaration:
+    name: str
+    kind: str | None
+    experiment: str
+
+
 @dataclass
 class _Ingested:
-    """The run declarations and object names already represented in one database."""
+    """The declarations and file names already represented in the database."""
 
-    declarations: dict[str, str | None]
-    kinds: dict[str, str | None]
+    declarations: dict[str, _DeclaredFolder]
+    runs: dict[str, _RunDeclaration]
     environments: set[str]
     seen: dict[str, set[str]]
+    metadata: dict[str, str | None]
 
     @classmethod
     def read(cls, db: duckdb.DuckDBPyConnection) -> _Ingested:
@@ -342,22 +438,104 @@ class _Ingested:
         for run, name in db.execute("select run, name from kept.seen").fetchall():
             seen[run].add(name)
         return cls(
-            declarations=dict(
-                db.execute("select folder, experiment from kept.declarations").fetchall()
-            ),
-            kinds=dict(db.execute("select run, kind from kept.runs").fetchall()),
+            declarations={
+                folder: _DeclaredFolder(version, run)
+                for folder, version, run in db.execute(
+                    "select folder, version, run from kept.declarations"
+                ).fetchall()
+            },
+            runs={
+                run: _RunDeclaration(name, kind, experiment)
+                for run, name, kind, experiment in db.execute(
+                    "select run, name, kind, experiment from kept.runs"
+                ).fetchall()
+            },
             environments={
                 run for (run,) in db.execute("select run from kept.environments").fetchall()
             },
             seen=seen,
+            metadata=dict(db.execute("select key, version from kept.metadata").fetchall()),
         )
+
+
+def _declaration_versions(listing: RunListing) -> dict[str, str | None]:
+    return {
+        folder: listing.objects[key]
+        for folders in listing.folders.values()
+        for folder in folders
+        if (key := folder + "run.json") in listing.objects
+    }
+
+
+def _metadata_keys(listing: RunListing, folder: str, *, evaluation: bool) -> Iterator[str]:
+    if evaluation:
+        yield from (folder + name for name in OUTCOME_FILES if folder + name in listing.objects)
+    else:
+        for name in listing.names_in(folder):
+            kind, _, leaf = name.partition("/")
+            if kind == CHECKPOINTS and "/" not in leaf and leaf.endswith(".json"):
+                yield folder + name
+
+
+def _held_metadata(listing: RunListing, kept: _Ingested) -> dict[str, str | None]:
+    return {
+        key: listing.objects[key]
+        for folder, (_, run) in kept.declarations.items()
+        if run is not None
+        for key in _metadata_keys(listing, folder, evaluation=kept.runs[run].kind == KIND)
+    }
+
+
+def _source_changed(listing: RunListing, allowed: frozenset[str], kept: _Ingested) -> bool:
+    """Rebuild when a tracked folder or its mutable scientific records change."""
+    versions = _declaration_versions(listing)
+    if kept.declarations.keys() - versions.keys():
+        return True
+    if any(
+        key not in listing.objects or listing.objects[key] != version
+        for key, version in kept.metadata.items()
+    ):
+        return True
+    held_runs: set[str] = set()
+    added_runs: set[str] = set()
+    for folder, version in versions.items():
+        held = kept.declarations.get(folder)
+        if held is None and not kept.runs:
+            continue
+        run = held.run if held is not None else None
+        if held is None or held.version != version:
+            record = listing.declaration(folder)
+            current = (
+                run_key(record)
+                if record is not None and record.experiment in allowed and record.members is None
+                else None
+            )
+            if held is not None:
+                if record is None or current != run:
+                    return True
+                if run is not None and kept.runs[run] != _RunDeclaration(
+                    record.name, record.kind, record.experiment
+                ):
+                    return True
+            run = current
+        if run is not None and run in kept.runs:
+            for key in _metadata_keys(listing, folder, evaluation=kept.runs[run].kind == KIND):
+                (held_runs if key in kept.metadata else added_runs).add(run)
+    return bool(held_runs & added_runs)
+
+
+def _new_files(kept: _Ingested, run: str, names: Iterable[str]) -> Iterator[str]:
+    if kept.runs[run].kind == KIND:
+        return (name for name in names if name not in OUTCOME_FILES and name not in kept.seen[run])
+    # Older eval declarations could lack a kind. Refuse per-match layouts there too.
+    return (name for name in names if per_file(name))
 
 
 def _needs_catch_up(
     db: duckdb.DuckDBPyConnection,
-    allowed: frozenset[str],
     listing: RunListing,
     rollups: Sequence[Rollup],
+    approved: frozenset[Digest] | None,
 ) -> bool:
     """Whether the listing or requested rollups contain anything new for this database."""
     if _schema(db) != SCHEMA:
@@ -367,32 +545,51 @@ def _needs_catch_up(
         if any(held_rollups.get(rollup.name) != rollup.digest for rollup in rollups):
             return True
     kept = _Ingested.read(db)
-    for run, folders in listing.folders.items():
-        for folder in folders:
-            if folder not in kept.declarations:
-                if folder + "run.json" in listing.objects:
-                    return True
-                continue
-            if kept.declarations[folder] not in allowed:
-                continue
-            if kept.kinds[run] == KIND and run not in kept.environments:
-                if folder + _ENVIRONMENT_FILE in listing.objects:
-                    return True
-                continue
-            if any(name not in kept.seen[run] for name in listing.names_in(folder)):
+    versions = _declaration_versions(listing)
+    if versions.keys() != kept.declarations.keys() or any(
+        kept.declarations[folder].version != version for folder, version in versions.items()
+    ):
+        return True
+    for folder, (_, run) in kept.declarations.items():
+        if run is None:
+            continue
+        if kept.runs[run].kind == KIND and run not in kept.environments:
+            if folder + _ENVIRONMENT_FILE in listing.objects:
                 return True
+            continue
+        if next(_new_files(kept, run, listing.names_in(folder)), None) is not None:
+            return True
+    if _held_metadata(listing, kept) != kept.metadata:
+        return True
     return (
         db.execute(
             "select 1 from kept.rollups r cross join kept.blocks b"
             " anti join kept.summed s on s.name = r.name and s.run = b.run and s.block = b.block"
-            " limit 1"
+            f"{_where_approved(approved)} limit 1"
         ).fetchone()
         is not None
     )
 
 
-def _kept_path(experiment: str, storage: Storage, *, suffix: str = "") -> Path:
-    store = hashlib.sha256(store_identity(storage).encode()).hexdigest()[:16]
+def _where_approved(approved: frozenset[Digest] | None, *, also: str = "") -> str:
+    """A filter of held rollups `r` to the approved digests, joined with `also`."""
+    terms = [also] if also else []
+    if approved is not None:
+        terms.append(f"r.digest in ({', '.join(map(quote, sorted(approved))) or 'null'})")
+    return (" where " + " and ".join(terms)) if terms else ""
+
+
+def _kept_path(
+    experiment: str,
+    storage: Storage,
+    *,
+    suffix: str = "",
+    approved: frozenset[Digest] | None = None,
+) -> Path:
+    identity = store_identity(storage)
+    if approved is not None:
+        identity += "\0" + ",".join(sorted(approved))
+    store = hashlib.sha256(identity.encode()).hexdigest()[:16]
     tail = f".{suffix}" if suffix else ""
     return home() / "statsdb" / f"{experiment}.{store}{tail}.duckdb"
 
@@ -410,22 +607,29 @@ def _create(db: duckdb.DuckDBPyConnection, experiment: str, storage: Storage) ->
     db.execute("insert into kept.statsdb values (?, ?, ?)", [SCHEMA, experiment, storage.name])
     # Each folder's experiment is retained separately: the same run name can
     # occur in several experiments, and copied folders may sit at any depth.
-    db.execute("create table kept.declarations (folder VARCHAR PRIMARY KEY, experiment VARCHAR)")
     db.execute(
-        "create table kept.runs (run VARCHAR PRIMARY KEY, experiment VARCHAR, kind VARCHAR, state VARCHAR)"
+        "create table kept.declarations (folder VARCHAR PRIMARY KEY, version VARCHAR, run VARCHAR)"
+    )
+    db.execute(
+        "create table kept.runs (run VARCHAR PRIMARY KEY, name VARCHAR, experiment VARCHAR,"
+        " kind VARCHAR, state VARCHAR)"
     )
     # Files of the experiment's runs already read, by run and name within its folder.
     db.execute("create table kept.seen (run VARCHAR, name VARCHAR)")
     db.execute("create table kept.environments (run VARCHAR, environment JSON)")
     db.execute("create table kept.tournament_runs (run VARCHAR, held JSON)")
-    db.execute("create table kept.players (player VARCHAR, name VARCHAR, player_json JSON)")
-    # The block each author table's rows of a match came from: the latest holding them.
+    # The portable player records of the winning seats.
     db.execute(
-        'create table kept.table_files ("table" VARCHAR, run VARCHAR, match VARCHAR, file VARCHAR)'
+        "create table kept.players (run VARCHAR, match VARCHAR, seat BIGINT,"
+        " player VARCHAR, name VARCHAR, player_json JSON)"
     )
-    # Where each blob's bytes lie: its pack's key in the store, and their range.
     db.execute(
-        "create table kept.blobs (run VARCHAR, sha256 VARCHAR, pack VARCHAR, start BIGINT,"
+        "create table kept.match_blocks (run VARCHAR, match VARCHAR, block VARCHAR, rank VARCHAR)"
+    )
+    db.execute("create index match_blocks_identity on kept.match_blocks(run, match)")
+    # Each blob's span belongs to its seal. The listing supplies the current pack key.
+    db.execute(
+        "create table kept.blobs (run VARCHAR, sha256 VARCHAR, block VARCHAR, start BIGINT,"
         " size_bytes BIGINT)"
     )
     # Per-file names of eval runs a converted block holds.
@@ -448,9 +652,11 @@ def _create(db: duckdb.DuckDBPyConnection, experiment: str, storage: Storage) ->
     db.execute("create index matches_identity on matches(run, match)")
     db.execute(
         "create table seats (run VARCHAR, match VARCHAR, seat BIGINT, player VARCHAR,"
-        ' name VARCHAR, commit VARCHAR, source VARCHAR, "at" JSON, line VARCHAR)'
+        ' name VARCHAR, commit VARCHAR, source VARCHAR, "at" JSON, line VARCHAR,'
+        " checkpoint VARCHAR, artifact VARCHAR)"
     )
     db.execute('create table "groups" (run VARCHAR, match VARCHAR, "group" VARCHAR, seat BIGINT)')
+    db.execute("create table kept.metadata (key VARCHAR PRIMARY KEY, version VARCHAR)")
     db.execute(
         "create table training_checkpoints (run VARCHAR, experiment VARCHAR, ordinal BIGINT,"
         ' checkpoint VARCHAR, artifact VARCHAR, wall_ms BIGINT, "at" JSON)'
@@ -462,40 +668,27 @@ class _EvalSlice:
     """One chunk's portion of an eval run's newly arrived files."""
 
     run: str
+    name: str
     experiment: str
     located: Mapping[str, str]
     blocks: list[tuple[str, str]]
     seen: list[str]
     tournament_key: str | None = None
-    outcome: tuple[str, str] | None = None
     old: list[str] = field(default_factory=list)
-
-
-@dataclass
-class _TrainingSlice:
-    """One chunk's portion of a training run's newly arrived files."""
-
-    run: str
-    experiment: str
-    checkpoints: list[tuple[str, str]]
-    seen: list[str]
 
 
 @dataclass
 class _Chunk:
     """Work committed and checkpointed in one catch-up transaction."""
 
-    declarations: list[tuple[str, str | None]] = field(default_factory=list)
-    runs: list[tuple[str, str, str | None]] = field(default_factory=list)
+    declarations: list[tuple[str, _DeclaredFolder]] = field(default_factory=list)
+    runs: list[tuple[_RunFolder, _RunDeclaration]] = field(default_factory=list)
     environments: list[tuple[str, str]] = field(default_factory=list)
     evals: list[_EvalSlice] = field(default_factory=list)
-    trainings: list[_TrainingSlice] = field(default_factory=list)
     weight: int = 0
 
     def has_work(self) -> bool:
-        return bool(
-            self.declarations or self.runs or self.environments or self.evals or self.trainings
-        )
+        return bool(self.declarations or self.runs or self.environments or self.evals)
 
 
 def _map_pool[T, R](
@@ -514,6 +707,8 @@ def _map_pool[T, R](
     except BaseException:
         for future in futures:
             future.cancel()
+        # File downloads already running still own paths in the caller's temporary directory.
+        wait(futures)
         raise
 
 
@@ -635,14 +830,15 @@ def _catch_up(
     allowed: frozenset[str],
     listing: RunListing,
     rollups: Sequence[Rollup],
+    approved: frozenset[Digest] | None,
     *,
     per_chunk_summaries: bool = True,
 ) -> None:
     """Read what arrived in `storage` since the last open, in committed, checkpointed chunks.
 
     Each chunk fetches its objects concurrently before opening its DuckDB
-    transaction, then commits its rows and `kept.seen` names and checkpoints so
-    an interrupted in-place catch-up resumes from the last committed chunk.
+    transaction, commits its rows and `kept.seen` names, and checkpoints the
+    database so an interrupted catch-up resumes from the last committed chunk.
     In-place catch-up updates summary tables on every eval chunk so the database
     stays complete after each commit; private generations run `_summaries` once
     at the end before publishing. Taking in a block is a fixed number of
@@ -652,54 +848,64 @@ def _catch_up(
     created = _ensure_schema(db, experiment, storage, rollups, summarize=per_chunk_summaries)
     kept = _Ingested.read(db)
     eval_changed = False
+    located_by_run: dict[_RunFolder, dict[str, str]] = {}
+    folders_by_run: dict[_RunFolder, list[str]] = defaultdict(list)
     with _fetch_pool(storage) as pool:
 
         def flush(pending: _Chunk) -> None:
             nonlocal eval_changed
-            if _flush_chunk(db, storage, pool, pending, summarize=per_chunk_summaries):
+            if _flush_chunk(db, storage, pool, pending, approved, summarize=per_chunk_summaries):
                 eval_changed = True
 
         chunk = _Chunk()
         for batch in itertools.batched(sorted(listing.folders.items()), _CATCH_UP_CHUNK):
             _prefetch_declarations(pool, listing, batch, kept)
-            matched_runs: list[tuple[str, list[str], str]] = []
-            for run, folders in batch:
-                matched: list[tuple[str, str]] = []
+            matched_runs: dict[_RunFolder, list[str]] = defaultdict(list)
+            for _, folders in batch:
                 for folder in folders:
-                    owner = _resolve_folder(listing, run, folder, allowed, kept, chunk)
+                    owner = _resolve_folder(listing, folder, allowed, kept, chunk)
                     if owner is not None:
-                        matched.append((folder, owner))
-                if matched:
-                    matched_runs.append((run, [folder for folder, _ in matched], matched[0][1]))
+                        matched_runs[owner].append(folder)
+                        folders_by_run[owner].append(folder)
             env_needing = [
-                (run, folders)
-                for run, folders, _ in matched_runs
-                if kept.kinds[run] == KIND and run not in kept.environments
+                (owner.run, folders)
+                for owner, folders in matched_runs.items()
+                if kept.runs[owner.run].kind == KIND and owner.run not in kept.environments
             ]
             env_bodies = _fetch_environments(pool, storage, listing, env_needing)
             for run, folders in env_needing:
                 if (encoded := _pick_environment(folders, env_bodies)) is not None:
                     kept.environments.add(run)
                     chunk.environments.append((run, encoded))
-            for run, folders, run_experiment in matched_runs:
-                eval_run = kept.kinds[run] == KIND
+            for owner, folders in matched_runs.items():
+                run = owner.run
+                eval_run = kept.runs[run].kind == KIND
                 if eval_run and run not in kept.environments:
                     continue  # an eval run counts once its environment arrives
                 # One run may be copied to several places; a file's name is the same in each.
                 located = _located(listing, folders)
-                new = sorted(located.keys() - kept.seen[run])
+                if eval_run:
+                    if owner in located_by_run:
+                        located_by_run[owner] = located | located_by_run[owner]
+                    else:
+                        located_by_run[owner] = located
+                new = sorted(_new_files(kept, run, located))
                 if not new:
                     continue
                 if eval_run:
-                    chunk = _queue_eval(db, flush, chunk, run, run_experiment, located, new)
+                    chunk = _queue_eval(db, flush, chunk, owner, kept.runs[run].name, located, new)
+                    kept.seen[run].update(new)
                 else:
-                    chunk = _queue_training(db, flush, chunk, run, run_experiment, located, new)
+                    _refuse_unconverted(db, run, kept.runs[run].name, new)
         if chunk.has_work():
             flush(chunk)
-        _backfill_rollups(db, storage, pool, listing, allowed, kept)
-    if not per_chunk_summaries and (created or eval_changed):
-        with _transaction(db):
-            _summaries(db)
+        _backfill_rollups(db, storage, pool, located_by_run, approved)
+        metadata_changed = _ingest_metadata(
+            db, listing, pool, kept, folders_by_run, summarize=per_chunk_summaries
+        )
+        if not per_chunk_summaries and (created or eval_changed or metadata_changed):
+            with _transaction(db):
+                _summaries(db)
 
 
 @contextmanager
@@ -721,7 +927,11 @@ def _prefetch_declarations(
         folder
         for _, folders in batch
         for folder in folders
-        if folder not in kept.declarations and folder + "run.json" in listing.objects
+        if (key := folder + "run.json") in listing.objects
+        and (
+            (prior := kept.declarations.get(folder)) is None
+            or prior.version != listing.objects[key]
+        )
     ]
     if pool is None or len(unknown) <= 1:
         return
@@ -730,28 +940,33 @@ def _prefetch_declarations(
 
 def _resolve_folder(
     listing: RunListing,
-    run: str,
     folder: str,
     allowed: frozenset[str],
     kept: _Ingested,
     chunk: _Chunk,
-) -> str | None:
-    """Select a folder by its own declaration; record unseen declarations in `chunk`."""
-    if folder in kept.declarations:
-        owner = kept.declarations[folder]
-        return owner if owner is not None and owner in allowed else None
+) -> _RunFolder | None:
+    """Identify the run at this folder. Groups contribute only their members."""
+    key = folder + "run.json"
+    if key not in listing.objects:
+        return None
+    version = listing.objects[key]
+    prior = kept.declarations.get(folder)
+    if prior is not None and prior.version == version:
+        return _RunFolder(prior.run, kept.runs[prior.run].experiment) if prior.run else None
     declaration = listing.declaration(folder)
     if declaration is None:
         return None
-    # A group is an operational run. Only its tournaments supply scientific rows.
-    owner = declaration.experiment if declaration.members is None else None
-    kept.declarations[folder] = owner
-    chunk.declarations.append((folder, owner))
-    if owner is None or owner not in allowed:
-        return None
-    kept.kinds.setdefault(run, declaration.kind)
-    chunk.runs.append((run, owner, declaration.kind))
-    return owner
+    run = None
+    if declaration.members is None and declaration.experiment in allowed:
+        run = run_key(declaration)
+        if run not in kept.runs:
+            info = _RunDeclaration(declaration.name, declaration.kind, declaration.experiment)
+            kept.runs[run] = info
+            chunk.runs.append((_RunFolder(run, declaration.experiment), info))
+    binding = _DeclaredFolder(version, run)
+    kept.declarations[folder] = binding
+    chunk.declarations.append((folder, binding))
+    return _RunFolder(run, declaration.experiment) if run is not None else None
 
 
 def _fetch_environments(
@@ -798,8 +1013,8 @@ def _queue_eval(
     db: duckdb.DuckDBPyConnection,
     flush: Callable[[_Chunk], None],
     chunk: _Chunk,
-    run: str,
-    experiment: str,
+    owner: _RunFolder,
+    display: str,
     located: Mapping[str, str],
     new: Sequence[str],
 ) -> _Chunk:
@@ -813,7 +1028,7 @@ def _queue_eval(
             block_ids.add(found[1])
     # Refuse purely unconverted runs before reading any of their objects.
     if old and not blocks:
-        _refuse_unconverted(db, run, old)
+        _refuse_unconverted(db, owner.run, display, old)
 
     by_block: dict[str, list[str]] = defaultdict(list)
     other: list[str] = []
@@ -832,8 +1047,6 @@ def _queue_eval(
         else:
             other.append(name)
 
-    outcome_name = next((name for name in _OUTCOME_FILES if name in located), None)
-    outcome = (located[outcome_name], outcome_name) if outcome_name is not None else None
     tournament_key = located[TOURNAMENT_FILE] + TOURNAMENT_FILE if has_tournament else None
 
     def append_eval(target: _Chunk, piece: list[tuple[str, str]], first: bool, last: bool) -> None:
@@ -845,13 +1058,13 @@ def _queue_eval(
             seen.extend(old)
         target.evals.append(
             _EvalSlice(
-                run=run,
-                experiment=experiment,
+                run=owner.run,
+                name=display,
+                experiment=owner.experiment,
                 located=located,
                 blocks=piece,
                 seen=seen,
                 tournament_key=tournament_key if first else None,
-                outcome=outcome if last else None,
                 old=old if last else [],
             )
         )
@@ -859,45 +1072,12 @@ def _queue_eval(
     return _pack_chunks(blocks, chunk, flush, append_eval)
 
 
-def _queue_training(
-    db: duckdb.DuckDBPyConnection,
-    flush: Callable[[_Chunk], None],
-    chunk: _Chunk,
-    run: str,
-    experiment: str,
-    located: Mapping[str, str],
-    new: Sequence[str],
-) -> _Chunk:
-    """Slice one training run's new files across chunks, flushing each full chunk."""
-    old = [name for name in new if per_file(name)]
-    if old:
-        _refuse_unconverted(db, run, old)
-    checkpoints = [
-        (name, located[name] + name)
-        for name in new
-        if name.startswith("checkpoints/") and name.endswith(".json")
-    ]
-    checkpoint_names = {name for name, _ in checkpoints}
-    other = [name for name in new if name not in checkpoint_names]
-
-    def append_training(
-        target: _Chunk, piece: list[tuple[str, str]], _first: bool, last: bool
-    ) -> None:
-        seen = [name for name, _ in piece]
-        if last:
-            seen.extend(other)
-        target.trainings.append(
-            _TrainingSlice(run=run, experiment=experiment, checkpoints=piece, seen=seen)
-        )
-
-    return _pack_chunks(checkpoints, chunk, flush, append_training)
-
-
 def _flush_chunk(
     db: duckdb.DuckDBPyConnection,
     storage: Storage,
     pool: ThreadPoolExecutor | None,
     chunk: _Chunk,
+    approved: frozenset[Digest] | None,
     *,
     summarize: bool,
 ) -> bool:
@@ -910,11 +1090,6 @@ def _flush_chunk(
                 json_keys.append(part.tournament_key)
             for place, block_name in part.blocks:
                 json_keys.append(place + file_key(block_name, EVAL_BLOCK_INDEX))
-            if part.outcome is not None:
-                json_keys.append(part.outcome[0] + part.outcome[1])
-        for training in chunk.trainings:
-            for _, key in training.checkpoints:
-                json_keys.append(key)
         fetched = _fetch_all(pool, storage, json_keys)
 
         parsed: dict[tuple[str, str], Block] = {}
@@ -927,21 +1102,22 @@ def _flush_chunk(
                 for table in original.tables:
                     file = file_key(block_name, f"{table}.parquet")
                     parquet_targets.append((place + file, copies / part.run / file))
-                for rollup in original.summed:
+                for rollup in _trusted(original, approved):
                     file = file_key(block_name, f"{rollup.name}.parquet")
                     parquet_targets.append((place + file, copies / part.run / file))
         _fetch_files(pool, storage, parquet_targets)
 
         with _transaction(db, checkpoint=True):
-            for folder, owner in chunk.declarations:
+            for folder, binding in chunk.declarations:
                 db.execute(
-                    "insert into kept.declarations values (?, ?) on conflict do nothing",
-                    [folder, owner],
+                    "insert or replace into kept.declarations values (?, ?, ?)",
+                    [folder, binding.version, binding.run],
                 )
-            for run, owner, kind in chunk.runs:
+            for owner, declaration in chunk.runs:
                 db.execute(
-                    "insert into kept.runs values (?, ?, ?, null) on conflict do nothing",
-                    [run, owner, kind],
+                    "insert into kept.runs (run, name, experiment, kind) values (?, ?, ?, ?)"
+                    " on conflict do nothing",
+                    [owner.run, declaration.name, owner.experiment, declaration.kind],
                 )
             eval_changed = False
             for run, encoded in chunk.environments:
@@ -968,6 +1144,7 @@ def _flush_chunk(
                         copies,
                         experiment=part.experiment,
                         original=parsed[(part.run, block_name)],
+                        approved=approved,
                     )
                     block_names.append(block_name)
                     eval_changed = True
@@ -979,14 +1156,11 @@ def _flush_chunk(
                         part.located,
                         copies,
                         block_names,
+                        approved,
                         experiment=part.experiment,
                     )
-                if part.outcome is not None:
-                    place, name = part.outcome
-                    _ended(db, part.run, fetched[place + name])
-                    eval_changed = True
                 if part.old:
-                    _refuse_unconverted(db, part.run, part.old)
+                    _refuse_unconverted(db, part.run, part.name, part.old)
                 if part.seen:
                     _put(
                         db,
@@ -994,73 +1168,102 @@ def _flush_chunk(
                         {"run": "VARCHAR", "name": "VARCHAR"},
                         [[part.run, name] for name in part.seen],
                     )
-            for training in chunk.trainings:
-                _training_checkpoints(
-                    db, training.run, training.experiment, training.checkpoints, fetched
-                )
-                if training.seen:
-                    _put(
-                        db,
-                        "kept.seen",
-                        {"run": "VARCHAR", "name": "VARCHAR"},
-                        [[training.run, name] for name in training.seen],
-                    )
             if summarize and eval_changed:
                 _summaries(db)
         return eval_changed
 
 
-def _ended(db: duckdb.DuckDBPyConnection, run: str, raw: bytes) -> None:
-    """Record how the eval run last ended, from its `outcome.json`.
+def _ingest_metadata(
+    db: duckdb.DuckDBPyConnection,
+    listing: RunListing,
+    pool: ThreadPoolExecutor | None,
+    kept: _Ingested,
+    folders_by_run: Mapping[_RunFolder, list[str]],
+    *,
+    summarize: bool,
+) -> bool:
+    """Add outcomes and checkpoint descriptors from folders new to this generation."""
+    inventory = _held_metadata(listing, kept)
+    new = inventory.keys() - kept.metadata.keys()
+    if not new:
+        return False
+    checkpoints: dict[str, _RunFolder] = {}
+    outcomes: dict[str, str] = {}
+    for owner, folders in folders_by_run.items():
+        evaluation = kept.runs[owner.run].kind == KIND
+        if evaluation:
+            key = next(
+                (
+                    folder + name
+                    for name in OUTCOME_FILES
+                    for folder in sorted(folders)
+                    if folder + name in inventory
+                ),
+                None,
+            )
+            if key is not None and key in new:
+                outcomes[key] = owner.run
+        else:
+            for folder in folders:
+                for key in _metadata_keys(listing, folder, evaluation=False):
+                    if key in new:
+                        checkpoints[key] = owner
+    saved: dict[tuple[str, str, str | None], CheckpointRecord] = {}
+    changed: list[tuple[str, str]] = []
+    for batch in itertools.batched(sorted(checkpoints.keys() | outcomes.keys()), _CATCH_UP_CHUNK):
+        for key, body in _fetch_all(pool, listing.storage, batch).items():
+            if key in outcomes:
+                changed.append((RunOutcome.model_validate_json(body).state, outcomes[key]))
+                continue
+            owner = checkpoints[key]
+            record = CheckpointRecord.model_validate_json(body).model_copy(
+                update={"experiment": owner.experiment, "run": kept.runs[owner.run].name}
+            )
+            identity = owner.run, record.key, record.artifact.sha256
+            prior = saved.get(identity)
+            if prior is None or _checkpoint_order(record) > _checkpoint_order(prior):
+                saved[identity] = record
+    with _transaction(db, checkpoint=True):
+        for state, run in changed:
+            db.execute("update kept.runs set state = ? where run = ?", [state, run])
+            if summarize:
+                db.execute("update runs set state = ? where run = ?", [state, run])
+        _put(
+            db, "training_checkpoints",
+            {"run": "VARCHAR", "experiment": "VARCHAR", "ordinal": "BIGINT", "checkpoint": "VARCHAR",
+             "artifact": "VARCHAR", "wall_ms": "BIGINT", "at": "VARCHAR"},
+            [
+                [run, record.experiment, record.ordinal, key, artifact, record.wall_ms, _canonical(record.at)]
+                for (run, key, artifact), record in saved.items()
+            ],
+        )  # fmt: skip
+        db.executemany(
+            "insert into kept.metadata values (?, ?)",
+            [(key, inventory[key]) for key in sorted(new)],
+        )
+    return bool(changed)
 
-    Read when it first arrives and again whenever the run delivers new files:
-    a resumed run seals new blocks before it writes its end again.
-    """
-    ended = RunOutcome.model_validate_json(raw)
-    db.execute("update kept.runs set state = ? where run = ?", [ended.state, run])
+
+def _checkpoint_order(record: CheckpointRecord) -> tuple[int, bool, int, str]:
+    return record.ordinal, record.wall_ms is not None, record.wall_ms or 0, _canonical(record.at)
 
 
-def _refuse_unconverted(db: duckdb.DuckDBPyConnection, run: str, names: Sequence[str]) -> None:
+_CHECKPOINT_PRODUCERS = (
+    'select checkpoint, artifact, run, experiment, ordinal, "at"'
+    " from training_checkpoints where artifact is not null"
+    " qualify count(*) over (partition by checkpoint, artifact) = 1"
+)
+
+
+def _refuse_unconverted(
+    db: duckdb.DuckDBPyConnection, run: str, display: str, names: Sequence[str]
+) -> None:
     old = [name for name in names if per_file(name)]
     replaced = db.execute(
         "select name from kept.replaced where run = ? and name in (select unnest(?::VARCHAR[]))",
         [run, old],
     ).fetchall()
-    refuse_unconverted(run, old, (name for (name,) in replaced))
-
-
-def _training_checkpoints(
-    db: duckdb.DuckDBPyConnection,
-    run: str,
-    experiment: str,
-    checkpoints: Sequence[tuple[str, str]],
-    fetched: Mapping[str, bytes],
-) -> None:
-    """Take in a training run's prefetched checkpoint files."""
-    rows: list[list[object]] = []
-    for _, key in checkpoints:
-        stored = CheckpointRecord.model_validate_json(fetched[key])
-        rows.append(
-            [run, experiment, stored.ordinal,
-             stored.model_copy(update={"experiment": experiment, "run": run}).key,
-             stored.artifact.sha256, stored.wall_ms, json.dumps(stored.at)]
-        )  # fmt: skip
-    if not rows:
-        return
-    stage(
-        db,
-        "_arrived_checkpoints",
-        {"run": "VARCHAR", "experiment": "VARCHAR", "ordinal": "BIGINT", "checkpoint": "VARCHAR",
-         "artifact": "VARCHAR", "wall_ms": "BIGINT", "at": "VARCHAR"},
-        rows,
-    )  # fmt: skip
-    # One run copied to several places records each checkpoint once.
-    db.execute(
-        "insert into training_checkpoints select a.* from _arrived_checkpoints a anti join"
-        " training_checkpoints t on t.run = a.run and t.ordinal = a.ordinal"
-        " qualify row_number() over (partition by a.ordinal) = 1"
-    )
-    db.execute("drop table _arrived_checkpoints")
+    refuse_unconverted(display, old, (name for (name,) in replaced))
 
 
 def _block(
@@ -1073,6 +1276,7 @@ def _block(
     *,
     experiment: str,
     original: Block,
+    approved: frozenset[Digest] | None,
 ) -> None:
     """Take in block `name`: its match records, where its blobs lie, then its tables and rollups."""
     # Kept as stored: `_sum_missing` reads its tables' own match keys again.
@@ -1081,13 +1285,12 @@ def _block(
     )
     db.execute(f"insert into kept.blocks values ({quote(run)}, {quote(name)}, {quote(held)})")
     with _qualified(db, experiment, original) as block:
-        pack = place + file_key(name, EVAL_BLOCK_PACK)
         _put(
             db,
             "kept.blobs",
-            {"run": "VARCHAR", "sha256": "VARCHAR", "pack": "VARCHAR", "start": "BIGINT",
+            {"run": "VARCHAR", "sha256": "VARCHAR", "block": "VARCHAR", "start": "BIGINT",
              "size_bytes": "BIGINT"},
-            [[run, digest, pack, span.offset, span.size_bytes] for digest, span in block.blobs.items()],
+            [[run, digest, name, span.offset, span.size_bytes] for digest, span in block.blobs.items()],
         )  # fmt: skip
         _matches(db, run, block)
         # A converted run's files that no match named.
@@ -1112,11 +1315,19 @@ def _block(
         for table in block.tables:
             file = file_key(name, f"{table}.parquet")
             _table(db, run, table, name, _local(storage, place + file, copies / run / file))
-        for rollup in block.summed:
+        summed = _trusted(block, approved)
+        for rollup in summed:
             file = file_key(name, f"{rollup.name}.parquet")
             _rollup(db, run, rollup, name, _local(storage, place + file, copies / run / file))
         _put(db, "kept.summed", {"name": "VARCHAR", "run": "VARCHAR", "block": "VARCHAR"},
-             [[rollup.name, run, name] for rollup in block.summed])  # fmt: skip
+             [[rollup.name, run, name] for rollup in summed])  # fmt: skip
+
+
+def _trusted(block: Block, approved: frozenset[Digest] | None) -> tuple[Rollup, ...]:
+    """The block's partial totals to take in: all of them, or only approved rollups'."""
+    if approved is None:
+        return block.summed
+    return tuple(rollup for rollup in block.summed if rollup.digest in approved)
 
 
 @contextmanager
@@ -1155,33 +1366,33 @@ def _qualified(db: duckdb.DuckDBPyConnection, experiment: str, original: Block) 
 
 
 def _matches(db: duckdb.DuckDBPyConnection, run: str, block: Block) -> None:
-    """Hold the block's standing record of each match (`outcomes`), unless one held is done.
-
-    So across the run's blocks, in the order they are read, a done record
-    replaces a failure and the first done one stays; newer failures update the retry decision.
-    """
+    """Select winners once. Successful plays win, then the portable seal order breaks ties."""
     records = list(outcomes(block.matches).values())
     stage(
         db,
         "_arrived_matches",
         {"record": "BIGINT", "match": "VARCHAR", "config": "VARCHAR", "games": "BIGINT",
          "seed": "BIGINT", "state": "VARCHAR", "retry": "BOOLEAN", "error": "VARCHAR", "wall_ms": "BIGINT",
-         "execution": "VARCHAR"},
+         "execution": "VARCHAR", "rank": "VARCHAR"},
         [[index, record.match.key, json.dumps(as_config(record.match.config)), record.match.games,
           record.match.seed, record.state, record.retry, record.error, record.wall_ms,
-          json.dumps(record.execution)]
+          json.dumps(record.execution), block.match_rank(record)]
          for index, record in enumerate(records)],
     )  # fmt: skip
     db.execute(
-        "create or replace temp table _taken as select a.* from _arrived_matches a"
-        f" left join matches m on m.run = {quote(run)} and m.match = a.match"
-        " where m.match is null or (m.state <> 'done' and a.state = 'done')"
-        " or (m.state = 'failed' and a.state = 'failed' and a.wall_ms > m.wall_ms)"
+        "create temp table _taken as select a.*, b.block as prior_block from _arrived_matches a"
+        f" left join kept.match_blocks b on b.run = {quote(run)} and b.match = a.match"
+        " where b.match is null or a.rank > b.rank"
     )
-    for table in ("matches", "seats", '"groups"', "blobs"):
-        db.execute(
-            f"delete from {table} t using _taken a where t.run = {quote(run)} and t.match = a.match"
-        )
+    if db.execute("select 1 from _taken where prior_block is not null limit 1").fetchone():
+        _discard_results(db, run)
+        for table in ("matches", "seats", '"groups"', "blobs", "kept.players", "kept.match_blocks"):
+            db.execute(
+                f"delete from {table} t using _taken a where t.run = {quote(run)} and t.match = a.match"
+            )
+    db.execute(
+        f"insert into kept.match_blocks select {quote(run)}, match, {quote(block.name)}, rank from _taken"
+    )
     # `newest` is ranked once everything has arrived (`_summaries`).
     db.execute(
         f"insert into matches select {quote(run)}, match, config, games, seed, state, retry, error, wall_ms,"
@@ -1192,12 +1403,14 @@ def _matches(db: duckdb.DuckDBPyConnection, run: str, block: Block) -> None:
         "_arrived_players",
         {"record": "BIGINT", "seat": "BIGINT", "player": "VARCHAR", "name": "VARCHAR",
          "player_json": "VARCHAR", "commit": "VARCHAR", "source": "VARCHAR", "at": "VARCHAR",
-         "line": "VARCHAR"},
+         "line": "VARCHAR", "checkpoint": "VARCHAR", "artifact": "VARCHAR"},
         [
             [index, seat, player.key, player.name, player.model_dump_json(),
              player.version.commit, player.version.source,
              _canonical(checkpoint.at) if checkpoint is not None and checkpoint.at else None,
-             checkpoint.line if checkpoint is not None else None]
+             checkpoint.line if checkpoint is not None else None,
+             str(checkpoint.key) if checkpoint is not None else None,
+             checkpoint.artifact.sha256 if checkpoint is not None else None]
             for index, record in enumerate(records)
             for seat, player in enumerate(record.match.players)
             for checkpoint in (player_checkpoint(player),)
@@ -1208,15 +1421,13 @@ def _matches(db: duckdb.DuckDBPyConnection, run: str, block: Block) -> None:
         " from _arrived_players s join _taken a using (record)"
     )
     db.execute(
-        f'insert into seats select {quote(run)}, match, seat, player, name, "commit", source, "at", line'
+        f'insert into seats select {quote(run)}, match, seat, player, name, "commit", source, "at",'
+        " line, checkpoint, artifact"
         " from _arrived_seats order by record, seat"
     )
-    # Every player a held match seats, as first given under each name.
     db.execute(
-        "insert into kept.players select s.player, s.name, s.player_json from _arrived_seats s"
-        " anti join kept.players k on k.player = s.player and k.name = s.name"
-        " qualify row_number() over (partition by s.player, s.name order by s.record, s.seat) = 1"
-        " order by s.record, s.seat"
+        f"insert into kept.players select {quote(run)}, match, seat, player, name, player_json"
+        " from _arrived_seats"
     )
     stage(
         db,
@@ -1262,16 +1473,28 @@ def _canonical(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
 
-def _qualify_arrived(db: duckdb.DuckDBPyConnection, *, players: bool = False) -> None:
-    """Translate released table identities with the block's own match and player records."""
-    if not db.execute("select 1 from _qualified_matches limit 1").fetchone():
-        return
+def _stage_rows(
+    db: duckdb.DuckDBPyConnection, run: str, block: str, path: Path, *, players: bool = False
+) -> None:
+    """Read a block's winning rows under the listing's run and qualified match identities."""
+    # Portable rows carry the run address. Join them to their discovered run identity.
     db.execute(
-        "update _arrived set match = q.qualified from _qualified_matches q where match = q.stored"
+        "create temp table _arrived as"
+        f" select a.* replace (b.run as run, b.match as match) from read_parquet({quote(path)}) a"
+        " left join _qualified_matches q on a.match = q.stored"
+        " join kept.match_blocks b on coalesce(q.qualified, a.match) = b.match"
+        f" where b.run = {quote(run)} and b.block = {quote(block)}"
     )
-    if not players:
-        return
     columns = {column: kind for column, kind, *_ in db.execute("describe _arrived").fetchall()}
+    # Column names and types reach DDL (`_widen`); a block from a worker must not choose them.
+    if refused := sorted(
+        column
+        for column, kind in columns.items()
+        if not TABLE_IDENTIFIER.match(column) or kind not in _ARRIVED_TYPES
+    ):
+        raise EtudeError("eval_column_refused", 422) from ValueError(f"{path.name}: {refused[:5]}")
+    if not players or not db.execute("select 1 from _qualified_players limit 1").fetchone():
+        return
     if columns.get("player") == "VARCHAR":
         db.execute(
             "update _arrived set player = q.qualified from _qualified_players q where player = q.stored"
@@ -1289,20 +1512,9 @@ def _qualify_arrived(db: duckdb.DuckDBPyConnection, *, players: bool = False) ->
         )
 
 
-def _table(db: duckdb.DuckDBPyConnection, run: str, table: str, file: str, path: Path) -> None:
-    """Add one block's rows of a table, keeping each match's rows from the latest block holding them.
-
-    Blocks holding one match may arrive in either order; their names order by
-    their zero-padded seal time.
-    """
-    db.execute(
-        f"create or replace temp table _arrived as select * from read_parquet({quote(path)})"
-    )
-    _qualify_arrived(db)
-    db.execute(
-        f'delete from _arrived using kept.table_files f where f."table" = {quote(table)} and f.run = _arrived.run'
-        f" and f.match = _arrived.match and f.file > {quote(file)}"
-    )
+def _table(db: duckdb.DuckDBPyConnection, run: str, table: str, block: str, path: Path) -> None:
+    """Add this block's winning score rows."""
+    _stage_rows(db, run, block, path)
     arrived = {column: kind for column, kind, *_ in db.execute("describe _arrived").fetchall()}
     if db.execute(f"select 1 from kept.rollups where name = {quote(table)}").fetchone():
         raise EtudeError("rollup_name_conflict", 409) from ValueError(table)
@@ -1310,37 +1522,16 @@ def _table(db: duckdb.DuckDBPyConnection, run: str, table: str, file: str, path:
         db.execute(f'create table "{table}" as select * from _arrived')
     else:
         _widen(db, f'"{table}"', arrived)
-        db.execute(
-            f'delete from "{table}" t using (select distinct run, match from _arrived) a'
-            " where t.run = a.run and t.match = a.match"
-        )
         db.execute(f'insert into "{table}" by name select * from _arrived')
-    db.execute(
-        "delete from kept.table_files f using (select distinct run, match from _arrived) a"
-        f' where f."table" = {quote(table)} and f.run = a.run and f.match = a.match'
-    )
-    db.execute(
-        f"insert into kept.table_files select distinct {quote(table)}, run, match, {quote(file)} from _arrived"
-    )
     db.execute("drop table _arrived")
 
 
-def _rollup(db: duckdb.DuckDBPyConnection, run: str, rollup: Rollup, file: str, path: Path) -> None:
-    """Add one block's partial totals of a rollup into its held totals, table `rollup.name`.
-
-    Partials are held per match (`kept.NAME`), so a match an earlier block
-    also holds has that block's partials taken off as the later's are added:
-    it counts once, from the latest block. Nothing earlier is summed again.
-    """
+def _rollup(
+    db: duckdb.DuckDBPyConnection, run: str, rollup: Rollup, block: str, path: Path
+) -> None:
+    """Add winning partial totals and retain them per match for possible replacement."""
     name = rollup.name
-    db.execute(
-        f"create or replace temp table _arrived as select * from read_parquet({quote(path)})"
-    )
-    _qualify_arrived(db, players=True)
-    db.execute(
-        f'delete from _arrived using kept.table_files f where f."table" = {quote(name)} and f.run = _arrived.run'
-        f" and f.match = _arrived.match and f.file > {quote(file)}"
-    )
+    _stage_rows(db, run, block, path, players=True)
     arrived = {column: kind for column, kind, *_ in db.execute("describe _arrived").fetchall()}
     if arrived.get("opponents") == "VARCHAR":
         # Sealed comma-joined by etude 0.3.0 or earlier (`Rollup`): one element, unsplit.
@@ -1356,18 +1547,46 @@ def _rollup(db: duckdb.DuckDBPyConnection, run: str, rollup: Rollup, file: str, 
         db.execute(f'create table "{name}" as select * exclude (match) from _arrived where false')
     _widen(db, f'kept."{name}"', arrived)
     _widen(db, f'"{name}"', {c: kind for c, kind in arrived.items() if c != "match"})
+    _apply_rollup(db, rollup, sign=1)
+    db.execute(f'insert into kept."{name}" by name select * from _arrived')
+    db.execute("drop table _arrived")
+
+
+def _discard_results(db: duckdb.DuckDBPyConnection, run: str) -> None:
+    """Remove displaced rows, including tables the winning block never produced."""
+    for (table,) in db.execute(
+        "select distinct unnest(cast(b.held->'tables' as VARCHAR[])) from kept.blocks b"
+        f" semi join _taken a on b.run = {quote(run)} and b.block = a.prior_block"
+    ).fetchall():
+        db.execute(
+            f'delete from "{table}" t using _taken a where t.run = {quote(run)} and t.match = a.match'
+        )
+    for name, encoded in db.execute(
+        "select r.name, r.rollup from kept.rollups r join duckdb_tables() t"
+        " on t.schema_name = 'kept' and t.table_name = r.name"
+    ).fetchall():
+        db.execute(
+            f'create temp table _arrived as select p.* from kept."{name}" p'
+            f" semi join _taken a on p.run = {quote(run)} and p.match = a.match"
+        )
+        _apply_rollup(db, Rollup.model_validate_json(encoded), sign=-1)
+        db.execute(
+            f'delete from kept."{name}" p using _arrived a where p.run = a.run and p.match = a.match'
+        )
+        db.execute("drop table _arrived")
+
+
+def _apply_rollup(db: duckdb.DuckDBPyConnection, rollup: Rollup, *, sign: int) -> None:
+    """Apply `_arrived` partials to the touched groups of one summary."""
+    name = rollup.name
     keys = ["run", *rollup.by]
     totals = [ROLLUP_ROWS, *rollup.sums]
     matched = " and ".join(f't."{c}" is not distinct from d."{c}"' for c in keys)
     listed = ", ".join(f'"{c}"' for c in keys)
     db.execute(
         f"create or replace temp table _delta as select {listed},"
-        + ", ".join(f'sum("{c}") as "{c}"' for c in totals)
-        + f" from (select * exclude (match) from _arrived union all by name"
-        f" select {listed}, "
-        + ", ".join(f'-p."{c}" as "{c}"' for c in totals)
-        + f' from kept."{name}" p semi join (select distinct run, match from _arrived) a'
-        f" on p.run = a.run and p.match = a.match) group by {listed}"
+        + ", ".join(f'{sign} * sum("{c}") as "{c}"' for c in totals)
+        + f" from _arrived group by {listed}"
     )
     db.execute(
         f'update "{name}" t set '
@@ -1378,20 +1597,7 @@ def _rollup(db: duckdb.DuckDBPyConnection, run: str, rollup: Rollup, file: str, 
         f'insert into "{name}" by name select * from _delta d'
         f' where not exists (select 1 from "{name}" t where {matched})'
     )
-    db.execute(f'delete from "{name}" where {ROLLUP_ROWS} = 0')
-    db.execute(
-        f'delete from kept."{name}" p using (select distinct run, match from _arrived) a'
-        " where p.run = a.run and p.match = a.match"
-    )
-    db.execute(f'insert into kept."{name}" by name select * from _arrived')
-    db.execute(
-        "delete from kept.table_files f using (select distinct run, match from _arrived) a"
-        f' where f."table" = {quote(name)} and f.run = a.run and f.match = a.match'
-    )
-    db.execute(
-        f"insert into kept.table_files select distinct {quote(name)}, run, match, {quote(file)} from _arrived"
-    )
-    db.execute("drop table _arrived")
+    db.execute(f'delete from "{name}" t using _delta d where {matched} and t.{ROLLUP_ROWS} = 0')
     db.execute("drop table _delta")
 
 
@@ -1424,6 +1630,7 @@ def _sum_missing(
     located: Mapping[str, str],
     copies: Path,
     blocks: Sequence[str],
+    approved: frozenset[Digest] | None,
     *,
     experiment: str,
 ) -> None:
@@ -1437,8 +1644,8 @@ def _sum_missing(
     missing = db.execute(
         "select r.rollup, b.block, b.held from kept.rollups r cross join kept.blocks b"
         " anti join kept.summed s on s.name = r.name and s.run = b.run and s.block = b.block"
-        f" where b.run = {quote(run)} and b.block in ({wanted})"
-        " order by b.block, r.name"
+        + _where_approved(approved, also=f"b.run = {quote(run)} and b.block in ({wanted})")
+        + " order by b.block, r.name"
     ).fetchall()
     if not missing:
         return
@@ -1482,28 +1689,19 @@ def _backfill_rollups(
     db: duckdb.DuckDBPyConnection,
     storage: Storage,
     pool: ThreadPoolExecutor | None,
-    listing: RunListing,
-    allowed: frozenset[str],
-    kept: _Ingested,
+    located_by_run: Mapping[_RunFolder, Mapping[str, str]],
+    approved: frozenset[Digest] | None,
 ) -> None:
     """Sum newly requested rollups for blocks ingested in earlier opens, in chunks."""
     missing = db.execute(
         "select b.run, b.block, r.rollup, b.held from kept.rollups r cross join kept.blocks b"
         " anti join kept.summed s on s.name = r.name and s.run = b.run and s.block = b.block"
-        " order by b.run, b.block, r.name"
+        + _where_approved(approved)
+        + " order by b.run, b.block, r.name"
     ).fetchall()
     if not missing:
         return
-    run_info: dict[str, tuple[str, dict[str, str]]] = {}
-    for run, folders in listing.folders.items():
-        matched = [
-            (folder, owner)
-            for folder in folders
-            if (owner := kept.declarations.get(folder)) is not None and owner in allowed
-        ]
-        if not matched:
-            continue
-        run_info[run] = (matched[0][1], _located(listing, [folder for folder, _ in matched]))
+    run_info = {owner.run: (owner.experiment, located) for owner, located in located_by_run.items()}
     grouped: list[tuple[str, str, list[tuple[str, Rollup, Block]]]] = []
     for (run, block_name), items in itertools.groupby(missing, key=lambda row: (row[0], row[1])):
         if run not in run_info:
@@ -1590,17 +1788,25 @@ def read_blobs(
     """
     storage = as_storage(store)
     wanted = list(dict.fromkeys(digests))
-    located = {
-        digest: (pack, int(start), int(size))
-        for digest, pack, start, size in db.execute(
-            "select sha256, min(pack), min_by(start, pack), min_by(size_bytes, pack)"
-            " from kept.blobs where sha256 in (select unnest(?::VARCHAR[])) group by sha256",
-            [wanted],
-        ).fetchall()
-    }
-    unknown = [digest for digest in wanted if digest not in located]
+    held = db.execute(
+        "select b.sha256, d.folder, b.block, b.start, b.size_bytes"
+        " from kept.blobs b join kept.declarations d on b.run = d.run"
+        " where b.sha256 in (select unnest(?::VARCHAR[])) order by d.folder, b.block",
+        [wanted],
+    ).fetchall()
+    unknown = set(wanted) - {digest for digest, *_ in held}
     if unknown:
-        raise EtudeError("blob_unknown", 404) from ValueError(", ".join(unknown[:5]))
+        raise EtudeError("blob_unknown", 404) from ValueError(", ".join(sorted(unknown)[:5]))
+    listed = set(storage.keys("")) if held else set()
+    located: dict[str, tuple[str, int, int]] = {}
+    for digest, folder, block, start, size in held:
+        pack = folder + file_key(block, EVAL_BLOCK_PACK)
+        if pack in listed:
+            located.setdefault(digest, (pack, start, size))
+    if unavailable := set(wanted) - located.keys():
+        raise EtudeError("blob_unavailable", 404) from ValueError(
+            ", ".join(sorted(unavailable)[:5])
+        )
     by_pack = sorted(wanted, key=lambda digest: (located[digest][0], located[digest][1]))
     for pack, members in itertools.groupby(by_pack, key=lambda digest: located[digest][0]):
         for adjacent in _adjacent([(digest, *located[digest][1:]) for digest in members]):
@@ -1637,24 +1843,24 @@ def _summaries(db: duckdb.DuckDBPyConnection) -> None:
         for run, text in db.execute("select run, held from kept.tournament_runs").fetchall()
     }
     db.execute(
-        "create or replace table runs (run VARCHAR, experiment VARCHAR, environment VARCHAR,"
+        "create or replace table runs (run VARCHAR, name VARCHAR, experiment VARCHAR, environment VARCHAR,"
         " environment_name VARCHAR, environment_config JSON, tournament VARCHAR, state VARCHAR)"
     )
     described: list[list[object]] = []
-    for run, experiment, state, text in db.execute(
-        "select r.run, r.experiment, r.state, e.environment from kept.runs r"
+    for run, name, experiment, state, text in db.execute(
+        "select r.run, r.name, r.experiment, r.state, e.environment from kept.runs r"
         " join kept.environments e using (run) order by r.run"
     ).fetchall():
         environment = Environment.model_validate_json(text)
         described.append(
-            [run, experiment, environment.identity, environment.name,
+            [run, name, experiment, environment.identity, environment.name,
              json.dumps(environment.config),
              held[run].tournament.name if run in held else None, state]
         )  # fmt: skip
     _put(
         db,
         "runs",
-        {"run": "VARCHAR", "experiment": "VARCHAR", "environment": "VARCHAR",
+        {"run": "VARCHAR", "name": "VARCHAR", "experiment": "VARCHAR", "environment": "VARCHAR",
          "environment_name": "VARCHAR", "environment_config": "VARCHAR", "tournament": "VARCHAR",
          "state": "VARCHAR"},
         described,
@@ -1713,7 +1919,12 @@ def _summaries(db: duckdb.DuckDBPyConnection) -> None:
         scheduled += schedule
     # Players of matches not yet held, so every scheduled player has a name.
     players: dict[str, list[Player]] = {}
-    for (text,) in db.execute("select player_json from kept.players order by rowid").fetchall():
+    player_order = f"{_NEWEST_FIRST}, p.match, p.seat"
+    for (text,) in db.execute(
+        "select p.player_json from kept.players p join matches m using (run, match)"
+        f" qualify row_number() over (partition by p.player, p.name order by {player_order}) = 1"
+        f" order by {player_order}"
+    ).fetchall():
         player = _PLAYER.validate_json(text)
         players.setdefault(player.key, []).append(player)
     for each in scheduled:
@@ -1796,7 +2007,7 @@ def _seat_values(db: duckdb.DuckDBPyConnection, column: str) -> defaultdict[str,
     found: defaultdict[str, list[str]] = defaultdict(list)
     for identity, value in db.execute(
         f"select s.player, s.{column} from seats s join matches m using (run, match)"
-        f" where s.{column} is not null order by {_NEWEST_FIRST}"
+        f" where s.{column} is not null order by {_NEWEST_FIRST}, s.match, s.seat"
     ).fetchall():
         if value not in found[identity]:
             found[identity].append(value)
@@ -1961,7 +2172,7 @@ def _score_matches(
     per: str | None,
 ) -> Estimate:
     """Seat zero's estimate for the exact rows chosen by environment discovery."""
-    # DuckDB is optional for training and imported only on the query path.
+    # Load DuckDB only on the query path.
     from duckdb import CatalogException  # noqa: PLC0415
 
     _score_columns(table, value, per)

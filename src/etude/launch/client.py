@@ -9,7 +9,7 @@
     runs = launch(job.runs(1, 2, 3))
     print(wait(*runs))
 
-Each function uses the selected SSH server, or a launcher under ETUDE_HOME
+Each function uses the selected SSH controller, or a launcher under ETUDE_HOME
 (default ~/.etude). It can name a pool (`pool=`), an on-demand (`rent=`), or
 both. The scheduler and automatic discovery use the same provider table.
 `etude launch FILE --smoke` first smokes the file on this computer.
@@ -57,19 +57,20 @@ from etude.launch.records import (
     Status,
     Storage,
 )
-from etude.launch.scheduler.loop import Scheduler
-from etude.launch.server import (
+from etude.launch.remote_controller import (
     LimitsRequest,
     PythonClient,
     read_limit,
     retained_scheduler,
     selected,
 )
+from etude.launch.scheduler.loop import Scheduler
 from etude.launch.ssh import SSH, SSHJournal, SSHStart
 from etude.launch.storage.bucket import BucketJournal
 from etude.launch.storage.s3 import Bucket, _send, open_bucket
 from etude.launch.storage.transport import HTTPReply, Send, observe
 from etude.launch.usage import Usage
+from etude.push import ExperimentCapture
 from etude.spec import Job, RunRequest
 
 __all__ = (
@@ -239,7 +240,7 @@ def _open(home: Path) -> Scheduler:
             **{kind: provider(service) for kind, service in RENTAL_PROVIDERS.items()},
         },
     )
-    if os.environ.get("ETUDE_SERVER_LOCAL"):
+    if os.environ.get("ETUDE_CONTROLLER_LOCAL"):
         store.name_server_pool()
     return scheduler
 
@@ -267,8 +268,9 @@ def queue(
     pool: str | None = None,
     *,
     rent: str | None = None,
+    declaration: ExperimentCapture | None = None,
 ) -> tuple[str, ...]:
-    return _client().queue(runs, pool, rent=rent)
+    return _client().queue(runs, pool, rent=rent, declaration=declaration)
 
 
 def launch(
@@ -276,8 +278,9 @@ def launch(
     pool: str | None = None,
     *,
     rent: str | None = None,
+    declaration: ExperimentCapture | None = None,
 ) -> tuple[str, ...]:
-    return _client().launch(runs, pool, rent=rent)
+    return _client().launch(runs, pool, rent=rent, declaration=declaration)
 
 
 def quote(

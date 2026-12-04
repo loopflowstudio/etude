@@ -36,6 +36,7 @@ from etude.launch.provisioner.providers.package import program_archive
 from etude.launch.provisioner.providers.runpod import pod
 from etude.launch.records import Diagnostic, LogSnapshot, LogStream, Pool
 from etude.launch.records import Storage as StorageRecord
+from etude.launch.remote_controller import PythonClient
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import (
     WORKER_LOG,
@@ -49,7 +50,6 @@ from etude.launch.schemas import (
     attempt_log,
     log_piece,
 )
-from etude.launch.server import PythonClient
 from etude.launch.storage.bucket import BucketJournal
 from etude.launch.storage.disk import DirectoryJournal
 from etude.launch.storage.files import write
@@ -58,6 +58,7 @@ from etude.launch.storage.transport import HTTPReply
 from etude.launch.worker import courier as courier_module
 from etude.launch.worker.courier import Courier
 from etude.launch.worker.main import work
+from etude.push import AttemptContext, ServerGrantTarget
 from etude.spec import RunRequest
 from tests.launch.counting import Counting, Counts, job_text
 from tests.launch.fake import Clock, FakeService, bench, open_database
@@ -152,12 +153,14 @@ def test_partial_cohort_retains_shared_failure_without_admitting_members(
     create = b.service.create
     calls = 0
 
-    def fail_second(packet: Packet) -> str:
+    def fail_second(
+        packet: Packet, server_grants: dict[str, ServerGrantTarget] | None = None
+    ) -> str:
         nonlocal calls
         calls += 1
         if calls == 2:
             b.service.refuse = 1
-        return create(packet)
+        return create(packet, server_grants)
 
     monkeypatch.setattr(b.service, "create", fail_second)
     ids = b.scheduler.launch(
@@ -695,12 +698,12 @@ def test_remote_preparation_failure_keeps_server_evidence(
             assert expired.state == "failed"
         raise OSError("source publication failed: denied")
 
-    monkeypatch.setattr("etude.launch.server._ssh", exchange)
+    monkeypatch.setattr("etude.launch.remote_controller._ssh", exchange)
     with monkeypatch.context() as scope:
-        scope.setattr("etude.launch.server.freeze", publication_failed)
+        scope.setattr("etude.launch.remote_controller.freeze", publication_failed)
         with pytest.raises(LaunchError, match="source publication failed: denied") as caught:
             PythonClient("fixture").queue(requested, rent="l4")
-    assert "server evidence update unconfirmed" not in str(caught.value)
+    assert "controller evidence update unconfirmed" not in str(caught.value)
     evidence = render(b.scheduler.logs(run="remote-id"))
     assert f"launch {caught.value.launch}: failed" in evidence
     assert "source preparation: OSError: source publication failed: denied" in evidence
@@ -928,21 +931,6 @@ def test_initial_and_added_capabilities_share_the_rental_deadline() -> None:
     )
     journal = BucketJournal(place, bucket)
     until = now + timedelta(seconds=120)
-    packet = Packet(
-        session="s",
-        deadline=until,
-        # A short rental may have less time than the configured delivery buffer.
-        delivery_seconds=150,
-        work=(),
-    )
-    links = journal.prepare(packet)
-    key = "p/sessions/s/packet.json"
-    assert Packet.model_validate_json(storage.objects[key]) == packet
-    for url in (links.log_url, links.worker_log_url):
-        assert signed_url_expiry(url) == until
-    # The session folder's grant, packet, inbox and bootstrap; signing makes no requests.
-    assert len(storage.asked) == 4
-    bootstrap = Bootstrap.model_validate_json(storage.objects["p/sessions/s/bootstrap.json"])
     work = Work(
         attempt="a",
         run="r",
@@ -955,10 +943,43 @@ def test_initial_and_added_capabilities_share_the_rental_deadline() -> None:
         repo=None,
         commit=None,
     )
-    BucketJournal(place, bucket).add("s", work)
+    initial_grant = ServerGrantTarget(
+        origin="https://fixture.invalid",
+        token="initial-fixture-token",
+        context=AttemptContext(
+            machine="fixture",
+            hardware=None,
+            max_attempts=None,
+            until=None,
+            source=None,
+            config=None,
+        ),
+    )
+    packet = Packet(
+        session="s",
+        deadline=until,
+        # A short rental may have less time than the configured delivery buffer.
+        delivery_seconds=150,
+        work=(work,),
+    )
+    links = journal.prepare(packet, server_grants={work.attempt: initial_grant})
+    key = "p/sessions/s/packet.json"
+    assert Packet.model_validate_json(storage.objects[key]) == packet
+    for url in (links.url, links.log_url, links.worker_log_url):
+        assert signed_url_expiry(url) == until
+    # Two storage grants, packet, inbox and bootstrap. Signing makes no requests.
+    assert len(storage.asked) == 5
+    bootstrap = Bootstrap.model_validate_json(storage.objects["p/sessions/s/bootstrap.json"])
+    assert bootstrap.server_grants == {work.attempt: initial_grant}
+    assert signed_url_expiry(bootstrap.inbox_url) == until
+    added_work = work.model_copy(update={"attempt": "b", "run": "r2"})
+    added_grant = initial_grant.model_copy(update={"token": "added-fixture-token"})
+    BucketJournal(place, bucket).add("s", added_work, added_grant)
     inbox = Inbox.model_validate_json(storage.objects["p/sessions/s/inbox.json"])
     (added,) = inbox.work
-    for grant in (bootstrap.out, added.access):
+    assert added.work == added_work
+    assert added.server_grant == added_grant
+    for grant in (bootstrap.out, bootstrap.runs[work.run], added.access):
         assert grant.form is not None
         policy = json.loads(base64.b64decode(grant.form.fields["policy"]))
         assert datetime.fromisoformat(policy["expiration"]) == until

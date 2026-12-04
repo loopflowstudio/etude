@@ -8,9 +8,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
-from etude.controller.diagnostics import declaration
 from etude.errors import EtudeError, LauncherError, SourceLocation, sanitize
 from etude.experiment_file import execute_file
+from etude.reconciler.diagnostics import declaration
 from etude.report import Report
 
 if TYPE_CHECKING:

@@ -148,38 +148,35 @@ details { margin-top: 18px; } details summary { cursor: pointer; color: var(--in
 .tip-label { color: var(--ink-2); }
 @media (max-width: 800px) { .grid { grid-template-columns: 1fr; } .sec-controls { margin-left: 0; } }
 
-/* The live view shares the report's typography and keeps its chart column shrinkable. */
-body:has(> #view-rail) { display: grid; grid-template-columns: 12rem minmax(0, 1fr); align-items: start; }
-.view-body { min-width: 0; }
-.view-body > #status-error { margin: 12px 16px 0; }
+/* The server shares the report's typography and keeps its chart column shrinkable. */
+body:has(> #experiment-rail) { display: grid; grid-template-columns: 12rem minmax(0, 1fr); align-items: start; }
+.server-body { min-width: 0; }
+.server-body > #status-error { margin: 12px 16px 0; }
 /* A breadcrumb or report button above the heading keeps the heading's top margin. */
-.view-body > .wrap:not(:has(> .head:first-child)) { padding-top: 16px; }
+.server-body > .wrap:not(:has(> .head:first-child)) { padding-top: 16px; }
 .breadcrumbs { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; font-size: 13px; color: var(--ink-2); }
 .breadcrumbs a { color: inherit; text-underline-offset: 2px; overflow-wrap: anywhere; }
 .breadcrumbs a[aria-current] { color: var(--ink); }
-.view-body > .breadcrumbs { max-width: 1200px; margin: 0 auto; padding: 16px 16px 0; }
+.server-body > .breadcrumbs { max-width: 1200px; margin: 0 auto; padding: 16px 16px 0; }
 .file-keys code { overflow-wrap: anywhere; }
-#view-rail { position: sticky; top: 0; height: 100vh; overflow: auto; padding: 22px 12px; background: var(--wash); border-right: 1px solid var(--line); font-size: 13px; }
-#view-rail a { display: block; padding: 4px 8px; color: var(--ink); text-decoration: none; overflow-wrap: anywhere; border-radius: 4px; }
-#view-rail a:hover { text-decoration: underline; }
-#view-rail a[aria-current] { background: var(--surface); font-weight: 600; }
+#experiment-rail { position: sticky; top: 0; height: 100vh; overflow: auto; padding: 22px 12px; background: var(--wash); border-right: 1px solid var(--line); font-size: 13px; }
+#experiment-rail a { display: block; padding: 4px 8px; color: var(--ink); text-decoration: none; overflow-wrap: anywhere; border-radius: 4px; }
+#experiment-rail a:hover { text-decoration: underline; }
+#experiment-rail a[aria-current] { background: var(--surface); font-weight: 600; }
 .rail-group { margin-top: 22px; }
 .rail-group h2 { margin: 0 8px 4px; font-size: 12px; font-weight: 600; color: var(--ink-2); }
-.rail-group > span, .rail-loop { display: block; padding: 3px 8px; color: var(--ink-2); }
-.rail-rate { margin-top: 16px; border-top: 1px solid var(--line); }
+.rail-group > span { display: block; padding: 3px 8px; color: var(--ink-2); }
 .state-dot { display: inline-block; width: 8px; height: 8px; margin-right: 6px; border: 1px solid currentColor; border-radius: 50%; }
-.state-dot[aria-label*="running"], .state-dot[data-state="running"] { color: var(--j1); background: currentColor; }
-.state-dot[aria-label*="failed"], .state-dot[data-state="failed"] { color: var(--bad); background: currentColor; }
-#view-rail .idle { color: var(--ink-2); }
+.state-dot[data-state="running"] { color: var(--j1); background: currentColor; }
+.state-dot[data-state="failed"] { color: var(--bad); background: currentColor; }
 @media (width < 700px) {
-  body:has(> #view-rail) { display: block; }
-  #view-rail { position: static; display: flex; align-items: center; gap: 14px; height: auto; padding: 6px 8px; border: 0; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  body:has(> #experiment-rail) { display: block; }
+  #experiment-rail { position: static; display: flex; align-items: center; gap: 14px; height: auto; padding: 6px 8px; border: 0; border-bottom: 1px solid var(--line); white-space: nowrap; }
   .rail-pages, .rail-group { display: flex; align-items: center; margin: 0; }
-  .rail-rate { margin: 0; border: 0; }
 }
 @media print {
-  body:has(> #view-rail) { display: block; }
-  #view-rail, .breadcrumbs { display: none; }
+  body:has(> #experiment-rail) { display: block; }
+  #experiment-rail, .breadcrumbs { display: none; }
   .score-grid { overflow: visible; }
   .score-grid tr > th:first-child { position: static; }
   .score-value { print-color-adjust: exact; }
@@ -198,11 +195,11 @@ body:has(> #view-rail) { display: grid; grid-template-columns: 12rem minmax(0, 1
 .run-dots { display: flex; flex-wrap: wrap; margin-top: 8px; }
 .run-dot { display: grid; place-items: center; width: 24px; height: 24px; color: var(--ink-2); }
 .run-dot .state-dot { margin: 0; }
-.state-dot[data-state="finished"] { color: var(--good); background: currentColor; }
+.state-dot[data-state="finished"], .state-dot[data-state="succeeded"] { color: var(--good); background: currentColor; }
 .state-dot[data-state="stopped"], .state-dot[data-state="no end recorded"] { color: var(--muted); background: var(--axis); }
-.state-dot[data-state="setting up"], .state-dot[data-state="renting"], .state-dot[data-state="stopping"] { color: var(--warn); background: currentColor; }
+.state-dot[data-state="setting up"], .state-dot[data-state="renting"], .state-dot[data-state="stopping"], .state-dot[data-state="stalled"] { color: var(--warn); background: currentColor; }
 
-#experiment-status:has(~ #report:not([hidden])) > :not(.command-bar) { display: none; }
+#experiment-status:has(~ #report:not([hidden])) > * { display: none; }
 #report { width: 100%; height: 80vh; border: 0; }
 #experiment-tabs a[aria-current], .run-detail nav [aria-current] { border-bottom: 2px solid var(--ink); color: var(--ink); }
 .experiment-split { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 20px; align-items: start; margin: 18px 0; }
@@ -213,19 +210,14 @@ body:has(> #view-rail) { display: grid; grid-template-columns: 12rem minmax(0, 1
 .experiment-split td { overflow-wrap: anywhere; }
 .run-detail { scroll-margin-top: 4rem; min-width: 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 8px; }
 .run-detail h2 { margin: 0; font-size: 16px; overflow-wrap: anywhere; }
-.run-detail nav, .command-bar { display: flex; flex-wrap: wrap; gap: 8px 14px; }
+.run-detail nav { display: flex; flex-wrap: wrap; gap: 8px 14px; }
 .run-detail nav a { color: var(--ink-2); text-decoration: none; padding-bottom: 4px; }
 .run-detail .sec { padding-top: 12px; }
 .run-detail figure { margin: 12px 0 0; }
 .run-detail figcaption small { display: block; color: var(--ink-2); }
-.command-bar:not(:empty) { margin-top: 14px; }
-.command-bar button { cursor: copy; text-align: left; overflow-wrap: anywhere; color: var(--ink); background: var(--wash); border: 1px solid var(--line); border-radius: 5px; padding: 5px 8px; }
 @media (max-width: 940px) { .experiment-split { grid-template-columns: minmax(0, 1fr); } }
 
-.run-numbers { display: grid; grid-template-columns: repeat(auto-fit, minmax(8rem, 1fr)); gap: 12px; margin: 18px 0 8px; }
-.run-numbers div { border-top: 1px solid var(--line); padding-top: 6px; }
-.run-numbers dt, .checkpoint-key { color: var(--ink-2); font-size: 12px; }
-.run-numbers dd { margin: 2px 0; font-size: 16px; font-weight: 600; overflow-wrap: anywhere; }
+.checkpoint-key { color: var(--ink-2); font-size: 12px; }
 nav[aria-label="Run tabs"] a[aria-current] { border-color: var(--ink); color: var(--ink); }
 .run-overview { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 20px; }
 .run-overview #charts-body { grid-template-columns: minmax(0, 1fr); }

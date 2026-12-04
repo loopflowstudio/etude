@@ -172,7 +172,7 @@ with evaluating(
   gave reads as null. A rollup that cannot sum a match (a sum of text, an
   expression DuckDB rejects) fails the match. Each block keeps its matches'
   partial totals in `card_deals.parquet`; `statsdb` adds a new block's to the
-  totals it holds, and a match two blocks hold counts once, from the later.
+  totals it holds. A match contributes the partial totals of its winning seal.
   A run keeps the rollups its first block had: resuming with others is
   refused (`eval_run_rollups_conflict`).
 
@@ -182,6 +182,14 @@ with evaluating(
   store, and keeps adding new blocks' on every later open. A rollup is its
   name and its definition: another definition under a held name raises
   `rollup_conflict`, so a changed rollup takes a new name.
+
+  A report runs only the rollups its declaration's tournaments name: a
+  block's other rollups are SQL from whoever sealed it, so their partial
+  totals are ignored there. The cached projection is keyed by the approved
+  definitions so each report can recover its own partials from sealed blocks.
+  Catch-up reads only the store's directory, the
+  `statsdb` folder and temporary files, and refuses a table or rollup column
+  that is not an identifier of a known type (`eval_column_refused`).
 - **Strict.** A match that returns no rows, a row with neither or both of
   `seat` and `group`, a seat or group the match lacks, a column named
   `player`, or a column whose type changes during a run is refused. A refused
@@ -435,18 +443,22 @@ stopped run's outcome intact.
 
 `statsdb(experiment, store)` gives each of your tables across every eval run of
 the experiment, beside Etude's own:
-`runs` (with the tournament each was held for), `players` (`kind` `model` or
+`runs` (with its display `name` and the tournament it was held for), `players` (`kind` `model` or
 `code`, `name` the latest its seats give and `names` every one, with a
 `config.KEY` column per scalar config key, dotted when nested), `matches`
-(`newest = 1` marks the record that counts: of a match's done records in its
-environment, the latest), `seats`,
-`groups`, `tournaments` (with `format` `'benchmark'` or `'round_robin'`
-and any `conflict` among its eval runs), `schedule`
+(`newest = 1` marks the latest successful winner in its environment, using
+`run` to break equal record times), `seats` (including the checkpoint key and
+artifact digest recorded by that play), `groups`, `tournaments` (with
+`format` of `'benchmark'` or `'round_robin'` and any `conflict` among its
+eval runs), `schedule`
 (every match a tournament calls for, with its seating and checkpoint) and
-`training_checkpoints` (every checkpoint a training run under the source
-recorded, with its `at`, joined to players and the schedule by `checkpoint`, its key) and
-`blobs` (each blob's `sha256` and size, by run and match; a converted run's
-artifacts name no match), and one table per rollup.
+`training_checkpoints` (each producer's retained checkpoint versions, including
+checkpoints that share an ordinal). Evaluation joins a player to its producer
+when its checkpoint key and artifact digest identify one run. `blobs` holds
+each blob's `sha256` and size by run and match. A converted run's artifacts
+have a null match. Each rollup adds a table.
+The `run` join key holds a run UID when available and the full stored address
+for historical declarations without a UID.
 
 <!-- implementation-reference -->
 ```python
@@ -461,17 +473,19 @@ for digest, evidence in read_blobs(db, bucket, named):
 ```
 
 The database is kept in a file under `ETUDE_HOME/statsdb`, one per
-experiment and store. Opening it lists the store once and reads only what
-arrived since it was last opened, so a query never waits on every result
-being read again: a new block costs its index and one file per table and
-rollup, and never its blobs. Catch-up fetches each chunk of new blocks
+experiment and store. Opening it lists the store once. If a tracked folder
+disappears or changes identity, or a retained outcome or checkpoint descriptor
+changes, Etude rebuilds the database from storage. A new block costs one
+read for the index and one per table and rollup.
+`read_blobs` finds packs in the current listing and verifies the replay bytes.
+Catch-up fetches each chunk of new blocks
 concurrently and commits and checkpoints as it goes, publishing an empty schema
 first on a cold start so an interrupted first open resumes from the last
 committed chunk. Private generations (`rebuild=True` or catch-up while a reader
 holds the current snapshot) update summary tables once at completion and publish
 atomically. A rollup's totals are added to, never summed
 again from earlier blocks. `read_blobs` reads each pack's adjacent blobs in one range,
-kept on this computer, so asking again reads nothing. The store stays the authority: `statsdb(..., rebuild=True)`
+kept on this computer, so asking again fetches no blob bytes. The store stays the authority: `statsdb(..., rebuild=True)`
 reads everything again, and a database from another Etude schema is rebuilt
 automatically. Each connection reads a snapshot. If new blocks arrive while a
 reader holds the current snapshot, catch-up publishes a new one for later readers.

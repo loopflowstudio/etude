@@ -9,14 +9,13 @@ prototype in the getting-started guide. For rentals, add `training_jobs()`
 and job budgets as shown there, and supply provider and bucket credentials.
 
 ```sh
-uv add 'etude-sdk[eval]'                              # Python 3.12, in your project
-uv run etude check experiment.py                      # validate declarations offline
-uv run etude run experiment.py --open                 # train, eval and report locally
-uv add 'etude-sdk[eval,s3]'                            # S3 or R2 delivery for --gpu
+uv add etude-sdk                                       # Python 3.12, in your project
+uv run etude check experiment.py                       # validate declarations offline
+uv run etude run experiment.py --open                  # train, eval and static report locally
+uv add 'etude-sdk[controller]'                         # launcher and S3/R2 bucket access
 export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo       # delivery bucket for --gpu
-uv run etude limit set experiment --max-usd 2         # set the experiment spending ceiling
-uv run etude run experiment.py --gpu L4               # same file on a rented GPU
-uv run etude view experiment.py --source "$ETUDE_STORAGE"
+uv run etude limit set experiment --max-usd 2          # set the experiment spending ceiling
+uv run etude run experiment.py --gpu L4                # same file on a rented GPU
 ```
 
 An experiment evaluates with synchronous `play(match)` or
@@ -46,12 +45,18 @@ identity, checkpoints, deterministic match seeds and storage. Your code
 supplies models and games. When you want to own `main()` for a curriculum,
 a self-play loop or a notebook, use `etude.Experiment` and `Arena` from Python.
 
-Leave the view running in one terminal. In another, `etude run` (or `etude train`)
-prints a link to the run's curves, config and checkpoints.
+Etude has three roles. The **controller** launches jobs from your laptop or an
+SSH host with `etude-sdk[controller]`. **Workers** run those jobs on local or
+rented compute with the base install. The **server** uses `etude-sdk[server]`
+and Postgres to share live curves, consoles and reports, in the cloud or locally.
+
+Run `etude server upgrade` and `etude server run` against Postgres, then set
+`ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` where you train or launch. Each run
+prints a `server:` link to its curves, config, checkpoints and report.
 
 Start with [a complete runnable experiment](docs/getting-started.md). Continue
 with [training](docs/training.md), [evaluation](docs/evaluation.md),
-[tracking, live view and reports](docs/tracking.md), [renting machines](docs/launcher.md),
+[tracking, server and reports](docs/tracking.md), [renting machines](docs/launcher.md),
 and [limits](docs/limits.md). [Hanabi](docs/hanabi.md) is a cooperative PyTorch
 example. Use `import etude` for common author names; import report panels,
 relative seats, storage and launcher helpers from their defining modules
@@ -59,4 +64,5 @@ relative seats, storage and launcher helpers from their defining modules
 minimal experiment file and the command list.
 
 For Etude development, read [the architecture](docs/dev/launcher.md#layout-and-dependency-rules),
-[testing](TESTING.md) and [conventions](AGENTS.md). Licensed under [MIT](LICENSE).
+[server architecture](docs/dev/server.md), [testing](TESTING.md) and
+[conventions](AGENTS.md). Licensed under [MIT](LICENSE).

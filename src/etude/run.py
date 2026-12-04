@@ -2,13 +2,12 @@
 
 Run owns a live run's identity, stop signal and destinations. Declaration claims run.json
 before a writer starts; delivery publishes complete files and discovery joins
-historical copies by declared experiment and run.
+historical copies by declared identity.
 """
 
 from __future__ import annotations
 
 import codecs
-import fcntl
 import json
 import os
 import secrets
@@ -47,6 +46,7 @@ from etude.errors import EtudeError
 from etude.identity import resume_conflicts, run_address
 from etude.out import MEMBERSHIP, OutFile, OutFiles
 from etude.records import (
+    RESULT,
     Clock,
     Continuation,
     Record,
@@ -57,6 +57,8 @@ from etude.records import (
     RunSubmission,
     RunWriter,
     Tally,
+    clear_outcomes,
+    lock_records,
 )
 from etude.storage import (
     DirectoryStorage,
@@ -83,7 +85,7 @@ class Run:
         self.experiment = experiment
         self.name = name
         self.files = RunFiles(root)
-        record = self.files.run_file()
+        record = RunRecord.read(root)
         self.address = record.id if record is not None else run_address(name, experiment)
         self._destinations = list(targets)
         self.problems: dict[str, str] = {}
@@ -126,10 +128,8 @@ class Run:
         counters: RunCounters,
         writer: str,
     ) -> None:
-        DirectoryStorage(self.files.root).put(
-            "outcome.json",
-            RunOutcome(state=state, counters=counters, writer=writer).model_dump_json().encode(),
-        )
+        outcome = RunOutcome(state=state, counters=counters, writer=writer)
+        DirectoryStorage(self.files.root).put("outcome.json", outcome.model_dump_json().encode())
 
 
 class RunFiles:
@@ -139,10 +139,6 @@ class RunFiles:
         self.root = root
         self.tail_age = tail_age
         self.lock = threading.RLock()
-
-    def run_file(self) -> RunRecord | None:
-        path = self.root / "run.json"
-        return RunRecord.model_validate_json(path.read_bytes()) if path.is_file() else None
 
     def _marker(self, destination: str, key: str) -> Path:
         return self.root / ".shipped" / destination / (key.replace("/", "__") + ".sent")
@@ -184,7 +180,7 @@ class StorageDestination:
     def ship(self, files: RunFiles, run: str) -> None:
         prefix = run_prefix(run)
         receipt = self.name
-        record = files.run_file()
+        record = RunRecord.read(files.root)
         if record and record.id != run:
             receipt += "-" + sha256(prefix.encode()).hexdigest()
         # Freeze mutable objects together with the permanent-file listing. No
@@ -341,7 +337,7 @@ def sync(
         if root in member_roots:
             continue  # The parent ships these under its own address.
         files = RunFiles(root, tail_age=0.0 if stopped else 60.0)
-        record = files.run_file()
+        record = RunRecord.read(root)
         if (
             record
             and record.kind == "evaluation"
@@ -411,6 +407,12 @@ def declare(
     text = (
         config if isinstance(config, str) or config is None else json.dumps(config, sort_keys=True)
     )
+    out = handed.get("ETUDE_OUT")
+    assigned_root = out is not None and Path(out).parent.absolute() == root.absolute()
+    uid = handed.get("ETUDE_RUN_UID") if assigned_root else None
+    # A job running under an older controller has no assigned UID. That
+    # controller's database will issue the identity when it upgrades.
+    legacy = assigned_root and bool(handed.get("ETUDE_ATTEMPT")) and uid is None
     raw_parents = handed.get("ETUDE_PARENTS")
     parents: dict[str, str] = {}
     if raw_parents:
@@ -423,6 +425,7 @@ def declare(
         ):
             raise EtudeError("invalid_run_parents", 422)
         parents = parsed
+    prior = RunRecord.read(root)
     declaration = RunRecord(
         id=run_address(address, experiment),
         experiment=experiment,
@@ -438,7 +441,6 @@ def declare(
         start=handed.get("ETUDE_START"),
         parents=parents,
     )
-    prior = RunFiles(root).run_file()
     if prior is not None:
         if prior.experiment != experiment:
             # Runs are kept by name alone, so a name belongs to one experiment.
@@ -452,14 +454,33 @@ def declare(
         if prior.members != members:
             raise EtudeError("eval_group_members_conflict", 409)
         validate_resume(prior, config=text, seed=seed)
+        if uid is not None and prior.uid not in (None, uid):
+            raise run_name_taken(address)
+        with lock_records(root):
+            if not legacy and prior.uid is None:
+                current = RunRecord.read(root)
+                if current is None or (uid is not None and current.uid not in (None, uid)):
+                    raise run_name_taken(address)
+                prior = current
+                if prior.uid is None:
+                    prior = prior.model_copy(update={"uid": uid or secrets.token_hex(16)})
+                    DirectoryStorage(root).put("run.json", prior.model_dump_json().encode())
+            clear_outcomes(root.resolve(), prior)
         return Declared(base, root, prior)
     root.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(mode="w", prefix=".run-", dir=root) as stream:
+    declaration = declaration.model_copy(
+        update={"uid": None if legacy else uid or secrets.token_hex(16)}
+    )
+    with (
+        lock_records(root) as directory_fd,
+        NamedTemporaryFile(mode="w", prefix=".run-", dir=root) as stream,
+    ):
         stream.write(declaration.model_dump_json())
         stream.flush()
         os.fsync(stream.fileno())
         try:
             os.link(stream.name, root / "run.json")
+            os.fsync(directory_fd)
         except FileExistsError:
             raise EtudeError("run_name_taken", detail=name) from None
     return Declared(base, root, declaration)
@@ -475,25 +496,15 @@ def run_name_taken(address: str) -> EtudeError:
 
 def declare_clock(files: RunFiles, clock: Clock) -> RunRecord:
     """Add an axis atomically across the run's contexts, retaining existing labels."""
-    descriptor = os.open(files.root, os.O_RDONLY)
-    try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
-        prior = files.run_file()
+    with lock_records(files.root):
+        prior = RunRecord.read(files.root)
         if prior is None:
             raise ValueError("run declaration is missing")
-        known = next((item for item in prior.clocks if item.name == clock.name), None)
-        if known is not None:
-            if known.kind != clock.kind:
-                raise EtudeError("run_clock_conflict", 409, detail=clock.name)
-            return prior
-        updated = RunRecord.model_validate_json(
-            prior.model_copy(update={"clocks": (*prior.clocks, clock)}).model_dump_json()
-        )
-        with files.lock:
-            DirectoryStorage(files.root).put("run.json", updated.model_dump_json().encode())
+        updated = prior.with_clocks((clock,))
+        if updated is not prior:
+            with files.lock:
+                DirectoryStorage(files.root).put("run.json", updated.model_dump_json().encode())
         return updated
-    finally:
-        os.close(descriptor)
 
 
 def validate_resume(prior: RunRecord, *, config: str | None, seed: int | None) -> None:
@@ -574,6 +585,11 @@ def runs(source: Storage | Path | str) -> list[tuple[str, str]]:
     return sorted({(run.file.experiment, run.name) for run in listing.declarations})
 
 
+def run_key(record: RunRecord) -> str:
+    """Join by the run's UID, with the full address for older declarations."""
+    return record.uid or run_address(record.id, record.experiment)
+
+
 class LocatedRun(Record):
     """A declared identity and all copies of its files under one source."""
 
@@ -581,6 +597,12 @@ class LocatedRun(Record):
     file: RunRecord
     folders: tuple[str, ...]
     last_write: datetime | None = None
+    # A push snapshot can have later seals while an earlier sequence is still missing.
+    partial: bool = False
+
+    @property
+    def key(self) -> str:
+        return run_key(self.file)
 
 
 type DeclarationCache = dict[str, tuple[str | None, RunRecord | None]]
@@ -664,7 +686,8 @@ def _read_declaration(storage: Storage, key: str, version: str | None) -> RunRec
 
 class RunListing:
     """One source discovery. Training copies share a declaration. Tournament copies
-    keep their physical folder until the observer can identify their launch."""
+    keep their physical folder until the observer can identify their launch.
+    A catalogued source can supply those folders directly."""
 
     def __init__(
         self,
@@ -675,20 +698,29 @@ class RunListing:
         missing: Callable[[str, FileNotFoundError], RunRecord | None] | None = None,
         known: DeclarationCache | None = None,
         executor: Executor | None = None,
+        folders: dict[str, list[str]] | None = None,
+        partial: bool = False,
     ) -> None:
         self.storage = storage
         self.objects = objects
         self.keys = sorted(objects)
-        self._all_folders = run_folders(self.keys)
+        self._catalog = folders
+        self._all_folders = run_folders(self.keys) if folders is None else folders
         self.folders = self._all_folders
         if run is not None:
             self.folders = {run: self.folders[run]} if run in self.folders else {}
         self._executor = executor
+        self._partial = partial
         self._missing = missing
         self._known = {} if known is None else known
         if known is not None:
             for key in known.keys() - objects.keys():
                 del known[key]
+
+    @property
+    def scoped(self) -> bool:
+        """Whether historical parent labels are relative to this source."""
+        return self._catalog is None
 
     def declaration(self, folder: str) -> RunRecord | None:
         """Read a folder's declaration once per version, including an invalid declaration."""
@@ -709,7 +741,7 @@ class RunListing:
 
     @cached_property
     def declarations(self) -> list[LocatedRun]:
-        found: dict[tuple[str, str, str], tuple[RunRecord, list[str]]] = {}
+        found: dict[str | tuple[str, str, str], tuple[RunRecord, list[str]]] = {}
         folders = [folder for copies in self.folders.values() for folder in copies]
         records = (
             self._executor.map(self.declaration, folders)
@@ -719,17 +751,24 @@ class RunListing:
         for folder, file in zip(folders, records, strict=True):
             if file is not None:
                 # A tournament name can occur in several independent launches.
-                copy = folder if file.kind == "evaluation" else ""
-                name = folder.rstrip("/").rsplit("/", 1)[-1]
-                found.setdefault((file.experiment, name, copy), (file, []))[1].append(folder)
+                key = file.uid or (
+                    file.experiment,
+                    run_key(file),
+                    folder if file.kind == "evaluation" else "",
+                )
+                if (prior := found.get(key)) is None:
+                    found[key] = file, [folder]
+                    continue
+                prior[1].append(folder)
         return [
             LocatedRun(
-                name=name,
+                name=file.name,
                 file=file,
                 folders=tuple(folders),
                 last_write=self._last_write(folders),
+                partial=self._partial,
             )
-            for (_, name, _), (file, folders) in sorted(found.items())
+            for file, folders in sorted(found.values(), key=lambda item: item[0].name)
         ]
 
     @classmethod
@@ -763,6 +802,19 @@ class RunListing:
             for key in self.keys_in(run.folders)
             if (version := self.objects[key]) is not None
         }
+
+    def subset(self, objects: Mapping[str, str | None]) -> RunListing:
+        """Keep the selected objects and the catalogued folders they declare."""
+        folders = None
+        if self._catalog is not None:
+            folders = {
+                name: selected
+                for name, copies in self._catalog.items()
+                if (selected := [folder for folder in copies if folder + "run.json" in objects])
+            }
+        return RunListing(
+            self.storage, objects, known=dict(self._known), folders=folders, partial=self._partial
+        )
 
     @cached_property
     def _members(self) -> dict[str, list[str]]:
@@ -822,16 +874,12 @@ def report_progress(
     """
     if outputs is None:
         return
-    descriptor = os.open(outputs, os.O_RDONLY)
-    try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
-        path = Path(outputs) / "etude-result.json"
+    with lock_records(Path(outputs)):
+        path = Path(outputs) / RESULT
         previous = (
             RunProgress.model_validate_json(path.read_bytes()) if path.exists() else RunProgress()
         )
         writers = {record.writer: record for record in previous.writers}
         writers[writer.writer] = writer
         current = RunProgress(clocks=clocks, tally=tally, writers=tuple(writers.values()))
-        DirectoryStorage(Path(outputs)).put("etude-result.json", current.model_dump_json().encode())
-    finally:
-        os.close(descriptor)
+        DirectoryStorage(Path(outputs)).put(RESULT, current.model_dump_json().encode())

@@ -207,11 +207,20 @@ a job that sets `workers=N` groups only with jobs setting the same value. The
 launcher prints one run address for the group. Its directory holds the launch
 declaration, writer and outcome, with the tournaments’ result directories
 beneath it. A retry can reuse their sealed matches on a fresh machine. Queries
-and reports keep the original tournament and match identifiers. A group's
-`max_hours` and `max_usd` are the sums of its jobs' limits. A group limit stays
-unset if any member omits it. For a group with `max_hours`, the scheduler adds
-the machine's startup reserve on top of the hours. A dollar-only group's
-`max_usd` pays for boot too.
+and reports keep the original tournament and match identifiers. A member's
+results remain visible while its retry is open. The report marks the member
+complete once that retry writes its outcome.
+
+A group's `max_hours` and `max_usd` are the sums of its jobs' limits. A group
+limit stays unset if any member omits it. For a group with `max_hours`, the
+scheduler adds the machine's startup reserve on top of the hours. A dollar-only
+group's `max_usd` pays for boot too.
+
+If two attempts seal the same match in one run, Etude prefers a successful
+play and breaks ties by the greatest portable block name. Across runs, Etude
+credits the latest recorded successful play among those winners. Coverage,
+seats, scores, blobs and rollups follow the same selection. A table the chosen
+play omitted stays empty for that match.
 
 Tournaments in the same experiment and environment share matches. A queued or
 running worker records its own tournament. When another tournament covers the
@@ -666,8 +675,10 @@ print(compare(db, table="scores", value="won"))
 ```
 
 The database exposes your tables alongside `matches`, `seats`, `players`,
-`runs`, `schedule`, `tournaments` and `training_checkpoints`. Player keys name
-whole compositions. `compare` and `estimate` resample whole matches for intervals;
+`runs`, `schedule`, `tournaments` and `training_checkpoints`. Join on `run`
+for the UID, or the historical address for older records. Use `runs.name`
+for the display name of an evaluation run. Player keys name whole
+compositions. `compare` and `estimate` resample whole matches for intervals;
 rows within one match are correlated. Define `Rollup` for additive summaries
 of large raw tables. [Tracking](tracking.md#reports) covers report declarations;
 [the developer reference](dev/evaluation.md) owns table schemas and persistence.

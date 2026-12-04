@@ -96,8 +96,9 @@ class EvalRun(Run):
         matches: Sequence[Match],
         assigned: bool,
         progress: _Report | None = None,
+        outputs: str | None = None,
     ) -> None:
-        # Imported here: DuckDB is the optional `eval` extra.
+        # Load DuckDB when converting evaluation records.
         import duckdb  # noqa: PLC0415
 
         super().__init__(experiment=experiment, name=name, root=root, targets=targets)
@@ -127,7 +128,7 @@ class EvalRun(Run):
             done=sum(match.key in self.done for match in self.matches),
             writer=self.writer,
             run=self,
-            outputs=os.environ.get("ETUDE_OUTPUT_DIR") if assigned else None,
+            outputs=outputs,
         )
         self._report.write()
 
@@ -288,13 +289,17 @@ class EvalRun(Run):
         self.staging.close()
         self.db.close()
         # A launched group delivers its members together when the group closes.
-        _finish_run(self, state, self.id, deliver=self._delivery is self)
+        _finish_run(self, state, self.writer, deliver=self._delivery is self)
 
 
 def _finish_run(
-    run: Run, state: Literal["finished", "failed", "stopped"], writer: str, *, deliver: bool = True
+    run: Run,
+    state: Literal["finished", "failed", "stopped"],
+    writer: RunWriter,
+    *,
+    deliver: bool = True,
 ) -> None:
-    run._write_outcome(state, counters=RunCounters(), writer=writer)
+    run._write_outcome(state, counters=RunCounters(), writer=writer.writer)
     if not deliver or run.ship():
         return
     print(
@@ -305,7 +310,11 @@ def _finish_run(
     if state == "stopped":
         return
     if state == "finished":
-        run._write_outcome("failed", counters=RunCounters(), writer=writer)
+        run._write_outcome(
+            "failed",
+            counters=RunCounters(),
+            writer=writer.writer,
+        )
     raise RetryRequested(_DELIVERY_FAILED)
 
 
@@ -451,11 +460,11 @@ def _group_progress(
         state = "stopped"
         raise
     finally:
-        _finish_run(run, state, writer.writer)
+        _finish_run(run, state, writer)
 
 
 class _Report:
-    """Under `etude launch`, how far the eval run has got, for the launcher's status.
+    """Match progress for the parent that owns this attempt.
 
     `etude-result.json` in `ETUDE_OUTPUT_DIR` holds a tally, the shape of
     `etude.records.Tally`; evaluation does not import the launcher.

@@ -17,21 +17,6 @@ from typing import Literal
 from pydantic import computed_field, field_serializer
 
 from etude.call import changed_config, config_type
-from etude.controller.declarations import (
-    asked,
-    read_training_jobs,
-    require_checkout,
-    require_training_options,
-    with_queued_runs,
-)
-from etude.controller.diagnostics import Issue, causes, declaration
-from etude.controller.experiment import (
-    EvalFunction,
-    ExperimentCommand,
-    declared_report,
-    read_experiment,
-    require_jobs,
-)
 from etude.errors import (
     EtudeError,
     LauncherError,
@@ -42,6 +27,21 @@ from etude.eval.tournament import StoredRuns, played
 from etude.eval.worker import _released_import_fix
 from etude.experiment import TrainingRuns, read_tournament_lines, stored_state
 from etude.jobs import Evaluation, ExperimentState, evaluation_group
+from etude.reconciler.declarations import (
+    asked,
+    read_training_jobs,
+    require_checkout,
+    require_training_options,
+    with_queued_runs,
+)
+from etude.reconciler.diagnostics import Issue, causes, declaration
+from etude.reconciler.experiment import (
+    EvalFunction,
+    ExperimentCommand,
+    declared_report,
+    read_experiment,
+    require_jobs,
+)
 from etude.records import Record
 from etude.run import RunListing
 from etude.spec import Job

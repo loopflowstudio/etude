@@ -28,6 +28,7 @@ from typing import IO
 from etude.cache import Cache
 from etude.carriage import (
     OUT_PRESENT,
+    Publication,
     RecordedFile,
     checkpoint_file,
     checkpoint_file_name,
@@ -63,7 +64,7 @@ from etude.launch.schemas import (
     log_piece,
 )
 from etude.launch.storage.download import Download, StoredContentMismatch, download
-from etude.launch.storage.files import RESULT, append_usage, read_result, write
+from etude.launch.storage.files import append_usage, write
 from etude.launch.storage.s3 import (
     PART_BYTES,
     Bucket,
@@ -76,8 +77,16 @@ from etude.launch.storage.s3 import (
     read_version,
 )
 from etude.launch.storage.transport import Send, attribute, deliver, observe
-from etude.launch.worker.attempts import input_path, remove_tree, seed_out
+from etude.launch.worker.attempts import (
+    input_path,
+    remove_tree,
+    reset_outcomes,
+    seed_out,
+    start_publisher,
+)
 from etude.out import MEMBERSHIP, OutFile, OutFiles, recovery
+from etude.publisher import AttemptPublisher
+from etude.records import RESULT, read_result
 from etude.storage_timeout import StorageUnavailable
 
 ROOT = Path("/run/etude/sessions")
@@ -230,6 +239,7 @@ class Courier:
         # membership by content; other files by their size and mtime then.
         self._sent: dict[tuple[str, str], str | tuple[int, float]] = {}
         self._logs: dict[str, _Log] = {}
+        self._publishers: dict[str, AttemptPublisher] = {}
         self._delivered: set[str] = set()  # attempts whose completion record is stored
         self._console_position = 0
         self._console = Console("worker output")
@@ -448,22 +458,31 @@ class Courier:
             if not target.exists():
                 self._runs.setdefault(entry.work.run, _Folder(entry.access, self._send))
                 try:
-                    # One work's files, so its run's usage counts them.
-                    with attribute(run=entry.work.run, attempt=attempt):
-                        self.fetch(entry.fetch)  # files precede executable work
-                    self.restore(entry.restore, [entry.work])
-                    self.initialize_out(entry.work)
-                except StoredContentMismatch as error:
-                    # Permanent: hand the work over so its setup fails and says why,
-                    # rather than asking for the same wrong bytes until the deadline.
-                    _diagnose("input verification", error, attempt)
+                    restored = False
+                    try:
+                        # One work's files, so its run's usage counts them.
+                        with attribute(run=entry.work.run, attempt=attempt):
+                            self.fetch(entry.fetch)
+                        self.restore(entry.restore, [entry.work])
+                        restored = True
+                    except StoredContentMismatch as error:
+                        # Hand over permanent input failures for the worker to report.
+                        _diagnose("input verification", error, attempt)
+                    reset_outcomes(self._track_root.resolve() / entry.work.run, entry.work)
+                    if restored:
+                        self.initialize_out(entry.work)
                 except (StorageUnavailable, OSError, ValueError) as error:
                     self._inbox = before  # the same inbox still contains un-applied work
                     _diagnose("source fetch", error, attempt)
                     raise
-                write(target, entry.work.model_dump_json())
+                entry.work.place(self._home, entry.server_grant)
+                self.start_publication(attempt, entry.work.run)
         if inbox.finish:
             (self._home / "finish").touch()  # after any work, so the session runs it first
+
+    def start_publication(self, attempt: str, run: str) -> None:
+        if publisher := start_publisher(self._home, attempt, run, courier=True):
+            self._publishers[attempt] = publisher
 
     def _unsent(self, path: Path, run: str, key: str) -> _Upload | None:
         stat = path.stat()
@@ -576,7 +595,7 @@ class Courier:
                 return
             del self._sent[run, key]
 
-    def _track(self, run: str, done: bool) -> None:
+    def _track(self, run: str, done: bool) -> Publication:
         """The job's tracked folder for this run, as it is, then what it retired.
 
         Which files are ready, their order and purpose follow `etude.carriage`.
@@ -627,6 +646,7 @@ class Courier:
         )
         self._clear(run, removed)
         prune_state(folder, acknowledged)
+        return snapshot
 
     def carry_out(self, final: bool = False) -> None:
         """Send changed files before their attempt's completion record, and the worker's log.
@@ -658,17 +678,16 @@ class Courier:
 
     def _carry_files(self, final: bool) -> None:
         failure: Exception | None = None
+        attempts = self._home / "attempts"
         with observe(self._retain_transfer), attribute(session=self._home.name):
             self.carry_console()
-            attempts = self._home / "attempts"
             for home in sorted(attempts.iterdir()) if attempts.is_dir() else []:
-                if not (home / "run").exists():
-                    continue  # not set up yet
+                if home.name in self._delivered or not (home / "run").exists():
+                    continue
                 try:
-                    with attribute(
-                        run=(home / "run").read_text(), attempt=home.name, purpose="result"
-                    ):
-                        self._carry_attempt(home, final)
+                    run = (home / "run").read_text()
+                    with attribute(run=run, attempt=home.name, purpose="result"):
+                        self._carry_attempt(home, run, final)
                 except (StorageUnavailable, OSError, ValueError) as error:
                     _diagnose("output delivery", error, home.name)
                     failure = failure or error
@@ -709,12 +728,9 @@ class Courier:
             if final:
                 self._console.write(b"", final=True)
 
-    def _carry_attempt(self, home: Path, final: bool) -> None:
+    def _carry_attempt(self, home: Path, run: str, final: bool) -> None:
         """Publish how an attempt ended, then its files, then its completion record."""
         attempt = home.name
-        if attempt in self._delivered:
-            return
-        run = (home / "run").read_text()
         done = (home / "finished.json").exists()
         claim, outputs = home / "claim", home / "outputs"
         entry = Finished.model_validate_json((home / "finished.json").read_text()) if done else None
@@ -728,7 +744,7 @@ class Courier:
         if done:
             # Before any file: what fails below must not hide how the job ended.
             self._note(run, attempt, record)
-        self._track(run, done or final)
+        delivery = self._track(run, done or final)
         if (home / "log").exists():
             log = self._logs.setdefault(attempt, _Log(time.monotonic()))
             if done or final or log.due(time.monotonic()):
@@ -738,14 +754,25 @@ class Courier:
             self._put_outputs(outputs, run, attempt)
             record = record.model_copy(update={"delivered": True})
         self._note(run, attempt, record)
+        if publisher := self._publishers.get(attempt):
+            publisher.delivered(delivery)
+            if done or final:
+                publisher.finish()
+                self._publishers.pop(attempt)
         if done:
             self._delivered.add(attempt)
             remove_tree(outputs)
 
     def clean_session(self) -> None:
         """Remove session payloads after confirmed final delivery, keeping small control files."""
+        self.close_publishers()
         for name in ("sources", "inputs", "attempts"):
             remove_tree(self._home / name)
+
+    def close_publishers(self) -> None:
+        for publisher in self._publishers.values():
+            publisher.close()
+        self._publishers.clear()
 
     def _note(self, run: str, attempt: str, record: AttemptRecord) -> None:
         """Publish changes even when the exit and delivery records have the same size."""
@@ -828,7 +855,7 @@ def _serve(
         os.environ["ETUDE_LOG_SECONDS"] = (
             str(packet.log_seconds) if packet.log_seconds is not None else ""
         )
-        home = root / packet.session
+        home = root.resolve() / packet.session
         home.mkdir(parents=True, exist_ok=True, mode=0o700)
         with (home / "courier-claim").open("x"):
             pass  # a restarted container must not run the session again
@@ -848,9 +875,10 @@ def _serve(
                 courier.fetch(bootstrap.fetch)
             courier.restore(bootstrap.restore, packet.work)
             for work in packet.work:
+                reset_outcomes(courier._track_root.resolve() / work.run, work)
                 courier.initialize_out(work)
         write_log("source fetch", "completed")
-        write(home / "packet.json", packet.model_dump_json())
+        packet.place(home, bootstrap.server_grants)
         # Persist start intent before user code can run. A lost write reply must not
         # leave running code with no durable evidence that it might have started.
         startup_timeout()
@@ -876,6 +904,8 @@ def _serve(
         write(home / "pid", str(process.pid))
         if owned_setup:
             signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        for work in packet.work:
+            courier.start_publication(work.attempt, work.run)
         while process.poll() is None:
             for step in (courier.bring_in, courier.carry_out):
                 try:
@@ -928,6 +958,8 @@ def _serve(
             _diagnose("final delivery", error)
             failure = failure or error
         finally:
+            if courier is not None:
+                courier.close_publishers()
             if owned_setup:
                 signal.signal(signal.SIGTERM, signal.SIG_DFL)
         if failure is not None and original_error is None:

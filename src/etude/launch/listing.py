@@ -1,4 +1,4 @@
-"""Print runs the way every command and the server lists them."""
+"""Print runs the way every command and the controller lists them."""
 
 import os
 from collections.abc import Sequence
@@ -14,18 +14,16 @@ from etude.launch.records import (
     Spend,
     Status,
 )
+from etude.launch.remote_controller import PythonClient
 from etude.launch.scheduler.loop import Scheduler
-from etude.launch.server import PythonClient
 from etude.launch.source import line
+from etude.push import print_server
 from etude.records import RunRecord
 
 
-def launcher_facts(
-    status: Status, max_attempts: int, *, on_machine: str | None = None
-) -> list[str]:
-    """Launcher details shared by a CLI status and an indexed run line."""
+def _launcher_facts(status: Status, max_attempts: int) -> list[str]:
     facts = status.facts()
-    if status.machine and status.machine != on_machine:
+    if status.machine:
         facts.append(f"machine {status.machine}")
         if status.hardware:
             facts[-1] += f" ({status.hardware})"
@@ -38,11 +36,14 @@ def launcher_facts(
 
 def describe_status(status: Status, record: RunRecord) -> str:
     return ", ".join(
-        [status.phase_and_clock(), *launcher_facts(status, record.launch.spec.max_attempts)]
+        [status.phase_and_clock(), *_launcher_facts(status, record.launch.spec.max_attempts)]
     )
 
 
-def show_runs(scheduler: Scheduler | PythonClient, ids: Sequence[str]) -> None:
+def show_runs(
+    scheduler: Scheduler | PythonClient, ids: Sequence[str], *, origin: str | None = None
+) -> None:
+    linked: list[RunRecord] = []
     for run in ids:
         status = scheduler.read(run)
         record = scheduler.record(run)
@@ -51,6 +52,10 @@ def show_runs(scheduler: Scheduler | PythonClient, ids: Sequence[str]) -> None:
             print("  source: " + line(record.launch.source, record.launch.spec.revision or "HEAD"))
         if record.launch.smoke.outcome != "not_smoked":
             print(f"  smoke: {record.launch.smoke}")
+        if origin:
+            linked.append(record)
+    for record in linked:
+        print_server(record.uid, origin=origin)
 
 
 def resolve_runs(
@@ -73,7 +78,7 @@ def resolve_runs(
 
 def _here() -> str:
     """What to call the machine that holds the database, as its owner would read it."""
-    return "the server" if os.environ.get("ETUDE_SERVER_LOCAL") else "this computer"
+    return "the controller" if os.environ.get("ETUDE_CONTROLLER_LOCAL") else "this computer"
 
 
 def _machine_name(machine: Machine) -> str:
@@ -119,18 +124,16 @@ def show_ondemands(scheduler: Scheduler) -> None:
         print(each.name, "; ".join(parts) + _marks(scheduler, each.name), sep="  ")
 
 
-def describe_machine(status: MachineStatus, *, available: str = "available") -> str:
-    """Acquisition state, rental or owned window, and cost for CLI and web listings."""
+def _describe_machine(status: MachineStatus) -> str:
+    """Acquisition state, rental or owned window, and cost for a machine listing."""
     machine = status.machine
-    state = status.state
-    readiness = available if state == "available" else state
     if machine.kind != "rented":
         where = f" ({_here()})" if machine.kind == "local" else ""
         expiry = "never expires"
         if machine.expires_at is not None:
             verb = "expired" if machine.expired(status.observed_at) else "expires"
             expiry = f"{verb} {machine.expires_at:%Y-%m-%d %H:%M} UTC"
-        return f"{readiness}, owned{where}, ${machine.cost_usd:.2f} committed, {expiry}"
+        return f"{status.state}, owned{where}, ${machine.cost_usd:.2f} committed, {expiry}"
     if machine.refused_at is not None:
         return f"unavailable, nothing rented {machine.refused_at:%Y-%m-%d %H:%M} UTC"
     spent = status.cost
@@ -152,10 +155,10 @@ def describe_machine(status: MachineStatus, *, available: str = "available") -> 
     if status.spot:
         window += ", spot"
     hardware = f"{machine.hardware}, " if machine.hardware else ""
-    return f"{readiness}, {hardware}{window}, {cost}"
+    return f"{status.state}, {hardware}{window}, {cost}"
 
 
-def machine_warning(status: MachineStatus) -> str | None:
+def _machine_warning(status: MachineStatus) -> str | None:
     spent = status.cost
     if spent and spent.over_cap:
         return f"warning: {status.machine.name} bill exceeds its ${spent.rental.cap_usd:.4f} cap"
@@ -164,8 +167,8 @@ def machine_warning(status: MachineStatus) -> str | None:
 
 def show_machines(scheduler: Scheduler, *, ended: bool) -> None:
     for status in scheduler.machine_statuses(ended=ended):
-        print(status.machine.name, status.machine.supply, describe_machine(status), sep="  ")
-        if warning := machine_warning(status):
+        print(status.machine.name, status.machine.supply, _describe_machine(status), sep="  ")
+        if warning := _machine_warning(status):
             print(warning)
 
 

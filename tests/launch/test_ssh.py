@@ -56,6 +56,7 @@ from etude.launch.storage.disk import DirectoryJournal
 from etude.launch.storage.files import write_bytes
 from etude.launch.storage.s3 import Bucket
 from etude.launch.worker import remote as remote_worker
+from etude.push import ServerGrantTarget
 from etude.records import Clock
 from etude.spec import Job, RunRequest, Until
 from tests.launch.counting import job_text
@@ -1043,6 +1044,7 @@ def test_refusing_owned_host_cools_down_and_yields_to_healthy_sibling(
             allocation: Allocation,
             packet: Packet,
             bootstrap: BootstrapLinks | None,
+            server_grants: dict[str, ServerGrantTarget] | None = None,
         ) -> None:
             if self.ssh is healthy_ssh:
                 started.append(allocation.id)
@@ -1050,7 +1052,7 @@ def test_refusing_owned_host_cools_down_and_yields_to_healthy_sibling(
                 home.mkdir(parents=True, exist_ok=True)
                 (home / "boot-claim").write_text(str(os.getpid()))
                 return
-            real_start(self, allocation, packet, bootstrap)
+            real_start(self, allocation, packet, bootstrap, server_grants)
 
         real_start = SSHStart.start
         monkeypatch.setattr(SSHStart, "start", fake_start)
@@ -1217,7 +1219,7 @@ def test_install_enospc_leaves_no_ended_and_empty_ended_settles(
             "    if fd in _ended_fds:\n"
             "        raise OSError(errno.ENOSPC, 'No space left on device')\n"
             "    return _orig_write(fd, data)\n"
-            "def install(code):\n"
+            "def install(code: bytes, *, controller: bool = False) -> None:\n"
             "    os.open = _fail_open\n"
             "    os.write = _fail_write\n"
             "    raise OSError(errno.ENOSPC, 'No space left on device')\n",

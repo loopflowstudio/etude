@@ -38,6 +38,7 @@ def invoke(call: RemoteCall) -> RemoteReply:
                 target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 write_bytes(target, base64.b64decode(body))
             return _start(root, request)
+
         case HeldRequest():
             try:
                 held = journal.held(request.run, request.key)
@@ -105,7 +106,7 @@ def _start(root: Path, request: StartRequest) -> RemoteReply:
         write(home / "courier-pid", str(process.pid))
         return RemoteReply(pid=process.pid)
     # Sources were staged above; this start uses the same process implementation.
-    write(home / "packet.json", request.packet.model_dump_json())
+    request.packet.place(home, request.server_grants)
     return RemoteReply(pid=ProcessStart(root).spawn(request.packet))
 
 

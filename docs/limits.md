@@ -52,38 +52,73 @@ failure recovery requires.
   `RetryRequested` interrupts the group and leaves unfinished matches eligible
   for automatic retry. Tournaments that already finished or failed keep their
   status.
-- Logs, status and `etude view` show retained evidence, not live remote probes.
-  Reads show freshness. Only explicit waits collect remote facts; expiry of a
-  wait does not prove remote work was cancelled.
-- The live view has no login. Its default bind address is `127.0.0.1`. Run
-  consoles depend on launcher retention. Plain `etude train` writes output
-  only to the terminal. Machine CPU, GPU and memory samples are unavailable.
-  A file-only run with no outcome shows **no end recorded** once the view reads
-  its files from a listing started at least 10 minutes after its last write.
-  If a listed block disappears during the read, the view keeps that run’s
-  previous observation across restarts. A later write can reopen the experiment.
+- Logs, status and the Etude Server show retained or pushed evidence, not live
+  remote probes. Reads show freshness. Only explicit waits collect remote facts;
+  expiry of a wait does not prove remote work was cancelled.
+- The Etude Server (`etude server run`) requires Postgres
+  (`ETUDE_SERVER_DATABASE_URL`) and an encryption key (`ETUDE_SERVER_ENCRYPTION_KEY`).
+  The UI has no login. Its default bind address is `127.0.0.1`. Put
+  authentication or a private network in front of it when exposing it further. `uv add etude-sdk` alone gives
+  terminal progress and static `etude report` HTML, not live browser curves.
+  When `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` are set, both local CLI runs
+  (`etude run`, `etude train`, `etude eval`) and launched workers push
+  best-effort HTTP observations authenticated by attempt-scoped tokens. The
+  controller numbers launched attempts. Postgres numbers local CLI attempts
+  on first contact. The greatest accepted number owns the live stream, and
+  the server rejects pushes from earlier attempts.
+  Job child processes never receive `ETUDE_SERVER_*` and publishers refuse
+  HTTP redirects. Pushed files are capped at 32 MiB and
+  exclude weights, `out/`, evaluation `*.parquet` tables and `blobs.zip`.
+  Evaluation tables and packs stay in the run's bucket or, when both the
+  server URL and bind address are loopback, the local run directory. They are
+  recorded by exact key, byte length and SHA256
+  with the block's index; a block commits only after the server verifies each
+  object is readable in storage (one uncached 1-byte range read). A run notes
+  storage read failures until the latest attempt commits a block with objects or
+  a newer attempt starts. Install `etude-sdk[server]` (which includes the S3/R2
+  client and inherits DuckDB from the base package) and supply read-only bucket
+  credentials on the server host for bucket-backed evaluation reports. The
+  bucket courier publishes attempt state, console, sealed training metrics and
+  run metadata during uploads; evaluation blocks and outcomes follow successful
+  bucket delivery, with a 5-second closing retry within the delivery allowance.
+  A run without a shared bucket pushing to an HTTPS server omits evaluation
+  tables and says so on its pages while still publishing curves and state.
+  Local CLI runs write their console to the terminal. Launched runs stream
+  retained console tails. The scheduler posts each settled attempt's exit once
+  with a one-second wait allowance. Server outages never block training or
+  bucket delivery. `etude push run` can recover missed pushes from a retained
+  run directory or bucket. Read that record offline with `etude report`.
+  Because the server never reads `launcher.sqlite`,
+  machine inventory and dollar totals stay on the controller (`etude machines`,
+  `etude limits`), and machine CPU, GPU and memory samples are unavailable.
+  After the first tracking progress report or initial match tally, 10 minutes
+  with unchanged clocks or tally while heartbeats continue reads **stalled**
+  (console output does not count as progress, and a job that seals less often
+  than every 10 minutes reads **stalled** between seals). After 10 minutes
+  without a push, an attempt with no recorded exit reads **no end recorded**.
 - Time/dollar caps bound admitted rental allocations, not provider bills.
   Outages can delay deletion. External storage/transfer/API costs are excluded.
   An EC2 machine reading or writing a bucket outside its AWS region (any R2
   bucket) pays AWS for that transfer, outside the quote.
   An experiment spending limit (`etude limit set`) bounds paid runs under that
   label within one launcher database (this computer, or clients sharing one
-  `etude server`). Owned-pool launches add no commitment. Unlabelled runs,
+  `etude controller`). Owned-pool launches add no commitment. Unlabelled runs,
   idle time on hand-rented machines (`etude rent`), and runs in other databases
   fall outside the limit. A limit spanning separate launcher databases, or one
   an agent sharing the same shell cannot raise, requires a hosted service.
   Rental windows cannot outlast scoped storage grants (7 days on R2, 36 hours
   on S3).
   Queues and detached or interrupted `etude run` invocations require a
-  scheduling loop (`etude run`, `etude wait`, or `etude server run`) to keep
+  scheduling loop (`etude run`, `etude wait`, or `etude controller run`) to keep
   advancing; otherwise a rented machine runs to its deadline guardian.
-- The launcher, its workers and guardians require TLS 1.3. Tracking and report
-  reads through boto3 keep its defaults. The TLS handshake selects the key
-  exchange group from those supported by both peers. Links and storage grants
-  given to a rented machine end at its deadline. See
+- The launcher, its workers and guardians require TLS 1.3 for storage, provider
+  APIs, log publication and Colab WebSockets. Tracking and report reads through
+  boto3 keep its defaults. The TLS handshake selects the key exchange group
+  from those supported by both peers. Signed storage links and grants given to
+  a rented machine end at its deadline. See
   [rental startup](dev/providers.md#rental-startup) for expiry and bucket retention.
 - Provider bills are fetched only by a running scheduling loop (`etude wait` or
-  `etude server run`), at most once an hour per process. An estimated (`~`)
+  `etude controller run`), at most once an hour per process. An estimated (`~`)
   RunPod bill for a deleted rental closes on a sweep at least six hours after
   the later of the recorded session end and the end of the last published
   billing hour. Settlement stops billing polls for that rental, so rows
@@ -99,10 +134,11 @@ failure recovery requires.
   (up to 1,440 asks and 5,760 records per on-demand per day).
 - Logging uses a bounded queue. Check incomplete-row counters and warnings.
   Reports reading a bucket see only delivered files, and list the bucket on
-  every build: a report from `--source s3://...` or `r2://...` needs the
-  network and credentials even when its data is cached. A report from a local
-  runs directory needs neither. A final delivery wait
-  can expire while a network library still has active transfer threads.
+  every build: a report from `--source s3://...` or `r2://...` needs
+  `etude-sdk[controller]`, the network and credentials even when its data is
+  cached. A report from a local runs directory needs none of those. A final
+  delivery wait can expire while a network library still has active transfer
+  threads.
 - Released config panels and multi-game keys remain readable, alongside
   older player formats. Switching a stored tournament to indexed matches
   requires a fresh tournament name; old results are not silently reinterpreted.

@@ -30,7 +30,9 @@ from etude.launch.provisioner.providers.package import program_archive
 from etude.launch.records import BootstrapLinks, LogProducer, LogStream
 from etude.launch.schemas import Finished, Observation, Packet, Progress, Work
 from etude.launch.source import source_archive
-from etude.launch.storage.files import parse_result, parse_transfers
+from etude.launch.storage.files import parse_transfers
+from etude.push import ServerGrantTarget
+from etude.records import parse_result
 from etude.spec import Record
 from etude.storage_timeout import storage_environment
 
@@ -39,6 +41,7 @@ from etude.storage_timeout import storage_environment
 
 
 class StartRequest(Record):
+    server_grants: dict[str, ServerGrantTarget] = Field(default_factory=dict, repr=False)
     action: Literal["start"] = "start"
     session: str
     packet: Packet
@@ -48,6 +51,7 @@ class StartRequest(Record):
 
 
 class AddRequest(Record):
+    server_grant: ServerGrantTarget | None = Field(default=None, repr=False)
     action: Literal["add"] = "add"
     session: str
     work: Work
@@ -312,7 +316,13 @@ class SSHStart:
     def __init__(self, ssh: SSH) -> None:
         self.ssh = ssh
 
-    def start(self, machine: Allocation, packet: Packet, bootstrap: BootstrapLinks | None) -> None:
+    def start(
+        self,
+        machine: Allocation,
+        packet: Packet,
+        bootstrap: BootstrapLinks | None,
+        server_grants: dict[str, ServerGrantTarget] | None = None,
+    ) -> None:
         ssh = self.ssh
         files = {path: body for work in packet.work for path, body in ssh.files(work).items()}
         reply = ssh.call(
@@ -320,6 +330,7 @@ class SSHStart:
                 session=packet.session,
                 packet=packet,
                 files=files,
+                server_grants=server_grants or {},
                 bootstrap=bootstrap,
                 cleanup=machine.cleanup,
             )
@@ -332,7 +343,12 @@ class SSHJournal:
     def __init__(self, ssh: SSH) -> None:
         self.ssh = ssh
 
-    def prepare(self, packet: Packet) -> BootstrapLinks | None:
+    def prepare(
+        self,
+        packet: Packet,
+        *,
+        server_grants: dict[str, ServerGrantTarget] | None = None,
+    ) -> BootstrapLinks | None:
         return None
 
     def stage(self, repo: str, commit: str) -> None:
@@ -353,9 +369,22 @@ class SSHJournal:
     def finish(self, session_id: str) -> datetime | None:
         return self.ssh.call(SessionRequest(action="finish", session=session_id)).ended_at
 
-    def add(self, session_id: str, work: Work, *, finish: bool = False) -> None:
+    def add(
+        self,
+        session_id: str,
+        work: Work,
+        server_grant: ServerGrantTarget | None = None,
+        *,
+        finish: bool = False,
+    ) -> None:
         reply = self.ssh.call(
-            AddRequest(session=session_id, work=work, files=self.ssh.files(work), finish=finish)
+            AddRequest(
+                session=session_id,
+                work=work,
+                server_grant=server_grant,
+                files=self.ssh.files(work),
+                finish=finish,
+            )
         )
         if reply.refused is not None:
             raise Refused(sanitize(reply.refused) or "host refused work delivery")

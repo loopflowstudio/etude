@@ -425,10 +425,12 @@ def test_card_skips_empty_ungrouped_metrics_and_keeps_authored_series_together(
 
 def test_seated_headline_uses_the_latest_evaluated_checkpoint_of_the_job(tmp_path: Path) -> None:
     runs = tmp_path / "runs"
+    uids = ("coin-run-zero", "coin-run-one")
     for seed in (0, 1):
         with open_run(
             experiment="coin",
             run=f"coin@{seed}",
+            uid=uids[seed],
             job="coin",
             seed=seed,
             clocks=["updates"],
@@ -445,7 +447,7 @@ def test_seated_headline_uses_the_latest_evaluated_checkpoint_of_the_job(tmp_pat
         Point(
             selection=0,
             score=0,
-            run=f"coin@{seed}",
+            run=uids[seed],
             ordinal=ordinal,
             line=None,
             at={"updates": 100 * ordinal},
@@ -667,12 +669,12 @@ def report() -> Report:
     assert runs_by_name["warm@1"].at["updates"] == 800.0
 
     marks_by_run = {m.run: m for m in page.training.checkpoints}
-    assert marks_by_run["warm@1"].at["updates"] == 800.0
-    assert marks_by_run["warm@1"].align == 800.0
+    assert marks_by_run[runs_by_name["warm@1"].key].at["updates"] == 800.0
+    assert marks_by_run[runs_by_name["warm@1"].key].align == 800.0
 
     traces = {t.owner: t for t in page.training.series["updates"]["loss"]}
-    warm_x = [x for x in traces["warm@1"].x if x is not None]
-    base_x = [x for x in traces["baseline@1"].x if x is not None]
+    warm_x = [x for x in traces[runs_by_name["warm@1"].key].x if x is not None]
+    base_x = [x for x in traces[runs_by_name["baseline@1"].key].x if x is not None]
     assert warm_x[0] >= 400.0
     assert warm_x[-1] >= 790.0
     assert base_x[0] < 100.0

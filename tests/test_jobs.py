@@ -16,7 +16,6 @@ import pytest
 from etude.cache import Content
 from etude.checkpoints import CheckpointRecord
 from etude.cli import main
-from etude.controller.declarations import read_training_jobs
 from etude.errors import LauncherError
 from etude.eval.match import environment
 from etude.eval.query import statsdb
@@ -33,6 +32,7 @@ from etude.jobs import (
     evaluation_group,
 )
 from etude.launch.smoke import tiny
+from etude.reconciler.declarations import read_training_jobs
 from etude.records import ArtifactRef
 from etude.spec import Input, Job, Preparation, Runtime, SmokeForm, Until, Variable, job_id
 from etude.storage import DirectoryStorage
@@ -637,7 +637,7 @@ from etude.train.tracking import track
     points = data.points("loss", "updates")
     assert list(points.x) == [1, 2, 3]
     assert list(points.y) == [10, 200, 300]
-    assert [writer.first_row for writer in data.writers] == [True, True, False]
+    assert [bool(writer.resumed_at) for writer in data.writers] == [True, True, False]
 
 
 @pytest.mark.parametrize("declared", [False, True])

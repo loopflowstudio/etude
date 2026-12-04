@@ -18,25 +18,34 @@ from etude.errors import LauncherError, sanitize
 from etude.launch.errors import Refused
 from etude.launch.logs import snapshot_stream
 from etude.launch.records import BootstrapLinks, LogStream, Output
-from etude.launch.schemas import Finished, Observation, Packet, Progress, Work
+from etude.launch.schemas import Finished, Observation, Packet, Work, read_progress
 from etude.launch.source import source_archive
 from etude.launch.storage.files import (
     digest,
     parse_transfers,
-    read_result,
     select_output,
     write,
     write_bytes,
 )
 from etude.launch.usage import Transfer
 from etude.out import MEMBERSHIP, OutFiles
+from etude.push import ServerGrantTarget
 
 
 class DirectoryJournal:
     def __init__(self, root: Path) -> None:
         self._root = root
 
-    def prepare(self, packet: Packet) -> BootstrapLinks | None:
+    @property
+    def track_directory(self) -> Path:
+        return self._root.parent / "track"
+
+    def prepare(
+        self,
+        packet: Packet,
+        *,
+        server_grants: dict[str, ServerGrantTarget] | None = None,
+    ) -> BootstrapLinks | None:
         return None
 
     def started(self, session_id: str) -> bool:
@@ -57,14 +66,21 @@ class DirectoryJournal:
     def stage(self, repo: str, commit: str) -> None:
         """Nothing to do ahead: a session's source is written beside it when it starts."""
 
-    def add(self, session_id: str, work: Work, *, finish: bool = False) -> None:
+    def add(
+        self,
+        session_id: str,
+        work: Work,
+        server_grant: ServerGrantTarget | None = None,
+        *,
+        finish: bool = False,
+    ) -> None:
         home = self._root / session_id
         added = home / "work"
         try:
             added.mkdir(exist_ok=True)
             if not (added / f"{work.attempt}.json").exists():
                 self._place_source(home, work)
-                write(added / f"{work.attempt}.json", work.model_dump_json())
+                work.place(home, server_grant)
             if finish and home.is_dir():
                 (home / "finish").touch()
         except OSError as error:
@@ -83,7 +99,7 @@ class DirectoryJournal:
 
     def _folder(self, run: str) -> Path:
         """The run's tracked folder on this host, shared by its sessions (`ETUDE_TRACK_DIR`)."""
-        return self._root.parent / "track" / run
+        return self.track_directory / run
 
     def held(self, run: str, key: str | None = None) -> dict[str, bytes]:
         folder = self._folder(run)
@@ -100,7 +116,7 @@ class DirectoryJournal:
         names = sorted(p.name for p in attempts.iterdir()) if attempts.is_dir() else []
         return Observation(
             alive=alive,
-            progress=tuple(self._progress(attempts / name) for name in names),
+            progress=tuple(read_progress(attempts / name) for name in names),
             transfers=self._transfers(home),
         )
 
@@ -223,16 +239,3 @@ class DirectoryJournal:
         except (OSError, IndexError):
             pass
         return True
-
-    @staticmethod
-    def _progress(home: Path) -> Progress:
-        claim, finished, log = home / "claim", home / "finished.json", home / "log"
-        started = datetime.fromisoformat(claim.read_text()) if claim.exists() else None
-        if not finished.exists():
-            return Progress.running(
-                home.name,
-                started,
-                read_result(home / "outputs"),
-                log_bytes=log.stat().st_size if log.exists() else 0,
-            )
-        return Finished.model_validate_json(finished.read_text()).progress(home.name, started)

@@ -18,9 +18,6 @@ from pydantic import BaseModel
 
 import etude.launch.client as client
 from etude.checkpoints import CheckpointRecord
-from etude.controller.advance import advance
-from etude.controller.experiment import ExperimentFile, read_experiment, require_jobs
-from etude.controller.local import _place_inputs
 from etude.errors import EtudeError, LauncherError, RetryRequested
 from etude.eval.match import environment
 from etude.eval.query import statsdb
@@ -28,12 +25,17 @@ from etude.eval.records import Benchmark, CheckpointSlot, Code, Seating, checkpo
 from etude.eval.tournament import evaluating, scores
 from etude.experiment import observe, state_of
 from etude.jobs import EvalJob, ExperimentState, OutMembers, _hold, evaluation_group
-from etude.launch.records import Outcome, Standing, Status
+from etude.launch.records import Standing, Status
 from etude.launch.target import ConfiguredTarget
 from etude.out import MEMBERSHIP, OutFile, OutFiles
+from etude.push import ExperimentCapture
+from etude.reconciler.advance import advance
+from etude.reconciler.experiment import ExperimentFile, read_experiment, require_jobs
+from etude.reconciler.local import _place_inputs
 from etude.records import (
     Clock,
     Continuation,
+    Outcome,
     RunCounters,
     RunOutcome,
     RunRecord,
@@ -164,10 +166,11 @@ def heuristic(tmp_path: Path) -> Code:
     return Code(name="heuristic", source=[script], config={"strength": 0})
 
 
-def trainer(bucket: DirectoryStorage, tmp_path: Path) -> Run_:
+def trainer(bucket: DirectoryStorage, tmp_path: Path, *, uid: str | None = None) -> Run_:
     return open_run(
         experiment="ppo",
         run="ppo-1",
+        uid=uid,
         clocks=[Clock(name="updates", kind="step", meaning="optimizer updates")],
         directory=tmp_path / "trainer",
         storages=[bucket],
@@ -455,13 +458,23 @@ class _Launcher:
         self.queued = False
 
     def launch(
-        self, runs: list[RunRequest], pool: str | None = None, *, rent: str | None = None
+        self,
+        runs: list[RunRequest],
+        pool: str | None = None,
+        *,
+        rent: str | None = None,
+        declaration: ExperimentCapture | None = None,
     ) -> tuple[str, ...]:
         self.launched.extend(runs)
         return tuple(str(run.id) for run in runs)
 
     def queue(
-        self, runs: list[RunRequest], pool: str | None = None, *, rent: str | None = None
+        self,
+        runs: list[RunRequest],
+        pool: str | None = None,
+        *,
+        rent: str | None = None,
+        declaration: ExperimentCapture | None = None,
     ) -> tuple[str, ...]:
         self.queued = True
         self.launched.extend(runs)
@@ -701,16 +714,16 @@ def test_a_checkpoint_carries_the_wall_time_its_record_stored(tmp_path: Path) ->
 
 def test_a_run_the_launcher_lost_has_ended_at_its_last_stored_checkpoint(tmp_path: Path) -> None:
     bucket = DirectoryStorage(tmp_path / "bucket")
-    run = trainer(bucket, tmp_path)
-    save(run, bucket, tmp_path, range(1, 3))
-    # Its process never wrote an end, as when its machine is lost: storage says running.
-    assert observe(bucket, "ppo").run("ppo-1").state == "running"
-    # The launcher's own record of the run, closed without success.
     import etude.launch.client as client  # noqa: PLC0415 - as the passes above import it
 
     client.launch(
         RunRequest(id="ppo-1", job=Job(command="exit 3", max_hours=0.1, experiment="ppo")), "local"
     )
+    record = client.default().record("ppo/ppo-1")
+    run = trainer(bucket, tmp_path, uid=record.uid)
+    save(run, bucket, tmp_path, range(1, 3))
+    # The writer never stored an end. Its files alone still describe an open run.
+    assert state_of(read_all(bucket), "ppo", retained=()).run("ppo-1").state == "running"
     (closed,) = client.wait("ppo/ppo-1", timeout=60)
     assert closed.outcome == "failed"
     state = observe(bucket, "ppo")
@@ -806,6 +819,8 @@ def test_relative_seats_fill_in_as_their_jobs_save_and_the_report_says_what_is_m
         "small-1": ("small", "small-1"),
         "large-1": ("large", "large-1"),
     }
+    large = state.run("large-1").uid
+    assert large is not None
     experiment = read_experiment(file)
     local = tmp_path / "evaluator"
     (first,) = advance(experiment, source=bucket, directory=local).tournaments
@@ -825,7 +840,7 @@ def test_relative_seats_fill_in_as_their_jobs_save_and_the_report_says_what_is_m
             if p.gap is None
             else (p.gap.missing, p.gap.seat.job, p.gap.value)
             for p in page.points
-            if p.selection == chosen and p.run == "large-1"
+            if p.selection == chosen and p.run == large
         }
 
     against = drawn("large vs small")
@@ -848,8 +863,8 @@ def test_relative_seats_fill_in_as_their_jobs_save_and_the_report_says_what_is_m
     assert against[400] == ("never", "small", 400)
     with statsdb("capacity", bucket) as db:
         lines = {(s.seating, s.run): s for s in scores(db, "ladder", table="plays", value="won")}
-    assert [p.ordinal for p in lines[("large vs small", "large-1")].points] == [1, 2, 3]
-    half_points = lines[("half-training", "large-1")].points
+    assert [p.ordinal for p in lines[("large vs small", large)].points] == [1, 2, 3]
+    half_points = lines[("half-training", large)].points
     assert [p.ordinal for p in half_points] == [2, 4]
     # 200 also sits in 400's match, as its earlier partner; its point counts only the
     # match held for it: one condition, its seat's two games.
@@ -858,7 +873,7 @@ def test_relative_seats_fill_in_as_their_jobs_save_and_the_report_says_what_is_m
     (at_200,) = [
         p for p in page.points
         if p.selection == page.selections.index(Matches(seating="half-training"))
-        and p.run == "large-1" and p.at["updates"] == 200
+        and p.run == large and p.at["updates"] == 200
     ]  # fmt: skip
     (opponent,) = at_200.opponents
     assert authored(page.players[opponent].at) == {"updates": 100}
@@ -1233,7 +1248,10 @@ def test_unstored_summaries_use_local_names_and_accept_both_lookup_spellings(
         assert summary.last_write is None
 
 
-def test_observe_dates_each_runs_files_across_copies_from_one_listing(tmp_path: Path) -> None:
+@pytest.mark.parametrize("uid", [None, "same-birth"], ids=["legacy-address", "uid"])
+def test_observe_dates_each_runs_files_across_copies_from_one_listing(
+    tmp_path: Path, uid: str | None
+) -> None:
     source = DirectoryStorage(tmp_path)
     started = 1_700_000_000
     for folder, address, kind, seconds in (
@@ -1243,7 +1261,12 @@ def test_observe_dates_each_runs_files_across_copies_from_one_listing(tmp_path: 
     ):
         key = f"{folder}/run.json"
         source.put(
-            key, RunRecord(id=address, experiment="lab", kind=kind).model_dump_json().encode()
+            key,
+            RunRecord(
+                id=address, uid=uid if kind == "training" else None, experiment="lab", kind=kind
+            )
+            .model_dump_json()
+            .encode(),
         )
         os.utime(tmp_path / key, (started + seconds, started + seconds))
     for key, seconds in (
@@ -1256,6 +1279,7 @@ def test_observe_dates_each_runs_files_across_copies_from_one_listing(tmp_path: 
 
     measured = MeasuredStorage(source)
     state = observe(measured, "lab")
+    assert len(state.runs) == 1
     assert state.run("lab").last_write == datetime.fromtimestamp(started + 15, UTC)
     assert state.eval_runs[0].last_write == datetime.fromtimestamp(started + 30, UTC)
     assert (measured.listings, measured.requests) == (1, 3)

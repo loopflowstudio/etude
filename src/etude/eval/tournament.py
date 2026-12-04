@@ -32,7 +32,7 @@ import json
 import os
 import re
 from collections.abc import Iterable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
@@ -46,7 +46,7 @@ from etude.errors import EtudeError
 from etude.eval.block import Block, run_blocks
 from etude.eval.match import KIND
 from etude.eval.pool import Terminated
-from etude.eval.query import estimate
+from etude.eval.query import _CHECKPOINT_PRODUCERS, estimate
 from etude.eval.records import (
     TOURNAMENT_FILE,
     Benchmark,
@@ -72,8 +72,11 @@ from etude.eval.records import (
 )
 from etude.eval.run import ETUDE_TABLES, EvalRun, Playing, _Report
 from etude.eval.schedule import ordered
+from etude.identity import run_address
+from etude.publisher import publish_local
+from etude.push import ServerSigner, print_server
 from etude.records import TABLE_IDENTIFIER, Digest, Record
-from etude.run import RunListing, declare, destinations
+from etude.run import RunListing, declare, destinations, run_key
 from etude.stopping import Stopped
 from etude.storage import DirectoryStorage, Storage, default_root, store_identity
 
@@ -201,6 +204,7 @@ def _open_evaluation(
     resume: bool = False,
     assigned: bool = True,
     progress: _Report | None = None,
+    server: ServerSigner | None = None,
 ) -> Iterator[EvalRun]:
     """Open the run once. A tournament also records the definition it will resume."""
     if isinstance(definition, TournamentRun):
@@ -224,36 +228,53 @@ def _open_evaluation(
     )
     if declared.record.kind != KIND:
         raise EtudeError("run_is_not_an_eval_run", 409)
-    if isinstance(definition, TournamentRun):
-        _record_tournament(declared.root, definition)
-    path = declared.root / _ENVIRONMENT_FILE
-    if not path.is_file():
-        DirectoryStorage(declared.root).put(
-            _ENVIRONMENT_FILE, environment.model_dump_json().encode()
+    publishing: AbstractContextManager[Path | None] = nullcontext()
+    if server is not None:
+        address = run_address(declared.record.id, experiment)
+        uid = declared.record.uid
+        assert uid is not None
+        print_server(uid, origin=server.origin)
+        publishing = publish_local(
+            server,
+            address,
+            declared.base.resolve() / declared.root.relative_to(declared.base),
+            run_uid=uid,
+            stops=(Stopped, Terminated),
         )
-    elif Environment.model_validate_json(path.read_bytes()) != environment:
-        raise EtudeError("eval_run_environment_conflict", 409)
-    writer = EvalRun(
-        declared.root,
-        declared.name,
-        destinations(declared.base, storages),
-        tuple(rollups),
-        experiment=experiment,
-        environment=environment,
-        matches=matches,
-        assigned=assigned,
-        progress=progress,
-    )
-    try:
-        yield writer
-    except (Stopped, Terminated):
-        writer.finish("stopped")
-        raise
-    except BaseException:
-        writer.finish("failed")
-        raise
-    else:
-        writer.finish("finished")
+    with publishing as outputs:
+        if isinstance(definition, TournamentRun):
+            _record_tournament(declared.root, definition)
+        path = declared.root / _ENVIRONMENT_FILE
+        if not path.is_file():
+            DirectoryStorage(declared.root).put(
+                _ENVIRONMENT_FILE, environment.model_dump_json().encode()
+            )
+        elif Environment.model_validate_json(path.read_bytes()) != environment:
+            raise EtudeError("eval_run_environment_conflict", 409)
+        writer = EvalRun(
+            declared.root,
+            declared.name,
+            destinations(declared.base, storages),
+            tuple(rollups),
+            experiment=experiment,
+            environment=environment,
+            matches=matches,
+            assigned=assigned,
+            progress=progress,
+            outputs=str(outputs)
+            if outputs is not None
+            else (os.environ.get("ETUDE_OUTPUT_DIR") if assigned else None),
+        )
+        try:
+            yield writer
+        except (Stopped, Terminated):
+            writer.finish("stopped")
+            raise
+        except BaseException:
+            writer.finish("failed")
+            raise
+        else:
+            writer.finish("finished")
 
 
 @contextmanager
@@ -269,6 +290,7 @@ def _open_play(
     storages: Sequence[Storage] = (),
     assigned: bool = False,
     progress: _Report | None = None,
+    server: ServerSigner | None = None,
 ) -> Iterator[Playing]:
     """Open an explicitly addressed game queue, with or without a tournament."""
     with _open_evaluation(
@@ -279,6 +301,7 @@ def _open_play(
         directory=directory,
         storages=storages,
         progress=progress,
+        server=server,
         resume=True,
         assigned=assigned,
     ) as active:
@@ -367,6 +390,7 @@ class _Folder:
 
     place: Storage
     run: str
+    name: str
     folder: str
     # Its file names, relative to the folder.
     names: tuple[str, ...]
@@ -375,7 +399,7 @@ class _Folder:
     environment: str
 
     @classmethod
-    def read(cls, listing: RunListing, experiment: str, run: str, folder: str) -> _Folder | None:
+    def read(cls, listing: RunListing, experiment: str, folder: str) -> _Folder | None:
         tournament = folder + TOURNAMENT_FILE
         environment_file = folder + _ENVIRONMENT_FILE
         if tournament not in listing.objects and environment_file not in listing.objects:
@@ -392,7 +416,15 @@ class _Folder:
             environment = held.tournament.environment
         else:
             environment = Environment.model_validate_json(place.get(environment_file))
-        return cls(place, run, folder, tuple(listing.names_in(folder)), held, environment.identity)
+        return cls(
+            place,
+            run_key(record),
+            record.name,
+            folder,
+            tuple(listing.names_in(folder)),
+            held,
+            environment.identity,
+        )
 
 
 @dataclass(frozen=True)
@@ -415,18 +447,24 @@ class _EnvironmentResults:
         default_factory=dict
     )
 
-    def include(self, run: str, records: Sequence[MatchRecord]) -> None:
-        for key, record in outcomes(records).items():
+    def include(self, run: str, blocks: Iterable[Block]) -> None:
+        winners: dict[Digest, tuple[str, MatchRecord]] = {}
+        for block in blocks:
+            for key, record in outcomes(block.matches).items():
+                rank = block.match_rank(record)
+                if key not in winners or rank > winners[key][0]:
+                    winners[key] = rank, record
+            for record in block.matches:
+                for player in record.match.players:
+                    for checkpoint in player_checkpoints(player):
+                        self.checkpoints_by_key.setdefault(checkpoint.key, {}).setdefault(
+                            (checkpoint.artifact.sha256, checkpoint.artifact.size_bytes), checkpoint
+                        )
+        for key, (_, record) in winners.items():
             found = _RecordedMatch(run, record)
             prior = self.matches.get(key)
             if prior is None or found.order > prior.order:
                 self.matches[key] = found
-        for record in records:
-            for player in record.match.players:
-                for checkpoint in player_checkpoints(player):
-                    self.checkpoints_by_key.setdefault(checkpoint.key, {}).setdefault(
-                        (checkpoint.artifact.sha256, checkpoint.artifact.size_bytes), checkpoint
-                    )
 
     def plan(self, matches: Iterable[Match]) -> Played:
         """Validate and partition exactly the requested matches by their stored outcomes."""
@@ -472,7 +510,6 @@ class StoredRuns:
     def __init__(self, experiment: str, folders: Iterable[_Folder]) -> None:
         self.experiment = experiment
         self.folders = tuple(folders)
-        self._records: dict[tuple[str, str], list[MatchRecord]] = {}
         self._blocks: dict[str, dict[str, Block]] = {}
         self._by_environment: dict[str, _EnvironmentResults] = {}
 
@@ -482,9 +519,9 @@ class StoredRuns:
         folders = (
             found
             for listing in listings
-            for run, copies in sorted(listing.folders.items())
+            for _, copies in sorted(listing.folders.items())
             for folder in copies
-            if (found := _Folder.read(listing, experiment, run, folder)) is not None
+            if (found := _Folder.read(listing, experiment, folder)) is not None
         )
         return cls(experiment, folders)
 
@@ -501,44 +538,39 @@ class StoredRuns:
     def _run_ends(self) -> dict[str, bool]:
         ended: dict[str, bool] = {}
         for each in self.folders:
-            ended[each.run] = ended.get(each.run, False) or "outcome.json" in each.names
+            ended[each.name] = ended.get(each.name, False) or "outcome.json" in each.names
         return ended
 
-    def records(self, each: _Folder) -> list[MatchRecord]:
-        """The match records of a folder's blocks, read the first time they are asked for."""
-        key = (store_identity(each.place), each.folder)
-        if key not in self._records:
-            self._records[key] = [
-                record
-                for block in run_blocks(
-                    each.place,
-                    each.folder,
-                    each.run,
-                    each.names,
-                    self._blocks.setdefault(each.run, {}),
-                    experiment=self.experiment,
-                )
-                for record in block.matches
-            ]
-        return self._records[key]
+    def _sealed(self, each: _Folder) -> list[Block]:
+        return run_blocks(
+            each.place, each.folder, each.name, each.names,
+            self._blocks.setdefault(each.run, {}), experiment=self.experiment,
+        )  # fmt: skip
 
     def environment_results(self, environment: str) -> _EnvironmentResults:
         """Standing outcomes and checkpoints across every eval run in `environment`, cached once."""
         cached = self._by_environment.get(environment)
         if cached is not None:
             return cached
-        records: dict[str, list[MatchRecord]] = {}
+        sealed: dict[str, dict[str, Block]] = {}
         for each in self.folders:
             if each.environment == environment:
-                records.setdefault(each.run, []).extend(self.records(each))
+                sealed.setdefault(each.run, {}).update(
+                    (block.name, block) for block in self._sealed(each)
+                )
         cached = _EnvironmentResults()
-        for run, held_records in records.items():
-            cached.include(run, held_records)
+        for run, blocks in sealed.items():
+            cached.include(run, blocks.values())
         self._by_environment[environment] = cached
         return cached
 
     def record_tournament(
-        self, added: TournamentRun, *, directory: Path | str | None, source: Storage
+        self,
+        added: TournamentRun,
+        *,
+        directory: Path | str | None,
+        source: Storage,
+        server: ServerSigner | None = None,
     ) -> bool:
         """Write the tournament record without playing matches. Return whether it was written."""
         # Author config models become JSON values in stored holds. Name and compare
@@ -563,6 +595,7 @@ class StoredRuns:
             storages=[source],
             resume=True,
             assigned=False,
+            server=server,
         ):
             pass
         self._run_ends[local] = True
@@ -576,7 +609,7 @@ class StoredRuns:
         for folder in added:
             cached = self._by_environment.get(folder.environment)
             if cached is not None:
-                cached.include(folder.run, self.records(folder))
+                cached.include(folder.run, self._sealed(folder))
         self.folders += added
 
 
@@ -758,7 +791,7 @@ class Scores(Record):
     """
 
     seating: str
-    # The training run and its experiment; None for checkpoints no run recorded.
+    # The training run's UID or historical address; None without a known producer.
     run: str | None
     experiment: str | None
     points: tuple[ScorePoint, ...]
@@ -798,15 +831,16 @@ def scores(
                 where seat = 0 and "{value}" is not null and ({where or "true"})
             ),
             named as (
-                select checkpoint, min(name) as name from players where checkpoint is not null
-                group by checkpoint
+                select checkpoint, artifact, min(name) as name
+                from seats where checkpoint is not null group by checkpoint, artifact
             )
             select s.seating, t.run, t.experiment, s.checkpoint, coalesce(n.name, s.checkpoint), t.ordinal, t."at",
                 r.match, sum(r._value), sum(r._per), count(*)
             from r join _held using (run, match)
             join schedule s on s.tournament = ? and s.match = r.match
-            left join named n on n.checkpoint = s.checkpoint
-            left join training_checkpoints t on t.checkpoint = s.checkpoint
+            left join seats h on h.run = r.run and h.match = r.match and h.seat = 0 and h.checkpoint = s.checkpoint
+            left join named n on n.checkpoint = h.checkpoint and n.artifact = h.artifact
+            left join ({_CHECKPOINT_PRODUCERS}) t on t.checkpoint = h.checkpoint and t.artifact = h.artifact
             where s.checkpoint is not null
             group by s.seating, t.run, t.experiment, s.checkpoint, n.name, t.ordinal, t."at",
                 r.match

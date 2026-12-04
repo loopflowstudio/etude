@@ -28,8 +28,8 @@ from pydantic import Field, field_validator, model_validator
 
 from etude.errors import LauncherError as LauncherError
 from etude.launch.commands import ProviderKind
+from etude.records import Cause, Outcome, RunWriter
 from etude.records import RunRecord as RunRecord
-from etude.records import RunWriter
 from etude.records import Tally as Tally
 
 # Shared job records live in `etude.spec`; released imports from here keep working.
@@ -72,19 +72,6 @@ __all__ = (
 )
 
 
-Outcome = Literal[
-    "succeeded", "failed", "cancelled", "over_budget", "out_of_time", "lost", "stopped"
-]
-# Why infrastructure lost an attempt. Only "lost" attempts carry a cause.
-Cause = Literal[
-    "capacity_refused",
-    "setup_failed",
-    "input_undelivered",
-    "machine_lost_before_start",
-    "machine_lost",
-    "spot_machine_lost",
-    "create_unconfirmed",
-]
 # A definite refusal acquired no machine and spends no attempt budget.
 CAPACITY_REFUSED: Cause = "capacity_refused"
 TRY_EXEMPT = (CAPACITY_REFUSED, "spot_machine_lost")

@@ -15,8 +15,6 @@ from pydantic import BaseModel
 
 from etude.call import Function
 from etude.carriage import put_back, restore_set
-from etude.controller.advance import Pass, advance
-from etude.controller.experiment import ExperimentFile, read_experiment
 from etude.errors import EtudeError, LauncherError, RetryRequested
 from etude.eval import block, pool
 from etude.eval.match import environment
@@ -41,12 +39,14 @@ from etude.launch import client
 from etude.launch.records import Pool, Standing, Status
 from etude.launch.target import ConfiguredTarget
 from etude.page import build as build_page
+from etude.push import IssuerKey, ServerSigner
+from etude.reconciler.advance import Pass, advance
+from etude.reconciler.experiment import ExperimentFile, read_experiment
 from etude.records import RunCounters, RunOutcome, RunProgress, RunRecord, RunSubmission
 from etude.run import RunFiles, StorageDestination, sync
 from etude.spec import Job, RunRequest
 from etude.storage import DirectoryStorage, Storage, default_root
 from etude.train.read import read_all
-from etude.view_link import advertise
 from tests.eval.arithmetic import checkpoint
 from tests.launch.counting import Counting, job_text
 from tests.launch.fake import Bench, bench
@@ -149,27 +149,33 @@ def test_advance_prints_queued_runs_when_recording_a_shared_tournament_fails(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.delenv("ETUDE_SERVER_LOCAL", raising=False)
+    monkeypatch.delenv("ETUDE_CONTROLLER_LOCAL", raising=False)
 
     def fail_record(
-        self: StoredRuns, added: TournamentRun, *, directory: Path | str | None, source: Storage
+        self: StoredRuns,
+        added: TournamentRun,
+        *,
+        directory: Path | str | None,
+        source: Storage,
+        server: ServerSigner | None = None,
     ) -> bool:
         raise OSError("tournament storage unavailable")
 
     monkeypatch.setattr(StoredRuns, "record_tournament", fail_record)
-    with advertise("http://127.0.0.1:8765"):
-        with pytest.raises(OSError, match="tournament storage unavailable"):
-            advance(
-                _shared_experiment(("first", "shared")),
-                source=shared_source,
-                target=ConfiguredTarget(pool="waiting"),
-                queued=True,
-            )
+    monkeypatch.setenv("ETUDE_SERVER_URL", "http://127.0.0.1:8765")
+    monkeypatch.setenv("ETUDE_SERVER_KEY", IssuerKey.generate().text())
+    with pytest.raises(OSError, match="tournament storage unavailable"):
+        advance(
+            _shared_experiment(("first", "shared")),
+            source=shared_source,
+            target=ConfiguredTarget(pool="waiting"),
+            queued=True,
+        )
     (allocation,) = waiting_pool.scheduler.runs()
     assert capsys.readouterr().out.splitlines()[1:] == [
         f"eval first: 1 new, 0 running, 0 failed, queued {allocation.id}",
         "eval shared: 0 new, 1 running, 0 failed",
-        f"view: http://127.0.0.1:8765/runs/{allocation.id}",
+        f"server: http://127.0.0.1:8765/runs/{allocation.uid}",
     ]
 
 
@@ -953,7 +959,7 @@ def test_statsdb_rebuilds_the_last_released_schema_with_retry_flags(tmp_path: Pa
     upgraded = statsdb("grouped", tmp_path)
     try:
         assert upgraded.sql("select state, retry from matches").fetchall() == [("done", False)]
-        assert upgraded.sql("select schema from kept.statsdb").fetchone() == (16,)
+        assert upgraded.sql("select schema from kept.statsdb").fetchone() == (21,)
     finally:
         upgraded.close()
 
@@ -1285,6 +1291,7 @@ def test_launched_group_recovers_both_tournaments_with_their_scores(
     monkeypatch.setenv("ETUDE_OUTPUT_DIR", str(outputs))
     monkeypatch.setenv("ETUDE_RUN_ADDRESS", address)
     monkeypatch.setenv("ETUDE_RUN", "evals-test")
+    monkeypatch.setenv("ETUDE_RUN_UID", "eval-group")
     monkeypatch.setenv("ETUDE_ATTEMPT", "first")
     source = tmp_path / "first"
     root = source / address
@@ -1306,14 +1313,16 @@ def test_launched_group_recovers_both_tournaments_with_their_scores(
     monkeypatch.setenv("ETUDE_OUTPUT_DIR", str(outputs))
     assert [r.played for r in hold_group(selected, directory=source)] == [0, 1]
     declaration = RunRecord.model_validate_json((root / "run.json").read_bytes())
-    assert declaration.members == (address, gauntlet.address)
+    assert declaration.members == (address, gauntlet.address) and declaration.uid == "eval-group"
     progress = RunProgress.model_validate_json((outputs / "etude-result.json").read_bytes())
     assert progress.tally and progress.tally.done == progress.tally.total == 2
     (writer,) = progress.writers
     assert (writer.run, writer.attempt) == (address, "replacement")
-    assert (
-        RunOutcome.model_validate_json((root / "outcome.json").read_bytes()).writer == writer.writer
-    )
+    outcome = RunOutcome.model_validate_json((root / "outcome.json").read_bytes())
+    assert outcome.writer == writer.writer
+    for member in declaration.members:
+        outcome = RunOutcome.model_validate_json((root / member / "outcome.json").read_bytes())
+        assert outcome.state == "finished"
 
     copied = DirectoryStorage(tmp_path / "archive" / "copy")
     assert sync(source, storages=[copied]) == {}
@@ -1327,7 +1336,9 @@ def test_launched_group_recovers_both_tournaments_with_their_scores(
     }
     db = statsdb("grouped", tmp_path / "archive")
     try:
-        assert db.sql("select run, score from scores order by run").fetchall() == [
+        assert db.sql(
+            "select name, score from scores join runs using (run) order by name"
+        ).fetchall() == [
             (run, 7) for run in sorted(("evals-test", gauntlet.address.split("/")[-1]))
         ]
     finally:

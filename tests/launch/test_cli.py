@@ -15,17 +15,17 @@ from threading import Thread
 import pytest
 
 from etude.cli import main
-from etude.controller.declarations import read_training_jobs
-from etude.controller.local import train
 from etude.errors import LauncherError
 from etude.experiment import observe
 from etude.launch.client import default
 from etude.launch.database import launcher_file, upgrade
 from etude.launch.schemas import Packet
+from etude.push import IssuerKey
+from etude.reconciler.declarations import read_training_jobs
+from etude.reconciler.local import train
 from etude.spec import Runtime
 from etude.storage import default_root
 from etude.storage_timeout import StorageUnavailable
-from etude.view_link import advertise
 from tests.launch.fake import bench
 
 
@@ -268,11 +268,13 @@ from etude.spec import Job, RunRequest
 def training_jobs(): return TrainingJob(train=train_command, runtime=RUNTIME, config=Command(command="echo hi"), max_hours=0.01, max_usd=1, name="base", repo=None)
 """
     )
-    with advertise("http://localhost:8765"):
+    with monkeypatch.context() as env:
+        env.setenv("ETUDE_SERVER_URL", "http://localhost:1")
+        env.setenv("ETUDE_SERVER_KEY", IssuerKey.generate().text())
         line, link = run(capsys, "launch", str(path))
         assert "new, running" in line
         run_id = line.split()[0]
-        assert link == f"view: http://localhost:8765/runs/{run_id}"
+        assert link == f"server: http://localhost:1/runs/{default().record(run_id).uid}"
         assert "succeeded" in run(capsys, "wait", run_id)[0]
         shown = run(capsys, "status", run_id)
         assert "1 of 3 attempts used" in shown[0] and link in shown

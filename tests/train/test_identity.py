@@ -220,11 +220,12 @@ def test_new_run_json_contains_only_declared_facts(
         "config",
         "continues",
         "start",
-    }
+    } | (set() if launched else {"uid"})
     assert document["id"] == "pilot/baseline-seed-7"
     assert document["config"] == '{ "lr": 0.1 }'
     record = RunRecord.model_validate(document)
     assert record.submission is None
+    assert (record.uid is None) == launched
     assert record.name == "baseline-seed-7"
 
 

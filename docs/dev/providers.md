@@ -108,7 +108,7 @@ host key for ephemeral pods, Etude always bootstraps Lium pods trust-on-first-us
 under the launcher's session directory. Bootstrap opens a fresh SSH connection
 with agent forwarding disabled. The first connection trusts the pod's key, so
 signed bootstrap links go to whoever answers at the address Lium returned.
-Owned SSH hosts and `etude server` keep their normal host-key checking. If SSH bootstrap
+Owned SSH hosts and `etude controller` keep their normal host-key checking. If SSH bootstrap
 fails, Etude retries until the startup or rental deadline and retains a sanitized
 stderr excerpt from `ssh` in the diagnostic (`Lium SSH bootstrap failed: ...`).
 Configuration and retained status reads work without keys or network; availability
@@ -633,7 +633,7 @@ and the group that the handshake selects depends on both peers. Etude uses
 the OpenSSL linked to the launcher or worker's Python.
 [OpenSSL 3.5 release notes](https://openssl-library.org/news/openssl-3.5-notes/)
 
-Every link and storage grant a rented machine is handed stops working at the
+Signed storage links and grants given to a rented machine expire by the
 rental deadline. S3 session policies enforce the cutoff even when STS issues
 longer-lived credentials. For R2, Etude requests the remaining lifetime in seconds,
 with a minimum of one second. EC2's host boot link expires at the earlier of the startup

@@ -15,20 +15,19 @@ dependencies = [
     "typing-extensions>=4.12,<5",
     # typer 0.28+ imports pydantic to parse arguments; `etude worker` must start without it.
     "typer>=0.27,<0.28",
-    "websockets>=15,<17",
+    "duckdb>=1.1,<2",
 ]
 
 [project.urls]
 Repository = "https://github.com/loopflowstudio/etude"
 
 [project.optional-dependencies]
-# Local cooperative-game example only; never installed by the offline test workflow.
-hanabi = ["open-spiel==2.0.2"]
-s3 = ["boto3>=1.35,<2"]
-# Tournaments: Parquet tables written and queried with DuckDB.
-eval = ["duckdb>=1.1,<2"]
-train = [
-    "torch>=2.4,<3",
+controller = ["boto3>=1.35,<2", "websockets>=15,<17"]
+server = [
+    "psycopg[binary,pool]>=3.2,<4",
+    "alembic>=1.14,<2",
+    "sqlalchemy>=2,<3",
+    "cryptography>=44,<52",
 ]
 
 [project.scripts]
@@ -38,7 +37,14 @@ etude = "etude.cli:main"
 packages = ["src/etude"]
 
 [dependency-groups]
-dev = ["pytest>=8,<10", "mypy>=1.15,<3", "ruff>=0.11,<1", "moto[s3]>=5,<6", "etude-sdk[eval]"]
+dev = [
+    "pytest>=8,<10",
+    "mypy>=1.15,<3",
+    "ruff>=0.11,<1",
+    "moto[s3]>=5,<6",
+    "etude-sdk[controller,server]",
+    "pgserver>=0.1.4,<0.2",
+]
 
 [tool.mypy]
 python_version = "3.12"

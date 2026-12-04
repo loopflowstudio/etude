@@ -41,7 +41,6 @@ from etude.launch.provenance import frontier
 from etude.launch.records import (
     RETRYABLE,
     TRY_EXEMPT,
-    Cause,
     Diagnostic,
     ExperimentCeiling,
     Hardware,
@@ -51,7 +50,6 @@ from etude.launch.records import (
     LogStream,
     Machine,
     OnDemand,
-    Outcome,
     Output,
     Pool,
     Prepared,
@@ -66,7 +64,8 @@ from etude.launch.records import (
     require_spending_limit,
 )
 from etude.launch.usage import Transfer
-from etude.records import RunRecord, RunWriter, Tally
+from etude.push import ExperimentCapture
+from etude.records import Cause, Outcome, RunRecord, RunWriter, Tally
 from etude.spec import Job, Record, Smoke, SourcePosition
 
 __all__ = ("Database", "inspect", "upgrade", "Schema", "Upgrade")
@@ -252,8 +251,8 @@ _ADDITIVE = re.compile(r"^(CREATE TABLE|CREATE INDEX|ALTER TABLE \w+ ADD COLUMN)
 def additive(migration: Migration, before: Sequence[Migration]) -> bool:
     """Whether a file holding `before` stays readable by their etude once this is applied.
 
-    Proven, never declared: every statement only creates a table or index or adds a
-    column, nothing that existed changes, and every new column can be left out.
+    Existing schema and values survive. New columns can be left out by older
+    writers.
     """
     if migration.breaks is not None:
         return False
@@ -443,7 +442,7 @@ class Database:
         if not math.isfinite(timeout) or timeout < 0:
             raise ValueError("database timeout must be nonnegative and finite")
         if not path.is_file():
-            raise LauncherError(f"{path} is not initialized; run etude database upgrade")
+            raise LauncherError(f"{path} is not initialized; run etude controller upgrade")
         self._locks: dict[str, tuple[str, Callable[[], datetime]]] = {}
         self._path = path
         self._db = sqlite3.connect(
@@ -459,7 +458,7 @@ class Database:
                 raise LauncherError(f"{path}: {state.problem}")
             if state.pending:
                 raise LauncherError(
-                    f"{path} needs etude database upgrade (missing: {', '.join(state.pending)})"
+                    f"{path} needs etude controller upgrade (missing: {', '.join(state.pending)})"
                 )
             self._generation = len(state.applied)
         except BaseException:
@@ -1114,6 +1113,7 @@ class Database:
         *,
         launch: str,
         clock: Callable[[], datetime],
+        declaration: ExperimentCapture | None = None,
     ) -> None:
         with self._together():
             for supply in {self.session(a.session).supply for a in attempts}:
@@ -1146,11 +1146,12 @@ class Database:
                     )
                     continue
                 self._write(
-                    """INSERT INTO runs(id, job, spec, seed, pool, rent,
+                    """INSERT INTO runs(id, uid, job, spec, seed, pool, rent,
                        created_at, autorun, queued, params, source, smoke)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         run.id,
+                        run.uid,
                         run.job,
                         run.launch.spec.model_dump_json(),
                         run.seed,
@@ -1166,10 +1167,61 @@ class Database:
                 )
 
             self._place(attempts)
+            if declaration is not None:
+                self.retain_experiment(declaration)
             self._save_launch(evidence.model_copy(update={"state": "admitted"}))
+
+    def retain_experiment(self, declaration: ExperimentCapture) -> bool:
+        """Keep the newest capture, returning whether this one was written."""
+        changed = self._write(
+            """INSERT INTO experiment_declarations (experiment, declared_at, body)
+               VALUES (?, ?, ?)
+               ON CONFLICT(experiment) DO UPDATE SET declared_at=excluded.declared_at,
+               body=excluded.body, pushed_at=NULL
+               WHERE experiment_declarations.declared_at < excluded.declared_at""",
+            (
+                declaration.experiment,
+                declaration.declared_at.astimezone(UTC).isoformat(timespec="microseconds"),
+                declaration.body,
+            ),
+        )
+        return changed.rowcount == 1
+
+    def pending_experiment(self, *, after: str) -> ExperimentCapture | None:
+        row = self._db.execute(
+            """SELECT experiment, declared_at, body FROM experiment_declarations
+               WHERE pushed_at IS NULL AND experiment > ? ORDER BY experiment LIMIT 1""",
+            (after,),
+        ).fetchone()
+        return ExperimentCapture.model_validate(dict(row)) if row else None
+
+    def mark_experiment_pushed(self, declaration: ExperimentCapture, at: datetime) -> None:
+        # The request ran outside the transaction. A concurrent capture may have replaced it.
+        self._write(
+            """UPDATE experiment_declarations SET pushed_at=?
+               WHERE experiment=? AND declared_at=? AND pushed_at IS NULL""",
+            (
+                at.isoformat(),
+                declaration.experiment,
+                declaration.declared_at.astimezone(UTC).isoformat(timespec="microseconds"),
+            ),
+        )
 
     def cancel(self, run: RunRecord, at: datetime) -> None:
         self._change("runs", run.id, run.launch.version, cancel_requested_at=at.isoformat())
+
+    def identify_run(self, id: str) -> str:
+        """Assign a UID to an older writer's run and keep any already assigned UID."""
+        with self._together():
+            self._db.execute(
+                "UPDATE runs SET uid=? WHERE id=? AND uid IS NULL",
+                (uuid4().hex, id),
+            )
+            row = self._db.execute("SELECT uid FROM runs WHERE id=?", (id,)).fetchone()
+        assert row is not None
+        uid = row["uid"]
+        assert isinstance(uid, str)
+        return uid
 
     def run(self, id: str) -> RunRecord:
         row = self._db.execute(f"{_RUNS} WHERE r.id = ?", (id,)).fetchone()
@@ -1569,10 +1621,12 @@ class Database:
             writers=_writers_json(attempt, writers),
         )
 
-    def fail_before_start(self, attempt: RunAttempt, cause: Cause, at: datetime) -> None:
-        if attempt.started_at is not None:
-            raise LauncherError(f"attempt {attempt.id} already started")
-        self.finish(attempt, at, "lost", cause=cause)
+    def session_storage(self, session: Session) -> str | None:
+        """The bucket binding for this session, if its records leave the host."""
+        machine = self.machine(session.machine)
+        if machine.kind == "rented":
+            return self.ondemand(session.supply).storage
+        return machine.storage
 
     def attempts(
         self, *, run: str | None = None, session: str | None = None
@@ -1827,7 +1881,7 @@ def _export(db: sqlite3.Connection, migration: Migration, path: Path) -> Path:
 def _contracts(migration: Migration) -> bool:
     if migration.name == "baseline":
         return False  # The shipped baseline seeds only empty settings.
-    return any(
+    may_contract = any(
         re.match(
             r"(?:DROP\s+(?:TABLE|VIEW)|ALTER\s+TABLE\s+.+\s+(?:DROP\s+COLUMN|RENAME)|UPDATE|DELETE|REPLACE|INSERT)\b",
             _code(statement),
@@ -1835,6 +1889,10 @@ def _contracts(migration: Migration) -> bool:
         )
         for statement in _statements(migration)
     )
+    if not may_contract:
+        return False
+    catalog = migrations()
+    return not additive(migration, catalog[: catalog.index(migration)])
 
 
 def _apply(db: sqlite3.Connection, path: Path, exports: list[Path]) -> tuple[str, ...]:

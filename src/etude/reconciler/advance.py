@@ -14,17 +14,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Literal
 
-from etude.controller.declarations import (
-    asked,
-    format_known_run,
-    read_training_jobs,
-    require_checkout,
-    select_runs,
-    with_queued_runs,
-)
-from etude.controller.diagnostics import declaration
-from etude.controller.experiment import ExperimentFile
-from etude.controller.smoke import smoke_file
 from etude.errors import EtudeError, LauncherError
 from etude.eval.pool import Terminated
 from etude.eval.records import TournamentRun, digest, find_line_experiments
@@ -46,12 +35,26 @@ from etude.jobs import (
 from etude.launch import client
 from etude.launch.listing import show_quote
 from etude.launch.records import Standing
+from etude.launch.remote_controller import server_url
 from etude.launch.target import LaunchTarget
+from etude.push import ServerSigner, print_server
+from etude.reconciler.declarations import (
+    asked,
+    capture_for_submission,
+    format_known_run,
+    publish_local_experiment,
+    read_training_jobs,
+    require_checkout,
+    select_runs,
+    with_queued_runs,
+)
+from etude.reconciler.diagnostics import declaration
+from etude.reconciler.experiment import ExperimentFile
+from etude.reconciler.smoke import smoke_file
 from etude.run import RunListing
 from etude.spec import Job, RunRequest, Smoke, Until
 from etude.stopping import Stopped, _stop_on_signal
 from etude.storage import Storage
-from etude.view_link import print_view
 
 
 @dataclass
@@ -136,11 +139,14 @@ def advance(
     until: Until | None = None,
     scoped: bool = False,
     retained: tuple[Standing, ...] | None = None,
+    declare_local: bool = True,
 ) -> Pass:
     """One pass. Existing addresses stay put; explicit retries preserve delivered matches.
 
     `scoped` lists only this experiment, and any other its tournament lines
     name: only for a source in Etude's own layout, such as derived delivery storage.
+    A configured server receives the experiment's declaration when `declare_local`
+    asks for it or when this pass plays matches here.
     """
     listing = RunListing.read(source, experiments=(experiment.name,) if scoped else None)
     state = observe(listing, experiment.name, retained=retained)
@@ -175,6 +181,7 @@ def advance(
     failed_training: list[FailedTraining] = []
     # One line per declared run, keyed by address; a new run's line waits for its placement.
     lines: dict[str | None, tuple[str, str | None]] = {}
+    uids: dict[str, str | None] = {}
     if target is not None and callable(experiment.training):
         assert experiment.file is not None
         requests = read_training_jobs(
@@ -209,6 +216,7 @@ def advance(
                 )
             elif prior is not None:
                 lines[request.id] = format_known_run(request, prior), prior.address
+                uids[prior.address] = prior.uid
                 if prior.state in {"failed", "stopped"} or (
                     prior.state == "running" and prior.standing is None
                 ):
@@ -318,13 +326,20 @@ def advance(
             )
             for match in pending:
                 claims.owners[match.key] = {name}
+    server = ServerSigner.configured() if target is None and not quote else None
+    # Hosted reports draw the wanted tournaments as captured: matches to play here
+    # mean `eval_jobs(state)` now wants checkpoints an earlier capture lacked.
+    if server is not None and (declare_local or groups):
+        publish_local_experiment(
+            server, experiment, state, experiment=experiment.name, tournaments=tournaments
+        )
     failed_here: EtudeError | None = None
     for group in groups.values():
         members = [each.spec for each in group]
         executables = [each.job for each in group]
         if target is None:
             try:
-                held = _play_here(members, executables[0], state, source, directory)
+                held = _play_here(members, executables[0], state, source, directory, server)
             except EtudeError as error:
                 if error.code != "match_failed":
                     raise
@@ -355,6 +370,7 @@ def advance(
             each.decision.launched = identity if reason is None else None
     quoted = None
     submitted: tuple[str, ...] = ()
+    origin = None
     if planned:
         assert target is not None
         if quote:
@@ -368,34 +384,49 @@ def advance(
                 if decision.launched:
                     decision.state = "would launch" if decision.launched in wave else "would queue"
         else:
-            submitted = target.submit(planned, experiment.name, queued=queued)
-            placed: dict[str | None, Literal["queued", "running"]] = {
-                item.record.id: item.placement for item in client.standing(experiment.name)
+            origin = server_url()
+            captured = (
+                capture_for_submission(
+                    experiment, state, tournaments=tournaments if evaluate else None
+                )
+                if origin
+                else None
+            )
+            submitted = target.submit(planned, experiment.name, queued=queued, declaration=captured)
+            placed: dict[str | None, Standing] = {
+                item.record.id: item for item in client.standing(experiment.name)
             }
+            uids.update((item.record.id, item.record.uid) for item in placed.values())
             for request in new:
-                lines[request.id] = f"{request.id}  new, {placed[request.id]}", request.id
+                lines[request.id] = f"{request.id}  new, {placed[request.id].placement}", request.id
             for decision in decisions:
                 if decision.launched:
-                    decision.state = placed[decision.launched]
+                    decision.state = placed[decision.launched].placement
     try:
         for decision, resolved in to_record:
             assert stored is not None
             decision.recorded = stored.record_tournament(
-                resolved, directory=directory, source=source
+                resolved, directory=directory, source=source, server=server
             )
     finally:
         # A failed write must still leave the addresses of any submitted runs visible.
+        has_links = not quote and (
+            any(address is not None for _, address in lines.values())
+            or any(d.launched is not None for d in decisions)
+        )
+        if target is not None and has_links and not planned:
+            origin = server_url()
         for line, address in lines.values():
             print(line)
             if not quote and address is not None:
-                print_view(address)
+                print_server(uids[address], origin=origin)
         if quoted is not None:
             show_quote(quoted)
         for decision in decisions:
             _show_tournament(decision)
         if not quote:
             for address in dict.fromkeys(d.launched for d in decisions if d.launched is not None):
-                print_view(address)
+                print_server(uids[address], origin=origin)
     if failed_here is not None:
         raise failed_here
     return Pass(
@@ -414,6 +445,7 @@ def _play_here(
     state: ExperimentState,
     source: Storage,
     directory: Path | str | None,
+    server: ServerSigner | None,
 ) -> tuple[EvalResult, ...]:
     """Play with the same verified artifacts a launched run receives as inputs."""
     with _stop_on_signal() as stop, TemporaryDirectory(prefix="etude-eval-") as folder:
@@ -432,6 +464,7 @@ def _play_here(
                 storages=[source],
                 assigned=False,
                 stop=stop,
+                server=server,
             )
         except Terminated as error:
             raise Stopped(str(error)) from error

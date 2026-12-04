@@ -14,11 +14,10 @@ import time
 import urllib.parse
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from pydantic import AliasChoices, Field
-from websockets.exceptions import WebSocketException
-from websockets.sync.client import ClientConnection, connect
 
 from etude.deadline import call, remaining
 from etude.errors import LauncherError
@@ -27,6 +26,9 @@ from etude.launch.provisioner.providers.http import MAX_REPLY_BYTES, send_to_pro
 from etude.launch.storage.transport import HTTPReply, Send
 from etude.launch.tls import describe_tls_error, tls_context
 from etude.spec import Record
+
+if TYPE_CHECKING:
+    from websockets.sync.client import ClientConnection
 
 COLAB_DOMAIN = "https://colab.research.google.com"
 TOKEN_URI = "https://oauth2.googleapis.com/token"
@@ -289,6 +291,9 @@ def _connect_kernel(
     close_timeout: float,
     ping_interval: float | None,
 ) -> ClientConnection:
+    # Only Colab controllers need WebSockets.
+    from websockets.sync.client import connect  # noqa: PLC0415
+
     return connect(
         url,
         ssl=tls_context() if url.startswith("wss://") else None,
@@ -335,6 +340,9 @@ class KernelChannel:
         self._stop.set()
 
     def _run(self) -> None:
+        # Only Colab controllers need WebSockets.
+        from websockets.exceptions import WebSocketException  # noqa: PLC0415
+
         while not self._stop.is_set():
             with self._lock:
                 base_url, token, kernel_id = self._base_url, self._token, self._kernel_id
@@ -387,6 +395,9 @@ def execute_in_kernel(base_url: str, proxy_token: str, kernel_id: str, code: str
         },
     }
     try:
+        # The base package runs local jobs without a Colab controller environment.
+        from websockets.exceptions import WebSocketException  # noqa: PLC0415
+
         with _connect_kernel(
             url, proxy_token, open_timeout=remaining(), close_timeout=0, ping_interval=None
         ) as channel:
@@ -407,6 +418,8 @@ def execute_in_kernel(base_url: str, proxy_token: str, kernel_id: str, code: str
                     } if parent_id == msg_id:
                         return
         raise ProviderUnavailable("Colab kernel did not acknowledge bootstrap execution")
+    except ImportError as error:
+        raise LauncherError("install etude-sdk[controller] to launch on Colab") from error
     except ssl.SSLError as error:
         raise ProviderUnavailable(f"Colab kernel: {describe_tls_error(error)}") from None
     except (OSError, WebSocketException, ValueError):

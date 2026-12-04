@@ -5,9 +5,8 @@ Metric blocks, table files, stored checkpoints and files under a run's
 changed. Small manifests
 and records are replaced atomically. Covered blocks
 may be deleted only after their permanent replacement arrives. A bucket's
-reader keeps what it reads in Etude's one cache (`etude.cache`), so no computer
-reads the same bytes from a bucket twice, whether tracking, a report or a job
-read them first.
+reader keeps what it reads in Etude's one cache (`etude.cache`). Tracking,
+reports and jobs reuse the same bytes.
 Keys are relative, slash-separated and never leave the configured root. A run's
 folder is named for the run (`run_directory`).
 """
@@ -33,7 +32,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 from pydantic import ValidationError
 
-from etude.cache import Artifact, Cache, Fetched, Source
+from etude.cache import Artifact, Cache, Content, Fetched
 from etude.carriage import immutable
 from etude.deadline import call, remaining
 from etude.errors import EtudeError
@@ -352,14 +351,15 @@ class S3Storage:
     def get_range(self, key: str, start: int, length: int) -> bytes:
         return self.cache.read(*self._object(key), start=start, length=length)
 
-    def _object(self, key: str, version: str | None = None) -> tuple[Artifact, _Object]:
+    def _object(self, key: str, *, content: Content | None = None) -> tuple[Artifact, _Object]:
         location = self._where + quote(self.prefix + key, safe="-_.~/")
-        if version is None and self._listed_versions is not None:
-            version = self._listed_versions.get(key)
+        version = self._listed_versions.get(key) if self._listed_versions is not None else None
         artifact = Artifact(
             location=location,
             immutable=immutable(key),
             listed_etag=version.etag if isinstance(version, ObjectVersion) else None,
+            sha256=content.sha256 if content else None,
+            size_bytes=content.size_bytes if content else None,
         )
         return artifact, _Object(self, key)
 
@@ -545,43 +545,6 @@ class S3Storage:
         return found
 
 
-class ListedStorage:
-    """Read objects against a listing using the same verified cache as every bucket reader.
-
-    A matching listed version answers a mutable object's freshness check. Bucket
-    locators and ETags are identical to those of unlisted readers. A compaction
-    race can be retried by the next ingestion with a fresh listing.
-    """
-
-    def __init__(self, storage: Storage, objects: dict[str, str], cache: Cache) -> None:
-        self.storage, self.objects = storage, objects
-        self.cache = storage.cache if isinstance(storage, S3Storage) else cache
-        self.name = storage.name
-        self.uri = storage.uri
-        self.put, self.put_file, self.delete = storage.put, storage.put_file, storage.delete
-
-    def versions(self, prefix: str) -> dict[str, str]:
-        return {k: v for k, v in self.objects.items() if k.startswith(prefix)}
-
-    def keys(self, prefix: str) -> list[str]:
-        return sorted(k for k in self.objects if k.startswith(prefix))
-
-    def _object(self, key: str) -> tuple[Artifact, Source]:
-        version = self.objects.get(key)
-        if version is None:
-            raise FileNotFoundError(key)
-        if isinstance(self.storage, S3Storage):
-            return self.storage._object(key, version)
-        artifact = Artifact(location=self.uri(key), immutable=immutable(key), listed_etag=version)
-        return artifact, _StoredFile(self.storage, key, version=version)
-
-    def get(self, key: str) -> bytes:
-        return self.cache.read(*self._object(key))
-
-    def get_range(self, key: str, start: int, length: int) -> bytes:
-        return self.cache.read(*self._object(key), start=start, length=length)
-
-
 class _Object:
     """One bucket object, read for the cache; reads reused from it go unrecorded."""
 
@@ -656,7 +619,7 @@ def _client(provider: Literal["s3", "r2"], *, region: str | None) -> Any:
         from botocore.utils import parse_timestamp  # type: ignore[import-untyped,import-not-found,unused-ignore]  # noqa: PLC0415
     except ImportError:
         raise EtudeError(
-            f"{provider}_requires_boto3", 422, fix="uv add 'etude-sdk[eval,s3]'"
+            f"{provider}_requires_boto3", 422, fix="uv add 'etude-sdk[controller]'"
         ) from None
     timeout = socket_timeout()
     config = Config(connect_timeout=timeout, read_timeout=timeout, max_pool_connections=64)
@@ -705,8 +668,8 @@ def _client(provider: Literal["s3", "r2"], *, region: str | None) -> Any:
 def default_root() -> Path:
     """Where runs are written and read when nothing says otherwise.
 
-    One place per computer, so a report or the server finds every run started
-    here without being told where to look. The launcher sets `ETUDE_TRACK_DIR`
+    One place per computer, so a local report finds its runs without being
+    told where to look. The launcher sets `ETUDE_TRACK_DIR`
     for a job; `ETUDE_HOME` moves everything Etude keeps.
     """
     given = os.environ.get("ETUDE_TRACK_DIR")
@@ -765,23 +728,15 @@ def storage_from_uri(uri: str | Path, *, region: str | None = None) -> Storage:
 
 
 class _StoredFile:
-    """A file transport. A listing supplies a version; a declared artifact supplies a size."""
+    """Read a local checkpoint into the shared artifact cache."""
 
-    def __init__(
-        self, storage: Storage, key: str, size: int | None = None, *, version: str | None = None
-    ) -> None:
-        self.version = version
-        self.storage, self.key, self.size = storage, key, size
+    def __init__(self, path: Path) -> None:
+        self.path = path
 
     def read(self, start: int, end: int | None, etag: str | None) -> Fetched:
-        stop = end + 1 if end is not None else self.size
-        if stop is None:
-            body = self.storage.get(self.key)[start:]
-        else:
-            if self.size is not None:
-                stop = min(stop, self.size)
-            body = self.storage.get_range(self.key, start, stop - start)
-        return Fetched(body, self.version)
+        with self.path.open("rb") as stream:
+            stream.seek(start)
+            return Fetched(stream.read(-1 if end is None else end - start + 1), None)
 
     def changed(self, etag: str) -> Fetched:
         return self.read(0, None, None)
@@ -792,24 +747,18 @@ class _StoredFile:
 
 def place_artifact(artifact: Artifact, destination: Path) -> Path:
     """Fetch a file or bucket artifact through the shared cache, verifying its content."""
-    if artifact.content is None:
+    content = artifact.content
+    if content is None:
         raise ValueError("placing an artifact requires its digest and byte length")
     uri = artifact.location
     if uri.startswith(("s3://", "r2://")):
         provider, _, address = uri.partition("://")
         bucket, _, key = address.partition("/")
         storage = S3Storage(bucket, provider="r2" if provider == "r2" else "s3")
-        located, source = storage._object(key)
-        named = located.model_copy(
-            update={"sha256": artifact.sha256, "size_bytes": artifact.size_bytes}
-        )
+        named, source = storage._object(key, content=content)
         return storage.cache.place(named, destination, source)
     parsed = urlsplit(uri)
     if parsed.scheme not in ("", "file") or parsed.netloc:
         raise ValueError(f"unsupported artifact location: {parsed.scheme}")
     path = Path(unquote(parsed.path))
-    return Cache().place(
-        artifact,
-        destination,
-        _StoredFile(DirectoryStorage(path.parent), path.name, artifact.content.size_bytes),
-    )
+    return Cache().place(artifact, destination, _StoredFile(path))

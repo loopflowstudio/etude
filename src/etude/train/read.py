@@ -1,7 +1,9 @@
 """Read runs back from their files, in a directory or a bucket, with no server.
 
 The files are the record, so this reader is the reference for what they mean.
-A run's rows are one set across the processes that wrote them. For one metric
+A run's rows are one set across the processes that wrote them, ordered by
+allocation and, within it, by writer start. Legacy writers precede numbered
+allocations in start order. For one metric
 against one clock: a row counts when it gives that clock; an earlier process's
 rows count strictly before a later attempt's first logged value on that clock.
 Historical writers with checkpoint-based resume coordinates keep their old
@@ -35,7 +37,7 @@ import numpy.typing as npt
 from pydantic import ConfigDict, PrivateAttr, SkipValidation, ValidationError
 
 from etude.block_file import BlockFile, parse, select
-from etude.carriage import checkpoint_key
+from etude.carriage import OUTCOME_FILES, checkpoint_key
 from etude.checkpoints import CheckpointRecord
 from etude.errors import EtudeError
 from etude.identity import run_address, stored_owner
@@ -51,8 +53,14 @@ from etude.records import (
     RunWriter,
     SourceKey,
 )
-from etude.run import LocatedRun, RunListing, as_storage, under
-from etude.storage import ListedStorage, Storage, run_prefix
+from etude.run import (
+    LocatedRun,
+    RunListing,
+    as_storage,
+    run_key,
+    under,
+)
+from etude.storage import Storage, run_prefix
 from etude.train.block import (
     COUNT,
     DTYPES,
@@ -120,7 +128,7 @@ class RunData(Arrays):
     eval_folder: str | None = None
     # In ordinal order, one per ordinal: a later attempt continues its run's ordinals.
     checkpoints: tuple[CheckpointRecord, ...]
-    # Every process that wrote to this run, in start order.
+    # Every process that wrote to this run, in allocation and writer order.
     writers: tuple[RunWriter, ...]
     # Latest modification in this run's listed folders, when the source supplied dates.
     last_write: datetime | None = None
@@ -188,6 +196,11 @@ class RunData(Arrays):
         return run_address(self.file.id if self.file else self.name, self.experiment)
 
     @property
+    def key(self) -> str:
+        """Identity for joins, with the address for historical runs."""
+        return run_key(self.file) if self.file else self.address
+
+    @property
     def stored_state(self) -> Literal["running", "stopped", "finished", "failed"]:
         return self.outcome.state if self.outcome else "running"
 
@@ -198,7 +211,7 @@ class RunData(Arrays):
 
     @cached_property
     def blocks(self) -> tuple[StoredBlock, ...]:
-        """The stored blocks of every process that wrote rows, in the order the processes started.
+        """The stored blocks of every process that wrote rows, in write order.
 
         Read from storage the first time it is used, keeping the metrics `read_all` was given.
         """
@@ -252,7 +265,7 @@ class RunData(Arrays):
                 if column.last is not None:
                     position[column.name] = column.last
         reached: dict[str, float] = {}
-        for writer in sorted(positions, key=lambda writer: starts[writer]):
+        for writer in sorted(positions, key=lambda writer: (starts[writer], writer)):
             reached.update(positions[writer])
         return reached
 
@@ -621,8 +634,7 @@ def _writer_starts(
 ) -> dict[str, int]:
     """When each writer started: its attempt's `started_ms`, else its blocks' earliest wall time.
 
-    `blocks` gives each block's writer and first wall time. A block's place in
-    write order is its writer's start, then its sequence.
+    `blocks` gives each block's writer and first wall time.
     """
     unrecorded: dict[str, int] = {}
     for writer, wall_first in blocks:
@@ -646,7 +658,7 @@ def _stretches(
         blocks_by_writer.setdefault(attempt.writer, [])
     # Historical writers may have a cutoff even without any logged rows.
     starts = _writer_starts(writers, ((block.writer, block.wall_first) for block in placed))
-    ordered = sorted(blocks_by_writer, key=starts.__getitem__)
+    ordered = sorted(blocks_by_writer, key=lambda writer: (starts[writer], writer))
     # Work backwards so each writer sees the earliest cutoff of all later writers.
     cutoffs: dict[str, float | None] = {}
     cutoff: float | None = None
@@ -731,8 +743,14 @@ def _table(block: StoredBlock, digest: str | None) -> RowTable:
     return RowTable.model_validate_json(body)
 
 
-def _order(record: CheckpointRecord) -> tuple[int, int]:
-    return record.ordinal, record.wall_ms or 0
+def _order(record: CheckpointRecord) -> tuple[int, int, str, str, str]:
+    return (
+        record.ordinal,
+        record.wall_ms or 0,
+        record.role,
+        record.name,
+        record.artifact.sha256 or "",
+    )
 
 
 def _hours(
@@ -746,14 +764,15 @@ def _hours(
     checkpoint an attempt resumed from is unknown.
     """
     done: list[CheckpointRecord] = []
+    by_start = sorted(writers, key=lambda writer: writer.started_ms)
     for record in records:
         if record.wall_ms is None:
             done.append(record)
             continue
         at = dict(record.at)
-        began = [a for a in writers if a.started_ms <= record.wall_ms]
+        began = [a for a in by_start if a.started_ms <= record.wall_ms]
         if began and not continued:
-            at.setdefault(HOURS_SINCE_START, (record.wall_ms - writers[0].started_ms) / 3_600_000)
+            at.setdefault(HOURS_SINCE_START, (record.wall_ms - began[0].started_ms) / 3_600_000)
         if began and RUNNING_HOURS not in at:
             attempt = began[-1]
             if not attempt.resumed_at:
@@ -796,25 +815,32 @@ def _here(
 
 @dataclass(frozen=True)
 class Ancestry:
-    parent: str | None  # Visible address of the immediate parent.
-    first: str  # Address of the earliest visible run.
+    parent: str | None  # Key of the immediate parent when visible.
+    first: str  # Key of the earliest visible run.
+    line_key: str
     line: str  # Includes the recorded name of a missing ancestor.
 
 
 class RunSources:
     """Resolve recorded parents within an experiment, including joined submission aliases."""
 
-    def __init__(self, records: Iterable[tuple[str, RunRecord]]) -> None:
+    def __init__(self, records: Iterable[tuple[str, RunRecord]], *, scoped: bool = True) -> None:
+        self._scoped = scoped
         self._records: dict[str, RunRecord] = {}
+        self._uids: dict[tuple[str, str], str] = {}
         self._addresses: dict[tuple[str, SourceKey], str | None] = {}
         for address, record in records:
             self._records.setdefault(address, record)
+            if record.uid is not None:
+                self._uids[record.experiment, record.uid] = address
             key = (record.experiment, record.source_key)
             if self._addresses.setdefault(key, address) != address:
                 self._addresses[key] = None
 
     def parent(self, experiment: str, edge: Continuation) -> str | None:
-        return self._addresses.get((experiment, edge.parent))
+        if edge.parent_uid is not None:
+            return self._uids.get((experiment, edge.parent_uid))
+        return self._addresses.get((experiment, edge.parent)) if self._scoped else None
 
     def ancestry(self, edges: dict[str, Continuation]) -> dict[str, Ancestry]:
         """Visit parents before children so checkpoints keep their order across handoffs."""
@@ -829,7 +855,7 @@ class RunSources:
             parent = parents[address]
             if parent:
                 first = found[parent]
-                found[address] = Ancestry(parent, first.first, first.line)
+                found[address] = Ancestry(parent, first.first, first.line_key, first.line)
             else:
                 record = self._records[address]
                 edge = edges.get(address)
@@ -837,21 +863,26 @@ class RunSources:
                 # A missing parent names the line unless a different visible run bears that name.
                 if (
                     edge
+                    and self._scoped
+                    and edge.parent_uid is None
                     and (record.experiment, edge.parent) not in self._addresses
                     and not names[record.experiment, edge.parent.source_id]
                 ):
                     line = edge.parent.source_id
-                found[address] = Ancestry(None, address, line)
+                    line_key = run_address(line, record.experiment)
+                else:
+                    line_key = edge.parent_uid if edge and edge.parent_uid else address
+                found[address] = Ancestry(None, address, line_key, line)
         return found
 
 
-def lines(data: Sequence[RunData]) -> dict[str, str]:
-    """Each run's learner line, named for the first known ancestor."""
-    sources = RunSources((run.address, run.file) for run in data if run.file)
+def lines(data: Sequence[RunData], *, scoped: bool = True) -> dict[str, str]:
+    """Each run's learner line, keyed by the earliest recorded ancestor."""
+    sources = RunSources(((run.key, run.file) for run in data if run.file), scoped=scoped)
     ancestry = sources.ancestry(
-        {run.address: run.file.continues for run in data if run.file and run.file.continues}
+        {run.key: run.file.continues for run in data if run.file and run.file.continues}
     )
-    return {run.name: ancestry[run.address].line if run.file else run.name for run in data}
+    return {run.key: ancestry[run.key].line_key if run.file else run.key for run in data}
 
 
 def read_all(
@@ -913,18 +944,30 @@ def read_located(
     )
 
 
-def read(source: Storage | Path | str, experiment: str, run: str) -> RunData:
-    """One run's declaration, state, rows and checkpoints. Rows not yet sealed are not read."""
+def read(
+    source: Storage | Path | str, experiment: str, run: str, *, uid: str | None = None
+) -> RunData:
+    """Read the run's sealed rows and checkpoints, selecting its UID when names repeat."""
+    address = run
     run = run.removeprefix(experiment + "/")
-    listing = RunListing.read(as_storage(source), run=run)
-    copies = [located for located in listing.declarations if located.file.experiment == experiment]
+    listing = RunListing.read(as_storage(source), run=run if uid is None else None)
+    copies = [
+        located
+        for located in listing.declarations
+        if located.file.experiment == experiment and (uid is None or uid == located.file.uid)
+    ]
     if copies:
-        # A group and one of its tournaments may share a name. The printed
-        # address opens the group. Its other copies can supply later writers.
+        if address != run:
+            copies = [copy for copy in copies if copy.file.id == address] or copies
+        # The printed address opens the group when a tournament shares its name.
         groups = [located for located in copies if located.file.members is not None]
         copies = groups or copies
+        if len({copy.key for copy in copies}) > 1:
+            raise EtudeError(
+                "ambiguous_run", 409, detail=f"{experiment}/{run}; choose a source or UID"
+            )
         located = copies[0]
-        if len(copies) > 1:
+        if len(copies) > 1:  # Historical evaluation copies keep their physical launch in read_all.
             located = located.model_copy(
                 update={
                     "folders": tuple(folder for copy in copies for folder in copy.folders),
@@ -934,6 +977,8 @@ def read(source: Storage | Path | str, experiment: str, run: str) -> RunData:
                 }
             )
         return read_located(listing.storage, located, listing.keys)
+    if uid is not None:
+        raise EtudeError("run_not_found", 404, detail=uid)
     # Only a name nobody declared can hold historical rows without a declaration.
     folders = [] if listing.declarations else listing.folders.get(run, [run_prefix(run)])
     return _read(listing.storage, experiment, run, folders, listing.keys, declaration=None)
@@ -963,24 +1008,6 @@ def writer_name(name: str) -> str | None:
     return None
 
 
-def read_run_metadata(
-    storage: Storage, run: LocatedRun, keys: Sequence[str], *, require_writers: bool
-) -> RunData:
-    """Resolve an outcome from sorted declaration, outcome and writer keys for this run."""
-    writers = [
-        (key, writer)
-        for folder in run.folders
-        for key in under(keys, folder)
-        if (writer := writer_name(key[len(folder) :])) is not None
-    ]
-    if len(writers) == 1 and not require_writers and run.file.kind != "evaluation":
-        key, writer = writers[0]
-        data = read_located(storage, run, [k for k in keys if k != key])
-        if data.outcome and data.outcome.writer == writer:
-            return data
-    return read_located(storage, run, keys)
-
-
 def _records(storage: Storage, keys: Collection[tuple[str, str]]) -> _Records:
     """The run's checkpoint records and its writers, with their folders."""
     checkpoints: list[CheckpointRecord] = []
@@ -1006,7 +1033,7 @@ def _records(storage: Storage, keys: Collection[tuple[str, str]]) -> _Records:
                 folder_of.setdefault(attempt.writer, folder)
         except ValidationError:
             continue
-    ordered = tuple(sorted(writers.values(), key=lambda attempt: attempt.started_ms))
+    ordered = tuple(sorted(writers.values(), key=lambda writer: (writer.started_ms, writer.writer)))
     return _Records(checkpoints=checkpoints, writers=ordered, folder_of=folder_of)
 
 
@@ -1038,12 +1065,12 @@ class _Selected:
 
 
 def _selected(
-    storage: Storage, keys: Iterable[tuple[str, str]], *, indexes: bool
+    storage: Storage, keys: Iterable[tuple[str, str]], *, indexes: bool, partial: bool
 ) -> list[_Selected]:
     """The blocks that hold the run's rows, each with its folder and any index description.
 
-    Raises FileNotFoundError for a gap in a writer's sequence, which a fresh
-    listing may close.
+    A fresh canonical listing may close a gap. A partial receipt snapshot
+    can already contain later rows, which remain readable at their coordinates.
     """
     descriptions: dict[str, BlockDescription] = {}
     # Copies and manifests can name the same block. Read it in the first folder
@@ -1062,11 +1089,38 @@ def _selected(
     expected: dict[str, int] = {}
     selected = []
     for file in select(locations):
-        if file.first != expected.get(file.writer, 0):
+        next_seq = expected.get(file.writer, 0)
+        if file.first != next_seq and (not partial or file.first < next_seq):
             raise FileNotFoundError("block sequence gap")
         expected[file.writer] = file.last + 1
         selected.append(_Selected(locations[file], file, descriptions.get(file.key)))
     return selected
+
+
+def _training_outcome(
+    storage: Storage,
+    folders: Sequence[str],
+    keys: Collection[tuple[str, str]],
+    records: _Records,
+) -> RunOutcome | None:
+    ended = {
+        folder: name
+        for folder in folders
+        for name in reversed(OUTCOME_FILES)
+        if (folder, name) in keys
+    }
+    latest = records.writers[-1] if records.writers else None
+    # Prefer the latest writer's folder, while checking other copies if its outcome is stale.
+    preferred = records.folder_of[latest.writer] if latest is not None else None
+    if preferred is not None and preferred in ended:
+        ended[preferred] = ended.pop(preferred)
+    for folder in reversed(ended):
+        outcome = RunOutcome.model_validate_json(storage.get(folder + ended[folder]))
+        if latest is None or outcome.writer == latest.writer:
+            return outcome
+        if outcome.writer is None and len(records.writers) == 1:
+            return outcome
+    return None
 
 
 def _read(
@@ -1088,34 +1142,28 @@ def _read(
         (folder, key[len(folder) :]) for folder in folders for key in under(listing, folder)
     ).keys()
     records = _records(storage, keys)
+    eval_folder = None
+    if run_file is not None and run_file.kind == "evaluation":
+        eval_folder = folders[0]
+        ordered_folders = sorted(folders)
+        key = next(
+            (
+                folder + name
+                for name in OUTCOME_FILES
+                for folder in ordered_folders
+                if (folder, name) in keys
+            ),
+            None,
+        )
+        outcome = RunOutcome.model_validate_json(storage.get(key)) if key is not None else None
+    else:
+        outcome = _training_outcome(storage, folders, keys, records)
     writers = records.writers
-    # The outcome the latest attempt left, where it left one.
-    # `state.json` is the historical name; where both exist `outcome.json` wins.
-    ended = {
-        folder: name
-        for folder in folders
-        for name in ("state.json", "outcome.json")
-        if (folder, name) in keys
-    }
-    left = (records.folder_of[attempt.writer] for attempt in reversed(writers))
-    latest = next((folder for folder in left if folder in ended), None)
-    folder = latest or (next(reversed(ended)) if ended else None)
-    outcome = (
-        RunOutcome.model_validate_json(storage.get(folder + ended[folder])) if folder else None
-    )
-    group = run_file is not None and run_file.members is not None
-    if outcome is not None and (writers or group):
-        # A completion belongs to one writer, not every later resume. Older
-        # evidence without attribution is conclusive only for a single attempt.
-        current = bool(writers) and outcome.writer == writers[-1].writer
-        unattributed = not group and outcome.writer is None and len(writers) == 1
-        if not current and not unattributed:
-            outcome = None
     data = RunData(
         experiment=experiment,
         name=run,
         file=run_file,
-        eval_folder=folders[0] if run_file and run_file.kind == "evaluation" else None,
+        eval_folder=eval_folder,
         last_write=declaration.last_write if declaration else None,
         outcome=outcome,
         # A later attempt continues its run's ordinals; each is kept once.
@@ -1127,7 +1175,14 @@ def _read(
         writers=writers,
     )
     data._read_blocks = lambda: _blocks(
-        storage, folders, keys, writers, metrics, prefixes, whole_blocks
+        storage,
+        folders,
+        keys,
+        writers,
+        metrics,
+        prefixes,
+        whole_blocks,
+        partial=declaration is not None and declaration.partial,
     )
     data._read_out = lambda: _read_out(storage, experiment, run, folders, keys)
     return data
@@ -1161,19 +1216,21 @@ def _blocks(
     metrics: frozenset[str] | None,
     prefixes: tuple[str, ...],
     whole_blocks: bool,
+    *,
+    partial: bool,
 ) -> tuple[StoredBlock, ...]:
     """The run's metric blocks in write order, listing again when compaction removed one."""
     for retry in range(3):
         try:
-            selected = _selected(storage, keys, indexes=metrics is None and not whole_blocks)
+            selected = _selected(
+                storage, keys, indexes=metrics is None and not whole_blocks, partial=partial
+            )
             blocks = [
                 block.read(storage, metrics, prefixes, whole=whole_blocks) for block in selected
             ]
             break
         except FileNotFoundError:
-            # A fixed listing cannot discover the replacement. Its owner retries
-            # the run with the next observation, keeping the last accepted chart.
-            if isinstance(storage, ListedStorage) or retry == 2:
+            if retry == 2:
                 raise
             keys = [
                 (folder, key[len(folder) :])
@@ -1181,5 +1238,7 @@ def _blocks(
                 for key in sorted(storage.keys(folder + "metrics/"))
             ]
     starts = _writer_starts(writers, ((b.header.writer, b.header.wall_first) for b in blocks))
-    blocks.sort(key=lambda block: (starts[block.header.writer], block.header.first))
+    blocks.sort(
+        key=lambda block: (starts[block.header.writer], block.header.writer, block.header.first)
+    )
     return tuple(blocks)

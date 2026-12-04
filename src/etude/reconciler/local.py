@@ -9,13 +9,14 @@ from __future__ import annotations
 import json
 import math
 import os
+import secrets
 import shutil
 import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager, nullcontext, redirect_stdout
-from dataclasses import dataclass
+from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stdout
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -25,28 +26,31 @@ from typer import BadParameter
 
 from etude.cache import Artifact, Content, ContentMismatch, Corrupt
 from etude.call import changed_config, config_type
-from etude.controller.declarations import (
-    format_known_run,
-    read_training_jobs,
-    require_training_options,
-    select_runs,
-)
-from etude.controller.experiment import ExperimentFile, read_experiment, show_resume
-from etude.controller.source import open_directory
 from etude.deadline import remaining
 from etude.errors import EtudeError, LauncherError, SourceLocation, explain, sanitize
 from etude.experiment import TrainingRuns, observe
 from etude.experiment_file import git_checkout
 from etude.identity import run_address
-from etude.jobs import TrainingRunSummary, load_job_function
+from etude.jobs import ExperimentState, TrainingRunSummary, load_job_function
 from etude.launch import client
-from etude.run import LocatedRun, RunFiles, run_name_taken, validate_resume
+from etude.publisher import publish_local
+from etude.push import ServerSigner, configured_origin, print_server
+from etude.reconciler.declarations import (
+    format_known_run,
+    publish_local_experiment,
+    read_training_jobs,
+    require_training_options,
+    select_runs,
+)
+from etude.reconciler.experiment import ExperimentFile, read_experiment, show_resume
+from etude.reconciler.source import open_directory
+from etude.records import RunRecord, clear_outcomes
+from etude.run import LocatedRun, run_name_taken, validate_resume
 from etude.spec import Input, Until, Variable
 from etude.stopping import Stopped, _stop_on_signal
 from etude.storage import DirectoryStorage, default_root, place_artifact, run_directory
 from etude.train.read import RunData, read, read_located
 from etude.train.state import saved_states
-from etude.view_link import print_view
 
 
 def training_source(source: str | None) -> DirectoryStorage:
@@ -89,6 +93,18 @@ def train(
     complete = reattach is not None
     label = definition.name
     base = directory if directory is not None else default_root()
+    signer = ServerSigner.configured()
+    published: set[str] = set()
+
+    def publish(label: str, state: ExperimentState | None = None) -> None:
+        if signer is None or label in published:
+            return
+        published.add(label)
+        with redirect_stdout(sys.stderr) if json_output else nullcontext():
+            if definition.eval is not None and (state is None or state.experiment != label):
+                state = observe(base, label, retained=())
+            publish_local_experiment(signer, definition, state, experiment=label)
+
     if definition.training is not None:
         # A direct train in the default directory knows the local launcher's
         # allocations, including runs cancelled before their first save.
@@ -113,6 +129,8 @@ def train(
                 requests = select_runs(requests, job=job, seed=seed)
             if complete and until is not None and len(requests) != 1:
                 raise LauncherError("select one run with --job and --seed")
+            for name in dict.fromkeys(request.job.experiment or label for request in requests):
+                publish(name, state)
             with TemporaryDirectory(prefix="etude-inputs-") as folder:
                 prepared: list[_Training | _Finished] = []
                 refusals: list[str] = []
@@ -143,8 +161,10 @@ def train(
                                 else format_known_run(request, prior),
                                 file=sys.stderr if json_output else sys.stdout,
                             )
-                            print_view(
-                                prior.address, file=sys.stderr if json_output else sys.stdout
+                            print_server(
+                                prior.uid,
+                                origin=configured_origin(),
+                                file=sys.stderr if json_output else sys.stdout,
                             )
                             if reattach is not None:
                                 status = _known_status(
@@ -173,6 +193,7 @@ def train(
                             until=until or request.job.until,
                             seconds=seconds,
                             start_if_missing=prior is not None,
+                            uid=prior.uid if prior and (resume or resume_stopped) else None,
                             environment=request.job.environment,
                             inputs_directory=inputs,
                         )
@@ -187,7 +208,7 @@ def train(
                         refusals.append(f"{request.id}: {error}")
                 if refusals:
                     raise EtudeError("selection_refused", detail="\n".join(refusals))
-                status = _train_each(prepared, json_output=json_output, reattach=reattach)
+                status = _train_each(prepared, signer, json_output=json_output, reattach=reattach)
             if status == 75 or not complete:
                 return status
             failed |= status != 0
@@ -205,6 +226,7 @@ def train(
             fix="def train(config: Config) -> None:",
             at=SourceLocation(file, 1),
         )
+    publish(label)
     if reattach is not None:
         for prior in observe(base, label, retained=()).runs:
             if prior.address != label:
@@ -214,6 +236,7 @@ def train(
                 break
             if not resume or (prior.state == "finished" and until is None):
                 print(f"{label}  {prior.state}", flush=True)
+                print_server(prior.uid, origin=configured_origin())
                 return _known_status(reattach, prior, job=file.stem, seed=0)
     return _train_each(
         [
@@ -233,6 +256,7 @@ def train(
                 start_if_missing=complete and until is None,
             )
         ],
+        signer,
         json_output=json_output,
         reattach=reattach,
     )
@@ -268,6 +292,7 @@ def _prepare(
     seconds: float | None,
     script: bool = False,
     start_if_missing: bool = False,
+    uid: str | None = None,
     environment: tuple[Variable, ...] = (),
     inputs_directory: Path | None = None,
 ) -> _Training | _Finished:
@@ -279,11 +304,10 @@ def _prepare(
     """
     _, root = run_directory(base, label, identity)
     address = run_address(identity, label)
-    prior = RunFiles(root).run_file()
+    prior = RunRecord.read(root)
     if resume and prior is None:
         if not (start_if_missing or script):
             raise EtudeError("run_not_found", 404, detail=address)
-        resume = False
     settings: BaseModel | None = None
     text: str | None
     if recipe is not None:
@@ -372,8 +396,10 @@ def _prepare(
         settings=settings,
         values=values,
         address=address,
+        uid=(prior.uid if prior else None) or uid,
         experiment=label,
         seconds=seconds,
+        until=until,
     )
 
 
@@ -384,6 +410,7 @@ class _Finished:
     address: str
     experiment: str
     position: str  # every clock's furthest value, as `updates=6`
+    uid: str | None
 
 
 @dataclass(frozen=True)
@@ -392,8 +419,10 @@ class _Training:
     settings: BaseModel | None
     values: dict[str, str]
     address: str
+    uid: str | None
     experiment: str
     seconds: float | None
+    until: Until | None
 
     def show_resume(self, reattach: str) -> None:
         show_resume(reattach, job=self.values["ETUDE_JOB_NAME"], seed=self.values.get("ETUDE_SEED"))
@@ -438,6 +467,7 @@ def _check_parents(
 
 def _train_each(
     attempts: list[_Training | _Finished],
+    signer: ServerSigner | None,
     *,
     json_output: bool,
     reattach: str | None,
@@ -452,12 +482,21 @@ def _train_each(
                     "run_already_finished", detail=f"{finished}; give --until with a later target"
                 )
             print(f"{attempt.address} {finished}", file=sys.stderr if json_output else sys.stdout)
-            print_view(attempt.address, file=sys.stderr if json_output else sys.stdout)
+            print_server(
+                attempt.uid,
+                origin=configured_origin(),
+                file=sys.stderr if json_output else sys.stdout,
+            )
             if json_output:
                 _print_outcome(attempt.address, attempt.experiment, stopped=False)
             continue
         try:
-            status = _train(attempt, json_output=json_output, complete=reattach is not None)
+            status = _train(
+                attempt,
+                server=signer,
+                json_output=json_output,
+                complete=reattach is not None,
+            )
         except KeyboardInterrupt:
             if reattach is None:
                 raise
@@ -480,24 +519,55 @@ def _train_each(
     return int(failed)
 
 
-def _train(attempt: _Training, *, json_output: bool, complete: bool) -> int:
+def _train(
+    attempt: _Training, *, server: ServerSigner | None, json_output: bool, complete: bool
+) -> int:
     """Call one recipe and restore its environment before reporting a failure."""
-    assert attempt.recipe is not None and attempt.settings is not None
+    recipe, settings = attempt.recipe, attempt.settings
+    assert recipe is not None and settings is not None
+    root = Path(attempt.values["ETUDE_OUT"]).parent
+    base = Path(attempt.values["ETUDE_TRACK_DIR"])
+    publishing: AbstractContextManager[Path | None] = nullcontext()
+    uid = attempt.uid or secrets.token_hex(16)
+    if attempt.values["ETUDE_RESUME"] == "1" and (prior := RunRecord.read(root)) is not None:
+        clear_outcomes(root.resolve(), prior)
+    attempt = replace(attempt, values={**attempt.values, "ETUDE_RUN_UID": uid})
+    if server is not None:
+        publishing = publish_local(
+            server,
+            attempt.address,
+            base.resolve() / root.relative_to(base),
+            run_uid=uid,
+            until=attempt.until,
+            source=attempt.values.get("ETUDE_COMMIT"),
+            config=settings.model_dump_json(),
+            stops=(Stopped,),
+        )
+    if not json_output:
+        print(attempt.address, flush=True)
+    print_server(
+        uid,
+        origin=server.origin if server else None,
+        file=sys.stderr if json_output else sys.stdout,
+    )
     stopped = False
     failure: str | None = None
-    with _training_attempt(attempt):
-        if not json_output:
-            print(attempt.address, flush=True)
-        print_view(attempt.address, file=sys.stderr if json_output else sys.stdout)
-        try:
-            with redirect_stdout(sys.stderr) if json_output else nullcontext():
-                attempt.recipe(attempt.settings)
-        except Stopped:
-            stopped = True
-        except Exception as error:  # noqa: BLE001 - the recipe is authored code
-            if not complete:
+    try:
+        with publishing as outputs, _training_attempt(attempt, outputs):
+            try:
+                with redirect_stdout(sys.stderr) if json_output else nullcontext():
+                    recipe(settings)
+            except Stopped:
                 raise
-            failure = explain(error)
+            except Exception as error:  # noqa: BLE001 - the recipe is authored code
+                if complete:
+                    failure = explain(error)
+                raise
+    except Stopped:
+        stopped = True
+    except Exception:  # noqa: BLE001 - a recipe failure may be reported before continuing
+        if failure is None:
+            raise
     if failure is not None:
         remaining()
         print(f"{attempt.address} failed: {sanitize(failure)}", file=sys.stderr, flush=True)
@@ -582,13 +652,18 @@ def _resume_target(
                 address=data.address,
                 experiment=data.experiment,
                 position=", ".join(f"{clock}={value:g}" for clock, value in reached.items()),
+                uid=data.file.uid if data.file else None,
             )
     return until
 
 
 @contextmanager
-def _training_attempt(attempt: _Training) -> Iterator[None]:
-    values = dict(attempt.values)
+def _training_attempt(attempt: _Training, outputs: Path | None = None) -> Iterator[None]:
+    values = {
+        key: value for key, value in attempt.values.items() if not key.startswith("ETUDE_SERVER_")
+    }
+    if outputs is not None:
+        values["ETUDE_OUTPUT_DIR"] = str(outputs)
     if (seconds := remaining(attempt.seconds)) is not None:
         values["ETUDE_DEADLINE"] = datetime.fromtimestamp(time.time() + seconds, UTC).isoformat()
     # Clear inherited launch settings: a local call is its own attempt.

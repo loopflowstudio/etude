@@ -5,7 +5,6 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from etude.checkpoints import CheckpointRecord, CheckpointRef
-    from etude.controller.inline import Arena, Experiment, MatchScore
     from etude.errors import RetryRequested
     from etude.eval.match import environment
     from etude.eval.query import Estimate, compare, statsdb
@@ -34,7 +33,10 @@ if TYPE_CHECKING:
         TrainingRunSummary,
         continue_from,
     )
+    from etude.reconciler.declarations import push_experiment
+    from etude.reconciler.inline import Arena, Experiment, MatchScore
     from etude.records import Record
+    from etude.recovery import push_run
     from etude.report import Report, Score
     from etude.spec import Until
     from etude.stopping import Stopped
@@ -77,13 +79,15 @@ __all__ = (
     "compose",
     "continue_from",
     "environment",
+    "push_experiment",
+    "push_run",
     "restore",
     "statsdb",
     "track",
 )
 
 _EXPORTS = {
-    "Arena": "etude.controller.inline",
+    "Arena": "etude.reconciler.inline",
     "Benchmark": "etude.eval.records",
     "CheckpointPlayer": "etude.eval.records",
     "CheckpointRecord": "etude.checkpoints",
@@ -95,10 +99,10 @@ _EXPORTS = {
     "Environment": "etude.eval.records",
     "Estimate": "etude.eval.query",
     "EvalJob": "etude.jobs",
-    "Experiment": "etude.controller.inline",
+    "Experiment": "etude.reconciler.inline",
     "ExperimentState": "etude.jobs",
     "Match": "etude.eval.records",
-    "MatchScore": "etude.controller.inline",
+    "MatchScore": "etude.reconciler.inline",
     "Record": "etude.records",
     "Report": "etude.report",
     "Result": "etude.eval.result",
@@ -119,6 +123,8 @@ _EXPORTS = {
     "compose": "etude.eval.records",
     "continue_from": "etude.jobs",
     "environment": "etude.eval.match",
+    "push_experiment": "etude.reconciler.declarations",
+    "push_run": "etude.recovery",
     "restore": "etude.eval.records",
     "statsdb": "etude.eval.query",
     "track": "etude.train.tracking",

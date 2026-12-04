@@ -31,8 +31,7 @@ from etude.eval.records import (
     Player,
     checkpoint_player,
 )
-from etude.launch.storage.files import read_result
-from etude.records import ArtifactRef
+from etude.records import ArtifactRef, read_result
 from etude.storage import DirectoryStorage, S3Storage
 from tests.eval.games import (
     play,

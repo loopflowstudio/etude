@@ -4,7 +4,8 @@ import os
 from pathlib import Path
 
 LAUNCHER_DATABASE = "launcher.sqlite"
-SERVER_FILE = "server"
+# Keep saved SSH selections across CLI releases.
+CONTROLLER_FILE = "server"
 
 
 def home() -> Path:

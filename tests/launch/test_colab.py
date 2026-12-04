@@ -54,7 +54,6 @@ from etude.launch.records import (
     Machine,
     MachineTemplate,
     OnDemand,
-    Outcome,
     Provider,
     RunAttempt,
 )
@@ -67,6 +66,7 @@ from etude.launch.storage.transport import HTTPReply
 from etude.launch.worker import attempts as worker_attempts
 from etude.launch.worker.courier import Courier
 from etude.launch.worker.courier import run as run_courier
+from etude.records import Outcome
 from etude.spec import Job
 from tests.launch.fake import open_database
 from tests.launch.test_runpod_machines import Storage, released, repository

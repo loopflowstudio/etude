@@ -664,8 +664,7 @@ def outcomes(records: Iterable[MatchRecord]) -> dict[Digest, MatchRecord]:
     """Each match's record that stands among `records`, by match key, in the order given.
 
     A done record replaces a failed one; of several done, the first stands, and
-    of failures, the latest retry decision stands. `etude.eval.query.statsdb` keeps the same
-    rule across the blocks of a run, in the order it reads them.
+    of failures, the latest retry decision stands.
     """
     found: dict[Digest, MatchRecord] = {}
     for record in records:
@@ -1701,6 +1700,14 @@ class TournamentRun(Record):
     # Released runs could play one part of a split hold; new runs play the whole of it.
     # The field stays in the record so stored holds read and run names keep their digests.
     share: Share = Share()
+
+    def as_tournament(self) -> Tournament:
+        return Tournament(
+            definition=self.tournament,
+            checkpoints=self.checkpoints,
+            entrants=self.entrants,
+            seated=self.seated,
+        )
 
     def bind(self, lines: Sequence[Line], *, experiment: str) -> TournamentRun:
         """Resolve author references before comparing or storing their identities."""

@@ -6,11 +6,11 @@ from pathlib import Path
 import pytest
 
 from etude.cli import main
-from etude.controller.declarations import read_training_jobs, select_runs
 from etude.jobs import checkpoint_inputs_for
 from etude.launch.database import upgrade
+from etude.reconciler.declarations import read_training_jobs, select_runs
 from etude.records import Clock, Continuation, RunRecord, SourceKey
-from etude.run import RunFiles, declare, run_directories, runs, sync
+from etude.run import declare, run_directories, runs, sync
 from etude.spec import Job, expand_runs
 from etude.storage import DirectoryStorage
 from etude.train.read import read
@@ -132,7 +132,7 @@ def test_delivery_keeps_historical_qualified_addresses(tmp_path: Path) -> None:
     (historical / "run.json").write_text(record.model_dump_json())
     target = tmp_path / "target"
     assert sync(source, storages=[DirectoryStorage(target)], stopped=True) == {}
-    assert RunFiles(target / "old/old").run_file() == record
+    assert RunRecord.read(target / "old/old") == record
     assert runs(target) == [("old", "old")]
 
 
@@ -172,7 +172,7 @@ def test_a_job_named_for_its_experiment_keeps_its_qualified_address(tmp_path: Pa
         active.checkpoint(weights, updates=1)
     checkpoint = read(tmp_path, "league", "league").checkpoints[0]
     assert {item.run for item in checkpoint_inputs_for(checkpoint, "start")} == {"league/league"}
-    stored = RunFiles(tmp_path / "league/league").run_file()
+    stored = RunRecord.read(tmp_path / "league/league")
     assert stored is not None and stored.id == "league/league"
     assert read(tmp_path, "league", "league").writers[0].run == "league/league"
 

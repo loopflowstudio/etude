@@ -89,7 +89,6 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import JsonValue, ValidationError
 
-from etude.controller.experiment import ExperimentFile, declared_report, read_experiment
 from etude.errors import EtudeError, explain
 from etude.eval.records import (
     Benchmark,
@@ -104,6 +103,7 @@ from etude.eval.records import (
 from etude.experiment_file import experiment_named
 from etude.home import home
 from etude.identity import SAFE_NAME
+from etude.reconciler.experiment import ExperimentFile, declared_report, read_experiment
 from etude.records import BUILT_IN_NAMES, Record, TableValue
 from etude.report import (
     Counters,
@@ -119,7 +119,7 @@ from etude.report import (
     Scorecard,
     Series,
 )
-from etude.run import DeclarationCache, RunListing, as_storage, under
+from etude.run import DeclarationCache, LocatedRun, RunListing, as_storage, under
 from etude.storage import (
     DirectoryStorage,
     S3Storage,
@@ -128,7 +128,7 @@ from etude.storage import (
     store_identity,
 )
 from etude.train.read import RunData, read_all, read_located
-from etude.train.report import BUCKETS, Trace, Training, training
+from etude.train.report import BUCKETS, Trace, Training, shift_clocks, training
 
 if TYPE_CHECKING:
     import duckdb
@@ -136,6 +136,7 @@ if TYPE_CHECKING:
     from etude.eval.query import _SeatedMatch
     from etude.eval.result import Row
     from etude.eval.tournament import Played
+    from etude.experiment_declaration import ExperimentDeclaration
     from etude.jobs import ExperimentState
     from etude.launch.records import Standing
 
@@ -386,6 +387,12 @@ class HeadlinePanel(Record):
     subjects: frozenset[int] | None = None
 
 
+@dataclass(frozen=True)
+class ReportPreview:
+    headline: str | None
+    chart: tuple[CardPanel, ...]
+
+
 class Page(Record):
     """Everything the page draws. Equal pages draw the same, so a watch rewrites only on change."""
 
@@ -422,39 +429,81 @@ class Page(Record):
         clocks = [c.name for c in self.training.clocks]
         return self.report.clock if self.report.clock in clocks else clocks[0]
 
+    def _primary_panel(self, kind: type[Curve] | type[Scorecard]) -> int | None:
+        panels = [
+            (i, panel.score) for i, panel in enumerate(self.report.evals) if isinstance(panel, kind)
+        ]
+        # A panel following the score control takes precedence over a pinned score.
+        return next((i for i, score in panels if score is None), panels[0][0] if panels else None)
+
+    def _headline_panel(self, number: int, panel: Curve | Scorecard) -> HeadlinePanel:
+        score = self.scores.index(panel.score) if panel.score is not None else 0
+        selection = next(self.panel_selections[number].choices(self.selections), None)
+        subjects = None
+        if isinstance(panel, Scorecard):
+            subjects = frozenset(
+                subject
+                for subject in self.scorecards.subjects(number, score, selection)
+                if self.players[subject].placed
+            )
+        return HeadlinePanel(score=score, selection=selection, subjects=subjects)
+
     def _headline_panels(self) -> Iterator[HeadlinePanel]:
-        """Resolve the same headline choices for the served report and the folder index."""
+        if self.scores:
+            for kind in (Curve, Scorecard):
+                if (number := self._primary_panel(kind)) is not None:
+                    panel = self.report.evals[number]
+                    assert isinstance(panel, Curve | Scorecard)
+                    yield self._headline_panel(number, panel)
+
+    def _score_headline(self, panel: HeadlinePanel, traces: Sequence[Trace]) -> str | None:
+        values = [trace.last for trace in traces if trace.last is not None]
+        if not values:
+            return None
+        score = self.scores[panel.score]
+        return f"{score.table}.{score.value} {_value_range(values)}"
+
+    def preview(self) -> ReportPreview:
+        """The first drawable curve for cards and the primary curve or scorecard headline."""
         if not self.scores:
-            return
-        for kind in (Curve, Scorecard):
-            panels = [(i, p) for i, p in enumerate(self.report.evals) if isinstance(p, kind)]
-            if not panels:
+            return ReportPreview(self._training_headline(), ())
+        primary = self._primary_panel(Curve)
+        chart: tuple[CardPanel, ...] = ()
+        headline = None
+        for i, panel in enumerate(self.report.evals):
+            if not isinstance(panel, Curve) or (chart and i != primary):
                 continue
-            # The first panel following the score control takes precedence over pinned scores.
-            number, panel = next(((i, p) for i, p in panels if p.score is None), panels[0])
-            score = self.scores.index(panel.score) if panel.score is not None else 0
-            resolved = self.panel_selections[number]
-            selection = next(resolved.choices(self.selections), None)
-            subjects = None
-            if isinstance(panel, Scorecard):
-                subjects = frozenset(
-                    subject
-                    for subject in self.scorecards.subjects(number, score, selection)
-                    if self.players[subject].placed
+            picked = self._headline_panel(i, panel)
+            clock, traces = _evaluation_traces(self, picked)
+            if not traces:
+                continue
+            score = self.scores[picked.score]
+            if not chart:
+                chart = tuple(
+                    CardPanel(
+                        title=panel.title,
+                        clock=clock,
+                        range=score.range,
+                        reference=score.reference,
+                        curves={panel.title: trace},
+                    )
+                    for trace in traces
                 )
-            yield HeadlinePanel(score=score, selection=selection, subjects=subjects)
+            if i == primary:
+                headline = self._score_headline(picked, traces)
+        if headline is None and (number := self._primary_panel(Scorecard)) is not None:
+            scorecard = self.report.evals[number]
+            assert isinstance(scorecard, Scorecard)
+            picked = self._headline_panel(number, scorecard)
+            _, traces = _evaluation_traces(self, picked)
+            headline = self._score_headline(picked, traces)
+        return ReportPreview(headline or self._training_headline(), chart)
 
     def headline(self) -> str | None:
-        """Latest evaluated value per job or external line, else a training metric per run."""
-        for headline in self._headline_panels():
-            if headline.selection is None or headline.subjects == frozenset():
-                continue
-            if values := _latest_evaluated(
-                self, headline.score, headline.selection, subjects=headline.subjects
-            ):
-                measure = self.scores[headline.score]
-                return f"{measure.table}.{measure.value} {_value_range(values)}"
+        """Latest primary evaluation score or training metric for the report index."""
+        return self.preview().headline
 
+    def _training_headline(self) -> str | None:
         if self.training.clocks:
             clock = self._report_clock()
             measured = self.training.series.get(clock, {})
@@ -488,51 +537,92 @@ def _mark_key(player: Placement | Point) -> _MarkKey:
 @dataclass(frozen=True)
 class _Evaluated:
     value: float
+    x: float | None
     whole: bool = False
     config: str | None = None
 
 
-def _latest_evaluated(
-    page: Page, score: int, selection: int, *, subjects: frozenset[int] | None
-) -> list[float]:
-    """Apply the default curve selection, aligning seed checkpoints before taking the latest."""
+def _evaluation_traces(page: Page, panel: HeadlinePanel) -> tuple[str, tuple[Trace, ...]]:
+    """Read the default selection, aligning all seeds at each checkpoint."""
+    if panel.selection is None or panel.subjects == frozenset():
+        return "checkpoint", ()
     external = [p for p in page.players if p.placed and p.run is None]
     clocks = dict.fromkeys(k for p in external for k in p.at)
     clock = next(
         (c.name for c in page.training.clocks if c.name not in BUILT_IN_NAMES),
         page.report.clock if page.report.clock in clocks else next(iter(clocks), None),
     )
-    values = _scored_marks(page, score, selection, clock, subjects)
-    lines: dict[str, dict[float, _MarkKey]] = defaultdict(dict)
+    values = _scored_marks(page, panel.score, panel.selection, clock, panel.subjects)
+    if not values:
+        return clock or "checkpoint", ()
+    lines: dict[str, dict[float, _Evaluated | None]] = defaultdict(dict)
     for player in external:
-        if clock and clock in player.at:
-            lines[player.line or ""][player.at[clock]] = _mark_key(player)
+        if clock is not None and clock in player.at:
+            lines[player.line or ""][player.at[clock]] = values.get(_mark_key(player))
 
-    runs: dict[str, dict[float, _MarkKey]] = defaultdict(dict)
+    runs: dict[str, dict[float, _Evaluated | None]] = defaultdict(dict)
     for mark in page.training.checkpoints:
-        runs[mark.run][mark.align] = (mark.run, mark.ordinal)
+        scored = values.get((mark.run, mark.ordinal))
+        if scored is not None and scored.x is None:
+            # A seating's own position wins over the checkpoint's recorded clocks.
+            x = mark.at.get(clock) if clock is not None else float(mark.ordinal)
+            scored = replace(scored, x=x)
+        runs[mark.run][mark.align] = scored
 
-    # One external line has one member. A job needs every seed at a position,
-    # except where its seating explicitly chose one seed for the whole job.
-    groups = [[runs[name] for name in job.runs] for job in page.training.jobs]
-    groups.extend([marks] for marks in lines.values())
-    latest = []
-    for members in groups:
-        by_position: dict[float, list[_Evaluated]] = defaultdict(list)
-        for marks in members:
-            for position, key in marks.items():
-                if key in values:
-                    by_position[position].append(values[key])
-        for position in sorted(by_position, reverse=True):
-            seeds = by_position[position]
-            whole = [v.value for v in seeds if v.whole]
-            if whole:
-                latest.append(fmean(whole))
-                break
-            if len(seeds) == len(members) and len({v.config for v in seeds}) == 1:
-                latest.append(fmean(v.value for v in seeds))
-                break
-    return latest
+    labels = page.report.labels
+    groups: list[tuple[str, list[dict[float, _Evaluated | None]]]] = []
+    for job in page.training.jobs:
+        label = labels.get(job.name)
+        if label is None and job.launch in labels:
+            label = labels[job.launch] + job.name[len(job.launch) :]
+        if label is not None and job.label.startswith(job.name):
+            label += job.label[len(job.name) :]
+        groups.append((job.label if label is None else label, [runs[name] for name in job.runs]))
+    for line, marks in sorted(lines.items(), key=lambda item: (not item[0], item[0])):
+        name = line or "checkpoints with no job"
+        groups.append((labels.get(name, name), [marks]))
+
+    return clock or "checkpoint", tuple(
+        trace
+        for label, members in groups
+        if (trace := _evaluation_trace(label, members, by_alignment=panel.subjects is not None))
+        is not None
+    )
+
+
+def _evaluation_trace(
+    label: str, members: list[dict[float, _Evaluated | None]], *, by_alignment: bool
+) -> Trace | None:
+    by_position: dict[float, list[_Evaluated]] = defaultdict(list)
+    for marks in members:
+        for position, scored in marks.items():
+            if scored is not None:
+                by_position[position].append(scored)
+    points: list[tuple[float, float | None]] = []
+    for position, seeds in by_position.items():
+        # A seating can choose one seed to represent the whole job.
+        whole = [v for v in seeds if v.whole]
+        # Scorecard rankings use the latest checkpoint by seed alignment.
+        xs = [position] if by_alignment else [v.x for v in whole or seeds if v.x is not None]
+        if not xs:
+            continue
+        value = None
+        if whole:
+            value = fmean(v.value for v in whole)
+        elif len(seeds) == len(members) and len({v.config for v in seeds}) == 1:
+            value = fmean(v.value for v in seeds)
+        points.append((fmean(xs), value))
+    points.sort(key=lambda point: point[0])
+    # End at the last scored checkpoint, even when later ones await other seeds.
+    while points and points[-1][1] is None:
+        points.pop()
+    if not points:
+        return None
+    if len(points) > BUCKETS:
+        points = [points[i * (len(points) - 1) // (BUCKETS - 1)] for i in range(BUCKETS)]
+    return Trace(
+        owner=label, x=[x for x, _ in points], mean=[y for _, y in points], last=points[-1][1]
+    )
 
 
 def _scored_marks(
@@ -548,7 +638,9 @@ def _scored_marks(
                 and not p.split
                 and p.value is not None
             ):
-                values[_mark_key(p)] = _Evaluated(p.value, whole=p.whole)
+                values[_mark_key(p)] = _Evaluated(
+                    p.value, p.at.get(clock) if clock else None, whole=p.whole
+                )
         return values
 
     cells = [
@@ -595,7 +687,11 @@ def _scored_marks(
             else len(matched)
         )
         if same_position == 1:
-            values[key] = _Evaluated(by_subject[first].value, config=player.config)
+            values[key] = _Evaluated(
+                by_subject[first].value,
+                player.at.get(clock) if clock else None,
+                config=player.config,
+            )
     return values
 
 
@@ -649,9 +745,9 @@ class _ReportRuns:
     """One build's source listing. Only evaluation can also depend on locally played matches."""
 
     source: RunListing
-    local_storage: DirectoryStorage | None
-    local_declarations: DeclarationCache
-    include_standing: bool = True
+    local_storage: DirectoryStorage | None = None
+    local_declarations: DeclarationCache | None = None
+    include_standing: bool = False
 
     @cached_property
     def local(self) -> RunListing | None:
@@ -727,6 +823,7 @@ class Pages:
             RunListing.read(self.storage, known=self._source_declarations),
             self._local,
             self._local_declarations,
+            include_standing=True,
         )
 
     def _build(self, file: Path | None, runs: _ReportRuns, experiment: str | None = None) -> Page:
@@ -834,7 +931,7 @@ def build(
 
 
 # Bump whenever derived Page fields change without changing inputs.
-_PAGE_CACHE_VERSION = 18
+_PAGE_CACHE_VERSION = 19
 
 
 def _page_cache_path(experiment: str, storage: Storage) -> Path:
@@ -899,12 +996,6 @@ def _page_cache_key(
     ).hexdigest()
 
 
-def _shift_at(at: Mapping[str, float], offset: Mapping[str, float] | None) -> dict[str, float]:
-    if not offset:
-        return dict(at)
-    return {clock: value + offset.get(clock, 0.0) for clock, value in at.items()}
-
-
 def _included_training(
     source: RunListing,
     includes: Sequence[Include],
@@ -921,10 +1012,10 @@ def _included_training(
                 d.file.experiment != inc.experiment
                 or d.file.kind == "evaluation"
                 or (inc.jobs and d.file.job_name not in inc.jobs)
-                or d.name in seen
+                or d.key in seen
             ):
                 continue
-            seen.add(d.name)
+            seen.add(d.key)
             extra.append(
                 read_located(
                     source.storage,
@@ -937,16 +1028,13 @@ def _included_training(
     return extra
 
 
-def _start_offsets(
-    source: RunListing, trained: Sequence[RunData], experiment: str
-) -> dict[str, dict[str, float]]:
+def _start_offsets(source: RunListing, trained: Sequence[RunData]) -> dict[str, dict[str, float]]:
     """Resolve each warm-started run's clock offsets from its `start` checkpoint."""
-    checkpoints: dict[tuple[str, str, str], dict[str, float]] = {}
-    for run in trained:
-        exp = run.file.experiment if run.file is not None else experiment
-        for cp in run.checkpoints:
-            if cp.file is not None:
-                checkpoints[(exp, run.name, cp.file)] = dict(cp.at)
+    by_key = {run.key: run for run in trained}
+    parents: dict[tuple[str, str], list[LocatedRun]] = defaultdict(list)
+    for located in source.declarations:
+        if located.file.kind != "evaluation":
+            parents[located.file.experiment, located.name].append(located)
     offsets: dict[str, dict[str, float]] = {}
     for run in trained:
         if run.file is None or not run.file.start:
@@ -955,38 +1043,24 @@ def _start_offsets(
         if len(parts) != 3:
             continue
         parent_exp, parent_run, cp_file = parts
-        parent_at = checkpoints.get((parent_exp, parent_run, cp_file))
-        if parent_at is None:
-            for d in source.declarations:
-                if (
-                    d.file.experiment == parent_exp
-                    and d.name == parent_run
-                    and d.file.kind != "evaluation"
-                ):
-                    loaded = read_located(
-                        source.storage,
-                        d,
-                        source.keys,
-                        metrics=frozenset(),
-                    )
-                    for cp in loaded.checkpoints:
-                        if cp.file is not None:
-                            checkpoints[(parent_exp, loaded.name, cp.file)] = dict(cp.at)
-            parent_at = checkpoints.get((parent_exp, parent_run, cp_file))
-        if not parent_at:
+        candidates = parents.get((parent_exp, parent_run), [])
+        if len(candidates) != 1:
+            continue
+        (parent,) = candidates
+        if parent.key not in by_key:
+            by_key[parent.key] = read_located(
+                source.storage, parent, source.keys, metrics=frozenset()
+            )
+        checkpoint = next(
+            (cp for cp in reversed(by_key[parent.key].checkpoints) if cp.file == cp_file), None
+        )
+        if checkpoint is None:
             continue
         clocks = {c.name for c in run.clocks} | {"running_hours"}
-        shift = {clock: float(value) for clock, value in parent_at.items() if clock in clocks}
+        shift = {clock: float(value) for clock, value in checkpoint.at.items() if clock in clocks}
         if shift:
-            offsets[run.name] = shift
+            offsets[run.key] = shift
     return offsets
-
-
-def _eval_run_matches_tournaments(run_name: str, tournaments: Sequence[str]) -> bool:
-    return any(
-        run_name == t or (run_name.startswith(f"{t}-") and len(run_name) == len(t) + 13)
-        for t in tournaments
-    )
 
 
 def _load_cached_page(path: Path, expected_key: str) -> Page | None:
@@ -1015,7 +1089,7 @@ def _save_cached_page(path: Path, key: str, page: Page) -> None:
 
 def _build_page(
     experiment: str,
-    loaded: _ReportFile,
+    loaded: _ReportFile | ExperimentDeclaration | None,
     runs: _ReportRuns,
     *,
     retained: tuple[Standing, ...] | None = None,
@@ -1023,8 +1097,17 @@ def _build_page(
 ) -> _BuiltPage:
     source = runs.source
     storage = source.storage
-    report = loaded.report
-    cache_path = _page_cache_path(experiment, storage)
+    report = (loaded.report if loaded else None) or DEFAULT_REPORT
+    origin = loaded.origin if loaded else None
+    local = None
+    wanted: Sequence[Tournament] = ()
+    if isinstance(loaded, _ReportFile):
+        local = loaded
+    elif loaded is not None:
+        wanted = loaded.tournaments
+    file = local.path if local else None
+    notes = local.notes if local else ()
+    cache_path = _page_cache_path(experiment, storage) if local else None
     metrics_filter = None if report.other_metrics else frozenset(report.keys())
     flames = _flames(report)
     data = read_all(
@@ -1044,41 +1127,47 @@ def _build_page(
         source, report.include, metrics=metrics_filter, prefixes=flames
     )
     if included_trained:
-        existing_names = {run.name for run in trained}
-        trained = [*trained, *(run for run in included_trained if run.name not in existing_names)]
-    offsets = _start_offsets(source, trained, experiment) if report.displace_starts else {}
+        existing_keys = {run.key for run in trained}
+        trained = [*trained, *(run for run in included_trained if run.key not in existing_keys)]
+    offsets = _start_offsets(source, trained) if report.displace_starts else {}
     state = None
-    wanted: list[Tournament] = []
     has_included_evals = any(inc.tournaments for inc in report.include)
     if (
-        loaded.eval_jobs is not None
+        (local is not None and local.eval_jobs is not None)
+        or wanted
         or len(trained) < len(data) + len(included_trained)
         or has_included_evals
     ):
-        # Only reports with evaluations need the optional eval dependency.
+        # Load the evaluation query code only for reports with evaluations.
         from etude.experiment import state_of  # noqa: PLC0415
 
-        state = state_of(data, experiment, retained=retained)
-        wanted = loaded.tournaments(state)
+        state = state_of(data, experiment, retained=retained, scoped=source.scoped)
+        if local:
+            wanted = local.tournaments(state)
+    sources = local.sources if local else ()
     local_versions = runs.local_versions(experiment) if state is not None else None
-    referenced = {experiment, *(inc.experiment for inc in report.include)} | find_line_experiments(
-        wanted
-    )
-    versions = source.versions_for(referenced)
-    cache_key = _page_cache_key(
-        experiment=experiment,
-        file=loaded.path,
-        source=_source_name(storage),
-        report=report,
-        origin=loaded.origin,
-        notes=loaded.notes,
-        versions=versions,
-        state=state,
-        wanted=wanted,
-        local_versions=local_versions or {},
-    )
-    if (cached := _load_cached_page(cache_path, cache_key)) is not None:
-        return _BuiltPage(cached, loaded.sources, referenced, versions, local_versions)
+    referenced: set[str] = set()
+    versions: dict[str, str] = {}
+    if cache_path is not None:
+        # Postgres tracks hosted report freshness by run revision. Only watched
+        # files need a version for each storage object.
+        referenced = {experiment, *(inc.experiment for inc in report.include)}
+        referenced.update(find_line_experiments(wanted))
+        versions = source.versions_for(referenced)
+        cache_key = _page_cache_key(
+            experiment=experiment,
+            file=file,
+            source=_source_name(storage),
+            report=report,
+            origin=origin,
+            notes=notes,
+            versions=versions,
+            state=state,
+            wanted=wanted,
+            local_versions=local_versions or {},
+        )
+        if (cached := _load_cached_page(cache_path, cache_key)) is not None:
+            return _BuiltPage(cached, sources, referenced, versions, local_versions)
     if state is None:
         _, eval_notes = _selections((), report, outside=False)
         evals = _Evals(notes=eval_notes)
@@ -1095,22 +1184,24 @@ def _build_page(
     )
     page = _assemble(
         experiment,
-        loaded.path,
+        file,
         storage,
         report,
-        loaded.origin,
-        (*loaded.notes, *partial),
+        origin,
+        (*notes, *partial),
         trained,
         evals,
         offsets=offsets,
+        scoped=source.scoped,
     )
     if not report.other_metrics and any(run.rows for run in trained) and page.headline() is None:
         # Named reports discard ungrouped columns. Inspect the same listing on a
         # cold build and retain only the first drawable metric's summary.
         metric = _ungrouped_metric(source, page)
         page = page.model_copy(update={"ungrouped_metric": metric})
-    _save_cached_page(cache_path, cache_key, page)
-    return _BuiltPage(page, loaded.sources, referenced, versions, local_versions)
+    if cache_path is not None:
+        _save_cached_page(cache_path, cache_key, page)
+    return _BuiltPage(page, sources, referenced, versions, local_versions)
 
 
 def _ungrouped_metric(source: RunListing, page: Page) -> str | None:
@@ -1161,17 +1252,6 @@ def _flames(report: Report) -> tuple[str, ...]:
     return tuple(panel.prefix for panel in (*report.perf, *report.ml) if isinstance(panel, Flame))
 
 
-class ReportDeclaration(Record):
-    report: Report
-    sources: SourceVersions
-
-    def encoded(self) -> str:
-        # An omitted ml selects the available defaults. Nested panels need their kind on disk.
-        return self.model_dump_json(
-            include={"sources": True, "report": self.report.model_fields_set}
-        )
-
-
 class _ReportFile:
     """The authored declarations for this build and the sources they used."""
 
@@ -1212,24 +1292,22 @@ class _ReportFile:
             return _wanted(self.eval_jobs, state)
 
 
-def read_report(file: Path, accepted: ReportDeclaration | None) -> ReportDeclaration:
-    """Reuse accepted panels until one of their sources changes."""
-    sources = _source_versions(file, accepted.sources if accepted else ())
-    if accepted and sources == accepted.sources:
-        return accepted
-    loaded = _ReportFile(file, sources)
-    return ReportDeclaration(report=loaded.report, sources=loaded.sources)
+class CardPanel(Record):
+    """Curves that can share an axis on an experiment card."""
 
-
-class Headline(Record):
-    """One run's card curves and latest metrics, ranked across runs on the report clock."""
-
-    order: int
     title: str
     clock: str
     unit: str = ""
     log: bool = False
+    range: tuple[float, float] | None = None
+    reference: float | None = None
     curves: dict[str, Trace]
+
+
+class Headline(CardPanel):
+    """One run's card curves and latest metrics, ranked across runs on the report clock."""
+
+    order: int
 
     def latest(self) -> list[str]:
         """Latest value of each drawable metric, labelled for the run table."""
@@ -1286,7 +1364,7 @@ def _headline(report: Report, data: Training, clock: str) -> Headline | None:
             )
             for key in keys:
                 curves[key] = Trace(
-                    owner=data.runs[0].name,
+                    owner=data.runs[0].key,
                     x=[m.at.get(clock) for m in marks],
                     mean=[
                         m.pace.get(key) if isinstance(panel, Pace) else m.elapsed / 3600
@@ -1380,8 +1458,9 @@ def _assemble(
     evals: _Evals,
     *,
     offsets: Mapping[str, Mapping[str, float]] = {},
+    scoped: bool = True,
 ) -> Page:
-    measured = training(trained, prefixes=_flames(report), offsets=offsets)
+    measured = training(trained, prefixes=_flames(report), offsets=offsets, scoped=scoped)
     if "ml" not in report.model_fields_set:
         # Defaults offer the RL metrics that exist; explicit panels still
         # diagnose missing keys, including a misspelt metric name.
@@ -1548,11 +1627,12 @@ def _read_evals(
     *,
     offsets: Mapping[str, Mapping[str, float]] = {},
 ) -> _Evals:
-    # The optional `eval` extra (DuckDB, and the etude.eval modules over it), imported where
-    # it is used: only an experiment with evaluations reads it, so a report without loads none.
+    # Only reports with evaluations load the evaluation query code.
     from etude.eval.query import _open_statsdb  # noqa: PLC0415
 
     held, refused = _held_tournaments(wanted, state, runs, includes=report.include)
+    # Blocks may come from workers: run only rollup SQL the report's declaration states.
+    approved = frozenset(rollup.digest for each in wanted for rollup in each.definition.rollups)
     if any(inc.tournaments or inc.jobs for inc in report.include):
         scoped_listing, extra_exps, cache_suffix = _included_statsdb_listing(
             runs.source, state.experiment, report.include
@@ -1560,15 +1640,19 @@ def _read_evals(
         db = _open_statsdb(
             state.experiment,
             scoped_listing,
+            approved=approved,
             extra_experiments=extra_exps,
             cache_suffix=cache_suffix,
         )
     else:
-        db = _open_statsdb(state.experiment, runs.source)
+        db = _open_statsdb(state.experiment, runs.source, approved=approved)
     try:
         saved = _saved_checkpoints(db, offsets=offsets)
         players, placement, unplaced_checkpoints = _players(
-            db, saved, {run.name: run.line for run in state.runs}, offsets=offsets
+            db,
+            saved,
+            {(run.stored.key if run.stored else run.name): run.line for run in state.runs},
+            offsets=offsets,
         )
         outside = _load(db, held)
         commits = _commits(db)
@@ -1635,37 +1719,51 @@ def _included_statsdb_listing(
     includes: Sequence[Include],
 ) -> tuple[RunListing, tuple[str, ...], str]:
     """Select only `experiment`'s keys plus the included runs/tournaments for a scoped statsdb."""
-    selected: dict[str, str | None] = {}
-    for d in source.declarations:
-        if d.file.experiment == experiment:
-            for folder in d.folders:
-                for key in under(source.keys, folder):
-                    selected[key] = source.objects.get(key)
-    extra_exps: list[str] = []
+    selected = {
+        key: source.objects[key]
+        for run in source.declarations
+        if run.file.experiment == experiment
+        for folder in run.folders
+        for key in under(source.keys, folder)
+    }
     for inc in includes:
-        if inc.experiment != experiment and inc.experiment not in extra_exps:
-            extra_exps.append(inc.experiment)
-        for d in source.declarations:
-            if d.file.experiment != inc.experiment:
-                continue
-            if d.file.kind != "evaluation":
-                if not inc.jobs or d.file.job_name in inc.jobs:
-                    for folder in d.folders:
-                        for key in under(source.keys, folder):
-                            rel = key[len(folder) :]
-                            if rel == "run.json" or (
-                                rel.startswith("checkpoints/") and rel.endswith(".json")
-                            ):
-                                selected[key] = source.objects.get(key)
-            elif inc.tournaments and _eval_run_matches_tournaments(d.name, inc.tournaments):
-                for folder in d.folders:
-                    for key in under(source.keys, folder):
-                        selected[key] = source.objects.get(key)
+        selected.update(_included_files(source, inc, training=True))
     digest = hashlib.sha256(
         json.dumps([inc.model_dump(mode="json") for inc in includes], sort_keys=True).encode()
     ).hexdigest()[:12]
-    scoped = RunListing(source.storage, selected, known=dict(source._known))
-    return scoped, tuple(extra_exps), f"inc-{digest}"
+    scoped = source.subset(selected)
+    extra = tuple(dict.fromkeys(inc.experiment for inc in includes if inc.experiment != experiment))
+    return scoped, extra, f"inc-{digest}"
+
+
+def _included_files(
+    source: RunListing, include: Include, *, training: bool
+) -> dict[str, str | None]:
+    """Files for selected tournaments, plus learner identity and checkpoints for statsdb."""
+    selected: dict[str, str | None] = {}
+    for run in source.declarations:
+        if run.file.experiment != include.experiment:
+            continue
+        evaluation = run.file.kind == "evaluation"
+        if evaluation:
+            name = run.file.name
+            if not any(
+                name == t or (name.startswith(f"{t}-") and len(name) == len(t) + 13)
+                for t in include.tournaments
+            ):
+                continue
+        elif not training or (include.jobs and run.file.job_name not in include.jobs):
+            continue
+        for folder in run.folders:
+            for key in under(source.keys, folder):
+                rel = key[len(folder) :]
+                if (
+                    evaluation
+                    or rel == "run.json"
+                    or (rel.startswith("checkpoints/") and rel.endswith(".json"))
+                ):
+                    selected[key] = source.objects[key]
+    return selected
 
 
 @dataclass(frozen=True)
@@ -1697,10 +1795,10 @@ def _held_tournaments(
     digest, the page draws what they recorded: reading needs no agreement,
     only scheduling new games (`etude eval`) does.
     """
-    # The optional `eval` extra, imported where it is used (`_read_evals`).
+    # Load evaluation queries only where used, as in `_read_evals`.
     from etude.eval.records import TournamentRun, assemble  # noqa: PLC0415
     from etude.eval.tournament import StoredRuns, played  # noqa: PLC0415
-    from etude.experiment import read_tournament_lines  # noqa: PLC0415 - optional eval dependency
+    from etude.experiment import read_tournament_lines  # noqa: PLC0415
 
     wanted: dict[str, Tournament] = {}
     for tournament in asked:
@@ -1730,47 +1828,46 @@ def _held_tournaments(
                     f" eval_jobs(state) now defines it otherwise ({error.code})."
                 )
         wanted[name] = recorded
-    lines = read_tournament_lines(
-        listings.source,
-        state,
-        wanted.values(),
-        include_standing=listings.include_standing,
-    )
-    held_tournaments = []
-    for name, given in sorted(wanted.items()):
-        try:
-            found = played(
-                given.definition,
-                experiment=experiment,
-                checkpoints=given.checkpoints,
-                enter=given.entrants,
-                lines=lines,
-                runs=runs,
-            )
-        except EtudeError as error:
-            refused.append(f"Tournament {name} is not shown: it is refused ({error.code}).")
-            continue
-        tournament, gaps = given.resolve(lines, experiment=state.experiment)
-        held_tournaments.append(
-            _HeldTournament(name, experiment, tournament, tuple(tournament.schedule()), gaps, found)
+    held_tournaments: dict[str, _HeldTournament] = {}
+
+    def add_tournaments(definitions: dict[str, Tournament], stored: StoredRuns) -> None:
+        lines = read_tournament_lines(
+            listings.source, state, definitions.values(), include_standing=listings.include_standing
         )
+        for name, given in sorted(definitions.items()):
+            if name in held_tournaments:
+                continue
+            try:
+                found = played(
+                    given.definition,
+                    experiment=stored.experiment,
+                    checkpoints=given.checkpoints,
+                    enter=given.entrants,
+                    lines=lines,
+                    runs=stored,
+                )
+            except EtudeError as error:
+                label = (
+                    f"Tournament {name}"
+                    if stored is runs
+                    else f"Included tournament {name} ({stored.experiment})"
+                )
+                refused.append(f"{label} is not shown: it is refused ({error.code}).")
+                continue
+            tournament, gaps = given.resolve(lines, experiment=stored.experiment)
+            held_tournaments[name] = _HeldTournament(
+                name, stored.experiment, tournament, tuple(tournament.schedule()), gaps, found
+            )
+
+    add_tournaments(wanted, runs)
     source = listings.source
     for inc in includes:
         if not inc.tournaments:
             continue
-        inc_objects: dict[str, str | None] = {}
-        for d in source.declarations:
-            if (
-                d.file.experiment == inc.experiment
-                and d.file.kind == "evaluation"
-                and _eval_run_matches_tournaments(d.name, inc.tournaments)
-            ):
-                for folder in d.folders:
-                    for key in under(source.keys, folder):
-                        inc_objects[key] = source.objects.get(key)
+        inc_objects = _included_files(source, inc, training=False)
         if not inc_objects:
             continue
-        inc_listing = RunListing(source.storage, inc_objects, known=dict(source._known))
+        inc_listing = source.subset(inc_objects)
         inc_runs = StoredRuns.read(inc.experiment, inc_listing)
         inc_wanted: dict[str, Tournament] = {}
         for t_name in inc.tournaments:
@@ -1784,60 +1881,23 @@ def _held_tournaments(
                     f"Included tournament {t_name} ({inc.experiment}) is not shown:"
                     f" its eval runs disagree ({error.code})."
                 )
-        inc_lines = read_tournament_lines(
-            source,
-            state,
-            inc_wanted.values(),
-            include_standing=listings.include_standing,
-        )
-        for t_name, given in sorted(inc_wanted.items()):
-            if any(h.name == t_name for h in held_tournaments):
-                continue
-            try:
-                found = played(
-                    given.definition,
-                    experiment=inc.experiment,
-                    checkpoints=given.checkpoints,
-                    enter=given.entrants,
-                    lines=inc_lines,
-                    runs=inc_runs,
-                )
-            except EtudeError as error:
-                refused.append(
-                    f"Included tournament {t_name} ({inc.experiment}) is not shown:"
-                    f" it is refused ({error.code})."
-                )
-                continue
-            tournament, gaps = given.resolve(inc_lines, experiment=inc.experiment)
-            held_tournaments.append(
-                _HeldTournament(
-                    t_name, inc.experiment, tournament, tuple(tournament.schedule()), gaps, found
-                )
-            )
-    return held_tournaments, tuple(refused)
+        add_tournaments(inc_wanted, inc_runs)
+    return list(held_tournaments.values()), tuple(refused)
 
 
 def _wanted(want: Callable[..., object], state: ExperimentState) -> list[Tournament]:
     """The tournaments `eval_jobs(state)` returns, each with the checkpoints or entrants it holds."""
-    # Only reports with authored evaluations need the optional evaluation stack.
-    from etude.controller.declarations import asked  # noqa: PLC0415
+    # Only reports with authored evaluations need the evaluation stack.
+    from etude.reconciler.declarations import asked  # noqa: PLC0415
 
-    wanted = []
-    for job in asked(want, state, local=True):
-        declared = job.recorded(state.experiment)
-        wanted.append(
-            Tournament(
-                definition=declared.tournament,
-                checkpoints=declared.checkpoints,
-                entrants=declared.entrants,
-            )
-        )
-    return wanted
+    return [
+        job.recorded(state.experiment).as_tournament() for job in asked(want, state, local=True)
+    ]
 
 
 def _players(
     db: duckdb.DuckDBPyConnection,
-    saved: dict[str, _Saved],
+    saved: dict[tuple[str, str], _Saved],
     lines: dict[str, str],
     *,
     offsets: Mapping[str, Mapping[str, float]] = {},
@@ -1851,19 +1911,19 @@ def _players(
     drawn, so a later evaluation corrects a wrong one.
     """
     found = db.sql(
-        "select player, names, kind, config, checkpoint, seated_at, lines"
+        "select player, names, kind, config, checkpoint, artifact, seated_at, lines"
         " from players order by player"
     ).fetchall()
     players: list[Placement] = []
     notes: list[str] = []
     unplaced_checkpoints: list[int] = []
-    for key, names, kind, config, checkpoint, given, named in found:
+    for key, names, kind, config, checkpoint, artifact, given, named in found:
         name = "/".join(json.loads(names))
-        bound = saved.get(checkpoint)
+        bound = saved.get((checkpoint, artifact))
         offset = offsets.get(bound.run) if bound is not None else None
         recorded = {} if bound is None else bound.at
         seated_at: list[dict[str, float]] = json.loads(given)
-        seated = _shift_at(_merged(seated_at), offset)
+        seated = shift_clocks(_merged(seated_at), offset)
         if _disagree(seated_at):
             earlier = "; ".join(_described(each) for each in seated_at if each != seated)
             notes.append(
@@ -1944,19 +2004,19 @@ def _saved_checkpoints(
     db: duckdb.DuckDBPyConnection,
     *,
     offsets: Mapping[str, Mapping[str, float]] = {},
-) -> dict[str, _Saved]:
-    """Each checkpoint key, encoded, to the training run's checkpoint that saved it.
+) -> dict[tuple[str, str], _Saved]:
+    """Resolve a checkpoint key and digest to its unambiguous producer.
 
     A run that saved two ordinals under one file name holds one key; it is
     bound to the later.
     """
-    found = db.sql(
-        'select checkpoint, run, max(ordinal), arg_max("at", ordinal) from training_checkpoints'
-        " group by checkpoint, run"
-    ).fetchall()
+    # Loaded only while building the evaluation report.
+    from etude.eval.query import _CHECKPOINT_PRODUCERS  # noqa: PLC0415
+
+    found = db.sql(_CHECKPOINT_PRODUCERS).fetchall()
     return {
-        key: _Saved(run, ordinal, _shift_at(json.loads(at), offsets.get(run)))
-        for key, run, ordinal, at in found
+        (key, artifact): _Saved(run, ordinal, shift_clocks(json.loads(at), offsets.get(run)))
+        for key, artifact, run, _, ordinal, at in found
     }
 
 
@@ -1978,12 +2038,12 @@ class _SeatedCheckpoints:
 def _seated_checkpoints(
     held: Sequence[_HeldTournament],
     selections: Sequence[Selection],
-    saved: dict[str, _Saved],
+    saved: dict[tuple[str, str], _Saved],
     *,
     offsets: Mapping[str, Mapping[str, float]] = {},
 ) -> dict[int, _SeatedCheckpoints]:
     """Locate each selection's held checkpoints and the matches called for them."""
-    # The optional `eval` extra, as in `_read_evals`.
+    # Load evaluation queries only where used, as in `_read_evals`.
     from etude.eval.query import _SeatedMatch  # noqa: PLC0415
     from etude.eval.records import player_checkpoint  # noqa: PLC0415
 
@@ -2046,9 +2106,10 @@ def _seated_checkpoints(
             chosen.setdefault(key.checkpoint, []).append(key)
         selected = seated[number] = _SeatedCheckpoints(checkpoints={}, scheduled={})
         for checkpoint, here in chosen.items():
-            ref, place = refs[checkpoint], saved.get(checkpoint)
+            ref = refs[checkpoint]
+            place = saved.get((checkpoint, ref.artifact.sha256 or ""))
             offset = offsets.get(place.run) if place is not None else None
-            at = _shift_at(ref.at, offset) if ref.at else ({} if place is None else place.at)
+            at = shift_clocks(ref.at, offset) if ref.at else ({} if place is None else place.at)
             selected.checkpoints[checkpoint] = Point(
                 selection=number,
                 run=None if place is None else place.run,
@@ -2111,7 +2172,7 @@ def _load(db: duckdb.DuckDBPyConnection, held: Sequence[_HeldTournament]) -> boo
     eval run held outside any (`OutsideTournaments`); for a commit, each match
     as played at it (`_commits`).
     """
-    # The optional `eval` extra, imported where it is used (`_read_evals`).
+    # Load evaluation queries only where used, as in `_read_evals`.
     from etude.eval.block import stage  # noqa: PLC0415
 
     stage(
@@ -2460,7 +2521,7 @@ def _score_evals(
 
     `place` indexes environments by identity, newest latest match first.
     """
-    # The optional `eval` extra, imported where it is used (`_read_evals`).
+    # Load evaluation queries only where used, as in `_read_evals`.
     from etude.eval.query import (  # noqa: PLC0415
         KEYS,
         NUMERIC,
@@ -3005,7 +3066,7 @@ def _outside_played(
 
 
 def _coverage(
-    saved: dict[str, _Saved],
+    saved: dict[tuple[str, str], _Saved],
     held: Sequence[_HeldTournament],
     outside: Counter[_CheckpointIn],
 ) -> tuple[Coverage, ...]:
@@ -3024,7 +3085,12 @@ def _coverage(
             (unplayed, each.played.new),
         ):
             for match in matches:
-                keys = {str(c.key) for player in match.players for c in player_checkpoints(player)}
+                keys = {
+                    (str(c.key), c.artifact.sha256)
+                    for player in match.players
+                    for c in player_checkpoints(player)
+                    if c.artifact.sha256 is not None
+                }
                 for key in keys & saved.keys():
                     counts[_CheckpointIn(saved[key].run, saved[key].ordinal, each.name)] += 1
     return tuple(
@@ -3127,8 +3193,8 @@ def _payload(data: dict[str, object], refresh: float | None) -> str:
 
 @cache
 def read_asset(name: str) -> str:
-    """Read a packaged page asset once. Authored report sources are versioned separately."""
-    return (Path(__file__).parent / name).read_text(encoding="utf-8")
+    """Read a packaged page asset once."""
+    return (Path(__file__).with_name("page_assets") / name).read_text(encoding="utf-8")
 
 
 def _inline(
@@ -3154,7 +3220,7 @@ def _inline(
         "__CHARTS_JS__": read_asset("charts.js"),
         "__TITLE__": escape(title),
         "__DATA__": payload,
-        "<!--view-heading-->": heading,
+        "<!--page-heading-->": heading,
         "<!--metric-tabs-->": "".join(
             f'<a href="#{key}" data-s="{key}">{label}</a>' for key, label in sections
         ),

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
@@ -46,22 +47,20 @@ pool_app = _app(help="Add a pool of machines you own, or change whether it takes
 ondemand_app = _app(help="Add an on-demand to rent from: a machine template and a budget.")
 limit_app = _app(help="Set or remove a stored spending limit for an experiment label.")
 machine_app = _app(help="Add a machine you own.")
-server_app = _app(
+controller_app = _app(
     help="Show or choose the machine that holds the database, or run its loop.",
     invoke_without_command=True,
 )
 provider_app = _app(help="Record an account that supplies machines.")
 storage_app = _app(help="Add a place in a bucket for records.")
-database_app = _app(help="Inspect local schema or explicitly upgrade the launcher database.")
 for name, sub in (
     ("pool", pool_app),
     ("ondemand", ondemand_app),
     ("limit", limit_app),
     ("machine", machine_app),
-    ("server", server_app),
+    ("controller", controller_app),
     ("provider", provider_app),
     ("storage", storage_app),
-    ("database", database_app),
 ):
     app.add_typer(sub, name=name)
 
@@ -94,30 +93,21 @@ def status(
     ] = None,
     job: Annotated[str | None, typer.Option(help="select a job")] = None,
 ) -> None:
-    """Show where runs stand, as of the server loop's last pass."""
-    from etude.identity import run_address
-    from etude.launch import server
+    """Show where runs stand, as of the controller loop's last pass."""
+    from etude.launch import remote_controller
     from etude.launch.listing import resolve_runs, show_runs
-    from etude.view_link import print_view
 
-    if address := server.selected():
+    if address := remote_controller.selected():
         args = ["status", *(runs or [])]
         if experiment is not None:
             args += ["--experiment", experiment]
         if job is not None:
             args += ["--job", job]
-        result = server.forward(address, args)
-        if not result:
-            for name in runs or ():
-                print_view(run_address(name, experiment))
-        raise typer.Exit(result)
+        raise typer.Exit(remote_controller.forward(address, args))
     scheduler = default()
     selected = resolve_runs(scheduler, runs or [], experiment=experiment, job=job)
-    show_runs(scheduler, selected)
-    if runs:
-        for name in selected:
-            print_view(name)
-    server.show_freshness(scheduler)
+    show_runs(scheduler, selected, origin=remote_controller.server_url() if runs else None)
+    remote_controller.show_freshness(scheduler)
 
 
 @app.command("runs")
@@ -147,11 +137,11 @@ def source(
     ] = None,
 ) -> None:
     """Fetch the exact source a run used from git and check it out."""
-    from etude.launch import server
+    from etude.launch import remote_controller
     from etude.launch.source import checkout
 
-    address = server.selected()
-    client = server.PythonClient(address) if address else default()
+    address = remote_controller.selected()
+    client = remote_controller.PythonClient(address) if address else default()
     record = client.record(run)
     print(checkout(record, directory or Path(f"etude-source-{record.id}")))
 
@@ -325,12 +315,12 @@ def ondemands() -> None:
 @kind(Kind.read)
 def limits() -> None:
     """List experiment spending limits and committed totals from the database."""
-    from etude.launch import server
+    from etude.launch import remote_controller
 
     scheduler = default()
     for limit in scheduler.limits():
         print(f"{limit.experiment}  {limit.format_committed(show_limit=True)}")
-    server.show_freshness(scheduler)
+    remote_controller.show_freshness(scheduler)
 
 
 @limit_app.command("set")
@@ -679,46 +669,65 @@ def machine_add(
     pools()
 
 
-@server_app.callback()
+@controller_app.callback()
 @kind(Kind.read)
-def server_show(ctx: typer.Context) -> None:
-    """Show which machine holds the database, and when its loop last ran."""
-    from etude.launch.server import show
+def controller_show(ctx: typer.Context) -> None:
+    """Show which machine holds the database, its schema and its last loop time."""
+    if ctx.invoked_subcommand is not None:
+        return
+    from etude.home import home
+    from etude.launch.database import inspect
+    from etude.launch.remote_controller import retained_scheduler, show_freshness
 
-    if ctx.invoked_subcommand is None:
-        show(default())
+    if not os.environ.get("ETUDE_CONTROLLER_LOCAL"):
+        print("controller: this machine")
+    state = inspect(home())
+    if state.pending or state.problem:
+        show_freshness()
+    else:
+        with retained_scheduler() as scheduler:
+            show_freshness(scheduler)
+    print(f"database {state.path}")
+    print("applied: " + (", ".join(state.applied) or "none"))
+    print("pending: " + (", ".join(state.pending) or "none"))
+    if state.problem:
+        print(state.problem)
+    elif state.pending:
+        print("run etude controller upgrade")
+    else:
+        print("compatible")
 
 
-@server_app.command("set")
+@controller_app.command("set")
 @kind(Kind.ask)
-def server_set(
+def controller_set(
     address: str,
     startup_seconds: Annotated[
         float, typer.Option(min=0, help="install allowance; 0 disables it")
     ] = 0,
 ) -> None:
-    """Name another machine as the server. Commands then run there over SSH."""
-    from etude.launch import server
+    """Select another machine as the controller over SSH."""
+    from etude.launch import remote_controller
 
-    server.set_address(address, startup_seconds=startup_seconds or None)
-    print("server: " + address)
+    remote_controller.set_address(address, startup_seconds=startup_seconds or None)
+    print("controller: " + address)
 
 
-@server_app.command("unset")
+@controller_app.command("unset")
 @kind(Kind.ask)
-def server_unset() -> None:
+def controller_unset() -> None:
     """Use this machine's own database again."""
-    from etude.launch.server import unset
+    from etude.launch.remote_controller import unset
 
     unset()
-    print("server: this machine")
+    print("controller: this machine")
 
 
-@server_app.command("run")
+@controller_app.command("run")
 @kind(Kind.wait)
-def server_run() -> None:
-    """Keep matching waiting runs to machines until stopped. Run this on the server."""
-    from etude.launch.server import loop
+def controller_run() -> None:
+    """Keep matching waiting runs to machines on the controller until stopped."""
+    from etude.launch.remote_controller import loop
 
     loop(_writable())
 
@@ -747,28 +756,9 @@ def usage(
         print(f"{purpose}: received {received} bytes, reused {reused} bytes")
 
 
-@database_app.command("status")
-@kind(Kind.read)
-def database_status() -> None:
-    """Read this computer's schema; never initialize or migrate it."""
-    from etude.home import home
-    from etude.launch.database import inspect
-
-    state = inspect(home())
-    print(f"database {state.path}")
-    print("applied: " + (", ".join(state.applied) or "none"))
-    print("pending: " + (", ".join(state.pending) or "none"))
-    if state.problem:
-        print(state.problem)
-    elif state.pending:
-        print("run etude database upgrade")
-    else:
-        print("compatible")
-
-
-@database_app.command("upgrade")
+@controller_app.command("upgrade")
 @kind(Kind.wait)
-def database_upgrade(
+def controller_upgrade(
     timeout: Annotated[
         float | None, typer.Option(help="total upgrade allowance in seconds")
     ] = None,
@@ -776,7 +766,7 @@ def database_upgrade(
         bool, typer.Option(help="unmerged SQL in an empty fixture home only")
     ] = False,
 ) -> None:
-    """Explicitly initialize or upgrade this computer's database without scheduling."""
+    """Explicitly initialize or upgrade the controller's database."""
     from etude.home import home
     from etude.launch.database import upgrade
 

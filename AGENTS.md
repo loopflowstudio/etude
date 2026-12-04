@@ -236,13 +236,14 @@ documented finite default is justified; every finite default must be overridable
 Children and retries share remaining time. No hidden per-call caps. Caller wait
 expiry does not prove remote cancellation. Rental deadlines remain binding.
 
-**Dependencies.** Manage them with uv. The launcher and tracking use one set of
-versions for every dependency, from one lock file, whether they ship as one
-package or several. Each must work without the other being used. Code Etude runs on someone else's
-machine gets its own environment, separate from the job's. The one exception
-is anything that must start before an install can finish, such as the process
-that deletes a rented machine at its deadline: that stays standard library
-only.
+**Dependencies.** Keep launcher and tracking dependencies in one uv lock file.
+Group SDK extras by role. The base install supports authors and workers.
+`[controller]` and `[server]` add what each role needs. Tracking and launching
+must each work independently. On a remote machine, give Etude its own
+environment separate from the job's. Processes that must start before
+installation, including rental guardians, use only the standard library.
+An SSH controller installs the controller extra in a separate digest
+environment so the same host can run workers with the base package.
 
 **Consequential actions are explicit.** Spending money, deleting something or
 publishing something is never a side effect of a command that reads as doing
@@ -307,7 +308,7 @@ its name or id as a plain `str`.
 The launcher database changes only through a new SQL file in
 `src/etude/launch/migrations/`, named for what it does and never numbered;
 `docs/dev/launcher.md` ("Writing a migration") shows one. It may change until it merges to main; afterwards it never changes
-(`scripts/check_migrations.py`). Explicit `database upgrade` advances the one
+(`scripts/check_migrations.py`). Explicit `controller upgrade` advances the one
 operational `launcher.sqlite`. A write command may initialize an absent
 database. Reads never create one, and ordinary opens never migrate or select
 copies. Recovery snapshots are never scheduling inputs.

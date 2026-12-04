@@ -72,7 +72,7 @@ def convert(
     converted in place; the old files stay until `delete_files`. The blocks
     keep `rollups`' partial totals, as `evaluate` resuming the run with them would.
     """
-    # Imported here: DuckDB is the optional `eval` extra.
+    # Load DuckDB only when converting evaluations.
     import duckdb  # noqa: PLC0415
 
     storage = as_storage(source)
@@ -131,6 +131,8 @@ def _run_files(storage: Storage, run: str, experiment: str | None) -> dict[str, 
     ]
     if len({item.file.experiment for item in selected}) > 1:
         raise EtudeError("run_experiment_ambiguous", 409, detail="supply --experiment")
+    if len({item.key for item in selected}) > 1:
+        raise EtudeError("ambiguous_run", 409, detail=f"{run}; choose a directory or bucket")
     folders = tuple(folder for item in selected for folder in item.folders)
     if not identities and experiment is None:
         # Pre-declaration historical folders have no experiment to select.

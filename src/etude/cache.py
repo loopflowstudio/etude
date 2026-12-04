@@ -4,7 +4,7 @@ Every read names an `Artifact`: where its bytes are kept (the object's unsigned
 URL) and, when recorded, their SHA256 and length. `Cache.read` answers with its
 bytes or a range of them, `Cache.place` copies them to a path and `Cache.hold`
 keeps them in place for a holder until it releases them; these are views
-of one acquisition, so a checkpoint a job fetched and the same object a report
+of one cache, so a checkpoint a job fetched and the same object a report
 reads are read from storage once, in either order, by any process. Content is
 kept once by SHA256 and length (`Content`), verified before it is published and
 again before it, or a range of it, is reused: a `Cache` hashes a file once and
@@ -291,7 +291,12 @@ class Cache:
         self._stamps_lock = threading.Lock()
 
     def read(
-        self, artifact: Artifact, source: Source, *, start: int = 0, length: int | None = None
+        self,
+        artifact: Artifact,
+        source: Source,
+        *,
+        start: int = 0,
+        length: int | None = None,
     ) -> bytes:
         """The artifact's bytes, or `length` of them from `start`, asking storage only as needed.
 
@@ -307,13 +312,24 @@ class Cache:
         content = artifact.content
         if content is None:
             return self._read_located(artifact, source)
-        held = self._load(content)
-        if held is not None:
-            source.reused(content.size_bytes, None, None)
-            self._locate(artifact.location, content, None)
-            return held
-        with tempfile.TemporaryDirectory(dir=self._made()) as scratch:
-            return self.place(artifact, Path(scratch) / content.name, source).read_bytes()
+        with lock_file(self._locked(content.name)):
+            path = self.root / content.name
+            if self._verified(path, content):
+                source.reused(content.size_bytes, None, None)
+                self._locate(artifact.location, content, None)
+                return path.read_bytes()
+            if path.exists():
+                with lock_file(self.root / "capacity.lock"):
+                    path.unlink()
+            # A known-size range could accept the matching prefix of a longer object.
+            fetched = source.read(0, None, None)
+            received = Content.of(fetched.body)
+            remaining()
+            if received != content:
+                raise ContentMismatch("download length or SHA256 mismatch")
+            if self._retain_body(content, fetched.body):
+                self._locate(artifact.location, content, fetched.etag)
+            return fetched.body
 
     def place(self, artifact: Artifact, destination: Path, source: Source) -> Path:
         """Copy the artifact's verified bytes to `destination`, reading only what is not held.
@@ -570,12 +586,17 @@ class Cache:
             if target.exists():
                 target.touch()
                 return True
-            if not self._make_room(key, content.size_bytes):
-                return False
-            partial = self.root / f"{key}.partial"
-            partial.write_bytes(body)
-            _admit(partial, target)
-            return True
+            return self._retain_body(content, body)
+
+    def _retain_body(self, content: Content, body: bytes) -> bool:
+        """Admit verified bytes while holding their content lock."""
+        key = content.name
+        if content.size_bytes > self.max_bytes or not self._make_room(key, content.size_bytes):
+            return False
+        partial = self.root / f"{key}.partial"
+        partial.write_bytes(body)
+        _admit(partial, self.root / key)
+        return True
 
     def _make_room(self, key: str, size: int) -> bool:
         # Reserve capacity under the cache-wide lock. Other acquisitions hold

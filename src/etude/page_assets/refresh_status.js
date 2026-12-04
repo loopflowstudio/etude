@@ -1,9 +1,10 @@
 // Visible tabs refresh the rail and the page from one observation.
 (() => {
-  const hasRail = Boolean(document.getElementById("view-rail"));
-  const {id, dataset: {version, refresh}} = document.querySelector("[data-refresh]:not(#view-rail)")
-    || document.getElementById("view-rail");
-  const railOnly = id === "view-rail";
+  const hasRail = Boolean(document.getElementById("experiment-rail"));
+  const {id, dataset: {refresh}} = document.querySelector("[data-refresh]:not(#experiment-rail)")
+    || document.getElementById("experiment-rail");
+  let {version} = document.getElementById(id).dataset;
+  const railOnly = id === "experiment-rail";
   const error = document.getElementById("status-error");
   const path = railOnly || version ? location.pathname : location.pathname.replace(/\/$/, "") + "/status";
 
@@ -44,23 +45,7 @@
       showExperimentTab();
       if (location.hash !== "#report") draw();
     });
-    document.addEventListener("click", async event => {
-      const button = event.target.closest(".command-bar button");
-      if (!button) return;
-      const command = button.querySelector("code");
-      try {
-        await navigator.clipboard.writeText(command.textContent);
-        button.parentElement.querySelector(".lbl").textContent = "Copied";
-      } catch {
-        // Plain HTTP can lack clipboard access. Leave the command selected for copying.
-        const range = document.createRange();
-        range.selectNodeContents(command);
-        const selection = window.getSelection();
-        selection.removeAllRanges();
-        selection.addRange(range);
-        button.parentElement.querySelector(".lbl").textContent = "Use your copy shortcut";
-      }
-    });
+
   }
 
   if (charts) {
@@ -74,6 +59,14 @@
   const output = document.getElementById("retained-output");
   if (output) output.scrollTop = output.scrollHeight;
 
+  async function fragment(url) {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const template = document.createElement("template");
+    template.innerHTML = await response.text();
+    return template.content.firstElementChild;
+  }
+
   async function check() {
     let navigating = false;
     try {
@@ -82,35 +75,38 @@
       if (railOnly || version) params.set("observe", "1");
       const mounted = experimentTabs && document.querySelector(".run-curves");
       if (mounted) params.set("curves", mounted.dataset.generation);
-      const response = await fetch(params.size ? path + "?" + params : path);
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const template = document.createElement("template");
-      template.innerHTML = await response.text();
-      const next = template.content.firstElementChild;
+      let next = await fragment(params.size ? path + "?" + params : path);
       if (!railOnly && (next?.id !== id || (version && !next.dataset.version))) throw new Error("Invalid observation");
+      // Changed experiment cards are fetched whole and redrawn in place; other versioned pages reload.
+      const redraw = charts && version && next.dataset.version !== version;
+      if (redraw) {
+        next = await fragment(location.pathname.replace(/\/$/, "") + "/status");
+        if (next?.id !== id || !next.dataset.version) throw new Error("Invalid observation");
+      }
       if (document.hidden) return;
 
       if (hasRail) {
         const nav = next.nextElementSibling;
-        if (nav?.id !== "view-rail") throw new Error("Missing navigation");
-        replace(document.getElementById("view-rail"), nav);
+        if (nav?.id !== "experiment-rail") throw new Error("Missing navigation");
+        replace(document.getElementById("experiment-rail"), nav);
       }
       const current = document.getElementById(id);
-      if (version) {
+      if (version && !redraw && next.dataset.version !== version) {
+        location.reload();
+        navigating = true;
+        return;
+      }
+      if (version && !charts) {
         current.textContent = next.textContent;
-        if (next.dataset.version !== version) {
-          location.reload();
-          navigating = true;
-          return;
-        }
-        const written = document.getElementById("last-write");
-        if (written) written.textContent = next.dataset.written;
-        const collected = document.getElementById("console-collected");
-        if (collected) {
-          collected.textContent = next.dataset.collected;
-          collected.hidden = !next.dataset.collected;
-        }
       } else if (!railOnly) {
+        if (version && !redraw) {
+          // A matching card observation carries fresh run status. Keep its mounted charts.
+          const cards = new Map([...next.querySelectorAll(".experiment-card")].map(card => [card.dataset.experiment, card]));
+          for (const card of current.querySelectorAll(".experiment-card")) {
+            const chart = card.querySelector(".card-charts");
+            if (chart) cards.get(card.dataset.experiment)?.querySelector("h3").after(chart);
+          }
+        }
         const curves = next.querySelector(".run-curves");
         const keep = mounted && curves && curves.dataset.generation === mounted.dataset.generation;
         if (keep) curves.replaceWith(mounted);
@@ -119,7 +115,8 @@
         const scroll = oldOutput?.scrollTop;
         replace(current, next);
         if (experimentTabs) rememberSelection();
-        if (charts && !keep) draw();
+        if (charts && (!version || redraw) && !keep) draw();
+        if (redraw) version = next.dataset.version;
         const tail = next.querySelector("#retained-output");
         if (tail) tail.scrollTop = follow ? tail.scrollHeight : scroll;
       }

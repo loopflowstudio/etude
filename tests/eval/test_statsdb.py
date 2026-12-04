@@ -27,7 +27,7 @@ from etude.eval.result import Tables
 from etude.eval.tournament import evaluating, played, scores
 from etude.eval.worker import Play
 from etude.jobs import EvalGroup, Evaluation, hold_group
-from etude.records import ArtifactRef
+from etude.records import ArtifactRef, RunRecord
 from etude.storage import DirectoryStorage
 from tests.eval.games import play, play_game_seats
 from tests.eval.per_file import write_per_file
@@ -112,6 +112,48 @@ def test_opening_again_reads_only_what_arrived(tmp_path: Path) -> None:
     db.close()
 
 
+def test_a_reused_folder_rebinds_while_a_visible_copy_keeps_its_run(tmp_path: Path) -> None:
+    source = DirectoryStorage(tmp_path / "bucket")
+    players = pair(tmp_path)
+    first, second = tmp_path / "first", tmp_path / "second"
+    for directory, deal in ((first, 1), (second, 2)):
+        play_matches(
+            experiment="cards", environment=DUEL, play=play,
+            matches=deals(players, deal), run="a", directory=directory,
+        )  # fmt: skip
+    first, second = first / "cards/a", second / "cards/a"
+    original, replacement = RunRecord.read(first), RunRecord.read(second)
+    assert original and original.uid and replacement and replacement.uid
+    live = source.root / "cards/a"
+    archive = source.root / "archive/cards/a"
+    shutil.copytree(first, live)
+    rollup = Rollup(name="held_hits", table="plays", by=(), sums={"hits": "hits"})
+    statsdb("cards", source, rollups=(rollup,)).close()
+
+    def projected(
+        store: DirectoryStorage | MeasuredStorage, *, rebuild: bool = False
+    ) -> list[tuple[str, int]]:
+        with statsdb("cards", store, rebuild=rebuild, rollups=(rollup,) if rebuild else ()) as db:
+            matches = db.sql("select run, config.deal::int from matches order by 2").fetchall()
+            assert dict(db.sql("select run, hits from held_hits").fetchall()) == {
+                run: 8 for run, _ in matches
+            }
+            return matches
+
+    assert projected(source) == [(original.uid, 1)]
+    expected = [(original.uid, 1), (replacement.uid, 2)]
+    with statsdb("cards", source) as previous:
+        shutil.copytree(first, archive)
+        shutil.rmtree(live)
+        shutil.copytree(second, live)
+        assert projected(source) == expected
+        assert previous.sql("select distinct run from matches").fetchall() == [(original.uid,)]
+    assert projected(source) == projected(source, rebuild=True) == expected
+    shutil.rmtree(archive)
+    expected = [(replacement.uid, 2)]
+    assert projected(source) == projected(source, rebuild=True) == expected
+
+
 class Asked(MeasuredStorage):
     """Storage that also counts reads asked for, a missing object's included."""
 
@@ -145,12 +187,30 @@ def test_a_run_that_has_not_ended_is_partial(tmp_path: Path) -> None:
     # Killed mid-pass, `b` delivered its blocks but never wrote how it ended.
     (bucket.root / "cards" / "b" / "outcome.json").unlink()
     db = statsdb("cards", bucket)
-    assert db.sql("select run, state from runs order by run").fetchall() == [
+    assert db.sql("select name, state from runs order by name").fetchall() == [
         ("a", "finished"),
         ("b", None),
     ]
-    assert db.sql("select count(*) from matches where run = 'b'").fetchone() == (2,)
+    assert db.sql(
+        "select count(*) from matches join runs using (run) where name = 'b'"
+    ).fetchone() == (2,)
     db.close()
+
+
+def test_a_replaced_outcome_rebuilds_the_cache_and_keeps_scores(tmp_path: Path) -> None:
+    source = DirectoryStorage(tmp_path / "bucket")
+    play_matches(
+        experiment="cards", environment=DUEL, play=play, matches=deals(pair(tmp_path), 1),
+        run="a", directory=tmp_path / "a", storages=[source],
+    )  # fmt: skip
+    with statsdb("cards", source) as before:
+        assert before.sql("select state from runs").fetchone() == ("finished",)
+        source.put("cards/a/outcome.json", b'{"state":"failed","counters":{}}')
+        with statsdb("cards", source) as warm, statsdb("cards", source, rebuild=True) as rebuilt:
+            for db in (warm, rebuilt):
+                assert db.sql("select state from runs").fetchone() == ("failed",)
+                assert db.sql("select count(*) from plays").fetchone() == (4,)
+        assert before.sql("select state from runs").fetchone() == ("finished",)
 
 
 def test_a_match_counts_once_from_the_latest_block_holding_it(tmp_path: Path) -> None:
@@ -209,7 +269,9 @@ def test_a_match_two_runs_played_counts_from_the_later_under_its_latest_name(
                  directory=tmp_path / run, storages=[bucket])  # fmt: skip
     db = statsdb("cards", bucket)
     try:
-        assert db.sql("select run, newest from matches order by run").fetchall() == [
+        assert db.sql(
+            "select name, newest from matches join runs using (run) order by name"
+        ).fetchall() == [
             ("first", 2),
             ("second", 1),
         ]
@@ -614,7 +676,7 @@ def test_catch_up_commits_in_chunks_and_resumes_in_place_after_interrupt(
     kept = query._kept_path("cards", bucket)
     with connect(kept.resolve(), read_only=True) as partial:
         assert partial.sql("select count(*) from matches").fetchone() == (4,)
-        assert partial.sql("select run, state from runs where run = 'a'").fetchall() == [
+        assert partial.sql("select name, state from runs where name = 'a'").fetchall() == [
             ("a", None)
         ]
 
@@ -638,7 +700,7 @@ def test_catch_up_commits_in_chunks_and_resumes_in_place_after_interrupt(
     try:
         assert db.sql("select count(*) from matches").fetchone() == (9,)
         assert db.sql("select count(*) from plays").fetchone() == (9 * 4,)
-        assert db.sql("select run, state from runs order by run").fetchall() == [
+        assert db.sql("select name, state from runs order by name").fetchall() == [
             ("a", "finished"),
             ("b", "finished"),
             ("seed", "finished"),
@@ -821,13 +883,13 @@ def test_cold_start_catch_up_resumes_from_committed_chunks_after_interrupt(
     assert kept.exists()
     with connect(kept.resolve(), read_only=True) as partial:
         assert partial.sql("select count(*) from matches").fetchone() == (3,)
-        assert partial.sql("select run, state from runs").fetchall() == [("a", None)]
+        assert partial.sql("select name, state from runs").fetchall() == [("a", None)]
 
     # Reopening catches up only the remaining 4 blocks without re-fetching the first 3.
     second_pass = MeasuredStorage(bucket)
     with statsdb("cards", second_pass) as db:
         assert db.sql("select count(*) from matches").fetchone() == (7,)
-        assert db.sql("select run, state from runs").fetchall() == [("a", "finished")]
+        assert db.sql("select name, state from runs").fetchall() == [("a", "finished")]
 
     first_blocks = [key for key in first_pass.got if key.endswith("/block.json")]
     second_blocks = [key for key in second_pass.got if key.endswith("/block.json")]
@@ -875,7 +937,7 @@ def test_private_generation_runs_summaries_once_at_end(
     calls = 0
     with statsdb("cards", bucket, rebuild=True) as db:
         assert db.sql("select count(*) from matches").fetchone() == (6,)
-        assert db.sql("select run, state from runs").fetchall() == [("a", "finished")]
+        assert db.sql("select name, state from runs").fetchall() == [("a", "finished")]
     assert calls == 1
 
     # Held-reader catch-up also uses a private generation and runs summaries once.

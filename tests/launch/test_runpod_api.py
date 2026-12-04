@@ -19,7 +19,7 @@ from etude.errors import LauncherError
 from etude.launch.aws import Keys
 from etude.launch.database import launcher_file
 from etude.launch.errors import ProviderUnavailable, Refused
-from etude.launch.listing import describe_machine
+from etude.launch.listing import show_machines
 from etude.launch.provisioner.machines import MachineRequest
 from etude.launch.provisioner.providers.http import MAX_ERROR_BYTES, send_to_provider
 from etude.launch.provisioner.providers.runpod.api import PodFact, RunPodAPI
@@ -297,6 +297,7 @@ def test_runpod_billing_reads_no_receipt_and_stops_at_an_interior_gap(tmp_path: 
 def test_deleted_runpod_bill_settles_and_stops_polling(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
     ended_hour: int,
     billed_hours: tuple[int, ...],
     poll_hours: tuple[int, ...],
@@ -318,8 +319,8 @@ def test_deleted_runpod_bill_settles_and_stops_polling(
         for hour in poll_hours[:-1]:
             b.clock.now = day + timedelta(hours=hour)
             b.scheduler.bill()
-            (status,) = b.scheduler.machine_statuses(ended=True)
-            assert "~" in describe_machine(status)
+            show_machines(b.scheduler, ended=True)
+            assert "~" in capsys.readouterr().out
             assert counted.snapshot() == Counts(provider=1)
             counted.reset()
 
@@ -330,8 +331,8 @@ def test_deleted_runpod_bill_settles_and_stops_polling(
         assert cost.usd == cost.rental.billed_usd == usd
         assert cost.rental.billed_through == day + timedelta(hours=through_hour)
         assert not cost.estimated
-        (status,) = b.scheduler.machine_statuses(ended=True)
-        assert describe_machine(status).endswith(f"${usd:.4f} billed")
+        show_machines(b.scheduler, ended=True)
+        assert capsys.readouterr().out.rstrip().endswith(f"${usd:.4f} billed")
         assert counted.snapshot() == Counts(provider=1)
 
         counted.reset()

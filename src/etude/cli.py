@@ -3,11 +3,12 @@
 Each half registers its own commands (`etude.launch.cli`, `etude.train.cli`);
 this module joins them, adds `etude report` (`etude.page`), which draws
 training and evaluation together, sends launcher commands to a chosen
-server, and turns expected failures into one line on stderr.
+controller, and turns expected failures into one line on stderr.
 """
 
 from __future__ import annotations
 
+import os
 import sys
 from collections.abc import Iterator, Sequence
 from inspect import getdoc
@@ -24,6 +25,8 @@ from etude.launch.commands import Kind, ProviderKind, kind
 from etude.train.cli import checkpoints, sync
 
 app = launch_cli.app
+server_app = launch_cli._app(help="Run and administer the shared Postgres server.")
+app.add_typer(server_app, name="server")
 
 
 ExperimentOption = Annotated[
@@ -55,7 +58,7 @@ def _training_file(ctx: typer.Context, file: Path | None, help: bool) -> Path:
     file = _experiment_file(ctx, file, help)
     if help:
         # File help loads the declaration parser without starting the command.
-        from etude.controller.declarations import show_training_options
+        from etude.reconciler.declarations import show_training_options
 
         show_training_options(file)
         raise typer.Exit()
@@ -79,13 +82,13 @@ def check_experiment(
     """Validate an experiment file offline before launching it."""
     file = _training_file(ctx, file, help)
     # Entry points load only the command being run.
-    from etude.controller.check import show_check
+    from etude.reconciler.check import show_check
 
     directory = None
     if source is not None:
         import shlex
 
-        from etude.controller.source import open_directory
+        from etude.reconciler.source import open_directory
 
         storage = open_directory(source)
         if storage is None:
@@ -164,7 +167,7 @@ def train_recipe(
     """Train a recipe on this computer; 0 finished, 75 stopped, other failed."""
     file = _training_file(ctx, file, help)
     # Entry points load only the command being run.
-    from etude.controller.local import train, training_source
+    from etude.reconciler.local import train, training_source
     from etude.spec import Until
 
     target = Until.model_validate(until) if until is not None else None
@@ -214,11 +217,11 @@ def _submit(
     _reject_max_usd(file, ctx.args)
     file = _training_file(ctx, file, help)
     # Entry points load only the command being run.
-    from etude.controller.advance import advance
-    from etude.controller.declarations import require_training_options
-    from etude.controller.experiment import read_experiment, require_jobs
-    from etude.controller.source import open_source
     from etude.launch.target import ConfiguredTarget
+    from etude.reconciler.advance import advance
+    from etude.reconciler.declarations import require_training_options
+    from etude.reconciler.experiment import read_experiment, require_jobs
+    from etude.reconciler.source import open_source
     from etude.spec import Until
 
     definition = read_experiment(file, experiment=experiment)
@@ -313,7 +316,7 @@ def run_experiment(
     _reject_max_usd(file, ctx.args)
     file = _training_file(ctx, file, help)
     # Entry points load only the command being run.
-    from etude.controller.complete import complete
+    from etude.reconciler.complete import complete
     from etude.spec import Until
 
     raise typer.Exit(
@@ -451,9 +454,9 @@ def smoke_experiment(
     file = _experiment_file(ctx, file, help)
     from typing import cast
 
-    from etude.controller.declarations import show_training_options
-    from etude.controller.smoke import STEPS, Step, smoke_file
-    from etude.controller.source import open_source
+    from etude.reconciler.declarations import show_training_options
+    from etude.reconciler.smoke import STEPS, Step, smoke_file
+    from etude.reconciler.source import open_source
 
     steps = step or list(STEPS)
     unknown = sorted(set(steps) - set(STEPS))
@@ -471,23 +474,158 @@ def smoke_experiment(
     )
 
 
-@app.command()
+def _server_database_url(value: str | None) -> str:
+    url = value or os.environ.get("ETUDE_SERVER_DATABASE_URL")
+    if not url:
+        raise ValueError("set ETUDE_SERVER_DATABASE_URL or pass --database-url")
+    return url
+
+
+@server_app.command("run")
 @kind(Kind.wait)
-def view(
-    path: Annotated[
-        Path | None, typer.Argument(exists=True, readable=True, help="an experiment file or folder")
-    ] = None,
-    source: SourceOption = None,
+def server_run(
+    database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
     host: Annotated[str, typer.Option(help="the address to bind")] = "127.0.0.1",
     port: Annotated[int, typer.Option(min=0, max=65535)] = 8765,
+    request_timeout: Annotated[float, typer.Option(help="socket idle and body read seconds")] = 10,
+    request_limit: Annotated[int, typer.Option(min=1, help="simultaneous HTTP requests")] = 8,
 ) -> None:
-    """Serve live run charts and experiment reports from the selected source."""
-    # This command alone loads the live index and HTTP server.
-    from etude.controller.source import open_source
-    from etude.view import serve
+    """Receive live run evidence and serve charts and reports."""
+    url = _server_database_url(database_url)
+    from contextlib import closing
 
-    storage = open_source(source)
-    serve(storage, path, (host, port))
+    from etude.push import configured_origin
+
+    origin = configured_origin()
+    try:
+        from etude.server.http import EtudeServer, serve
+        from etude.server.store import ServerStore
+    except ModuleNotFoundError as error:
+        raise ValueError("install etude-sdk[server] to run the Etude Server") from error
+
+    with (
+        closing(ServerStore(url)) as store,
+        EtudeServer(
+            (host, port),
+            store,
+            origin,
+            request_timeout=request_timeout,
+            request_limit=request_limit,
+        ) as server,
+    ):
+        serve(server)
+
+
+@server_app.command("upgrade")
+@kind(Kind.wait)
+def server_upgrade(
+    database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
+) -> None:
+    """Apply the Etude Server's Postgres migrations."""
+    url = _server_database_url(database_url)
+    # This command loads the optional server dependencies.
+    try:
+        from etude.server.schema import upgrade
+
+        upgrade(url)
+    except ModuleNotFoundError as error:
+        raise ValueError("install etude-sdk[server] to upgrade the Etude Server") from error
+
+
+push_app = launch_cli._app(help="Send an experiment declaration or recover one run's evidence.")
+app.add_typer(push_app, name="push")
+
+
+@push_app.command("experiment")
+@kind(Kind.wait)
+def push_experiment(
+    file: Annotated[Path, typer.Argument(help="the experiment's Python file")],
+    name: ExperimentOption = None,
+    source: SourceOption = None,
+    timeout: Annotated[float | None, typer.Option(min=0, help="wait allowance in seconds")] = None,
+) -> None:
+    """Capture and send an experiment declaration from this checkout."""
+    # Entry points load only the command being run.
+    from etude.reconciler.declarations import push_experiment as send
+
+    experiment = send(file, name=name, source=source, timeout=timeout)
+    print(f"{experiment}  pushed")
+
+
+@push_app.command("run")
+@kind(Kind.wait)
+def push_run(
+    run: Annotated[
+        str | None, typer.Argument(help="run address in this controller's database")
+    ] = None,
+    root: Annotated[str | None, typer.Option(help="one run's directory or bucket URI")] = None,
+    timeout: Annotated[float | None, typer.Option(min=0, help="wait allowance in seconds")] = None,
+) -> None:
+    """Recover one run's retained evidence from this controller or storage."""
+    # Entry points load only the command being run.
+    from etude.push import configured_origin, print_server
+    from etude.recovery import push_run as send
+
+    uid = send(run, root=root, timeout=timeout)
+    print_server(uid, origin=configured_origin())
+
+
+encryption_key_app = launch_cli._app(help="Generate the server's encryption key.")
+server_app.add_typer(encryption_key_app, name="encryption-key")
+
+
+@encryption_key_app.command("generate")
+@kind(Kind.read)
+def encryption_key_generate() -> None:
+    """Print a fresh 256-bit key for ETUDE_SERVER_ENCRYPTION_KEY."""
+    from etude.server.keys import generate_encryption_key
+
+    print(generate_encryption_key())
+
+
+key_app = launch_cli._app(help="Create, revoke or list issuer keys.")
+server_app.add_typer(key_app, name="key")
+
+
+@key_app.command("create")
+@kind(Kind.wait)
+def key_create(
+    owner: Annotated[str, typer.Option(help="who the runs belong to across keys")],
+    database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
+) -> None:
+    """Create an issuer key and print its ETUDE_SERVER_KEY value once."""
+    from etude.push import IssuerKey
+    from etude.server.keys import create_key
+
+    key = IssuerKey.generate()
+    create_key(_server_database_url(database_url), key, owner=owner)
+    print(key.text())
+
+
+@key_app.command("revoke")
+@kind(Kind.wait)
+def key_revoke(
+    kid: Annotated[str, typer.Argument(help="the key id etude server key list shows")],
+    database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
+) -> None:
+    """Refuse a key's grants from the next request on."""
+    from etude.server.keys import revoke_key
+
+    owner = revoke_key(_server_database_url(database_url), kid)
+    print(f"revoked {kid} of {owner}")
+
+
+@key_app.command("list")
+@kind(Kind.wait)
+def key_list(
+    database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
+) -> None:
+    """Show issuer keys, their owners and status."""
+    from etude.server.keys import list_keys
+
+    for key in list_keys(_server_database_url(database_url)):
+        state = "revoked" if key.revoked_at else "active"
+        print(f"{key.kid}  {key.owner}  {state}")
 
 
 @app.command()
@@ -529,8 +667,8 @@ def report(
     import time
     import webbrowser
 
-    from etude.controller.source import open_source
     from etude.page import Page, Pages, index, render, render_index, target, write
+    from etude.reconciler.source import open_source
 
     if path is None and experiment is None:
         raise typer.BadParameter("give PATH or --experiment NAME")
@@ -606,22 +744,25 @@ def eval_experiment(
     # Experiments join tracking, evaluation and the launcher.
     import time
 
-    from etude.controller.advance import advance
-    from etude.controller.experiment import read_experiment, require_eval
-    from etude.controller.source import open_source
+    from etude.reconciler.advance import advance
+    from etude.reconciler.experiment import read_experiment, require_eval
+    from etude.reconciler.source import open_source
     from etude.stopping import Stopped
 
     definition = read_experiment(file, experiment=experiment)
     require_eval(definition)
     storage = open_source(source)
     try:
+        first = True
         while True:
             advance(
                 definition,
                 source=storage,
                 retry_failed=retry_failed,
                 scoped=source is None,
+                declare_local=first,
             ).require_eval_delivery()
+            first = False
             if watch is None:
                 break
             time.sleep(watch)
@@ -642,8 +783,8 @@ def convert_eval(
     experiment: ExperimentOption = None,
 ) -> None:
     """Write blocks holding an eval run's per-file records, beside them; nothing is deleted."""
-    from etude.controller.source import open_source
     from etude.eval.convert import convert
+    from etude.reconciler.source import open_source
 
     done = convert(run, open_source(source), experiment=experiment)
     print(
@@ -662,8 +803,8 @@ def delete_eval_files(
     experiment: ExperimentOption = None,
 ) -> None:
     """Delete an eval run's per-file records that its blocks in SOURCE replace; refuses before."""
-    from etude.controller.source import open_source
     from etude.eval.convert import delete_files
+    from etude.reconciler.source import open_source
 
     removed = delete_files(run, open_source(source), experiment=experiment)
     print(f"{run}: deleted {removed} files")
@@ -703,13 +844,13 @@ def continue_run(
     from contextlib import ExitStack
 
     from etude.carriage import put_back
-    from etude.controller.source import open_source
     from etude.identity import run_address
     from etude.jobs import continue_from, continued_config
     from etude.launch.listing import show_runs
+    from etude.push import configured_origin
+    from etude.reconciler.source import open_source
     from etude.run import RunListing
     from etude.storage import DirectoryStorage
-    from etude.view_link import print_view
 
     scheduler = launch_cli.default()
     try:
@@ -719,7 +860,11 @@ def continue_run(
     name = parent.id.rsplit("/", 1)[-1]
     listing = RunListing.read(open_source(source), run=name)
     with ExitStack() as relay:
-        if source is None and not any(item.file.id == parent.id for item in listing.declarations):
+        if source is None and not any(
+            item.file.id == parent.id
+            and (parent.uid is None or item.file.uid in (None, parent.uid))
+            for item in listing.declarations
+        ):
             # A parent on another owned host can supply its own records.
             if files := scheduler.held(parent.id):
                 relayed = relay.enter_context(tempfile.TemporaryDirectory())
@@ -733,8 +878,7 @@ def continue_run(
             config=None if config is None else continued_config(parent, config),
         )
     (child,) = scheduler.queue(request, parent.launch.pool, rent=parent.launch.rent)
-    show_runs(scheduler, [child])
-    print_view(child)
+    show_runs(scheduler, [child], origin=configured_origin())
 
 
 # Each may reach a bucket, so it is a wait rather than a read.
@@ -744,20 +888,18 @@ app.command()(kind(Kind.wait)(sync))
 
 _EXPERIMENT_COMMANDS = ("check", "launch", "queue", "run", "smoke", "train", "eval")
 
-# Commands that run on this computer even when a server is chosen: they read
-# local files or a bucket, run a machine's worker, or submit through the server
-# themselves. Every other command is sent to a chosen server.
+# Commands that stay here when a controller is selected. Some submit through
+# the controller themselves.
 _HERE = (
     *_EXPERIMENT_COMMANDS,
     "guide",
-    "database",
+    "server",
     "source",
     "fetch",
     "worker",
     "logs",
     "report",
     "status",
-    "view",
     "checkpoints",
     "sync",
     "convert-eval",
@@ -768,18 +910,22 @@ _HERE = (
 def main(argv: Sequence[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     try:
-        if argv and argv[0] not in _HERE and not {"--help", "-h"} & set(argv):
+        if (
+            argv
+            and argv[0] not in _HERE
+            and argv[:2] != ["push", "experiment"]
+            and not {"--help", "-h"} & set(argv)
+        ):
             # Entry points import only the command being run (AGENTS.md).
-            from etude.launch import server
+            from etude.launch import remote_controller
 
-            if argv == ["--server-request"]:
-                return server.receive(launch_cli.default)
-            # The server command chooses the server, so `set` and `unset` run here.
-            local = argv[:2] in (["server", "set"], ["server", "unset"])
-            if not local and (address := server.selected()):
-                if argv[0] == "server":
-                    print(f"server: {address}", flush=True)
-                return server.forward(address, argv)
+            if argv == ["--controller-request"]:
+                return remote_controller.receive(launch_cli.default)
+            local = argv[:2] in (["controller", "set"], ["controller", "unset"])
+            if not local and (address := remote_controller.selected()):
+                if argv == ["controller"]:
+                    print(f"controller: {address}", flush=True)
+                return remote_controller.forward(address, argv)
         result = app(args=argv, prog_name="etude", standalone_mode=False)
         return result if isinstance(result, int) else 0
     except typer.Exit as error:

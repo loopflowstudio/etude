@@ -56,7 +56,6 @@ from etude.launch.records import (
     STOCK_IMAGE,
     TRY_EXEMPT,
     Availability,
-    Cause,
     Diagnostic,
     ExperimentCeiling,
     ExperimentLimit,
@@ -72,7 +71,6 @@ from etude.launch.records import (
     MachineTemplate,
     Offer,
     OnDemand,
-    Outcome,
     Phase,
     PlacementWait,
     Pool,
@@ -114,16 +112,27 @@ from etude.launch.scheduler.placement import (
     validate_rental_job,
 )
 from etude.launch.schemas import (
+    Finished,
     Observation,
     Packet,
     Progress,
     Work,
+    build_exit,
+    describe_attempt,
 )
 from etude.launch.storage.download import StoredContentMismatch
 from etude.launch.storage.s3 import longest_grant
 from etude.launch.storage.transport import attribute, observe
 from etude.launch.usage import Usage
-from etude.records import RunRecord, RunSubmission
+from etude.push import (
+    ExperimentCapture,
+    ServerGrantTarget,
+    ServerSigner,
+    SupersededAttempt,
+    post_exit,
+    post_experiment,
+)
+from etude.records import Cause, Outcome, RunRecord, RunSubmission
 from etude.spec import Job, Record, RunRequest, expand_runs, job_id
 from etude.storage_timeout import StorageUnavailable
 
@@ -139,6 +148,7 @@ _JOB_LOG_SECONDS = 30.0
 # A log read without a supply's `log_seconds`: one stalled bucket must not hold
 # the pass that ends every other machine at its deadline.
 _LOG_SECONDS = 30.0
+_SERVER_PUSH_SECONDS = 1.0
 _PACE_MIN = 1.0
 _PACE_MAX = 10.0
 _BILL_INTERVAL = timedelta(hours=1)
@@ -408,11 +418,29 @@ class Scheduler:
         ondemand: OnDemand,
         *,
         queued: bool,
+        declaration: ExperimentCapture | None = None,
     ) -> tuple[str, ...]:
         """Configure a rental target and enforce its ceiling while claiming a launch."""
         with self._store.configuring_rental(storage, account, ondemand):
             launch = self.prepare_launch(runs, rent=ondemand.name, require_ceiling=True)
-        return self.submit_launch(launch.id, launch.addressed(runs), queued=queued)
+        return self.submit_launch(
+            launch.id, launch.addressed(runs), queued=queued, declaration=declaration
+        )
+
+    def push_experiment(self, declaration: ExperimentCapture, *, timeout: float | None) -> str:
+        """Retain the capture, send it now, and leave failed delivery pending."""
+        signer = ServerSigner.configured()
+        if signer is None:
+            raise LauncherError("configure ETUDE_SERVER_URL and ETUDE_SERVER_KEY on the controller")
+        experiment = declaration.experiment
+        with limit_time(timeout):
+            remaining()
+            if not self._store.retain_experiment(declaration):
+                raise LauncherError(
+                    f"the controller has a declaration for {experiment} with the same or a later capture time"
+                )
+            self._push_experiment(signer, declaration)
+        return experiment
 
     def rental_counts(self) -> Counter[str]:
         """Unsettled rentals by supply, for choosing among automatic targets."""
@@ -746,9 +774,10 @@ class Scheduler:
         pool: str | None = None,
         *,
         rent: str | None = None,
+        declaration: ExperimentCapture | None = None,
     ) -> tuple[str, ...]:
         """Record runs for the next free slots, without requiring capacity now."""
-        return self._submit(expand_runs(runs), pool, rent, queued=True)
+        return self._submit(expand_runs(runs), pool, rent, queued=True, declaration=declaration)
 
     def launch(
         self,
@@ -756,9 +785,10 @@ class Scheduler:
         pool: str | None = None,
         *,
         rent: str | None = None,
+        declaration: ExperimentCapture | None = None,
     ) -> tuple[str, ...]:
         """Place the runs that fit now and queue the rest; refuse if none fit."""
-        return self._submit(expand_runs(runs), pool, rent, queued=False)
+        return self._submit(expand_runs(runs), pool, rent, queued=False, declaration=declaration)
 
     def quote(
         self,
@@ -821,10 +851,18 @@ class Scheduler:
             )
 
     def _submit(
-        self, runs: Sequence[RunRequest], pool: str | None, rent: str | None, *, queued: bool
+        self,
+        runs: Sequence[RunRequest],
+        pool: str | None,
+        rent: str | None,
+        *,
+        queued: bool,
+        declaration: ExperimentCapture | None,
     ) -> tuple[str, ...]:
         launch = self.prepare_launch(runs, pool, rent=rent)
-        return self.submit_launch(launch.id, launch.addressed(runs), queued=queued)
+        return self.submit_launch(
+            launch.id, launch.addressed(runs), queued=queued, declaration=declaration
+        )
 
     def _address_requests(
         self, runs: Sequence[RunRequest], target: Target
@@ -852,6 +890,7 @@ class Scheduler:
         require_ceiling: bool = False,
     ) -> Launch:
         """Retain valid intent before the submitting client publishes source."""
+        ServerSigner.configured()  # Validate before retaining intent or acquiring a machine.
         target = self._target(pool, rent)
         requested = self._address_requests(runs, target)
         experiment = None
@@ -892,6 +931,7 @@ class Scheduler:
         *,
         queued: bool,
         retain_source: Callable[[], None] | None = None,
+        declaration: ExperimentCapture | None = None,
     ) -> tuple[str, ...]:
         launch = self._store.finish_preparation(identity, self._clock)
         ids = tuple(request.run for request in launch.requests)
@@ -934,9 +974,11 @@ class Scheduler:
                 ),
             )
             if queued:
-                self._store.launch(records, launch=launch.id, clock=self._clock)
+                self._store.launch(
+                    records, launch=launch.id, clock=self._clock, declaration=declaration
+                )
             else:
-                self._admit(records, launch.id)
+                self._admit(records, launch.id, declaration)
         except BaseException as error:
             if self._store.launch_evidence(launch.id).state == "admitted":
                 self._diagnose(
@@ -1026,7 +1068,9 @@ class Scheduler:
                 self._store.renew_launch(launch, self._clock, state="admitting")
             service.stage(repo, commit)
 
-    def _admit(self, records: Sequence[RunRecord], launch: str) -> None:
+    def _admit(
+        self, records: Sequence[RunRecord], launch: str, declaration: ExperimentCapture | None
+    ) -> None:
         target = Target(pool=records[0].launch.pool, rent=records[0].launch.rent)
         names = [name for name in (target.pool, target.rent) if name is not None]
         if target.rent is not None:
@@ -1147,7 +1191,9 @@ class Scheduler:
                 ):
                     raise LauncherError("capacity expired during launch; etude queue would wait")
                 # Runs and claims become visible together, under the same locks.
-                self._store.launch(records, attempts, launch=launch, clock=self._clock)
+                self._store.launch(
+                    records, attempts, launch=launch, clock=self._clock, declaration=declaration
+                )
             except BaseException:
                 for session in made:
                     try:
@@ -1670,7 +1716,7 @@ class Scheduler:
         rental = None if session is None else self._store.rental_for(session)
         delivery_age: float | None = None
         if last is not None and last.outcome is None and session is not None:
-            if self._storage(session) is not None:
+            if self._store.session_storage(session) is not None:
                 delivered = self._store.last_delivery(last.id)
                 since = delivered or last.planned_at or session.planned_at
                 delivery_age = max(0.0, (now - since).total_seconds())
@@ -1781,6 +1827,31 @@ class Scheduler:
                         self._trouble.pop(supply.name, None)
                         continue
         self._store.expire_launches(self._clock)
+        self._push_experiments()
+
+    def _push_experiments(self) -> None:
+        try:
+            signer = ServerSigner.configured()
+        except LauncherError as error:
+            self._diagnose("Etude Server", "could not push experiment declarations", error)
+            return
+        if signer is None:
+            return
+        # Declarations share one small allowance after machine work has settled.
+        after = ""
+        with limit_time(_SERVER_PUSH_SECONDS):
+            while declaration := self._store.pending_experiment(after=after):
+                after = declaration.experiment
+                try:
+                    self._push_experiment(signer, declaration)
+                except (OSError, ValueError) as error:
+                    self._diagnose("Etude Server", f"could not push experiment {after}", error)
+                    if isinstance(error, TimeoutError):
+                        break
+
+    def _push_experiment(self, signer: ServerSigner, declaration: ExperimentCapture) -> None:
+        post_experiment(signer, declaration, seconds=None)
+        self._store.mark_experiment_pushed(declaration, self._clock())
 
     def _tick_supply(self, supply: Supply, now: datetime) -> None:
         for session in self._store.unsettled_sessions():
@@ -2320,7 +2391,7 @@ class Scheduler:
         """Create a planned session; return whether the host or provider refused it."""
         self._store.check_lock(session.supply)
         try:
-            packet = self._packet(session)
+            packet, grants = self._packet(session)
         except _RELAY_WAITS as error:
             self._await_relay(session, error)
             return False
@@ -2351,7 +2422,7 @@ class Scheduler:
             if seconds is not None and seconds <= 0:
                 raise Refused("startup or rental deadline reached before creation")
             with creation_guard(check), limit_time(seconds):
-                provider_id = service.create(packet)
+                provider_id = service.create(packet, grants)
         except Refused as error:
             owned = self._store.rental_for(session) is None
             self._diagnose(
@@ -2364,7 +2435,8 @@ class Scheduler:
             )
             self._store.record_refusal(session, now, sanitize(str(error)) or "no reason given")
             for attempt in self._store.attempts(session=session.id):
-                self._store.fail_before_start(attempt, CAPACITY_REFUSED, now)
+                if attempt.outcome is None:
+                    self._fail_before_start(session, attempt, CAPACITY_REFUSED, now)
             return True
         except Exception as error:  # noqa: BLE001
             self._diagnose(
@@ -2514,7 +2586,7 @@ class Scheduler:
                     error,
                     attempt=attempt.id,
                 )
-                self._store.fail_before_start(attempt, "input_undelivered", self._clock())
+                self._fail_before_start(session, attempt, "input_undelivered", self._clock())
                 return False
         self._relayed.add(attempt.id)
         return True
@@ -2526,17 +2598,10 @@ class Scheduler:
         holder = self._holder(run, before)
         if holder is None or holder.machine == session.machine:
             return
-        storage = self._storage(session)
-        if storage is not None and storage == self._storage(holder):
+        storage = self._store.session_storage(session)
+        if storage is not None and storage == self._store.session_storage(holder):
             return  # the session's machine reads the run from the holder's storage
         self._service(session).hold(run, self._service(holder).held(run, key))
-
-    def _storage(self, session: Session) -> str | None:
-        """The storage the session's machine keeps records in; None where only its disk does."""
-        machine = self._store.machine(session.machine)
-        if machine.kind == "rented":
-            return self._store.ondemand(session.supply).storage
-        return machine.storage
 
     def _holder(self, run: str, before: int | None = None) -> Session | None:
         """The session of the run's latest started attempt (numbered below `before`)."""
@@ -2556,13 +2621,25 @@ class Scheduler:
         reaches that machine, and raises while the machine cannot be reached.
         """
         holder = self._holder(run)
-        if holder is None or self._storage(holder) is not None:
+        if holder is None or self._store.session_storage(holder) is not None:
             return None
         return self._service(holder).held(run)
 
-    def _work(self, attempt: RunAttempt) -> Work | None:
+    def _work(
+        self, attempt: RunAttempt, session: Session
+    ) -> tuple[Work, ServerGrantTarget | None] | None:
         """What the attempt's machine is sent; None when the attempt ended undelivered."""
         run = self._store.run(attempt.run)
+        try:
+            signer = ServerSigner.configured()
+        except LauncherError as error:
+            self._diagnose(
+                "Etude Server", "attempt will run without publication", error, attempt=attempt.id
+            )
+            signer = None
+        uid = run.uid
+        if signer is not None and uid is None:
+            uid = self._store.identify_run(run.id)
         spec = run.launch.spec
         holder = self._holder(run.id, before=attempt.number) if attempt.number > 1 else None
         # Relay and delivery use the same selection: a claimed child resumes
@@ -2584,6 +2661,7 @@ class Scheduler:
             repo=spec.repo,
             commit=None if spec.repo is None else spec.revision,
             run=run.id,
+            run_uid=uid,
             resumes=holder is not None,
             here=holder is not None and holder.machine == attempt.machine,
             job=run.job,
@@ -2592,7 +2670,32 @@ class Scheduler:
             inputs=tuple(i for i in spec.inputs if holder is None or i.out is None),
             environment=spec.environment,
         )
-        return work if self._relay(attempt, work) else None
+        if not self._relay(attempt, work):
+            return None
+        if signer is None:
+            return work, None
+        assert uid is not None
+        return work, self._server_grant(signer, attempt, session, run, uid)
+
+    def _server_grant(
+        self, signer: ServerSigner, attempt: RunAttempt, session: Session, run: RunRecord, uid: str
+    ) -> ServerGrantTarget:
+        delivery = self._store.supply(session.supply).delivery_seconds
+        rental = self._store.rental_for(session)
+        expires = (
+            rental.deadline + timedelta(seconds=delivery or 0)
+            if rental
+            else self._clock()
+            + timedelta(seconds=max(13 * 3600, attempt.limit_seconds + (delivery or 3600)))
+        )
+        return signer.issue(
+            run=attempt.run,
+            run_uid=uid,
+            attempt=attempt.id,
+            attempt_number=attempt.number,
+            expires=int(expires.timestamp()),
+            context=describe_attempt(session, run),
+        )
 
     def _hand(self, session: Session, attempt: RunAttempt) -> None:
         """Add placed work to a kept session; while its run's folder cannot be relayed, it waits.
@@ -2603,16 +2706,17 @@ class Scheduler:
         cleans up on its own without a later scheduler pass.
         """
         try:
-            work = self._work(attempt)
+            handoff = self._work(attempt, session)
         except _RELAY_WAITS as error:
             self._await_relay(session, error, attempt=attempt.id)
             return
-        if work is not None:
+        if handoff is not None:
+            work, grant = handoff
             finish = (
                 self._store.rental_for(session) is None
                 and self._store.supply(session.supply).slots == 1
             )
-            self._service(session).add(session.id, work, finish=finish)
+            self._service(session).add(session.id, work, grant, finish=finish)
 
     def _await_relay(
         self, session: Session, error: Exception, *, attempt: str | None = None
@@ -2629,12 +2733,12 @@ class Scheduler:
             "waiting for the machine or storage holding a run's folder"
         )
 
-    def _packet(self, session: Session) -> Packet:
+    def _packet(self, session: Session) -> tuple[Packet, dict[str, ServerGrantTarget]]:
         """What one session is sent: its deadline, its work and where its records go."""
         rental = self._store.rental_for(session)
         attempts = self._store.attempts(session=session.id)
         first = [a for a in attempts if not a.added and a.outcome is None]
-        work = tuple(w for w in map(self._work, first) if w is not None)
+        handoffs = [h for attempt in first if (h := self._work(attempt, session)) is not None]
         supply = self._store.supply(session.supply)
         cap_units: Decimal | None = None
         max_units_per_hour: Decimal | None = None
@@ -2643,12 +2747,12 @@ class Scheduler:
                 cap_units = rental.cap_usd / rental.usd_per_unit
             if isinstance(supply, OnDemand) and supply.max_usd_per_hour is not None:
                 max_units_per_hour = supply.max_usd_per_hour / rental.usd_per_unit
-        return Packet(
+        packet = Packet(
             delivery_seconds=supply.delivery_seconds,
             log_seconds=supply.log_seconds,
             session=session.id,
             deadline=None if rental is None else rental.deadline,
-            work=work,
+            work=tuple(work for work, _ in handoffs),
             # A machine with slots takes work as they free, so its session is kept.
             kept=rental is not None or supply.slots > 1 or any(a.added for a in attempts),
             cap_usd=Decimal(0) if rental is None else rental.cap_usd,
@@ -2657,6 +2761,8 @@ class Scheduler:
             autorun=session.autorun,
             slots=supply.slots,
         )
+
+        return packet, {work.attempt: grant for work, grant in handoffs if grant is not None}
 
     def _read_journal(self, session: Session, service: Execution) -> Observation:
         """Retain both collection traffic and worker events, including final collection."""
@@ -2695,7 +2801,7 @@ class Scheduler:
                     # No machine appeared during the paid window. Release the claim.
                     for attempt in attempts:
                         if attempt.outcome is None:
-                            self._store.finish(attempt, now, "lost", cause="create_unconfirmed")
+                            self._fail_before_start(session, attempt, "create_unconfirmed", now)
                     self._store.record_refusal(session, now, None)
                 return
             self._store.record_provider_id(session, provider_id)
@@ -2936,17 +3042,20 @@ class Scheduler:
                             if seen.finished_at >= rental.deadline
                             else "; attempt reached its limit with dollars left to continue"
                         )
-            self._store.finish(
+            self._finish_attempt(
+                session,
                 attempt,
-                seen.finished_at,
-                outcome,
-                cause=cause,
-                clocks=seen.clocks,
-                outputs=seen.outputs,
-                exit_code=seen.exit_code,
-                prepared=seen.prepared,
-                tally=seen.tally,
-                writers=seen.writers,
+                Finished(
+                    finished_at=seen.finished_at,
+                    outcome=outcome,
+                    cause=cause,
+                    clocks=seen.clocks,
+                    outputs=seen.outputs,
+                    exit_code=seen.exit_code,
+                    prepared=seen.prepared,
+                    tally=seen.tally,
+                    writers=seen.writers,
+                ),
             )
             self._diagnose(
                 "execution",
@@ -2989,16 +3098,20 @@ class Scheduler:
                     if isinstance(supply, OnDemand) and supply.template.spot:
                         cause = "spot_machine_lost"
                 message = f"attempt lost ({cause}); final exit status not received"
-            self._store.finish(
+            self._finish_attempt(
+                session,
                 attempt,
-                now,
-                outcome,
-                cause=cause,
-                clocks=seen.clocks if seen else attempt.clocks,
-                outputs=seen.outputs if seen else attempt.outputs,
-                prepared=seen.prepared if seen else None,
-                tally=seen.tally if seen else attempt.tally,
-                writers=seen.writers if seen else attempt.writers,
+                Finished(
+                    finished_at=now,
+                    outcome=outcome,
+                    cause=cause,
+                    clocks=seen.clocks if seen else attempt.clocks,
+                    outputs=seen.outputs if seen else attempt.outputs,
+                    exit_code=None,
+                    prepared=seen.prepared if seen else None,
+                    tally=seen.tally if seen else attempt.tally,
+                    writers=seen.writers if seen else attempt.writers,
+                ),
             )
             self._diagnose("execution", message, session=session.id, attempt=attempt.id)
         else:
@@ -3006,6 +3119,62 @@ class Scheduler:
                 self._store.record_progress(attempt, seen.clocks, seen.tally, seen.writers)
             if run.launch.cancel_requested_at is not None or self._remaining(run, now).usd <= 0:
                 self._service(session).stop(session.id, attempt.id)
+
+    def _fail_before_start(
+        self, session: Session, attempt: RunAttempt, cause: Cause, at: datetime
+    ) -> None:
+        if attempt.started_at is not None:
+            raise LauncherError(f"attempt {attempt.id} already started")
+        self._finish_attempt(
+            session,
+            attempt,
+            Finished(
+                finished_at=at, outcome="lost", cause=cause, clocks={}, outputs=(), exit_code=None
+            ),
+        )
+
+    def _finish_attempt(self, session: Session, attempt: RunAttempt, finished: Finished) -> None:
+        self._store.finish(
+            attempt,
+            finished.finished_at,
+            finished.outcome,
+            cause=finished.cause,
+            clocks=finished.clocks,
+            outputs=finished.outputs,
+            exit_code=finished.exit_code,
+            prepared=finished.prepared,
+            tally=finished.tally,
+            writers=finished.writers,
+        )
+        # The ledger has settled. Publishing its exit is best effort and reads no run files.
+        try:
+            signer = ServerSigner.configured()
+            if signer is None:
+                return
+            run = self._store.run(attempt.run)
+            if run.uid is None:
+                return
+            context = describe_attempt(session, run)
+            target = signer.issue(
+                run=attempt.run,
+                run_uid=run.uid,
+                attempt=attempt.id,
+                attempt_number=attempt.number,
+                expires=int(time.time()) + 60,
+                context=context,
+                repair=True,
+            )
+            post_exit(target, build_exit(attempt, finished, context), seconds=_SERVER_PUSH_SECONDS)
+        except SupersededAttempt:
+            return
+        except (LauncherError, OSError, ValueError) as error:
+            self._diagnose(
+                "Etude Server",
+                "could not publish attempt exit",
+                error,
+                session=session.id,
+                attempt=attempt.id,
+            )
 
     # Reading the records
 
@@ -3139,6 +3308,7 @@ class Scheduler:
             )
         return RunRecord(
             id=run.id,
+            uid=uuid4().hex,
             experiment=job.experiment or "",
             submission=RunSubmission(
                 source=run.source,

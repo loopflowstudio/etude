@@ -29,7 +29,7 @@ from etude.eval.records import (
     TournamentRun,
 )
 from etude.eval.tournament import evaluating, played, scores, stored_runs
-from etude.records import ArtifactRef, Clock
+from etude.records import ArtifactRef, Clock, RunRecord
 from etude.storage import DirectoryStorage
 from tests.eval.games import play, play_failing_deal_one
 from tests.eval.playing import play_matches, play_tournament
@@ -240,8 +240,10 @@ def test_checkpoints_held_on_the_go_then_a_seating_added_in_batch(
     lines = {line.seating: line for line in scores(statsdb(EXPERIMENT, bucket), "anchors", table="plays",
                                                    value="won")}  # fmt: skip
     assert sorted(lines) == sorted(each.name for each in grown.seatings)
+    training = RunRecord.read(tmp_path / "trainer" / EXPERIMENT / "ppo-1")
+    assert training is not None and training.uid is not None
     for line in lines.values():
-        assert (line.run, line.experiment) == ("ppo-1", "ppo")
+        assert (line.run, line.experiment) == (training.uid, "ppo")
         assert [(p.ordinal, authored(p.at)) for p in line.points] == [
             (1, {"updates": 100.0}),
             (2, {"updates": 200.0}),
@@ -716,7 +718,9 @@ def test_played_says_who_delivered_each_match_last_what_failed_and_what_is_new(
     measured = MeasuredStorage(bucket)
     again = played(progress, experiment=EXPERIMENT, checkpoints=checkpoints[:2],
                    storages=[measured], directory=reader)  # fmt: skip
-    assert {each.run for each in again.delivered} == {"replayed"} and held != "replayed"
+    replayed = RunRecord.read(tmp_path / "replayed" / EXPERIMENT / "replayed")
+    assert replayed is not None and replayed.uid is not None
+    assert {each.run for each in again.delivered} == {replayed.uid} and held != replayed.uid
     # One listing; each eval run's run.json, the tournament's tournament.json and the
     # other's environment.json; and each run's block index, wherever it delivers.
     assert (measured.listings, measured.requests) == (1, 2 + 1 + 1 + 2)

@@ -48,6 +48,7 @@ from etude.launch.storage.s3 import Bucket, Grant, Version
 from etude.launch.storage.transport import attribute
 from etude.launch.usage import Transfer
 from etude.out import MEMBERSHIP, OutFiles, recovery
+from etude.push import ServerGrantTarget
 from etude.storage_timeout import StorageUnavailable
 
 # Sessions whose last-read versions stay in memory. Logs are the bulk; one
@@ -114,8 +115,13 @@ class BucketJournal:
         """What a machine may write for one run: everything under its folder."""
         return self._bucket.grant(self._run_prefix(run), until, run)
 
-    def prepare(self, packet: Packet) -> BootstrapLinks:
-        """Write the packet and grants. A session without a deadline gets 13 hours of access."""
+    def prepare(
+        self,
+        packet: Packet,
+        *,
+        server_grants: dict[str, ServerGrantTarget] | None = None,
+    ) -> BootstrapLinks:
+        """Write the packet and grants. A session without a deadline gets 13 hours of storage access."""
         with attribute(session=packet.session, purpose="control"):
             root = self._session_prefix(packet.session)
             until = _grant_expiry(packet.deadline)
@@ -124,6 +130,7 @@ class BucketJournal:
             runs = {work.run: self._run_grant(work.run, until) for work in packet.work}
             self._bucket.put(root + "packet.json", packet.model_dump_json().encode(), once=True)
             bootstrap = Bootstrap(
+                server_grants=server_grants or {},
                 packet=packet,
                 out=out,
                 runs=runs,
@@ -440,19 +447,7 @@ class BucketJournal:
                 progress.append(done)
                 continue
             progress.append(
-                Progress(
-                    attempt=attempt,
-                    started_at=record.started_at,
-                    finished_at=None,
-                    outcome=None,
-                    cause=None,
-                    clocks=record.result.clocks,
-                    outputs=(),
-                    exit_code=None,
-                    tally=record.result.tally,
-                    writers=record.result.writers,
-                    log_bytes=log_bytes,
-                )
+                Progress.running(attempt, record.started_at, record.result, log_bytes=log_bytes)
             )
         return Observation(
             alive=alive,
@@ -476,13 +471,21 @@ class BucketJournal:
             )
 
     @_attribute_session
-    def add(self, session_id: str, work: Work, *, finish: bool = False) -> None:
+    def add(
+        self,
+        session_id: str,
+        work: Work,
+        server_grant: ServerGrantTarget | None = None,
+        *,
+        finish: bool = False,
+    ) -> None:
         inbox = self._inbox(session_id)
         updates: dict[str, object] = {}
         if all(entry.work.attempt != work.attempt for entry in inbox.work):
             raw = self._once(self._session_prefix(session_id) + "packet.json")
             until = _grant_expiry(Packet.model_validate_json(raw).deadline if raw else None)
             entry = Delivery(
+                server_grant=server_grant,
                 work=work,
                 access=self._run_grant(work.run, until),
                 fetch=self._fetch([work], until),

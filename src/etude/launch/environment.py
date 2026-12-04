@@ -99,7 +99,7 @@ def _sync(command: list[str], root: Path, deadline: float | None) -> None:
                 raise
 
 
-def install(code: bytes) -> Path:
+def install(code: bytes, *, controller: bool = False) -> Path:
     seconds = startup_timeout()
     deadline = None if seconds is None else time.monotonic() + seconds
     write_log(
@@ -108,7 +108,9 @@ def install(code: bytes) -> Path:
     )
     base = Path(os.environ.get("ETUDE_HOME") or Path.home() / ".etude") / "programs"
     base.mkdir(parents=True, exist_ok=True, mode=0o700)
-    root = base / hashlib.sha256(code).hexdigest()
+    digest = hashlib.sha256(code).hexdigest()
+    # A controller can also host workers. Their frozen environments need different extras.
+    root = base / (f"controller-{digest}" if controller else digest)
     root.mkdir(exist_ok=True, mode=0o700)
     with (root / "install.lock").open("w") as lock:
         while True:
@@ -134,6 +136,7 @@ def install(code: bytes) -> Path:
                         "--frozen",
                         "--no-dev",
                         "--no-editable",
+                        *(["--extra", "controller"] if controller else []),
                         "--python",
                         sys.executable,
                     ],

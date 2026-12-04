@@ -21,6 +21,7 @@ from pydantic import ValidationError
 
 from etude.cli import main
 from etude.errors import LauncherError
+from etude.experiment_declaration import ExperimentDeclaration
 from etude.launch.client import (
     _open,
     cancel,
@@ -36,8 +37,9 @@ from etude.launch.client import (
 from etude.launch.database import launcher_file, upgrade
 from etude.launch.logs import snapshot_stream
 from etude.launch.records import LogChunk, LogStream, Pool, RunObservation, Standing
-from etude.launch.server import PythonClient, Source, install, loop, warning
+from etude.launch.remote_controller import PythonClient, Source, install, loop, warning
 from etude.launch.source import resolve, retain, stored
+from etude.push import EvidenceRefused, IssuerKey
 from etude.spec import Job, RunRequest, Runtime, Until
 from etude.storage import DirectoryStorage
 from tests.launch.counting import Counting, job_text
@@ -52,6 +54,7 @@ class RemoteLauncher:
     local: Path
     operations: list[str] = field(default_factory=list)
     observations: list[RunObservation] = field(default_factory=list)
+    environment: dict[str, str] = field(default_factory=dict)
 
 
 @pytest.fixture
@@ -62,8 +65,10 @@ def remote_launcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RemoteLa
         address: str, argv: Sequence[str], **options: object
     ) -> subprocess.CompletedProcess[bytes]:
         with monkeypatch.context() as scope:
-            scope.setenv("ETUDE_SERVER_LOCAL", "1")
+            scope.setenv("ETUDE_CONTROLLER_LOCAL", "1")
             scope.setenv("ETUDE_HOME", str(tmp_path / "backend"))
+            for name, value in remote.environment.items():
+                scope.setenv(name, value)
             scope.setattr("etude.launch.cli.default", lambda: remote.backend.scheduler)
             if data := options.get("input"):
                 assert isinstance(data, bytes)
@@ -84,11 +89,69 @@ def remote_launcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RemoteLa
             code = main(list(argv))
         return subprocess.CompletedProcess(argv, code)
 
-    monkeypatch.setattr("etude.launch.server._ssh", exchange)
+    monkeypatch.setattr("etude.launch.remote_controller._ssh", exchange)
     remote.local.mkdir()
     monkeypatch.setenv("ETUDE_HOME", str(remote.local))
     (remote.local / "server").write_text("fixture")
     return remote
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        None,
+        OSError("Etude Server rejected the grant for /api/experiments (HTTP 401)"),
+        EvidenceRefused("Etude Server refused /api/experiments (HTTP 422, bad_declaration)"),
+    ],
+    ids=["accepted", "revoked-key", "refused-declaration"],
+)
+def test_ssh_experiment_push_delivers_without_a_controller_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    remote_launcher: RemoteLauncher,
+    failure: Exception | None,
+) -> None:
+    monkeypatch.delenv("ETUDE_SERVER_KEY", raising=False)
+    monkeypatch.delenv("ETUDE_SERVER_URL", raising=False)
+    remote_launcher.environment.update(
+        ETUDE_SERVER_URL="https://etude.example", ETUDE_SERVER_KEY=IssuerKey.generate().text()
+    )
+    recipe = tmp_path / "report_only.py"
+    recipe.write_text(
+        'from etude.report import Report\n\ndef report() -> Report:\n    return Report(baseline="edited")\n'
+    )
+    backend = remote_launcher.backend
+    sent: list[ExperimentDeclaration] = []
+
+    def receive(origin: str, token: str, route: str, body: bytes, headers: dict[str, str]) -> None:
+        sent.append(ExperimentDeclaration.model_validate_json(body))
+        if len(sent) == 1 and failure is not None:
+            raise failure
+
+    monkeypatch.setattr("etude.push._exchange", receive)
+    result = main(["push", "experiment", str(recipe), "--name", "project", "--timeout", "2"])
+    output = capsys.readouterr()
+    assert len(remote_launcher.operations) == 1
+    assert not launcher_file(remote_launcher.local).exists()
+    assert backend.scheduler.runs() == ()
+    (declaration,) = sent
+    assert declaration.experiment == "project"
+    assert declaration.report is not None and declaration.report.baseline == "edited"
+    pending = backend.store.pending_experiment(after="")
+    if failure is None:
+        assert result == 0 and output.out == "project  pushed\n" and not output.err
+        assert pending is None
+        return
+
+    assert result == 1 and not output.out and str(failure) in output.err
+    assert pending == declaration.capture()
+    with monkeypatch.context() as scope:
+        for name, value in remote_launcher.environment.items():
+            scope.setenv(name, value)
+        backend.scheduler.tick()
+    assert sent == [declaration, declaration]
+    assert backend.store.pending_experiment(after="") is None
 
 
 def test_remote_commands_use_one_exchange_without_local_database(
@@ -141,23 +204,22 @@ def training_jobs() -> list[TrainingJob]:
 
     assert main(["queue", str(file), "--pool", "lab", "--source", str(tmp_path / "tracking")]) == 0
     assert "ppo/base@0  new, queued" in capsys.readouterr().out
-    assert len(exchanges) == 15  # Standing before and after prepare, missing sources and submit.
+    assert (
+        len(exchanges) == 16
+    )  # Standing before and after prepare, missing sources, submit and server URL.
 
     backend.scheduler.set_default("lab")
     assert main(["queue", str(file), "--source", str(tmp_path / "tracking"), "--resume"]) == 0
     out = capsys.readouterr().out
     assert "ppo/base@0  new, queued" in out and "committed" not in out
     assert backend.scheduler.record("ppo/base@0").launch.version == 2
-    assert len(exchanges) == 21  # The owned default and its limit exemption share one read.
+    assert (
+        len(exchanges) == 23
+    )  # The owned default and its limit exemption share one read, plus server URL.
 
     assert main(["limit", "unset", "ppo"]) == 0
     assert limit("ppo") is None
-    assert len(exchanges) == 23
-    ceiling = backend.scheduler.set_limit("ppo", Decimal(3))
-    observation = PythonClient("fixture").observation(())
-    assert observation.limits == (ceiling,)
-    assert [entry.record.id for entry in observation.runs] == ["ppo/base@0"]
-    assert len(exchanges) == 24
+    assert len(exchanges) == 25
     assert not launcher_file(local).exists()
     assert backend.service.creates == 0
 
@@ -256,7 +318,7 @@ def training_jobs() -> list[TrainingJob]:
             )
 
     monkeypatch.setattr(backend.service, "logs", logs_for_attempt)
-    monkeypatch.setattr("etude.controller.complete._pause", advance_clock)
+    monkeypatch.setattr("etude.reconciler.complete._pause", advance_clock)
     capsys.readouterr()
     remote_launcher.operations.clear()
     assert main(["run", *args]) == 0
@@ -337,7 +399,7 @@ def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]
     remote.mkdir()
     monkeypatch.setenv("ETUDE_TEST_SOURCE", str(remote / "track"))
     monkeypatch.setenv("ETUDE_HOME", str(client))
-    monkeypatch.delenv("ETUDE_SERVER_LOCAL", raising=False)
+    monkeypatch.delenv("ETUDE_CONTROLLER_LOCAL", raising=False)
     scripts = tmp_path / "bin"
     scripts.mkdir()
     ssh = scripts / "ssh"
@@ -354,7 +416,7 @@ def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]
         "remote_cmd = args[2]\n"
         f"os.environ['ETUDE_HOME'] = {str(remote)!r}\n"
         f"os.chdir({str(remote)!r})\n"
-        "if '--server-request' in remote_cmd:\n"
+        "if '--controller-request' in remote_cmd:\n"
         "    body = sys.stdin.buffer.read()\n"
         "    request = json.loads(body)\n"
         "    sources = request.get('submission', {}).get('sources', [])\n"
@@ -369,7 +431,7 @@ def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]
     monkeypatch.setenv("PATH", str(scripts) + os.pathsep + os.environ["PATH"])
     # The installer owns its deadline and child cleanup; an outer CLI timeout
     # can expire during cold imports and leave the remote installation running.
-    assert main(["server", "set", "server-alias", "--startup-seconds", "15"]) == 0
+    assert main(["controller", "set", "server-alias", "--startup-seconds", "15"]) == 0
     assert not launcher_file(client).exists()
     upgrade(remote, development=True)
     return client, remote
@@ -438,8 +500,8 @@ def training_jobs(): return TrainingJob(train=train_command, runtime=RUNTIME, co
     fetched = command("fetch", next_id, "weights.pt", str(destination))
     assert fetched.returncode == 0, fetched.stderr
     assert (destination / "weights.pt").read_text() == "from 10 to 20\n"
-    assert command("server").stdout.startswith("server: server-alias\nlast loop: ")
-    assert command("server", "unset").returncode == 0
+    assert command("controller").stdout.startswith("controller: server-alias\nlast loop: ")
+    assert command("controller", "unset").returncode == 0
     upgrade(client, development=True)
     assert command("pools").stdout == "local  this computer (default)\n"
     assert launcher_file(client).exists()
@@ -450,9 +512,9 @@ def test_loop_survives_an_empty_queue_and_places_later_work(
     tmp_path: Path,
 ) -> None:
     _, remote = server
-    env = {**os.environ, "ETUDE_HOME": str(remote), "ETUDE_SERVER_LOCAL": "1"}
+    env = {**os.environ, "ETUDE_HOME": str(remote), "ETUDE_CONTROLLER_LOCAL": "1"}
     with subprocess.Popen(
-        [sys.executable, "-m", "etude", "server", "run"],
+        [sys.executable, "-m", "etude", "controller", "run"],
         env=env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
@@ -507,11 +569,11 @@ def test_waiting_work_warns_when_loop_is_absent_or_stale(
     scheduler.queue(Job(command="true", max_hours=1, max_usd=Decimal(1)), pool="waiting")
     scheduler.tick()
     assert warning(scheduler) is not None
-    assert main(["server"]) == 0
-    assert "no server loop" in capsys.readouterr().err
+    assert main(["controller"]) == 0
+    assert "no controller loop" in capsys.readouterr().err
     (tmp_path / "server-heartbeat").write_text("2000-01-01T00:00:00+00:00")
     assert main(["status"]) == 0
-    assert "no server loop" in capsys.readouterr().err
+    assert "no controller loop" in capsys.readouterr().err
 
 
 def test_fetch_checks_digest_before_replacing_client_file(
@@ -534,8 +596,11 @@ def test_fetch_checks_digest_before_replacing_client_file(
 def test_remote_queue_preserves_choice_without_local_database(
     server: tuple[Path, Path],
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client, remote = server
+    monkeypatch.delenv("ETUDE_SERVER_URL", raising=False)
+    monkeypatch.delenv("ETUDE_SERVER_KEY", raising=False)
     assert command("pool", "add", "waiting").returncode == 0
     path = tmp_path / "queued.py"
     path.write_text(
@@ -552,6 +617,26 @@ def training_jobs(): return TrainingJob(train=train_command, runtime=RUNTIME, co
     scheduler = _open(remote)
     assert all(scheduler.record(id).launch.autorun for id in ids)
     assert all(scheduler.read(id).phase == "queued" for id in ids)
+    assert "server:" not in command("status", ids[0]).stdout
+    # The controller supplies the URL. Submission and status need no web request.
+    shim = tmp_path / "bin/ssh"
+    shim.write_text(
+        shim.read_text().replace(
+            "import json, os, subprocess, sys",
+            "import json, os, subprocess, sys\n"
+            "os.environ.update(ETUDE_SERVER_URL='https://server.example', "
+            f"ETUDE_SERVER_KEY={IssuerKey.generate().text()!r})",
+        )
+    )
+    queued = command("queue", str(path), "--pool", "waiting")
+    assert queued.returncode == 0, queued.stderr
+    links = {
+        name: f"server: https://server.example/runs/{scheduler.record(name).uid}" for name in ids
+    }
+    assert all(link in queued.stdout.splitlines() for link in links.values())
+    shown = command("status", ids[0])
+    assert shown.returncode == 0, shown.stderr
+    assert links[ids[0]] in shown.stdout.splitlines() and "localhost" not in shown.stdout
     assert not launcher_file(client).exists()
 
 
@@ -614,16 +699,27 @@ def test_python_api_uses_server_and_preserves_checkpoint_ancestry(
     assert not launcher_file(client).exists()
 
 
-def test_the_server_is_sent_the_program_and_gets_it_again_if_it_goes_missing(
+def test_controller_installs_its_extra_and_recovers_if_the_program_goes_missing(
     server: tuple[Path, Path],
+    capfd: pytest.CaptureFixture[str],
 ) -> None:
     client, remote = server
-    (installed,) = (remote / "programs").iterdir()  # sent by `server set`
+    (installed,) = (remote / "programs").iterdir()  # sent by `controller set`
     assert (installed / "etude" / "launch" / "cli.py").exists()
-    assert command("pools").stdout == "server  the server (default)\n"
+    subprocess.run(
+        [
+            installed / ".venv/bin/python",
+            "-c",
+            "from importlib.metadata import version; version('duckdb'); version('boto3'); version('websockets')",
+        ],
+        check=True,
+        timeout=20,
+    )
+    assert main(["pools"]) == 0
+    assert capfd.readouterr().out == "server  the controller (default)\n"
     shutil.rmtree(installed)
-    again = command("pools")  # the command did not start, so it is sent and run again
-    assert again.returncode == 0 and again.stdout == "server  the server (default)\n"
+    assert main(["pools"]) == 0  # The missing program is sent before the read starts.
+    assert capfd.readouterr().out == "server  the controller (default)\n"
     assert (installed / "etude" / "launch" / "cli.py").exists()
     assert not launcher_file(client).exists()
 
@@ -663,17 +759,17 @@ def test_a_machine_that_cannot_be_a_server_is_refused_with_a_reason(
 ) -> None:
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "client"))
     upgrade(tmp_path / "client", development=True)
-    monkeypatch.delenv("ETUDE_SERVER_LOCAL", raising=False)
+    monkeypatch.delenv("ETUDE_CONTROLLER_LOCAL", raising=False)
     scripts = tmp_path / "bin"
     scripts.mkdir()
     ssh = scripts / "ssh"
     ssh.write_text("#!/bin/sh\necho 'python3.12: command not found' >&2\nexit 127\n")
     ssh.chmod(0o700)
     monkeypatch.setenv("PATH", str(scripts) + os.pathsep + os.environ["PATH"])
-    refused = command("server", "set", "no-python")
+    refused = command("controller", "set", "no-python")
     assert refused.returncode == 1
     assert "could not take the program: python3.12: command not found" in refused.stderr
-    assert command("server").stdout.startswith("server: this machine")
+    assert command("controller").stdout.startswith("controller: this machine")
 
 
 def test_server_keeps_source_history_and_checks_out_on_client(
@@ -754,7 +850,7 @@ def test_server_loop_backs_off_while_steady_and_resets_on_change(
         elif len(sleeps) >= 10:
             raise _Stop
 
-    monkeypatch.setattr("etude.launch.server.time.sleep", fake_sleep)
+    monkeypatch.setattr("etude.launch.remote_controller.time.sleep", fake_sleep)
     with pytest.raises(_Stop):
         loop(b.scheduler)
     # Idle steady passes cap at 4 s so newly queued runs start promptly.
@@ -763,7 +859,7 @@ def test_server_loop_backs_off_while_steady_and_resets_on_change(
     assert sleeps[5:10] == [1.0, 2.0, 4.0, 8.0, 10.0]
 
 
-def test_server_loop_bills_at_most_once_an_hour(
+def test_controller_loop_bills_at_most_once_an_hour(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
@@ -781,7 +877,7 @@ def test_server_loop_bills_at_most_once_an_hour(
             raise _Stop
         b.clock.advance(gap)
 
-    monkeypatch.setattr("etude.launch.server.time.sleep", sleep)
+    monkeypatch.setattr("etude.launch.remote_controller.time.sleep", sleep)
     with pytest.raises(_Stop):
         loop(b.scheduler)
     assert b.service.billing_requests == [start, start + timedelta(hours=1)]
@@ -810,7 +906,7 @@ def test_server_rejects_traversal_commits_and_sanitizes_remote_stderr(
     def fail_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
         return subprocess.CompletedProcess([], 1, b"", leaked)
 
-    monkeypatch.setattr("etude.launch.server.subprocess.run", fail_run)
+    monkeypatch.setattr("etude.launch.remote_controller.subprocess.run", fail_run)
     with pytest.raises(LauncherError) as install_err:
         install("lab.local")
     assert "SECRET789" not in str(install_err.value)

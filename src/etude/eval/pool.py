@@ -55,7 +55,11 @@ class _Lane:
     def environment(self, index: int, scratch: Path) -> dict[str, str]:
         threads = self.cpus if self.device == "cpu" else 1
         return {
-            **os.environ,
+            **{
+                key: value
+                for key, value in os.environ.items()
+                if not key.startswith("ETUDE_SERVER_")
+            },
             "PYTHONPATH": os.pathsep.join(sys.path),
             "ETUDE_EVAL_WORKERS": str(self.workers),
             "ETUDE_EVAL_WORKER_INDEX": str(index),

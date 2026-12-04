@@ -229,6 +229,8 @@ def handle_add(home: Path, request: dict[str, Any]) -> dict[str, Any]:
             for dest, body in staged:
                 if not dest.exists():
                     _write_bytes(dest, base64.b64decode(body))
+            if (grant := request.get("server_grant")) is not None:
+                _write_bytes(home / ".server" / f"{attempt}.json", json.dumps(grant).encode())
             _write_bytes(target, json.dumps(work).encode())
         if request.get("finish"):
             (home / "finish").touch()
@@ -363,6 +365,7 @@ def install_archive(
     home: Path | None = None,
     action: str | None = None,
     links: dict[str, str] | None = None,
+    controller: bool = False,
 ) -> tuple[Path, dict[str, Any], types.ModuleType]:
     """Load stdlib bootstrap modules from `code` and install its digest environment."""
     with zipfile.ZipFile(io.BytesIO(code)) as archive:
@@ -386,7 +389,7 @@ def install_archive(
         )
         failed = False
         try:
-            root: Path = namespace["install"](code)
+            root: Path = namespace["install"](code, controller=controller)
         except Exception as error:
             failed = True
             logging_mod.write_log("client install", sys.modules["etude.errors"].explain(error))
@@ -578,9 +581,9 @@ def dispatch(call: dict[str, Any]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
-    if args and args[0] == "--install":
+    if args and args[0] == "--install-controller":
         os.environ["ETUDE_STARTUP_DEADLINE"] = args[1] if len(args) > 1 else ""
-        install_archive(sys.stdin.buffer.read())
+        install_archive(sys.stdin.buffer.read(), controller=True)
         return 0
     return dispatch(json.load(sys.stdin))
 

@@ -14,7 +14,17 @@ from etude.run import Run
 from etude.train.tracking import TrainingRun
 
 SOURCE = Path(__file__).resolve().parents[2] / "src"
-SHARED = ("run", "spec", "block_file", "errors", "storage", "records", "checkpoints")
+SHARED = (
+    "run",
+    "spec",
+    "block_file",
+    "errors",
+    "storage",
+    "records",
+    "checkpoints",
+    "push",
+    "publisher",
+)
 
 
 def _imports(package: str) -> dict[Path, set[str]]:
@@ -54,14 +64,17 @@ def test_only_evaluation_composers_import_evaluation() -> None:
     composers = {
         SOURCE / "etude/__init__.py",
         SOURCE / "etude/cli.py",
-        SOURCE / "etude/controller/advance.py",
-        SOURCE / "etude/controller/check.py",
-        SOURCE / "etude/controller/declarations.py",
-        SOURCE / "etude/controller/inline.py",
+        SOURCE / "etude/reconciler/advance.py",
+        SOURCE / "etude/reconciler/check.py",
+        SOURCE / "etude/reconciler/declarations.py",
+        SOURCE / "etude/reconciler/inline.py",
         SOURCE / "etude/jobs.py",
+        SOURCE / "etude/recovery.py",
         SOURCE / "etude/experiment.py",
+        SOURCE / "etude/experiment_declaration.py",
         SOURCE / "etude/page.py",
-        SOURCE / "etude/controller/smoke.py",
+        SOURCE / "etude/reconciler/smoke.py",
+        SOURCE / "etude/server/store.py",
     }
     for path, names in _imports("etude").items():
         if not path.is_relative_to(SOURCE / "etude/eval") and path not in composers:

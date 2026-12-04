@@ -1,0 +1,1185 @@
+"""Postgres owns accepted evidence and independently versioned charts for the Etude Server.
+
+Ingest serializes on a run row. Projection reads a committed run snapshot without
+holding that lock, then publishes only if its revision still names that evidence.
+"""
+
+from __future__ import annotations
+
+import sys
+import time
+from collections import defaultdict
+from collections.abc import Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime
+from hashlib import sha256
+from itertools import groupby
+from pathlib import Path
+from threading import Lock
+from types import MappingProxyType
+from typing import Literal
+
+from psycopg import Connection
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+from psycopg_pool import ConnectionPool
+
+from etude.block_file import BlockFile, parse
+from etude.carriage import EVAL_BLOCK_PACK, OUTCOME_FILES, immutable
+from etude.checkpoints import CheckpointRecord
+from etude.errors import EtudeError, explain
+from etude.eval.block import Block
+from etude.eval.records import Environment, TournamentRun, find_line_experiments
+from etude.experiment_declaration import ExperimentDeclaration
+from etude.identity import resume_conflicts, run_address
+from etude.page import (
+    DEFAULT_REPORT,
+    _build_page,
+    _ReportRuns,
+    run_chart_data,
+)
+from etude.push import (
+    CLOCK_SKEW_SECONDS,
+    AttemptExit,
+    AttemptGrant,
+    AttemptObservation,
+    AttemptStatus,
+    ExperimentGrant,
+    IssuerKey,
+    evaluation_table,
+    member_folder,
+    split_run_key,
+)
+from etude.records import BUILT_IN_NAMES, RunOutcome, RunRecord, RunWriter
+from etude.report import Report
+from etude.run import DeclarationCache, LocatedRun, RunListing
+from etude.server.keys import configured_encryption_key, unwrap_key
+from etude.server.postgres import connection_string
+from etude.server.projection import (
+    AttemptProgress,
+    RunDetail,
+    RunRow,
+    checkpoint_table,
+    mean_pace,
+    panel_definition,
+)
+from etude.server.reports import (
+    ReportBuilds,
+    ReportCard,
+    ReportSummary,
+    render_report,
+    stale_report,
+)
+from etude.server.schema import check
+from etude.storage import ObjectVersion
+from etude.storage_timeout import StorageUnavailable
+from etude.train.block import decode
+from etude.train.read import read_located
+from etude.train.records import RowTable
+
+# Unknown key ids trigger a refresh at most this often.
+_KEY_REFRESH_SECONDS = 5.0
+
+type _ProjectionScope = Literal["run", "experiment", "report"]
+
+
+@dataclass(frozen=True)
+class _FileBody:
+    """Read a large immutable file after releasing the report snapshot."""
+
+    pool: ConnectionPool
+    run_uid: str
+    key: str
+    digest: str
+
+    def read(self) -> bytes:
+        with self.pool.connection() as db:
+            row = db.execute(
+                "SELECT body FROM run_files WHERE run_uid=%s AND key=%s AND sha256=%s",
+                (self.run_uid, self.key, self.digest),
+            ).fetchone()
+        if row is None:
+            raise StorageUnavailable(f"{self.run_uid}/{self.key}: report file missing")
+        return bytes(row[0])
+
+
+@dataclass(frozen=True)
+class _Evidence:
+    version: ObjectVersion
+    value: bytes | _FileBody
+
+
+class EvidenceSnapshot:
+    """Snapshot bytes and locators, with independent reads for immutable files."""
+
+    name = "Etude Server"
+
+    def __init__(self, db: Connection, scope: str, entries: dict[str, _Evidence]) -> None:
+        self._entries: Mapping[str, _Evidence] = MappingProxyType(entries)
+        info = db.info
+        location = sha256(f"{info.host}/{info.port}/{info.dbname}".encode()).hexdigest()[:20]
+        self._uri = f"etude-server://{location}/{scope}/"
+
+    def versions(self, prefix: str) -> dict[str, str]:
+        return {
+            key: entry.version for key, entry in self._entries.items() if key.startswith(prefix)
+        }
+
+    def keys(self, prefix: str) -> list[str]:
+        return sorted(self.versions(prefix))
+
+    def _entry(self, key: str) -> _Evidence:
+        try:
+            return self._entries[key]
+        except KeyError:
+            raise FileNotFoundError(key) from None
+
+    def get(self, key: str) -> bytes:
+        value = self._entry(key).value
+        return value.read() if isinstance(value, _FileBody) else value
+
+    def get_range(self, key: str, start: int, length: int) -> bytes:
+        return self.get(key)[start : start + length]
+
+    def uri(self, key: str) -> str:
+        return self._uri + key
+
+    def put(self, key: str, data: bytes) -> None:
+        raise TypeError("server evidence is read-only")
+
+    def put_file(self, key: str, path: Path) -> None:
+        raise TypeError("server evidence is read-only")
+
+    def delete(self, key: str) -> bool:
+        raise TypeError("server evidence is read-only")
+
+
+def _file(digest: str, at: datetime, body: bytes) -> _Evidence:
+    return _Evidence(ObjectVersion(digest, at), body)
+
+
+def _report_files(
+    db: Connection, pool: ConnectionPool, experiments: set[str], *, lines_only: bool
+) -> dict[str, dict[str, _Evidence]]:
+    # Relative seats only need learner provenance and checkpoint metadata.
+    keys = (
+        "AND kind IS DISTINCT FROM 'evaluation' AND "
+        "(key IN ('run.json','outcome.json') OR starts_with(key,'checkpoints/') "
+        r"OR key ~ '^metrics/[0-9a-f]{12}\.json$')"
+        if lines_only
+        else ""
+    )
+    files: dict[str, dict[str, _Evidence]] = {}
+    for uid, key, digest, at, body in db.execute(
+        f"""SELECT uid,key,sha256,modified_at,
+                   CASE WHEN NOT starts_with(key,'artifacts/') AND right(key,8)<>'.parquet'
+                        THEN body END
+            FROM runs JOIN run_files ON run_files.run_uid=runs.uid
+            WHERE experiment=ANY(%s) AND job IS NOT NULL {keys}""",
+        (sorted(experiments),),
+    ):
+        files.setdefault(uid, {})[key] = (
+            _file(digest, at, body)
+            if body is not None
+            else _Evidence(ObjectVersion(digest, at), _FileBody(pool, uid, key, digest))
+        )
+    return files
+
+
+def _report_listing(
+    db: Connection, experiment: str, files: dict[str, dict[str, _Evidence]]
+) -> RunListing:
+    entries: dict[str, _Evidence] = {}
+    declarations: DeclarationCache = {}
+    folders: dict[str, list[str]] = defaultdict(list)
+    for uid, evidence in sorted(files.items()):
+        if (declaration := evidence.get("run.json")) is None:
+            continue
+        assert isinstance(declaration.value, bytes)
+        record = RunRecord.model_validate_json(declaration.value)
+        root = uid + "/"
+        folders[uid].append(root)
+        projected = record.model_copy(update={"uid": uid})
+        if projected != record:
+            body = projected.model_dump_json().encode()
+            assert declaration.version.modified is not None
+            declaration = _file(sha256(body).hexdigest(), declaration.version.modified, body)
+        declarations[root + "run.json"] = declaration.version, projected
+        members = {member for member in record.members or () if member + "/run.json" in evidence}
+        for member in sorted(members):
+            member_file = evidence[member + "/run.json"]
+            member_body = member_file.value
+            assert isinstance(member_body, bytes)
+            nested = RunRecord.model_validate_json(member_body)
+            folder = root + member + "/"
+            # A member is its parent's: another group's declaration may name the same UID,
+            # so identity comes from the authorized parent UID and the member's path.
+            identity = sha256(folder.encode()).hexdigest()[:32]
+            folders[identity].append(folder)
+            declarations[folder + "run.json"] = (
+                member_file.version,
+                nested.model_copy(update={"uid": identity}),
+            )
+        for key, entry in evidence.items():
+            member, _ = split_run_key(key)
+            if not member or member in members:
+                entries[root + key] = entry
+        entries[root + "run.json"] = declaration
+    storage = EvidenceSnapshot(db, f"reports/{experiment}", entries)
+    return RunListing(
+        storage, storage.versions(""), folders=dict(folders), known=declarations, partial=True
+    )
+
+
+@dataclass(frozen=True)
+class _ReportEvidence:
+    listing: RunListing
+    experiments: tuple[str, ...]
+    revisions: dict[str, int]
+
+
+def _report_evidence(
+    db: Connection, pool: ConnectionPool, experiment: str, full: set[str], extra_lines: set[str]
+) -> _ReportEvidence:
+    files = _report_files(db, pool, full, lines_only=False)
+    tournaments = (
+        TournamentRun.model_validate_json(entry.value)
+        for run in files.values()
+        for key, entry in run.items()
+        if key.rsplit("/", 1)[-1] == "tournament.json" and isinstance(entry.value, bytes)
+    )
+    lines = (find_line_experiments(tournaments) | extra_lines) - full
+    if lines:
+        files.update(_report_files(db, pool, lines, lines_only=True))
+    experiments = tuple(sorted(full | lines))
+    revisions: dict[str, int] = dict(
+        db.execute(
+            """SELECT uid,accepted_rev FROM runs
+           WHERE experiment=ANY(%s) AND accepted_rev>0""",
+            (list(experiments),),
+        )
+    )
+    return _ReportEvidence(_report_listing(db, experiment, files), experiments, revisions)
+
+
+def _register_attempt(
+    db: Connection, grant: AttemptGrant, owner: str
+) -> tuple[int, str | None, bool]:
+    """Lock the run and register its attempt. Report whether its chart needs redrawing."""
+    uid, signed = grant.run_uid, grant.attempt_number
+    db.execute(
+        """INSERT INTO runs(uid,address,experiment,owner)
+           VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+        (uid, grant.run, grant.experiment, owner),
+    )
+    row: tuple[int, str | None, str, str] | None = db.execute(
+        "SELECT latest_attempt_number,kind,address,owner FROM runs WHERE uid=%s FOR UPDATE",
+        (uid,),
+    ).fetchone()
+    assert row is not None
+    latest, kind, address, bound = row
+    if address != grant.run:
+        raise EtudeError("run_address_mismatch", 422)
+    if bound != owner:
+        raise EtudeError("run_owner_mismatch", 403)
+    if signed is not None and signed < latest:
+        raise EtudeError("superseded_attempt", 409)
+    known = db.execute(
+        """SELECT number,attempt_id FROM attempts WHERE run_uid=%s
+           AND (number=%s OR attempt_id=%s)""",
+        (uid, signed, grant.attempt),
+    ).fetchall()
+    if known:
+        number, attempt = known[0]
+        if len(known) != 1 or attempt != grant.attempt or (signed is not None and number != signed):
+            raise EtudeError("server_attempt_conflict", 409)
+        if number < latest:
+            raise EtudeError("superseded_attempt", 409)
+        return number, kind, False
+    if grant.repair and signed is None and latest:
+        raise EtudeError("superseded_attempt", 409)
+    number = signed if signed is not None else latest + 1
+    db.execute(
+        "INSERT INTO attempts(run_uid,number,attempt_id) VALUES (%s,%s,%s)",
+        (uid, number, grant.attempt),
+    )
+    # Fence in-flight projections. A root checkpoint descriptor can share the outcome basename.
+    pending = db.execute(
+        """WITH cleared AS (
+               DELETE FROM run_files WHERE run_uid=%s
+               AND (key='outcome.json' OR right(key,13)='/outcome.json')
+               AND key<>'checkpoints/outcome.json'
+           )
+           UPDATE runs SET latest_attempt_number=%s,last_push_at=now(),
+               last_progress_at=NULL,attempt_state=NULL,machine=NULL,attempt_progress=NULL,
+               accepted_rev=accepted_rev+(accepted_rev>0)::int,
+               projection_rev=projection_rev+(projection_rev>published_rev)::int,
+               file_state=NULL WHERE uid=%s
+           RETURNING projection_rev>published_rev""",
+        (uid, number, uid),
+    ).fetchone()
+    assert pending is not None
+    return number, kind, pending[0]
+
+
+def _attempt_summary(number: int, status: AttemptStatus) -> str:
+    context = status.context
+    label = (
+        f"Attempt {number} of {context.max_attempts}"
+        if context.max_attempts is not None
+        else f"Attempt {number}"
+    )
+    return " · ".join(
+        part for part in (label, context.machine, context.hardware, status.cause) if part
+    )
+
+
+@dataclass(frozen=True)
+class _FileReceipt:
+    digest: str
+    body: bytes | None
+
+    @classmethod
+    def read(
+        cls, db: Connection, uid: str, keys: set[str], *, bodies: set[str]
+    ) -> dict[str, _FileReceipt]:
+        # Read metadata and prerequisites together. Only declarations need decoding.
+        return {
+            name: cls(digest, data)
+            for name, digest, data in db.execute(
+                """SELECT key,sha256,
+                          CASE WHEN key=ANY(%s) THEN body END
+                   FROM run_files WHERE run_uid=%s AND key=ANY(%s)""",
+                (sorted(bodies), uid, sorted(keys | bodies)),
+            )
+        }
+
+
+@dataclass(frozen=True, kw_only=True)
+class _RunFile:
+    """Facts established by the portable parser before taking the run's write lock."""
+
+    key: str
+    member: str
+    record: RunRecord | None
+    block: BlockFile | None
+    tables: frozenset[str]
+    evaluation: bool
+
+    def check_member(self, receipts: dict[str, _FileReceipt]) -> None:
+        if not self.member:
+            return
+        root = receipts.get("run.json")
+        if root is None:
+            raise EtudeError("server_block_prerequisites_pending", 409)
+        assert root.body is not None
+        declaration = RunRecord.model_validate_json(root.body)
+        if self.member not in (declaration.members or ()):
+            raise EtudeError("undeclared_server_member", 409)
+        if self.record and self.record.experiment != declaration.experiment:
+            raise EtudeError("server_member_experiment_mismatch", 422)
+
+    @classmethod
+    def read(cls, grant: AttemptGrant, key: str, digest: str, body: bytes) -> _RunFile:
+        member, name = split_run_key(key)
+        block = parse(name)
+        tables: set[str] = set()
+        evaluation = name.startswith("blocks/")
+        record = None
+        if block:
+            try:
+                columns = decode(body)
+            except (KeyError, OverflowError, IndexError, ValueError):
+                raise EtudeError("invalid_metric_block", 422) from None
+            if (
+                (columns.writer, columns.first, columns.last)
+                != (block.writer, block.first, block.last)
+                or block.first > block.last
+                or block.level > 2**31 - 1
+            ):
+                raise EtudeError("metric_block_name_mismatch", 422)
+        elif name == "run.json":
+            record = RunRecord.model_validate_json(body)
+            if (
+                run_address(record.id, record.experiment) != (member or grant.run)
+                or any(not member_folder(m) for m in record.members or ())
+                or (member and (record.members is not None or record.kind != "evaluation"))
+            ):
+                raise EtudeError("run_address_mismatch", 422)
+            if not member and record.uid is not None and record.uid != grant.run_uid:
+                raise EtudeError("server_run_uid_mismatch", 422)
+        elif name.startswith("checkpoints/"):
+            CheckpointRecord.model_validate_json(body)
+        elif name == "outcome.json":
+            RunOutcome.model_validate_json(body)
+        elif name.startswith("artifacts/"):
+            if name != f"artifacts/{digest}.json":
+                raise EtudeError("server_artifact_digest_mismatch", 422)
+            RowTable.model_validate_json(body)
+        elif name == "environment.json":
+            Environment.model_validate_json(body)
+        elif name == "tournament.json":
+            TournamentRun.model_validate_json(body, context={"experiment": grant.experiment})
+        elif name.endswith("/block.json"):
+            index = Block.model_validate_json(body, context={"experiment": grant.experiment})
+            if name != f"blocks/{index.name}/block.json":
+                raise EtudeError("server_block_name_mismatch", 422)
+            folder = key.rsplit("/", 1)[0]
+            for file in index.files:
+                if file != EVAL_BLOCK_PACK:
+                    if not evaluation_table(f"blocks/{index.name}/{file}"):
+                        raise EtudeError("invalid_server_file", 422)
+                    tables.add(f"{folder}/{file}")
+        elif not evaluation:
+            writer = RunWriter.model_validate_json(body)
+            if name != f"metrics/{writer.writer}.json":
+                raise EtudeError("writer_record_name_mismatch", 422)
+        return cls(
+            key=key,
+            member=member,
+            record=record,
+            block=block,
+            tables=frozenset(tables),
+            evaluation=evaluation,
+        )
+
+    def receipt(self, db: Connection, uid: str, kind: str | None) -> _FileReceipt | None:
+        """Check the current declaration, membership and dependencies under the run lock."""
+        required = set(self.tables)
+        if self.evaluation:
+            folder = self.member + "/" if self.member else ""
+            required.update(("run.json", folder + "environment.json"))
+            if self.member:
+                required.add(folder + "run.json")
+        bodies = {self.key} if self.record is not None else set()
+        if self.member:
+            bodies.add("run.json")
+        receipts = _FileReceipt.read(db, uid, required | {self.key}, bodies=bodies)
+        self.check_member(receipts)
+        if required - receipts.keys():
+            raise EtudeError("server_block_prerequisites_pending", 409)
+        if self.evaluation and not self.member and kind != "evaluation":
+            raise EtudeError("server_block_requires_evaluation", 422)
+        return receipts.get(self.key)
+
+
+def _check_declaration(prior: RunRecord, record: RunRecord) -> None:
+    """Check the scientific identity shared by the run's declarations."""
+    if (
+        (prior.uid is not None and record.uid is not None and prior.uid != record.uid)
+        or prior.experiment != record.experiment
+        or prior.kind != record.kind
+        or prior.job != record.job
+        or prior.members != record.members
+        or prior.continues != record.continues
+        or resume_conflicts(
+            config=record.config_json,
+            seed=record.seed,
+            prior_config=prior.config_json,
+            prior_seed=prior.seed,
+        )
+    ):
+        raise EtudeError("server_declaration_conflict", 409)
+
+
+@dataclass(frozen=True)
+class _Issuer:
+    key: IssuerKey
+    owner: str
+
+
+class ServerStore:
+    def __init__(self, url: str) -> None:
+        self._encryption_key = configured_encryption_key()
+        self.pool: ConnectionPool[Connection] = ConnectionPool(
+            connection_string(url), min_size=0, max_size=8, open=True
+        )
+        self._projector = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="etude-server-panels"
+        )
+        self._reporter = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="etude-server-reports"
+        )
+        self._projection_lock = Lock()
+        self._pending_projections: set[tuple[_ProjectionScope, str]] = set()
+        self._closed = False
+        self._keys_unavailable = False
+        self._reading_keys = Lock()
+        try:
+            with self.pool.connection() as db:
+                check(db)
+                self._keys = self._read_issuer_keys(db)
+                self._keys_read_at = time.monotonic()
+            self._reports = ReportBuilds()
+            self._projector.submit(self._reconcile_projections)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        with self._projection_lock:
+            self._closed = True
+            self._pending_projections.clear()
+        self._projector.shutdown(cancel_futures=True)
+        self._reporter.shutdown(cancel_futures=True)
+        self.pool.close()
+
+    def issuer_key(self, kid: str) -> IssuerKey | None:
+        """An unwrapped issuer key, refreshing the cache at most once per interval.
+
+        Unknown key ids cannot make unauthenticated traffic hold pool connections;
+        a failed refresh makes cache misses unavailable for that interval.
+        """
+        with self._reading_keys:
+            if kid not in self._keys and (
+                time.monotonic() - self._keys_read_at >= _KEY_REFRESH_SECONDS
+            ):
+                self._keys_read_at = time.monotonic()
+                try:
+                    with self.pool.connection() as db:
+                        keys = self._read_issuer_keys(db)
+                except Exception as error:
+                    self._keys_unavailable = True
+                    print(
+                        f"Etude Server: issuer keys: {explain(error)}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                else:
+                    self._keys = keys
+                    self._keys_unavailable = False
+            issuer = self._keys.get(kid)
+            if issuer is None and self._keys_unavailable:
+                raise EtudeError("server_keys_unavailable", 503)
+            return issuer.key if issuer else None
+
+    def _read_issuer_keys(self, db: Connection) -> dict[str, _Issuer]:
+        rows: list[tuple[str, str, bytes]] = db.execute(
+            """SELECT key_id,owner,wrapped_key FROM issuer_keys WHERE revoked_at IS NULL"""
+        ).fetchall()
+        return {
+            kid: _Issuer(unwrap_key(self._encryption_key, kid, owner, wrapped), owner)
+            for kid, owner, wrapped in rows
+        }
+
+    def _authorize(self, db: Connection, kid: str) -> str:
+        # A key row's only update is revocation. Check it in the accepting transaction.
+        issuer = self._keys.get(kid)
+        if issuer is not None:
+            row: tuple[int] | None = db.execute(
+                """SELECT 1 FROM issuer_keys
+                   WHERE key_id=%s AND revoked_at IS NULL""",
+                (kid,),
+            ).fetchone()
+            if row is not None:
+                return issuer.owner
+        raise EtudeError("server_key_revoked", 401)
+
+    @contextmanager
+    def _attempt(self, grant: AttemptGrant) -> Iterator[tuple[Connection, int, str | None]]:
+        with self.pool.connection() as db:
+            owner = self._authorize(db, grant.kid)
+            number, kind, pending = _register_attempt(db, grant, owner)
+            yield db, number, kind
+        if pending:
+            self._queue_projection(grant.run_uid)
+
+    def accept_observation(self, grant: AttemptGrant, observation: AttemptObservation) -> None:
+        position = observation.console.position if observation.console else -1
+        finished = observation.phase == "done"
+        body = Jsonb(observation.model_dump(mode="json"))
+        with self._attempt(grant) as (db, number, _):
+            # Render headers on every tab without reading a retained console or job config.
+            accepted = db.execute(
+                """UPDATE attempts SET producer_seq=%s,console_position=%s,finished=%s,
+                   summary=CASE WHEN controller_exit IS NULL THEN %s ELSE summary END,observation=%s
+                   WHERE run_uid=%s AND number=%s
+                   AND producer_seq < %s AND console_position <= %s
+                   AND ((NOT finished AND controller_exit IS NULL) OR %s)
+                   RETURNING controller_exit IS NOT NULL""",
+                (
+                    observation.producer_seq,
+                    position,
+                    finished,
+                    _attempt_summary(number, observation),
+                    body,
+                    grant.run_uid,
+                    number,
+                    observation.producer_seq,
+                    position,
+                    finished,
+                ),
+            ).fetchone()
+            if accepted is None:
+                # A lost HTTP reply can replay the same snapshot. It was already counted as a push.
+                replay = db.execute(
+                    """SELECT 1 FROM attempts WHERE run_uid=%s AND number=%s
+                       AND observation=%s""",
+                    (grant.run_uid, number, body),
+                ).fetchone()
+                if replay:
+                    return
+                raise EtudeError("server_attempt_conflict", 409)
+            if accepted[0]:
+                return
+            state = (
+                "finished" if observation.outcome == "succeeded" else observation.outcome
+            ) or observation.phase
+            db.execute(
+                """UPDATE runs SET last_push_at=now(),
+                   last_progress_at=coalesce(now()-make_interval(secs => %s),last_progress_at),
+                   attempt_state=%s,machine=%s,attempt_progress=%s
+                   WHERE uid=%s""",
+                (
+                    observation.progress_idle_seconds,
+                    state,
+                    observation.context.machine,
+                    AttemptProgress.of(observation).model_dump_json(),
+                    grant.run_uid,
+                ),
+            )
+
+    def accept_exit(self, grant: AttemptGrant, exited: AttemptExit) -> None:
+        """Retain controller facts under the existing fence and leave producer cursors alone."""
+        uid = grant.run_uid
+        # A controller can record a ledger exit before a job starts tracking.
+        with self._attempt(grant) as (db, number, _):
+            body = Jsonb(exited.model_dump(mode="json"))
+            accepted = db.execute(
+                """UPDATE attempts SET controller_exit=%s,summary=%s
+                   WHERE run_uid=%s AND number=%s AND controller_exit IS DISTINCT FROM %s
+                   RETURNING 1""",
+                (
+                    body,
+                    _attempt_summary(number, exited),
+                    uid,
+                    number,
+                    body,
+                ),
+            ).fetchone()
+            if accepted:
+                db.execute(
+                    """UPDATE runs SET attempt_state=%s,machine=%s,attempt_progress=%s,
+                       accepted_rev=accepted_rev+1
+                       WHERE uid=%s""",
+                    (
+                        "finished" if exited.outcome == "succeeded" else exited.outcome,
+                        exited.context.machine,
+                        AttemptProgress.of(exited).model_dump_json(),
+                        uid,
+                    ),
+                )
+
+    def accept_file(
+        self, grant: AttemptGrant, key: str, digest: str, modified: datetime, body: bytes
+    ) -> None:
+        file = _RunFile.read(grant, key, digest, body)
+        block = file.block
+        uid = grant.run_uid
+        with self._attempt(grant) as (db, _, kind):
+            record = file.record
+            old = file.receipt(db, uid, kind)
+            if old is not None:
+                if old.digest == digest:
+                    return
+                if record is not None:
+                    assert old.body is not None
+                    _check_declaration(RunRecord.model_validate_json(old.body), record)
+                elif immutable(key):
+                    raise EtudeError("server_evidence_conflict", 409)
+            if block:
+                cover = (
+                    uid,
+                    block.writer,
+                    block.first,
+                    block.last,
+                    block.first,
+                    block.last,
+                    block.level,
+                )
+                # Same ordering as block_file.select: wider coverage, then higher level.
+                if db.execute(
+                    """SELECT 1 FROM run_files WHERE run_uid=%s AND writer=%s
+                       AND seq_first<=%s AND seq_last>=%s
+                       AND (seq_first<>%s OR seq_last<>%s OR level>=%s) LIMIT 1""",
+                    cover,
+                ).fetchone():
+                    return
+                db.execute(
+                    """DELETE FROM run_files WHERE run_uid=%s AND writer=%s
+                       AND seq_first>=%s AND seq_last<=%s""",
+                    cover[:4],
+                )
+            db.execute(
+                """
+                INSERT INTO run_files(run_uid,key,sha256,body,modified_at,
+                                      writer,seq_first,seq_last,level)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                ON CONFLICT(run_uid,key) DO UPDATE SET sha256=excluded.sha256,body=excluded.body,
+                    modified_at=excluded.modified_at
+                """,
+                (
+                    uid,
+                    key,
+                    digest,
+                    body,
+                    modified,
+                    block.writer if block else None,
+                    block.first if block else None,
+                    block.last if block else None,
+                    block.level if block else None,
+                ),
+            )
+            if record is not None and not file.member:
+                kind = record.kind
+                db.execute(
+                    "UPDATE runs SET experiment=%s,job=%s,kind=%s WHERE uid=%s",
+                    (
+                        record.experiment or grant.run,
+                        record.job_name or record.name,
+                        kind,
+                        uid,
+                    ),
+                )
+            # Report freshness includes every file. An eval table, block index
+            # or member file cannot change the run's own status projection.
+            projects = not file.member and (
+                key in ("run.json", *OUTCOME_FILES)
+                or key.startswith("metrics/")
+                or (kind != "evaluation" and key.startswith("checkpoints/"))
+            )
+            updated = db.execute(
+                """UPDATE runs SET accepted_rev=accepted_rev+1,
+                       projection_rev=projection_rev+%s,last_push_at=now()
+                   WHERE uid=%s RETURNING experiment""",
+                (int(projects), uid),
+            ).fetchone()
+            assert updated is not None
+        if projects:
+            self._queue_projection(uid)
+        if file.evaluation and key.endswith("/block.json"):
+            self._queue_projection(updated[0], scope="report")
+
+    def _queue_projection(self, name: str, *, scope: _ProjectionScope = "run") -> None:
+        with self._projection_lock:
+            task = (scope, name)
+            if self._closed or task in self._pending_projections:
+                return
+            self._pending_projections.add(task)
+            worker = self._reporter if scope == "report" else self._projector
+            worker.submit(self._project_pending, scope, name)
+
+    def _project_pending(self, scope: _ProjectionScope, name: str) -> None:
+        with self._projection_lock:
+            if self._closed:
+                return
+            # Evidence committed during this projection can queue one follow-up.
+            self._pending_projections.remove((scope, name))
+        try:
+            if scope == "report":
+                self._refresh_report(name)
+            elif scope == "experiment":
+                self._refresh_projections(name)
+            else:
+                self._project(name)
+        except (Exception, SystemExit) as error:
+            print(
+                f"Etude Server: project {scope} {name}: {explain(error)}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    def accept_experiment(self, grant: ExperimentGrant, body: bytes) -> None:
+        digest = sha256(body).hexdigest()
+        if grant.sha256 != digest:
+            raise EtudeError("server_experiment_grant_mismatch", 403)
+        declaration = ExperimentDeclaration.model_validate_json(body)
+        if grant.experiment != declaration.experiment:
+            raise EtudeError("server_experiment_grant_mismatch", 403)
+        if declaration.declared_at.timestamp() > time.time() + CLOCK_SKEW_SECONDS:
+            raise EtudeError("server_experiment_declaration_in_future", 422)
+        record = declaration.model_dump(mode="json")
+        with self.pool.connection() as db:
+            owner = self._authorize(db, grant.kid)
+            changed = db.execute(
+                """INSERT INTO experiments(experiment,declared_at,owner,sha256,report,origin,tournaments)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s)
+                   ON CONFLICT(experiment) DO UPDATE SET declared_at=excluded.declared_at,
+                   owner=excluded.owner,sha256=excluded.sha256,report=excluded.report,origin=excluded.origin,
+                   tournaments=excluded.tournaments
+                   WHERE experiments.declared_at<excluded.declared_at""",
+                (
+                    declaration.experiment,
+                    declaration.declared_at,
+                    owner,
+                    digest,
+                    Jsonb(record["report"]) if declaration.report is not None else None,
+                    declaration.origin,
+                    Jsonb(record["tournaments"]),
+                ),
+            )
+            redraw = bool(changed.rowcount)
+        if redraw:
+            self._queue_projection(declaration.experiment, scope="experiment")
+            self._queue_projection(declaration.experiment, scope="report")
+
+    @staticmethod
+    def _panels(db: Connection, experiment: str) -> Report:
+        row = db.execute(
+            "SELECT report FROM experiments WHERE experiment=%s",
+            (experiment,),
+        ).fetchone()
+        return Report.model_validate(row[0]) if row and row[0] is not None else DEFAULT_REPORT
+
+    def _reconcile_projections(self) -> None:
+        if self._closed:
+            return
+        try:
+            self._refresh_projections()
+        except (Exception, SystemExit) as error:
+            print("Etude Server: " + explain(error), file=sys.stderr, flush=True)
+
+    def _refresh_projections(self, experiment: str | None = None) -> None:
+        # Find changed definitions from small summaries before reading any metric blocks.
+        where = (
+            "AND experiment=%s AND kind IS DISTINCT FROM 'evaluation'"
+            if experiment is not None
+            else ""
+        )
+        args: tuple[str, ...] = (experiment,) if experiment is not None else ()
+        with self.pool.connection() as db:
+            rows = db.execute(
+                f"""SELECT uid,experiment,kind,panel_definition,projection_rev,
+                           published_rev<projection_rev OR projection_error IS NOT NULL
+                    FROM runs WHERE projection_rev>0 {where}
+                    ORDER BY experiment,(kind='evaluation') IS TRUE""",
+                args,
+            ).fetchall()
+        for (name, evaluation), siblings in groupby(
+            rows, key=lambda row: (row[1], row[2] == "evaluation")
+        ):
+            if self._closed:
+                return
+            definition = None
+            if not evaluation:
+                with self.pool.connection() as db:
+                    definition = panel_definition(self._panels(db, name))
+            for uid, _, _, previous, revision, pending in siblings:
+                if self._closed:
+                    return
+                if not pending and previous == definition:
+                    continue
+                # Fence concurrent projections and preserve a new ingest's ownership of its run.
+                with self.pool.connection() as db:
+                    row = db.execute(
+                        """UPDATE runs SET projection_rev=projection_rev+1
+                           WHERE uid=%s AND projection_rev=%s RETURNING projection_rev""",
+                        (uid, revision),
+                    ).fetchone()
+                if row is not None:
+                    self._project(uid, expected_revision=row[0])
+
+    def _project(self, uid: str, *, expected_revision: int | None = None) -> None:
+        """Publish the chart projection if it still describes the current evidence."""
+        with self.snapshot() as view:
+            rows = view.db.execute(
+                """SELECT projection_rev,key,sha256,modified_at,body,experiment,kind
+                   FROM runs LEFT JOIN run_files ON runs.uid=run_files.run_uid
+                     AND (key=ANY(%s) OR key ~ '^metrics/[^/]+$'
+                          OR (kind IS DISTINCT FROM 'evaluation' AND starts_with(key,'checkpoints/')))
+                   WHERE runs.uid=%s AND published_rev<projection_rev
+                     AND projection_rev=coalesce(%s,projection_rev)""",
+                (["run.json", *OUTCOME_FILES], uid, expected_revision),
+            ).fetchall()
+            if not rows:
+                return
+            revision, _, _, _, _, experiment, kind = rows[0]
+            files = {key: _file(digest, at, body) for _, key, digest, at, body, _, _ in rows if key}
+            storage = EvidenceSnapshot(view.db, uid, files)
+            report = DEFAULT_REPORT if kind == "evaluation" else self._panels(view.db, experiment)
+        file_state = None
+        try:
+            record = RunRecord.model_validate_json(storage.get("run.json"))
+            run = LocatedRun(
+                name=record.name,
+                file=record.model_copy(update={"uid": uid}),
+                folders=("",),
+                partial=True,
+            )
+            data = read_located(storage, run, storage.keys(""), whole_blocks=True)
+            file_state = data.stored_state
+            evaluation = record.kind == "evaluation"
+            default_clock = next((c.name for c in record.clocks), BUILT_IN_NAMES[0])
+            clock = report.clock or default_clock
+            charts = (
+                run_chart_data(storage, data, report, clock)
+                if not evaluation and data.blocks
+                else None
+            )
+            checkpoints = checkpoint_table(data)
+            definition = None if evaluation else panel_definition(report)
+            headline = charts.headline if charts else None
+            reached = {} if evaluation else data.reached
+            pace = None if evaluation else mean_pace(data, reached)
+            error = None
+        except (Exception, SystemExit) as exc:
+            charts, error = None, explain(exc)
+            if file_state is None and "outcome.json" in files:
+                file_state = RunOutcome.model_validate_json(storage.get("outcome.json")).state
+        with self.pool.connection() as db:
+            if error is not None:
+                db.execute(
+                    """UPDATE runs SET projection_error=%s,file_state=%s
+                       WHERE uid=%s AND projection_rev=%s AND published_rev<projection_rev""",
+                    (error, file_state, uid, revision),
+                )
+                return
+            published = db.execute(
+                """UPDATE runs SET published_rev=projection_rev,projection_error=NULL,file_state=%s,
+                       reached=%s,headline=%s,latest=%s,panel_order=%s,panel_definition=%s,run_clock=%s,
+                       continuation=%s,pace=%s
+                   WHERE uid=%s AND projection_rev=%s AND published_rev<projection_rev""",
+                (
+                    file_state,
+                    Jsonb(reached) if reached else None,
+                    headline.model_dump_json(exclude_defaults=True) if headline else None,
+                    " · ".join(headline.latest()) if headline else None,
+                    headline.order if headline else None,
+                    definition,
+                    clock,
+                    Jsonb(record.continues.model_dump(mode="json")) if record.continues else None,
+                    Jsonb(pace.model_dump(mode="json")) if pace else None,
+                    uid,
+                    revision,
+                ),
+            )
+            if not published.rowcount:
+                return
+            if not evaluation:
+                # Keep checkpoints available while the run waits for its first block.
+                db.execute(
+                    """
+                    INSERT INTO run_charts(run_uid,overview,payload,checkpoints) VALUES (%s,%s,%s,%s)
+                    ON CONFLICT(run_uid) DO UPDATE SET overview=excluded.overview,payload=excluded.payload, checkpoints=excluded.checkpoints
+                    """,
+                    (
+                        uid,
+                        charts.overview if charts else "",
+                        charts.payload if charts else "",
+                        checkpoints,
+                    ),
+                )
+
+    @contextmanager
+    def snapshot(self) -> Iterator[Snapshot]:
+        with self.pool.connection() as db:
+            db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            yield Snapshot(db)
+
+    def _refresh_report(self, experiment: str) -> None:
+        with self.snapshot() as view:
+            ready = view.report_ready(experiment)
+        if ready:
+            # A page build already in progress may have missed the push that queued us.
+            self._reports.wait_for_build(experiment)
+            self.report(experiment, refresh=False)
+
+    def report(self, experiment: str, *, refresh: bool) -> str:
+        saved = None
+        if not refresh:
+            with self.pool.connection() as db:
+                saved = db.execute(
+                    """SELECT html,evidence=(
+                          SELECT coalesce(jsonb_object_agg(uid,accepted_rev),'{}'::jsonb)
+                          FROM runs WHERE experiment=ANY(reports.dependencies) AND accepted_rev>0
+                       ) AND declaration_sha256 IS NOT DISTINCT FROM (
+                          SELECT sha256 FROM experiments WHERE experiment=reports.experiment
+                       )
+                       FROM reports WHERE experiment=%s""",
+                    (experiment,),
+                ).fetchone()
+            if saved and saved[1]:
+                return str(saved[0])
+        try:
+            return self._reports.build(
+                experiment, lambda: self._build_report(experiment, refresh=refresh)
+            )
+        except (Exception, SystemExit) as error:
+            if saved:
+                print(explain(error), file=sys.stderr, flush=True)
+                return stale_report(str(saved[0]))
+            raise
+
+    def _build_report(self, experiment: str, *, refresh: bool) -> str:
+        if refresh:
+            self._refresh_projections(experiment)
+        with self.snapshot() as view:
+            with view.db.cursor(row_factory=dict_row) as cursor:
+                row = cursor.execute(
+                    """SELECT sha256,experiment,declared_at,report,origin,tournaments FROM experiments
+                       WHERE experiment=%s""",
+                    (experiment,),
+                ).fetchone()
+            digest = row.pop("sha256") if row else None
+            loaded = ExperimentDeclaration.model_validate(row) if row else None
+            report_definition = (loaded.report if loaded else None) or DEFAULT_REPORT
+            full = {experiment, *(inc.experiment for inc in report_definition.include)}
+            lines = find_line_experiments(loaded.tournaments) if loaded else set()
+            evidence = _report_evidence(view.db, self.pool, experiment, full, lines)
+            # Fence builds finishing out of order on separate web hosts.
+            started = view.now
+        page = _build_page(experiment, loaded, _ReportRuns(evidence.listing), retained=()).page
+        report = render_report(page, built=started)
+        with self.pool.connection() as db:
+            db.execute(
+                """INSERT INTO reports(experiment,html,built_at,declaration_sha256,headline,card_chart,runs_label,dependencies,evidence)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                   ON CONFLICT(experiment) DO UPDATE SET html=excluded.html,built_at=excluded.built_at,
+                   declaration_sha256=excluded.declaration_sha256,
+                   headline=excluded.headline,card_chart=excluded.card_chart,
+                   runs_label=excluded.runs_label,
+                   dependencies=excluded.dependencies,evidence=excluded.evidence
+                   WHERE reports.built_at<=excluded.built_at""",
+                (
+                    experiment,
+                    report.html,
+                    report.built,
+                    digest,
+                    report.headline,
+                    report.card_chart,
+                    report.runs_label,
+                    list(evidence.experiments),
+                    Jsonb(evidence.revisions),
+                ),
+            )
+        return report.html
+
+
+class Snapshot:
+    def __init__(self, db: Connection) -> None:
+        self.db = db
+        row = db.execute("SELECT now()").fetchone()
+        assert row is not None
+        self.now: datetime = row[0]
+
+    def open_experiments(self) -> tuple[str, ...]:
+        rows = self.db.execute(
+            """SELECT DISTINCT experiment FROM runs
+               WHERE last_push_at > %s-interval '10 minutes'
+               AND state IN ('running','setting_up') ORDER BY experiment""",
+            (self.now,),
+        )
+        return tuple(row[0] for row in rows)
+
+    def rows(self, experiment: str | None, *, observe: bool = False) -> list[RunRow]:
+        # Only the full cards render downsampled headlines. The experiment table needs the latest values.
+        headline = "headline" if experiment is None and not observe else "NULL AS headline"
+        latest = "latest" if experiment is not None else "NULL AS latest"
+        where = "" if experiment is None else "WHERE experiment=%s"
+        with self.db.cursor(row_factory=dict_row) as cursor:
+            rows = cursor.execute(
+                f"""SELECT uid,address,experiment,owner,first_push_at,job,state,last_push_at AS received,
+                       last_progress_at,reached,attempt_progress AS progress,run_clock,machine,
+                       published_rev AS revision,panel_order AS "order",
+                       panel_definition || ':' || run_clock AS definition,{headline},{latest}
+                    FROM runs {where} ORDER BY experiment,address,first_push_at,uid""",
+                () if experiment is None else (experiment,),
+            )
+            return [RunRow.model_validate(row) for row in rows]
+
+    def report_cards(self, *, observe: bool) -> dict[str, ReportCard]:
+        chart = "NULL" if observe else "card_chart"
+        return {
+            name: ReportCard(at, data)
+            for name, at, data in self.db.execute(
+                f"SELECT experiment,built_at,{chart} FROM reports"
+            )
+        }
+
+    def report_index(self) -> dict[str, ReportSummary]:
+        return {
+            name: ReportSummary(built, declared_at, owner, headline, label)
+            for name, built, declared_at, owner, headline, label in self.db.execute(
+                """SELECT visible.experiment,built_at,declared_at,owner,headline,runs_label
+                   FROM (SELECT DISTINCT experiment FROM runs) AS visible
+                   LEFT JOIN experiments USING (experiment)
+                   LEFT JOIN reports USING (experiment)
+                   ORDER BY visible.experiment"""
+            )
+        }
+
+    def report_ready(self, experiment: str) -> bool | None:
+        row = self.db.execute(
+            """SELECT CASE
+                 WHEN EXISTS(SELECT 1 FROM runs WHERE experiment=%s AND job IS NOT NULL) THEN true
+                 WHEN EXISTS(SELECT 1 FROM runs WHERE experiment=%s) THEN false END""",
+            (experiment, experiment),
+        ).fetchone()
+        assert row
+        return None if row[0] is None else bool(row[0])
+
+    def detail(
+        self, uid: str, *, tab: str, observe: bool, mounted: str | None = None
+    ) -> RunDetail | None:
+        payload = "NULL"
+        if not observe and tab in ("overview", "charts", "curves"):
+            payload = "overview" if tab == "overview" else "payload"
+        marks = "checkpoints" if not observe and tab in ("overview", "checkpoints") else "NULL"
+        join = (
+            ""
+            if marks == payload == "NULL"
+            else "LEFT JOIN run_charts ON run_charts.run_uid=runs.uid"
+        )
+        args: tuple[str, ...] = (uid,)
+        if mounted and payload != "NULL":
+            # Publication advances this revision for both evidence and changed panel definitions.
+            args = (mounted, uid)
+            payload = f"CASE WHEN runs.uid || '-' || published_rev::text <> %s THEN {payload} END"
+        attempt = "NULL"
+        if not observe and tab != "files":
+            attempt = (
+                """(CASE WHEN controller_exit IS NULL THEN observation
+                     ELSE controller_exit || jsonb_build_object('console',CASE
+                         WHEN observation->'console'->>'complete' = 'true'
+                              OR console_position >
+                                  coalesce((controller_exit->'console'->>'position')::bigint,-1)
+                         THEN observation->'console'
+                         ELSE controller_exit->'console' END) END)::text"""
+                if tab in ("console", "overview", "config")
+                else "CASE WHEN kind='evaluation' THEN coalesce(controller_exit,observation)::text END"
+            )
+        files = (
+            """ARRAY(SELECT key FROM run_files WHERE run_uid=runs.uid ORDER BY key)"""
+            if tab == "files" and not observe
+            else "ARRAY[]::text[]"
+        )
+        overview = tab == "overview" and not observe
+        facts = (
+            "latest,pace,continuation"
+            if overview
+            else "NULL AS latest,NULL AS pace,NULL AS continuation"
+        )
+        # A parent can publish after its child, so resolve the recorded UID on polls too.
+        parent = (
+            """(SELECT jsonb_build_object('uid',source.uid,'address',source.address)
+                FROM runs AS source WHERE source.uid=runs.continuation->>'parent_uid'
+                  AND source.experiment=runs.experiment AND source.uid<>runs.uid
+                  AND source.job IS NOT NULL AND source.kind IS DISTINCT FROM 'evaluation')"""
+            if tab == "overview"
+            else "NULL"
+        )
+        with self.db.cursor(row_factory=dict_row) as cursor:
+            row = cursor.execute(
+                f"""SELECT runs.uid,address,owner,published_rev AS revision,accepted_rev AS evidence_revision,
+                           last_push_at AS received,last_progress_at,projection_error AS error,
+                           {payload} AS payload,latest_attempt_number AS attempt_number,producer_seq AS sequence,
+                           state,summary,reached,attempt_progress AS progress,run_clock,
+                           {facts},{parent} AS parent,
+                           {attempt} AS attempt,{marks} AS checkpoints,experiment,kind,{files} AS files
+                    FROM runs {join} LEFT JOIN attempts ON attempts.run_uid=runs.uid
+                        AND attempts.number=runs.latest_attempt_number WHERE runs.uid=%s""",
+                args,
+            ).fetchone()
+        return RunDetail.model_validate(row) if row is not None else None

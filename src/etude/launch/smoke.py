@@ -8,7 +8,7 @@ and a second smoke does not build them again.
 
 `smoke_train` is the train step: each distinct job's smoke form (`Job.smoke`,
 applied by `tiny`) launched on that launcher's `local` pool, through the same
-path a real local run takes. `etude.controller.smoke` adds the experiment file's
+path a real local run takes. `etude.reconciler.smoke` adds the experiment file's
 evaluation and report; the Python client calls `smoke_train` alone. `Smoked`
 stamps each run with its own job's train step and the file's other steps, so
 a job without a smoke form is never recorded as passed beside one that has it.

@@ -12,12 +12,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from etude.cache import Cache
+from etude.cache import Cache, Fetched
 from etude.cli import main
 from etude.eval.match import environment
 from etude.eval.records import Code, Match, checkpoint_player
 from etude.experiment import observe
-from etude.storage import DirectoryStorage
+from etude.storage import DirectoryStorage, _StoredFile
 from etude.train.read import read
 from etude.train.state import read_state
 from tests.eval.games import play_checkpoint_folder
@@ -34,15 +34,15 @@ def test_local_seeds_share_one_input_copy_per_pass(
     source = tmp_path / "weights.pt"
     source.write_bytes(content)
     reads: list[int] = []
-    get_range = DirectoryStorage.get_range
+    read_file = _StoredFile.read
 
-    def measured(storage: DirectoryStorage, key: str, start: int, length: int) -> bytes:
-        body = get_range(storage, key, start, length)
-        if storage.root / key == source:
-            reads.append(len(body))
-        return body
+    def measured(file: _StoredFile, start: int, end: int | None, etag: str | None) -> Fetched:
+        fetched = read_file(file, start, end, etag)
+        if file.path == source:
+            reads.append(len(fetched.body))
+        return fetched
 
-    monkeypatch.setattr(DirectoryStorage, "get_range", measured)
+    monkeypatch.setattr(_StoredFile, "read", measured)
     file = tmp_path / "shared_inputs.py"
     file.write_text(f"""
 import json
@@ -517,7 +517,7 @@ def test_seconds_deadline_stops_before_the_first_step_when_expired(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
-    monkeypatch.setattr("etude.controller.local.time", SimpleNamespace(time=lambda: 0.0))
+    monkeypatch.setattr("etude.reconciler.local.time", SimpleNamespace(time=lambda: 0.0))
     file = tmp_path / "train.py"
     file.write_text(RECIPE)
     assert main(["train", str(file), "--seconds", "1"]) == 75

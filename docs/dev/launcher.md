@@ -19,12 +19,12 @@ to the bucket; on RunPod it deletes its own pod when delivery finishes, with an
 independent guardian bounding its lifetime. Supplying links for machines Etude
 did not make is outside this build.
 
-The bucket serves two purposes: results survive a deleted on-demand machine,
-and it is the only communication channel for a rented machine. The scheduler
-writes work and stop requests to the inbox; the worker reads it and uploads
-logs, progress and outputs. No inbound connection is needed. This computer and
-owned SSH hosts need no bucket; an owned host can optionally use one for records
-that outlive its disk. Only Amazon S3 is supported.
+The bucket carries control messages and retains results after a rented machine
+is deleted. The scheduler writes work and stop requests to the inbox. The
+worker reads it and uploads logs, progress and outputs. It can also push live
+observations to the Etude Server. Both connections are outbound from the
+worker. This computer and owned SSH hosts can run from disk. An owned host can
+use S3 or R2 to retain records independently of its disk.
 
 ## Retained launch evidence
 
@@ -113,176 +113,112 @@ for event in snapshot.diagnostics:
 ```
 
 Diagnostics read retained database facts without provider or
-bucket calls. With a server selected, those facts live on the server.
+bucket calls. With a controller selected, those facts live on the controller.
 Launch intent is recorded before the submitting client publishes its source.
 A spending limit refusal records the reason with the failed launch. If a client
 disconnects during preparation, logs show the launch as expired when its lease
 runs out. A source failure reported after the scheduler records expiry appears
 alongside the expiry reason.
 
-## The server
+## The controller
 
-The server holds the database and matches waiting runs to machines. No
-separate server is required: without a setting, CLI commands use this
+The controller holds the database and matches waiting runs to machines. No
+separate controller is required: without a setting, CLI commands use this
 computer's database and match while they run.
 
 ```sh
-etude server                         # selection, last loop time, waiting-work warning
-etude server set user@host           # an SSH address or configured alias
+etude controller                         # selection, last loop time, waiting-work warning
+etude controller set user@host           # an SSH address or configured alias
 etude launch job.py --rent l4
 etude logs --run RUN
 etude fetch RUN checkpoint.pt out
-etude server unset                   # use this computer again
+etude controller unset                   # use this computer again
 ```
 
-A **server** is another machine that holds the launcher's database and
-provider keys and runs the scheduler's loop; this computer is then its
-client. No server is required: without a setting, commands use this
-computer's database and match waiting runs to machines while they run.
+An SSH controller holds its own database and provider keys and can run the
+standing scheduler loop. Your terminal becomes its client.
 
 The setting is a small `server` file beside the local database, under
 `ETUDE_HOME` (default `~/.etude`). Setting or clearing it needs no database and
-moves no existing records. With a server selected, administrative commands and
+moves no existing records. With a controller selected, administrative commands and
 continuation run the same CLI there through the user's `ssh`. Experiment files,
-training, eval, smoke, reports, database maintenance and storage reads run where
+training, eval, smoke, reports and storage reads run where
 invoked. Launch/queue submit frozen intent; source checkout and fetch copy results
-here. These operations use the existing Python client for server evidence and
+here. These operations use the existing Python client for controller evidence and
 file transport. The remote database's built-in `local` pool
 is renamed `server`, including the default selection if it named `local`.
 It is never advertised as the client's local machine.
 
-`etude server set` installs this
-client's own package over SSH, where it and its environment are kept by digest under
-`ETUDE_HOME/programs`, and every later command runs that exact version. The two
+`etude controller set` installs this
+client's package with the `controller` extra over SSH. It keeps an environment
+under `ETUDE_HOME/programs/controller-DIGEST` and runs that exact version for
+each command. Worker environments under `ETUDE_HOME/programs/DIGEST` use the base
+install. The two
 sides therefore cannot be different versions; after the client changes, the
-next command sends the new code first. Commands never upgrade the server's
-launcher file: when it needs migrations, they refuse and you run
-`etude database upgrade` on the server itself ([Upgrading Etude](#upgrading-etude)).
-The server needs Python 3.12, uv
-and working SSH keys. If it cannot take the program, `server set` fails
+next command sends the new code first. Commands never upgrade the controller's
+launcher file. Use `etude controller upgrade` to apply migrations on the selected
+controller ([Upgrading Etude](#upgrading-etude)).
+The controller needs Python 3.12, uv
+and working SSH keys. If it cannot take the program, `controller set` fails
 with the reason and the setting is not changed.
 
-Commands on a server, and on any host reached by SSH, run through that
+Commands on a controller, and on any host reached by SSH, run through that
 account's login shell. A bare SSH command gets a minimal PATH, which on a Mac
 hides Homebrew's Python; the login shell gives the PATH a terminal there has.
 `ETUDE_REMOTE_PYTHON` names a Python other than `python3.12`.
 
-Provider and storage credentials belong in the server's own environment;
-the client sends none. How a server obtains them is not settled: a command
+Provider and storage credentials belong in the controller's own environment;
+the client sends none. How a controller obtains them is not settled: a command
 arriving over SSH does not see secrets that a terminal session there loads.
 
 The functions in `etude.launch.client` (`queue`, `launch`, `quote`, `status`,
 `wait`, `cancel`, `logs`, `fetch`, `standing`, `limit` and `limits`) use the
-selected server and return the same Python values; setting or unsetting an
+selected controller and return the same Python values; setting or unsetting an
 experiment limit stays on `Scheduler` and the CLI. An explicitly constructed
 `Scheduler` remains the owner of a local database.
 
 Launch reads the experiment file and config on the client and runs the
-controller's pass there. The server reserves the requests in `prepare_launch`
+reconcile pass there. The controller reserves the requests in `prepare_launch`
 before the client freezes and publishes source and sends the frozen runs
 and one source archive per repository/commit.
-The server stores archives under `ETUDE_HOME/sources` and can launch or
+The controller stores archives under `ETUDE_HOME/sources` and can launch or
 continue without a repository checkout. A pass reads the experiment's
-standing from the server. For an
+standing from the controller. For an
 on-demand or a default target, one further read returns the applicable spending
-limit. With a server selected, a bare `--source` name takes one read to
-resolve the server's stored bucket and region before the pass reads standing.
+limit. With a controller selected, a bare `--source` name takes one read to
+resolve the controller's stored bucket and region before the pass reads standing.
 An explicit path or URI skips that lookup.
 Each attached `etude run` poll reads standings and incremental retained job
 output in one SSH exchange. Fetch copies to the client's chosen directory and
 checks the returned digest before replacing its output.
 A lost SSH reply is an error; launch is not automatically retried.
 
-Run the standing loop on the server under a process supervisor:
+Run the standing loop on the controller under a process supervisor:
 
 ```sh
-etude server run
+etude controller run
 ```
 
 It uses the same matching operation as `wait`, but remains alive through an
 empty queue. It records the last completed pass in `server-heartbeat` beside
-the database. `etude server` and `status` warn when work is waiting and no
+the database. `etude controller` and `status` warn when work is waiting and no
 pass has completed in 30 seconds. Slow provider operations may also cause this
 warning. `wait` still exits when its runs finish. Workers read their own disk or
-bucket inboxes; they never need a reachable address for the server.
+bucket inboxes; they never need a reachable address for the controller.
 
-`etude view` serves HTTP in a separate process. Its background poll reads
-standing, experiment spending limits, requested consoles and local machine
-inventory in one database snapshot. It reads the heartbeat from `server-heartbeat`.
-The scheduler's `MachineStatus` records supply both `etude machines` and the view.
-Each unfinished attempt occupies a slot. With a selected server, the view batches
-standing, spending limits, heartbeat and requested console tails in one SSH
-exchange at most once every 30 seconds. Each tail carries the last 500 lines
-of the CLI transcript, the latest collection time and any gaps across the
-retained streams.
-
-The view indexes files and launcher standing independently under
-`ETUDE_HOME/views`. Each file pass compares the listed object versions and
-accepted report panels with the previous pass, including after a restart.
-Discovery lists once and publishes run metadata before any metric
-blocks or checkpoint records are read. Bucket declarations and changed
-outcomes are read concurrently. A completed training run with one matching
-writer needs only its declaration and outcome. Resumes and unfinished
-allocations use writer records to attribute the outcome.
-
-The index retains each run’s folders, keys and listed versions. A chart
-reader uses them to fetch one run without listing the bucket again. Each
-file poll charts Open and previously viewed runs first, then the other
-runs in a local directory. A chart generation contains the run’s curves,
-sealed clock positions, pace and checkpoints. Publishing it updates just
-the charted runs. The Machines page reads the same sealed clocks for its
-occupied slots. Opening a cold bucket run schedules its first
-chart on a separate thread and records the visit in SQLite. A failed read
-leaves its metadata visible and the run page shows the error. Open blocks can
-change the Files tab and last write between sealed chart generations.
-The experiment list reads the indexed headline panel from each run, preferring drawable ML series in
-report order before counters and diagnostics. If a run file is temporarily unavailable during a
-report edit, its dot remains. Its curve rejoins the card when its indexed panel
-matches the current report and clock. Local report declarations run separately. Each experiment keeps its last accepted panels through an
-incomplete edit.
-
-At commit, either publisher joins its new facts with the other source's last
-observation through `state_of`. Training submissions claim their full addresses
-first. A declared job and seed can also identify one unclaimed historical root.
-Both its stored address and its launcher link open that run. Continuations and
-independent repetitions keep their submitted addresses. If discovery fails, the index retains the previous listing and records the error. A directory traversal error
-invalidates the listing for both the index and report refresh. When a listed
-block disappears during charting, an already charted run keeps its curves
-and the start date of its last accepted listing. A cold run keeps its
-discovered metadata. The next file pass retries the chart.
-The index records an individual date only
-while a run is held. A second consecutive miss reports the affected address,
-including across a restart. Other runs take the new listing date. The silence
-check uses each run's accepted date. A failed launcher poll
-keeps that endpoint's last successful standing, inventory and console tails.
-A successful empty reply releases previously held runs.
-
-Status and graph requests read the committed index. Only a successful launcher
-poll replaces the retained endpoint. Pages show its placement, aliases and
-console when it matches the selected endpoint. Opening a page that shows a
-console requests its tail for the next launcher poll until the last attempt’s
-transcript settles.
-A visible run tab reads the same indexed row every five seconds. Its change
-token covers the sealed inputs and report panels, displayed run facts, retained
-console and errors. The check skips the chart table. When only source ages
-advance, the browser updates their labels in place.
-
-The experiment table reads the latest labelled values indexed with each
-run’s headline panel. Only the selected Curves pane reads a full run chart.
-Its poll sends the mounted file generation so an unchanged chart stays in
-the browser. The Console pane requests its selected run’s retained tail
-through the same launcher poll as the standalone run page.
-
-The first indexed training or evaluation run makes its experiment report
-ready to build. Concurrent requests share one build. During an explicit
-refresh, readers can still open the previous report until the new HTML is ready.
+The controller signs each launched attempt's grant for `ETUDE_SERVER_URL`.
+The worker or courier publishes live status, console tails and sealed
+evidence directly to the [Etude Server](server.md). The scheduler sends the
+ledger's exit when it settles the attempt. The controller owns
+machine inventory, spending limits and launcher standing. Use `etude machines`,
+`etude limits` and `etude status` to read those records.
 
 ## Upgrading Etude
 
 ```sh
 uv sync --upgrade-package etude-sdk
-etude database status
-etude database upgrade
+etude controller
+etude controller upgrade
 etude status
 ```
 
@@ -294,12 +230,13 @@ All compatible clients and experiments share
 `$ETUDE_HOME/launcher.sqlite` (default `~/.etude`). Workers and their deadline
 guardians keep running during an upgrade.
 
-`database status` reads local schema evidence without credentials, network or
-record changes. SQLite provides a consistent snapshot of committed data, including
+`etude controller` reads schema evidence on the selected host without provider
+credentials or record changes. SQLite reads a consistent snapshot, including
 WAL data while compatible clients write. Inspection uses normal SQLite sidecar
 coordination and never copies the database.
-`database upgrade [--timeout SECONDS]` is an explicit local wait; its default
-allowance is unlimited. Python uses the same implementation:
+`etude controller upgrade [--timeout SECONDS]` explicitly upgrades the selected
+host's database. Omit the timeout for an unlimited allowance. Python uses the
+same implementation on the current host:
 
 <!-- implementation-reference -->
 ```python
@@ -334,13 +271,13 @@ Additive expansion retains old columns and defaults, so an older compatible
 client can continue using the same file. Breaking upgrades raise the reader
 floor; fresh clients refuse, and stale writers and scheduling passes stop before
 new actions. Requests already in flight can still complete and need reconciliation.
-A managed server hands over only to a validated installed program; otherwise it
+A managed controller hands over only to a validated installed program; otherwise it
 exits with a restart instruction. It never installs code during handover.
 
-Merged migration names and checksums travel in wheels and server archives.
+Merged migration names and checksums travel in wheels and controller archives.
 A merged-main build can explicitly upgrade an operational home before release.
 Unmerged or unproven migrations cannot advance operational state. Test them with
-`etude database upgrade --development` in an explicitly empty fixture home;
+`etude controller upgrade --development` in an explicitly empty fixture home;
 this is never an alternative home for real experiments or inherited work.
 There are no automatically selected copies. Snapshots are validation inputs,
 never independent queues to schedule.
@@ -360,6 +297,10 @@ reader floors. A `-- breaks: reason` header declares incompatible stored JSON
 changes even when DDL is additive. Prefer compatible expansion; a destructive
 contraction must name its preceding expansion and durably export superseded
 facts before SQL commits. Preserve shipped worker journal decoding.
+
+A migration may populate its own new nullable columns on existing rows. The
+upgrade checks the columns targeted by each backfill before keeping the older
+reader floor.
 
 ## Safeguards and bills
 
@@ -563,10 +504,10 @@ present or gone.
 
 The last row is the one to know about. The courier cannot delete with an
 upload-only grant (S3 without `sts:GetFederationToken`, or after a grant's
-temporary keys expire), and without a server the loop runs only
+temporary keys expire), and without a controller the loop runs only
 while a command such as `etude launch` or `etude wait` does. A run saving
 every five minutes then leaves twelve replaced saves an hour in the bucket
-until the next such command. `etude server run` keeps the loop running;
+until the next such command. `etude controller run` keeps the loop running;
 R2 grants and S3 federation grants delete on the machine and do not wait
 for it.
 
@@ -834,14 +775,14 @@ provisioning and execution, while provisioners and workers remain independent.
 
 | Level | Modules | States it owns |
 | --- | --- | --- |
-| Controller | `etude/controller/`; declarations and state types stay in `etude/jobs.py` and `etude/experiment.py` | experiment decisions from `queued`, `running`, `stopped`, `finished`, `failed` |
+| Reconciler | `etude/reconciler/`; declarations and state types stay in `etude/jobs.py` and `etude/experiment.py` | experiment decisions from `queued`, `running`, `stopped`, `finished`, `failed` |
 | Scheduler | `etude/launch/scheduler/`, composed with execution and persistence modules | `Phase`, `Outcome`, `Cause`, `Status` |
 | Provisioner | `etude/launch/provisioner/`, including `providers/` and `images.py` | `Machine.state`: `starting`, `available`, `unavailable`, `deleted` |
 | Worker | `etude/launch/worker/` | packet execution, local evidence and delivery |
 
-- **Controller.** `controller/advance.py` reads declarations, observes state
+- **Reconciler.** `reconciler/advance.py` reads declarations, observes state
   through `client.standing(experiment)` and storage, checks any stored limit
-  through `read_limit` in `server.py`, and calls `launch` or `queue`
+  through `read_limit` in `remote_controller.py`, and calls `launch` or `queue`
   for new work. It holds nothing between passes.
   Declaration reading, smoke and local composition live beside it.
 - **Scheduler.** `scheduler/loop.py` owns database writes, locks, runs, queue,
@@ -857,7 +798,7 @@ provisioning and execution, while provisioners and workers remain independent.
   `costs.py` holds dollar arithmetic and `placement.py`
   holds placement values; neither owns lifecycle state. `executor.py` composes
   startup (`startup.py`, `ssh.py`) with directory, SSH or bucket journals.
-  `server.py` forwards CLI commands and runs the standing loop; `source.py`
+  `remote_controller.py` forwards CLI commands and runs the standing loop; `source.py`
   freezes and publishes git source. These modules read no experiment file.
 - **Provisioner.** `provisioner/machines.py` defines allocations, requests,
   safeguards and definite capacity refusal. Provider implementations obtain
@@ -1011,7 +952,7 @@ names it: `at its machine limit (finishing: demo-cpu-d96e90953e46)`. Started
 workers execute their delivered work independently; a launched machine with
 an inbox is cleaned up on the next scheduling pass or at its own deadline.
 `launch` first acquires machines for the runs it can place. Each machine
-then takes waiting work that fits its remaining window. `etude server run` keeps matching new work
+then takes waiting work that fits its remaining window. `etude controller run` keeps matching new work
 after commands exit. Sweeps remain open.
 
 ## Layout and dependency rules
@@ -1024,10 +965,10 @@ SSH remains the connection to a host, including its disk.
 ```text
 etude/
   jobs.py  experiment.py
-  controller/  advance.py  declarations.py  smoke.py  local.py
+  reconciler/  advance.py  declarations.py  smoke.py  local.py
   train/  eval/
   launch/
-    client.py  server.py  cli.py  commands.py
+    client.py  remote_controller.py  cli.py  commands.py
     records.py  schemas.py  database.py  executor.py  source.py
     openssh.py  ssh.py  ssh_boot.py  startup.py  environment.py  errors.py
     scheduler/    loop.py  costs.py  placement.py
@@ -1039,12 +980,12 @@ etude/
 
 `tests/launch/test_layout.py` enforces the boundaries:
 
-- Workers cannot reach the scheduler, database, client, CLI or server through
+- Workers cannot reach the scheduler, database, client, CLI or controller through
   imports. Workers execute packets and return evidence, without placing runs.
-- The provisioner imports no scheduler, executor, database, client, server, CLI,
-  worker, `Job` or `RunRequest`. No launcher module imports the controller,
+- The provisioner imports no scheduler, executor, database, client, controller, CLI,
+  worker, `Job` or `RunRequest`. No launcher module imports the reconciler,
   `etude.jobs` or `etude.experiment`.
-- The scheduler imports no client, server, CLI, controller or concrete provider.
+- The scheduler imports no client, remote controller, CLI, reconciler or concrete provider.
   Its costs and placement modules cannot import the loop, database, execution,
   client or providers.
 - Concrete providers are selected in `client.py`; generic cleanup and package
@@ -1074,15 +1015,15 @@ in `cli.py`. Declarations do not change execution; every read is pinned at zero
 provider, bucket, SSH and git calls with no provider key set, and other current
 deviations remain pinned in counting tests. `status` answers as of the scheduler
 loop's last pass and prints when that was (`last loop: ...`); run `etude wait` or
-`etude server run` to move work along.
+`etude controller run` to move work along.
 
 | Kind | Commands | Allowed dependency | Expected result |
 | --- | --- | --- | --- |
-| Read | `status`, `runs`, `logs`, `pools`, `ondemands`, `machines`, `providers`, `storages`, `server`, `usage`, `limits` | database only | immediate answer with freshness |
+| Read | `status`, `runs`, `logs`, `pools`, `ondemands`, `machines`, `providers`, `storages`, `controller`, `usage`, `limits` | database only | immediate answer with freshness |
 | Ask | `queue`, `cancel`, `terminate`, `rent`, `pool` and `ondemand` mutations, `limit set`, `limit unset`, `default`, `machine add`, `provider set`, `storage add` | database only | recorded intent and an id where applicable |
 | Wait | `run`, `wait`, `launch` (with or without `--quote` or `--resume`), `availability`, `fetch`, `logs --follow`, `source`, `continue`, `report`, `view` | other machines with a time limit | completion or the limit |
 
-Server selection mutations are asks. `worker` and `server run` are waits
+Controller selection mutations are asks. `worker` and `controller run` are waits
 because they deliberately execute long-lived loops; they retain their existing
 lifetime rules. An experiment file's `training_jobs()` and `eval_jobs(state)` are input
 functions, not launcher commands. `queue` stays an ask for a file that takes no state;
@@ -1111,7 +1052,7 @@ safe to repeat with caller-chosen identities, restricts waits to watching, bound
 lists, states answer freshness and prevents one supply's trouble delaying another.
 Commands require only dependencies implied by their kind: reads work without
 provider keys or a network. The rest are documented expectations for the follow-up;
-this foundation does not enforce them, add ids or deadlines, or change server
+this foundation does not enforce them, add ids or deadlines, or change controller
 forwarding.
 
 ## Measurement and profiling
@@ -1222,9 +1163,9 @@ keeps a local run ref, and recovery needs that repository. Local refs also keep
 origin-backed source available while runs wait to be sent to workers.
 
 Workers receive tars and never need git keys. Tars under `ETUDE_HOME/sources`
-are transport caches, not the source record. With a server, the
+are transport caches, not the source record. With a controller, the
 submitting client snapshots and pushes, then sends the frozen metadata and tar.
-The server does not pull launch source itself in this build.
+The controller does not pull launch source itself in this build.
 
 A run displayed by `etude status` includes a source line, for example:
 
@@ -1248,7 +1189,7 @@ etude source RUN_ID                     # creates etude-source-RUN_ID
 ```
 
 `source` fetches the recorded commit from origin and checks it out detached in
-a new directory on the requesting client, including when a server is set.
+a new directory on the requesting client, including when a controller is set.
 It refuses an existing destination and does not use the tar cache. Local-only
 runs fetch from their original local repository. Both commands inspect history
 without advancing the queue. Ancestry needs git history: it uses the original
@@ -1304,8 +1245,8 @@ and returns pending; a lost reply never authorizes a second installer or worker.
 Image pull occurs before the in-machine guardian starts, so cleanup during that
 phase requires the scheduler's loop running and a confirmed provider identity.
 
-Server installation also accepts `startup_seconds` in Python and
-`etude server set ADDRESS --startup-seconds SECONDS`. The default is no
+Controller installation also accepts `startup_seconds` in Python and
+`etude controller set ADDRESS --startup-seconds SECONDS`. The default is no
 timeout; a configured allowance governs both the local wait and remote install.
 A timed-out wait is not proof the remote installation stopped. A log read retains
 its own explicitly chosen deadline. Downloads, SSH key generation, sshd startup
@@ -1657,8 +1598,8 @@ then out members, at most 20 followed by `and N more`. The CLI prints
 `etude usage --run RUN` reads the same retained evidence. `observed_at` is the
 latest included event timestamp, not a claim that remote evidence is current.
 The worker's ordinary synchronization/tick retains session events; the read
-never refreshes them. With a server selected, the public call still uses
-the existing SSH connection to that server; the database read itself contacts
+never refreshes them. With a controller selected, the public call still uses
+the existing SSH connection to that controller; the database read itself contacts
 no worker, provider or artifact store. Failed downloads and bootstrap runtime reads remain in
 session evidence when publication succeeds. Hard kills, missing journals and
 truncated operational logs leave unknown intervals.
@@ -1754,6 +1695,6 @@ Use a fresh `ETUDE_HOME` for offline integration proof and install the reviewed
 PR commit with `uv add 'etude-sdk @ git+https://github.com/loopflowstudio/etude@COMMIT'`.
 
 Replaced remote training saves are removed by the scheduler when worker grants
-only permit uploads. Keep `etude server run` or `etude wait` running for
+only permit uploads. Keep `etude controller run` or `etude wait` running for
 prompt cleanup; with neither, they remain until the next command that observes
 the worker journal. No hidden background process starts to remove them.

@@ -5,7 +5,7 @@ Offline reference for experiment authors and coding agents.
 ## Workflow
 
 Save the example below as `experiment.py` in a uv project with
-`etude-sdk[eval]` installed.
+`etude-sdk` installed.
 
 ```sh
 uv run etude check experiment.py
@@ -33,6 +33,18 @@ uv run etude run experiment.py --open
 - `etude launch` starts what fits and queues the rest (`--quote` prices the
   pass without submitting or renting); `etude queue` records intent without
   waiting for a provider. Running either again submits only missing work.
+- Etude's three roles are controller, server and worker. Workers run jobs on
+  local or rented compute with the base install.
+- `etude server upgrade` and `etude server run` run the
+  Postgres-backed Etude Server (`etude-sdk[server]`) for live curves, consoles
+  and reports. Set `ETUDE_SERVER_ENCRYPTION_KEY` on the server and run
+  `etude server key create` there to create an issuer key. Set `ETUDE_SERVER_URL`
+  and that `ETUDE_SERVER_KEY` where you train or launch. Jobs push experiment
+  declarations and run evidence. The server shows run and report owners.
+  Use `etude push experiment FILE` to update a declaration and
+  `etude push run RUN` to replay a run after an outage.
+- `etude controller` manages this computer or a remote SSH controller
+  (`controller set`, `unset`, `run`, `upgrade`).
 - Every command is one of three kinds: **read** (answers locally, never waits
   on another machine), **ask** (records intent and returns ids) or **wait**
   (contacts another machine and accepts an optional time limit).
@@ -196,11 +208,12 @@ def training_jobs() -> etude.TrainingJob[Config]:
     )
 ```
 
-Set your bucket URI and inject bucket credentials and a provider key through
-your secret store. Quote first and set the experiment ceiling before renting.
+Install `etude-sdk[controller]` for launching and S3/R2 bucket access. Set your
+bucket URI and inject bucket credentials and a provider key through your secret
+store. Quote first and set the experiment ceiling before renting.
 
 ```sh
-uv add 'etude-sdk[eval,s3]'
+uv add 'etude-sdk[controller]'
 export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo
 uv run etude run experiment.py --gpu L4 --quote
 uv run etude limit set --max-usd 5 experiment

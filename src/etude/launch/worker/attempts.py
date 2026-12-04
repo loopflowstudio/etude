@@ -55,13 +55,24 @@ from urllib.parse import unquote, urlsplit
 
 from etude.cache import Cache, Content
 from etude.errors import explain, sanitize
-from etude.launch.logging import Console, log_to
-from etude.launch.records import Cause, Outcome, Output, Prepared
+from etude.launch.logging import LIMIT, Console, log_to
+from etude.launch.records import Output, Prepared
 from etude.launch.runtime import PROBE, find_python, select_runtime
-from etude.launch.schemas import Finished, Packet, Work
-from etude.launch.storage.files import RESULT, append_usage, digest, read_result, write
+from etude.launch.schemas import ConsoleTail, Finished, Packet, Work, read_progress
+from etude.launch.storage.files import append_usage, digest, write
 from etude.launch.storage.transport import attribute, emit, observe
 from etude.launch.worker.prepared import key, prepare
+from etude.publisher import AttemptPublisher, AttemptState
+from etude.push import ConsoleObservation, ServerGrantTarget
+from etude.records import (
+    RESULT,
+    Cause,
+    Outcome,
+    RunProgress,
+    RunRecord,
+    clear_outcomes,
+    read_result,
+)
 from etude.spec import Input, Record, Runtime, number
 
 # Set when the worker is told to end: running phases stop as they would at SIGTERM.
@@ -155,7 +166,13 @@ def _lay_out(session: Path, home: Path, work: Work) -> tuple[dict[str, str], dic
         or name.startswith(("NVIDIA_", "CUDA_"))
     }
     # The job's own; Etude's names below win.
-    environment.update({variable.name: variable.value for variable in work.environment})
+    environment.update(
+        {
+            variable.name: variable.value
+            for variable in work.environment
+            if not variable.name.startswith("ETUDE_SERVER_")
+        }
+    )
     # The job may activate its own environment; never inherit the client's Python.
     client_bin = Path(sys.executable).parent
     environment["PATH"] = os.pathsep.join(
@@ -178,11 +195,11 @@ def _lay_out(session: Path, home: Path, work: Work) -> tuple[dict[str, str], dic
     out = shared / work.run / "out"
     out.mkdir(parents=True, exist_ok=True)
     environment["ETUDE_OUT"] = str(out)
-    write(home / "run", work.run)  # the courier reads it while this runs
     environment["ETUDE_ATTEMPT"] = work.attempt
     for name, value in (
         ("ETUDE_RUN", work.run.rsplit("/", 1)[-1]),
         ("ETUDE_RUN_ADDRESS", work.run),
+        ("ETUDE_RUN_UID", work.run_uid),
         ("ETUDE_JOB", work.job),
         ("ETUDE_JOB_NAME", work.job_name),
         ("ETUDE_EXPERIMENT", work.experiment),
@@ -611,6 +628,110 @@ def _commands(
     return result
 
 
+class AttemptJournal:
+    """Translate a session journal into samples for one publisher."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._tail = ConsoleTail()
+
+    def _console(self, finished: bool) -> ConsoleObservation | None:
+        try:
+            stream = (self.path / "log").open("rb")
+        except FileNotFoundError:
+            return None
+        with stream:
+            # Snapshot the end so a noisy producer cannot monopolize publication.
+            end = os.fstat(stream.fileno()).st_size
+            if end - self._tail.position > LIMIT:
+                self._tail = ConsoleTail(end - LIMIT)
+            tail = self._tail
+            stream.seek(tail.position)
+            while tail.position < end:
+                chunk = stream.read(min(end - tail.position, 65536))
+                if not chunk:
+                    break
+                tail.write(chunk)
+        return tail.observation(complete=finished and tail.position == end)
+
+    def read(self) -> AttemptState:
+        state = read_progress(self.path)
+        return AttemptState(
+            started_at=state.started_at,
+            progress=RunProgress(clocks=state.clocks, tally=state.tally, writers=state.writers),
+            finished_at=state.finished_at,
+            outcome=state.outcome,
+            cause=state.cause,
+            exit_code=state.exit_code,
+            console=self._console(state.finished_at is not None),
+        )
+
+
+def start_publisher(
+    session: Path,
+    attempt: str,
+    run: str,
+    *,
+    courier: bool = False,
+    halt: threading.Event | None = None,
+) -> AttemptPublisher | None:
+    private = session / ".server" / (attempt + ".json")
+    try:
+        target = ServerGrantTarget.model_validate_json(private.read_bytes())
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        print("Etude Server: cannot read attempt grant", file=sys.stderr, flush=True)
+        return None
+    try:
+        # Host paths may be links. The run and its contents belong to the job.
+        track = (session.parent.parent / "track").resolve()
+    except (OSError, RuntimeError) as error:
+        print("Etude Server: " + explain(error), file=sys.stderr, flush=True)
+        return None
+    journal = AttemptJournal(session / "attempts" / attempt)
+    publisher = AttemptPublisher(
+        track / run,
+        lambda: target,
+        journal.read,
+        courier=courier,
+        # The run marker follows work preparation and the worker accepting the attempt.
+        claimed=(journal.path / "run").exists if courier else None,
+        halted=None
+        if halt is None
+        else lambda: halt.is_set() and not (journal.path / "finished.json").exists(),
+    )
+    publisher.start()
+    return publisher
+
+
+@contextmanager
+def publish_attempt(
+    session: Path, attempt: str, run: str, halt: threading.Event, deadline: datetime | None
+) -> Iterator[None]:
+    if (session / "courier-claim").exists():
+        yield
+        return
+    publisher = start_publisher(session, attempt, run, halt=halt)
+    if publisher is None:
+        yield
+        return
+    try:
+        yield
+    finally:
+        publisher.finish(
+            min(5, max(0, (deadline - datetime.now(UTC)).total_seconds())) if deadline else 5
+        )
+
+
+def reset_outcomes(root: Path, work: Work) -> None:
+    """Clear the assigned run's inherited outcomes before exposing the attempt."""
+    prior = RunRecord.read(root)
+    if prior is not None and work.run_uid is not None and prior.uid not in (None, work.run_uid):
+        raise ValueError("run identity changed before resuming")
+    clear_outcomes(root, prior)
+
+
 def _attempt(session: Path, packet: Packet, work: Work) -> None:
     home = session / "attempts" / work.attempt
     stop = session / "stop" / work.attempt
@@ -619,6 +740,18 @@ def _attempt(session: Path, packet: Packet, work: Work) -> None:
     if packet.deadline is not None and _now() >= packet.deadline:
         return  # no time left: the launcher decides what that means
     home.mkdir(parents=True, exist_ok=True)
+    try:
+        if not (session / "courier-claim").exists():
+            reset_outcomes((session.parent.parent / "track").resolve() / work.run, work)
+    except (OSError, ValueError) as error:
+        (home / "log").write_text("run declaration failed: " + explain(error) + "\n")
+        return _finish(home, "lost", "setup_failed")
+    write(home / "run", work.run)
+    with publish_attempt(session, work.attempt, work.run, _halt, packet.deadline):
+        _run_attempt(session, home, stop, packet, work)
+
+
+def _run_attempt(session: Path, home: Path, stop: Path, packet: Packet, work: Work) -> None:
     if stop.exists():
         return _finish(home, "cancelled")
     try:

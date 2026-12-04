@@ -33,8 +33,9 @@ report locally before launching. No smoke rents compute, though your own game
 code can still call paid APIs. The tiny training run uses the job's
 `max_hours` if set and has a one-hour allowance if omitted.
 
-For an `r2://` delivery source, supply `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`
-and `R2_SECRET_ACCESS_KEY`, plus `R2_API_TOKEN` for granting rented machines
+Install `etude-sdk[controller]` for launching and S3/R2 bucket access. For an
+`r2://` delivery source, supply `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and
+`R2_SECRET_ACCESS_KEY`, plus `R2_API_TOKEN` for granting rented machines
 temporary access.
 
 ## Running an experiment
@@ -70,7 +71,7 @@ file's own training flags.
   exit before running the command.
 - **Stream and advance.** While attached to a launched target, `etude run`
   prints status changes (phase, steps or match tally, dollars, machine) and
-  retained job output as `ADDRESS | line`. With a selected SSH server, each
+  retained job output as `ADDRESS | line`. With a selected SSH controller, each
   poll reads statuses and new console output together. When an attempt ends
   before its job starts, it prints the tail of the bootstrap and worker logs.
   After `--resume`, the stream starts with the new attempts. Use
@@ -336,8 +337,8 @@ uv run etude run experiment.py --gpu L4
 
 Configure storage, provider and on-demand rows directly when you need custom
 CPU/memory/disk sizing, `--max > 1`, `--slots`, an hourly ceiling, a specific
-region or data center, CPU-only rentals, Colab, or a shared server. Substitute
-your bucket and inject credentials into the launcher's environment first:
+region or data center, CPU-only rentals, Colab, or a shared controller. Substitute
+your bucket and inject credentials into the controller's environment first:
 
 ```sh
 uv run etude storage add west --bucket YOUR_BUCKET --prefix etude/launch --provider s3 --region us-west-2
@@ -589,13 +590,10 @@ ppo  no spending limit
 
 `limit set` takes the experiment label. The ceiling covers every run with that
 label in one launcher database, including runs recorded before you set it.
-Clients sharing an `etude server` share its limit. Use `etude limits` to read
+Clients sharing an `etude controller` share its limit. Use `etude limits` to read
 totals and the last loop time from the database. This read needs no provider
 keys or provider calls. A `~` marks an estimated total, and `in flight` shows
 the portion held by launches awaiting admission or rental reconciliation.
-The experiment's Status tab in `etude view` shows the same ceiling and
-commitments above its runs. With no stored ceiling it shows the commitment
-from recorded launcher runs. A view with only run files shows `$0.00 committed`.
 
 An unfinished paid run commits the greater of its attributed spend and its
 job's `max_usd`. A finished run commits its attributed spend. Training,
@@ -689,13 +687,14 @@ explicitly lists that whole prefix so experiment-folder sources
 | `status`, `machines`, `logs` | Reads retained evidence; prints freshness/incompleteness. |
 | `wait` | Advances work until the selected runs finish and the machines rented for them are deleted. |
 | `logs --run RUN --follow --timeout SECONDS` | Collects new logs and follows them. |
-| `view [PATH]` | Shows run progress and the machines holding each run. |
+| `controller`, `controller set`, `unset`, `run`, `upgrade` | Manages the local or SSH controller, runs its scheduling loop and upgrades `launcher.sqlite`. |
+| `server run`, `server upgrade` | Serves the Postgres-backed Etude Server and applies its schema migrations. |
 | `cancel RUN` | Requests cancellation and cleanup. |
 | `fetch RUN FILE DIRECTORY` | Copies one file the run wrote into `DIRECTORY` and verifies its fingerprint. |
 
 Queued work needs a scheduling loop: an attached `etude run`, `etude wait`, a
-later scheduling command, or the optional server. An unattended queue does not
-run itself without one.
+later scheduling command, or the optional controller loop (`etude controller run`).
+An unattended queue does not run itself without one.
 `rent NAME --hours H --max-usd D` explicitly rents capacity;
 `terminate MACHINE` explicitly ends an idle rental. Both affect billing.
 Any machine `etude machines` lists as rented can be terminated, including one
@@ -707,12 +706,12 @@ free for the next launch, so `launch; wait; launch; wait` needs nothing in
 between. A machine rented by hand with `etude rent` is kept and does not hold
 `wait`. A launch issued while a machine is still finishing says which one:
 `at its machine limit (finishing: gpu-41840a01c3b1)`; `etude wait` clears it.
-`etude wait` and the server loop check every second after a run or machine
+`etude wait` and the controller loop check every second after a run or machine
 changes state, then back off to every 10 seconds while active state is steady,
 so a finished or cancelled run can take up to 10 seconds to notice; an idle
-server loop caps its backoff at 4 seconds so newly queued runs start promptly.
+controller loop caps its backoff at 4 seconds so newly queued runs start promptly.
 
-`etude wait` and `etude server run` also refresh bills at most once an hour
+`etude wait` and `etude controller run` also refresh bills at most once an hour
 per process. One-shot commands read retained costs. Queued jobs reuse offers
 for 60 seconds. Explicit `availability`, `--quote`, `rent` and `launch` fetch
 fresh offers. If background polling receives HTTP 429, it pauses for that
@@ -748,48 +747,69 @@ Run source is a git snapshot, and restarting on edited source is an explicit
 resume/continuation decision. The [source reference](dev/launcher.md#a-runs-source-in-git)
 explains recovery and retention.
 
-## The server
+## The controller
 
-The optional SSH server keeps the scheduler running independently of this
-terminal. Configure it with `etude server` commands; `etude server --help`
-lists setup, selection and run operations. Client calls use the selected server;
-tracking and reports read the chosen directory or bucket. `etude run --rent
-NAME` and `--pool NAME` run through the selected server with `--source`.
-Use a storage name from the server, a bucket URI or a path on this computer.
-To rent on the server, configure an on-demand and use `--rent NAME`.
-A local `etude view` polls the selected server for run placement, spending limits,
-scheduler heartbeat and requested consoles at most once every 30 seconds. Pass `--source` to read
-the corresponding run files. For a selected server, `/machines` names the host
-and points to `etude machines`. With a local launcher, that page shows machine
-windows and costs and links each occupied slot to its run. See the
-[live view guide](tracking.md#live-view).
+```sh
+uv run etude controller set me@mini.local
+uv run etude controller
+uv run etude controller upgrade
+```
 
-The server holds the provider credentials. Jobs receive only scoped grants.
+The launcher belongs to the controller role. Workers run jobs with the base
+install, and the shared Postgres server displays live results.
+
+The optional SSH controller keeps the scheduler running independently of this
+terminal (start its standing loop on that host with `etude controller run`).
+`etude controller set ADDRESS [--startup-seconds SECONDS]` installs
+`etude-sdk[controller]` on the host and saves the selection in the existing
+`~/.etude/server` file. `etude controller` reports the selected controller, its
+`launcher.sqlite` schema status and its last loop time. `etude controller unset`
+returns to this computer, and `ETUDE_CONTROLLER_LOCAL=1` bypasses the selection
+for one command.
+
+Client calls forward to the selected controller; tracking and reports read the
+chosen directory or bucket. `etude run --rent NAME` and `--pool NAME` run
+through the selected controller with `--source` (a storage name from the
+controller, a bucket URI or a path on this computer). To rent on the controller,
+configure an on-demand and use `--rent NAME`.
+
+The controller holds the provider credentials and spending limits. Jobs receive
+only scoped grants. Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` in the
+controller's environment so launched workers push live curves, attempt status,
+console tails and evaluation blocks to the shared
+[Etude Server](tracking.md#etude-server). `run`, `launch`, `queue`, `continue`
+and `status RUN` print the `server:` link. Follow its experiment breadcrumb to
+compare runs and open the report. Use `etude machines` and `etude limits` on
+the controller for machine inventory and billing.
 
 ## Upgrading Etude
 
 Commands that add launcher records can create a missing `launcher.sqlite`,
 including `limit set`, `storage add`, `provider set`, `ondemand add`,
-`pool add`, `machine add`, `server run`, `launch`, `queue` and `run` with a
+`pool add`, `machine add`, `controller run`, `launch`, `queue` and `run` with a
 launched target. Other commands that operate on existing records require an
-existing database. Run `etude database upgrade`
-explicitly when installing a newer release against an existing database.
+existing database. Inspect schema status with `etude controller` and run
+`etude controller upgrade` explicitly when installing a newer release against an
+existing database (forwarded automatically when a remote SSH controller is
+selected).
 The live machine inventory adds indexes to the launcher database, and stored
 experiment limits add a breaking migration that raises the reader floor so
 older clients sharing `launcher.sqlite` cannot admit runs past a stored limit.
-Run the upgrade on the computer holding that database, including a selected
-server, and upgrade every client that reads or writes it.
+Upgrade the controller holding that database and every client that reads or
+writes it. For the upgrade from `etude server run` to `etude controller run`,
+stop the old loop before upgrading and start the new loop afterward.
 Reads never create, migrate or silently select a backup of `launcher.sqlite`,
 and ordinary opens never migrate an existing database. Mixed client/worker
-releases must meet the release's reader floor. Keep the running server's
-version aligned with its database.
+releases must meet the release's reader floor. Keep the running controller's
+version aligned with its database. The Etude Server's Postgres database is
+upgraded separately with `etude server upgrade`.
 See [upgrade and migration rules](dev/launcher.md#upgrading-etude) for active
 runs and development databases.
 
 ## Launching from Python
 
 Import `launch`, `queue`, `status`, `wait`, `logs`, `cancel`, `quote`, `limit`
-and `limits` from `etude.launch.client`. They use the same selected server as
+and `limits` from `etude.launch.client`. They use the same selected controller as
 the CLI; `limit` and `limits` are read-only, while setting or unsetting limits
 uses `etude limit set`/`unset` or `Scheduler`.
 `etude.spec` defines `Job`, `RunRequest`, `Input`, `Variable`, `Until` and runtime

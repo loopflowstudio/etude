@@ -59,7 +59,7 @@ from etude.eval.records import (
     MatchRecord,
     Rollup,
 )
-from etude.records import Digest, Name, Record
+from etude.records import Digest, Name, Record, TableIdentifier
 from etude.storage import Storage
 
 if TYPE_CHECKING:
@@ -106,8 +106,8 @@ class Block(Record):
     writer: str
     written_ns: int = Field(ge=0)
     matches: tuple[MatchRecord, ...]
-    # Tables with a `TABLE.parquet` in the block.
-    tables: tuple[Name, ...] = ()
+    # Tables with a `TABLE.parquet` in the block; their names become table names.
+    tables: tuple[TableIdentifier, ...] = ()
     # The pack, `blobs.zip`, when the block keeps blobs; each blob by its SHA256.
     pack: Content | None = None
     blobs: dict[Digest, Span] = {}
@@ -120,6 +120,10 @@ class Block(Record):
     @property
     def name(self) -> str:
         return _name(self.written_ns, self.writer)
+
+    def match_rank(self, record: MatchRecord) -> str:
+        """Portable ordering of seals for one match in one run, greatest first."""
+        return f"{int(record.state == 'done')}{self.name}"
 
     @property
     def summed(self) -> tuple[Rollup, ...]:
@@ -377,7 +381,7 @@ def partial_totals(
     evaluate here, `rollup_sum_not_numeric` for a sum of text, and
     `rollup_needs_seat` for `player` or `opponents` over rows naming no seat.
     """
-    # Imported here: DuckDB is the optional `eval` extra.
+    # Load DuckDB only when reading an evaluation block.
     import duckdb  # noqa: PLC0415
 
     if not all(tables.get(table) for table in (rollup.table, *rollup.join)):

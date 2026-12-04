@@ -13,24 +13,58 @@ launcher database. Declarations omit it from run.json; providers are not represe
 
 from __future__ import annotations
 
+import fcntl
+import os
 import re
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager, suppress
 from datetime import datetime
 from hashlib import sha256
+from pathlib import Path
 from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StringConstraints, model_validator
 
 from etude.cache import Content
-from etude.carriage import within
+from etude.carriage import OUTCOME_FILES, open_directory, within
+from etude.errors import EtudeError
 from etude.spec import Job, Param, Smoke, SourcePosition
 
 __all__ = ("Record", "ArtifactRef", "Clock", "SourceKey")
 
 
 Name = Annotated[str, StringConstraints(min_length=1, max_length=200, pattern=r"^\S+$")]
+RunUid = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")]
 Writer = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{12}$")]
 Digest = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 Count = Annotated[int, Field(ge=0)]
+RESULT = "etude-result.json"
+
+Outcome = Literal[
+    "succeeded", "failed", "cancelled", "over_budget", "out_of_time", "lost", "stopped"
+]
+# Why infrastructure lost an attempt. Only "lost" attempts carry a cause.
+Cause = Literal[
+    "capacity_refused",
+    "setup_failed",
+    "input_undelivered",
+    "machine_lost_before_start",
+    "machine_lost",
+    "spot_machine_lost",
+    "create_unconfirmed",
+]
+
+
+@contextmanager
+def lock_records(path: Path) -> Iterator[int]:
+    """Hold the directory claim while reading and replacing its records."""
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
 
 # Author table and column names. A leading underscore is Etude's.
 TABLE_IDENTIFIER = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,62}$")
@@ -107,6 +141,7 @@ class Continuation(Record):
     """
 
     parent: SourceKey
+    parent_uid: RunUid | None = Field(default=None, exclude_if=lambda uid: uid is None)
     clock: Name
     value: float
 
@@ -133,11 +168,15 @@ class RunRecord(Record):
 
     Standalone writers have no execution specification. A launched run's config
     lives in its specification; its digest is derived from those exact bytes.
-    Historical nested run.json declarations decode here and are never rewritten.
+    Older declarations can lack the UID that distinguishes births of an address.
+    Readers ignore additive top-level fields within the declared schema version.
     """
+
+    model_config = ConfigDict(extra="ignore")
 
     schema_version: Literal[2] = 2
     id: str
+    uid: RunUid | None = Field(default=None, exclude_if=lambda uid: uid is None)
     experiment: str = ""
     namespace: str = "local"
     source_kind: str = "run"
@@ -158,6 +197,13 @@ class RunRecord(Record):
     submission: RunSubmission | None = Field(
         default=None, exclude_if=lambda submission: submission is None
     )
+
+    @classmethod
+    def read(cls, root: Path) -> Self | None:
+        try:
+            return cls.model_validate_json((root / "run.json").read_bytes())
+        except FileNotFoundError:
+            return None
 
     @model_validator(mode="before")
     @classmethod
@@ -203,6 +249,16 @@ class RunRecord(Record):
             raise ValueError("launched_config_belongs_to_spec")
         return self
 
+    def with_clocks(self, clocks: Iterable[Clock]) -> Self:
+        """Add compatible axes, keeping the declared default and labels."""
+        merged = {clock.name: clock for clock in self.clocks}
+        for clock in clocks:
+            if merged.setdefault(clock.name, clock).kind != clock.kind:
+                raise EtudeError("run_clock_conflict", 409, detail=clock.name)
+        if len(merged) == len(self.clocks):
+            return self
+        return type(self).model_validate({**dict(self), "clocks": tuple(merged.values())})
+
     @property
     def source_key(self) -> SourceKey:
         return SourceKey(namespace=self.namespace, kind=self.source_kind, source_id=self.name)
@@ -233,6 +289,16 @@ class RunRecord(Record):
         return self.id.removeprefix(self.experiment + "/")
 
 
+def clear_outcomes(root: Path, record: RunRecord | None) -> None:
+    """Remove the inherited ends before this run or group starts again."""
+    members = record.members if record is not None else None
+    for folder in (root, *(root / member for member in members or ())):
+        with suppress(FileNotFoundError), open_directory(folder) as directory:
+            for name in OUTCOME_FILES:
+                with suppress(FileNotFoundError):
+                    os.unlink(name, dir_fd=directory)
+
+
 class RunCounters(Record):
     """What the client could not deliver as chartable rows, reported by the client."""
 
@@ -243,7 +309,9 @@ class RunCounters(Record):
 
 
 class RunOutcome(Record):
-    """`outcome.json`: how a tracking attempt ended, including a planned stop."""
+    """How a tracking attempt ended. Readers ignore additive top-level fields."""
+
+    model_config = ConfigDict(extra="ignore")
 
     state: Literal["finished", "failed", "stopped"]
     counters: RunCounters
@@ -264,7 +332,7 @@ class RunWriter(Record):
     run: str | None = None
     started_ms: int
     host: str
-    # The launcher's RunAttempt, when it started this process.
+    # The allocation that started this writer, even when another delivers its files.
     attempt: str | None = None
     pod: str | None = None
     commit: str | None = None
@@ -308,3 +376,21 @@ class RunProgress(Record):
     clocks: dict[str, FiniteFloat] = Field(default_factory=dict)
     tally: Tally | None = None
     writers: tuple[RunWriter, ...] = ()
+
+
+def parse_result(raw: bytes | str | None) -> RunProgress:
+    """Validate job-owned progress once; unreadable or partial reports mean no progress."""
+    if raw is None:
+        return RunProgress()
+    try:
+        return RunProgress.model_validate_json(raw, strict=True)
+    except ValueError:
+        return RunProgress()
+
+
+def read_result(outputs: Path) -> RunProgress:
+    """Validate job-owned progress once; unreadable or partial reports mean no progress."""
+    try:
+        return parse_result((outputs / RESULT).read_bytes())
+    except OSError:
+        return RunProgress()

@@ -1,7 +1,7 @@
 # Tracking and reports
 
-This guide is for authors recording metrics, reading results, watching live runs
-and choosing a report; [training](training.md) owns learning state and
+This guide is for authors recording metrics, reading results, running the Etude
+Server and choosing a report; [training](training.md) owns learning state and
 checkpoints.
 
 ```python
@@ -38,9 +38,11 @@ match table path in [evaluation](evaluation.md).
 Local results live below `~/.etude/track`; `ETUDE_HOME` relocates Etude's home.
 Add destinations with
 `storages=[storage_from_uri("s3://bucket/runs")]` (from `etude.storage`).
-Install `etude-sdk[s3]` for S3 or R2. S3 uses normal AWS configuration; R2 uses
-`R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`. Inject secrets
-from your secret store; never put them in a declaration or checkpoint.
+Install `etude-sdk[controller]` for S3 or R2 bucket access—including
+`storage_from_uri`, `etude sync`, `etude report --source` and launching. S3
+uses normal AWS configuration; R2 uses `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and
+`R2_SECRET_ACCESS_KEY`. Inject secrets from your secret store; never put them
+in a declaration or checkpoint.
 
 Storage writes files, not an Etude-hosted database. A launched run's courier
 carries those files to its bucket. Readers see only delivered results. Retain
@@ -70,8 +72,12 @@ for run in runs:
 `read` and `read_all` read directories or buckets directly;
 there is no launcher in this path. A later attempt replaces earlier metrics
 from its first resumed coordinate, while old files remain inspectable.
+Copies with the same UID are read together. If independent runs share an
+address, pass `uid=...` to `read` or read from the specific directory or bucket.
 `etude.experiment.observe(storage, experiment)` supplies the `ExperimentState`
-used in declarations. [Evaluation](evaluation.md#querying) owns match SQL.
+used in declarations. Use `state.run(uid)` to select one repetition and
+`state.checkpoint(key, uid=uid)` when several producers recorded the same
+checkpoint key. [Evaluation](evaluation.md#querying) owns match SQL.
 
 ## Reports
 
@@ -102,15 +108,17 @@ uv run etude report examples --open
 ```
 
 `etude report` writes a self-contained, printable HTML page you can archive or
-commit to git. Omit the file path and pass `--experiment NAME` to build the
-default report for an experiment driven by `etude.Experiment(NAME)`. For a
-folder, it writes one page per experiment file and an `index.html` with their
-scores. `--watch SECONDS` rewrites on change.
+commit to git, and is how you read stored runs that predate the Etude Server or
+were missed during an outage. Omit the file path and pass `--experiment NAME` to
+build the default report for an experiment driven by `etude.Experiment(NAME)`.
+For a folder, it writes one page per experiment file and an `index.html` with
+their scores. `--watch SECONDS` rewrites on change. Passing a bucket `--source`
+uses `etude-sdk[controller]` for S3 or R2 access.
 
 Each build lists the source once. Training, tournaments and the evaluation database
 share that listing across the reports in the build. For a large S3 or R2 source, Etude
 remembers key boundaries in its local cache to divide later listings into
-parallel requests across reports, live view refreshes and `statsdb` reads.
+parallel requests across reports and `statsdb` reads.
 Added, replaced and deleted records show up on the next build.
 
 The report joins training progress with eval results. `Score` names the table
@@ -234,242 +242,261 @@ headers count items, and each theme uses a sequential colour scale.
   has a score for that checkpoint. Dashed baseline anchors remain visible
   while the curve is waiting for checkpoint scores.
 
-## Live view
+## Etude Server
 
-Leave the view running in one terminal.
+Etude's three roles share the same workflow locally and in a team. The
+controller on your laptop or SSH host launches jobs. Workers on local or
+rented compute run jobs with the base install and push live observations.
+The shared server serves curves, consoles, checkpoint metadata and reports
+from evidence pushed to Postgres.
 
-```sh
-uv run etude view examples/prototype.py
+```text
+# Start a local Postgres (or point ETUDE_SERVER_DATABASE_URL at your team's Postgres)
+$ docker run -d --name etude-pg -e POSTGRES_PASSWORD=etude -e POSTGRES_DB=etude -p 127.0.0.1:5432:5432 postgres:17
+
+# On the server host, install etude-sdk[server]
+$ export ETUDE_SERVER_DATABASE_URL=postgresql://postgres:etude@127.0.0.1:5432/etude
+$ export ETUDE_SERVER_ENCRYPTION_KEY="$(uv run --extra server etude server encryption-key generate)"
+$ uv run --extra server etude server upgrade
+$ issuer_key="$(uv run --extra server etude server key create --owner alice)"
+# Save both keys in your secret store. Give the issuer only issuer_key.
+$ uv run --extra server etude server run
+http://127.0.0.1:8765/
+
+# In another terminal, or in a remote `etude controller` environment
+$ export ETUDE_SERVER_URL=http://127.0.0.1:8765
+$ export ETUDE_SERVER_KEY=etudekey_...:...   # inject issuer_key from your secret store
+$ uv run etude run examples/prototype.py
+...
+server: http://127.0.0.1:8765/runs/5f0c9e2a41d34b8f9a6e17c2d08b3e55
 ```
 
-In a second terminal, run `uv run etude train examples/prototype.py`. Open the
-link it prints, `http://127.0.0.1:8765/runs/prototype`, to see the
-coin's training curve, config and checkpoint.
+`etude server run` listens on `127.0.0.1:8765` by default and prints its origin.
+Use `--host` and `--port` to change the listener. It handles up to eight HTTP
+requests at once (`--request-limit`) and allows ten seconds of socket idle
+time or total evidence body read time (`--request-timeout`).
+Both `server run` and `server upgrade` require a Postgres URL via
+`ETUDE_SERVER_DATABASE_URL` or `--database-url`, failing if absent. Run
+`etude server upgrade` before starting a new release. Before listening, the
+server checks the schema revision and uses `ETUDE_SERVER_ENCRYPTION_KEY` to
+unwrap all active issuer keys. It then serves health checks at `/healthz`
+and reconciles chart projections in the background.
 
-`etude view [PATH] [--source SOURCE] [--host HOST] [--port PORT]` serves a
-read-only view. `PATH` is a Python file or folder containing the experiment's
-`report()` declaration. Omit it to use the default report. `--source` chooses
-where to read run files from. It defaults to this computer's runs directory
-and accepts a directory (as a path or the `file://` address Etude prints),
-`s3://bucket/prefix` or `r2://bucket/prefix`.
-Bucket sources need read credentials. Viewing requires no machine-provider key.
-The view listens on `127.0.0.1:8765` by default and prints its address.
+Install `etude-sdk[server]` on the server host. It includes the Postgres
+client and Alembic, with DuckDB from the base package. Keep your project
+checkout where you run or submit experiments. Only the processes that
+write or replay the portable bucket record need bucket credentials.
 
-To browse a bucket’s history, open the experiment list. The view lists the
-source and reads run declarations, outcomes and any writer records it needs
-to identify a resume. For `run.json` files larger than 8 KiB, discovery
-checks the first 4 KiB. If the prefix rules out an Etude declaration, discovery
-skips the rest and remembers that version across restarts. When the listing
-confirms a cached Etude declaration’s version, discovery reads its prefix and body locally.
-Experiments and run tables appear before charts load.
-Open runs chart in the background. A directory also charts its completed
-runs, one experiment at a time.
+Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` together wherever you run or
+launch experiments. Each issuer, such as a person or controller, signs its
+grants with its own 384-bit HMAC-SHA384 key. Run `etude server key create` on
+the server host with `ETUDE_SERVER_DATABASE_URL` and `ETUDE_SERVER_ENCRYPTION_KEY` set.
+It prints the issuer key once and stores it in Postgres encrypted with
+AES-256-GCM. Inject the same 256-bit encryption key into every server replica
+and keep it in your secret store alongside your database backup procedures.
 
-In S3 or R2, opening a historical run or selecting its **Curves** or
-**Checkpoints** tab loads that run’s metrics and checkpoint records. You can
-read its state, config and file names while it loads. If that first read
-fails, the view shows the error and the chart and checkpoint sections say
-they are retrying. The view remembers which runs you opened across restarts.
-Opening an experiment’s **Report**
-reads the data for that report separately. Passing an experiment file
-selects its report code and still discovers runs across the source.
+A run belongs to the owner whose key created it. To rotate a key, create a
+key with the same owner, switch the issuer to it, then revoke the old key.
+`etude server key list` shows each key's ID, owner and status.
+`etude server key revoke KID` refuses its grants from the next request on,
+across replicas. Allow up to five seconds for a new key to be recognized.
 
-While the view advertises its address in `ETUDE_HOME/view`, `train`, `launch`,
-`queue` and `status RUN` print a `view:` link for each run. A declared run
-uses `EXPERIMENT/JOB@SEED`, such as `experiment/base@0`. For a file defining
-only `train(config)` (and optional `eval_jobs`), the address is the experiment
-name, such as `prototype`. `train --json`
-prints the link on stderr. Starting a second view redirects links to it. When
-it closes, a surviving view advertises again at its next index pass. A link
-opened before the run appears names the source the view is watching.
+Remote Postgres URLs require `sslmode=verify-full` and a trusted CA.
+Localhost and Unix sockets work with local defaults. See the
+[deployment guide](dev/server.md#deployment) for TLS setup.
+
+Each attempt receives a private grant scoped to its run, attempt and server
+origin, for at most 30 days. A server bound beyond loopback needs
+`ETUDE_SERVER_URL` set to its public HTTPS origin, including behind a reverse
+proxy, and then accepts only grants for that origin; an unpinned loopback server
+accepts only loopback origins. Job child processes never receive `ETUDE_SERVER_*`, and pushes refuse
+HTTP redirects. Protect the UI with an authentication proxy or private network
+when sharing it beyond loopback.
+
+With `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` set, every CLI run pushes
+and prints a `server:` link:
+
+- Local `etude run FILE`, `etude train` and `etude eval` sign their own attempt
+  grant in the parent process and stream state, curves and run files.
+  Local evaluations push their scores directly from the run directory to a
+  loopback or remote server, with or without a bucket.
+- Launched `etude run` (`--gpu`, `--rent`, `--pool`), `etude launch`,
+  `etude queue`, `etude continue` and `etude status RUN` inherit the
+  controller's `ETUDE_SERVER_URL` (including over SSH) and print the link.
+
+`train --json` prints the link on stderr. `quote` prints no link. A declared
+run uses `EXPERIMENT/JOB@SEED` (such as `prototype/prototype@0`); a plain
+`train(config)` file uses `EXPERIMENT` (such as `prototype`). Without a
+configured server, runs write files locally or to your bucket as usual, and
+`etude report` builds offline static HTML reports—including for stored runs
+that predate the server or were missed during an outage.
+
+The link names your run by its UID, which it keeps across retries and
+resumes, even after moving to another bucket. Runs with the same address from
+different checkouts or records directories are separate runs on the server:
+the experiment lists each under its address with its first push time
+and machine, and each link opens its own run. A run whose link has received no
+evidence yet says so. The controller's attempt number orders launched retries
+even when pushes arrive out of order. For local CLI runs, the server numbers
+attempts in the order it first sees them. Once a replacement pushes, earlier
+attempts stop pushing.
 
 | Path | What you see |
 | --- | --- |
-| `/` | Experiment cards, Open before Completed, with live curves, run states, spend and latest file write |
-| `/status` | The experiment list used to refresh `/` |
-| `/experiments/NAME` | Spending commitments, run table and selected run detail on Status, with a separate Report tab |
-| `/experiments/NAME/status` | The spending summary, table and URL-selected detail used to refresh Status |
+| `/` | Experiment cards, Open before Completed, with live curves, run states and latest push |
+| `/experiments/NAME` | Run table and selected run detail on Status, with a separate Report tab |
 | `/experiments/NAME/report` | The same report pane, opened on its own |
-| `/experiments/NAME/report?observe=1` | Whether the waiting report can load |
-| `/runs/ADDRESS` | Training Overview, or an evaluation’s status and link to its report |
-| `/runs/ADDRESS?tab=charts` | All training charts. The URL also selects Console, Config, Checkpoints or Files. |
-| `/runs/ADDRESS?observe=1` | Current source ages and the version of the run shown in the tab |
-| `/machines` | Held machines with their pool or on-demand, readiness, window and cost. Each occupied slot links to its run and shows its state and clock. |
-| `/machines/status` | The inventory used to refresh the Machines page |
-| `/reports` | Experiment states and the reports built in this view |
-| `/reports/status` | The rows used to refresh the reports index |
-
-Open **Reports** and select an experiment to see its report. An experiment
-with runs is **Open** while any run is active, then **Completed**. A
-declaration with no runs reads **Waiting** until the first successful file
-listing, then **Not started**. **Never** means this view has yet to build it.
-After a successful build, the row shows its UTC build time, the declaration
-file’s Git revision (**Working tree** for a local version, **Default** for
-the built-in report), and **Runs drawn** (a training run count or **Eval only**).
-**Headline** shows the primary evaluation curve’s (or scorecard’s) score at each
-job’s or external line’s latest evaluated checkpoint. Before there is a score it
-uses the first drawable ML series, including ungrouped metrics. Different latest
-values appear as a low–high range. These build details stay with the
-served report until a successful refresh. If a run file listing or launcher
-read fails, Reports shows the error above the last known rows. Restarting
-the view clears the build details.
+| `/runs/UID` | Training Overview, or an evaluation's status and link to its report |
+| `/runs/UID?tab=charts` | All training charts. The URL also selects Console, Config, Checkpoints or Files. |
+| `/reports` | Experiment states and the reports built on this server |
+| `/healthz` | HTTP process health check |
 
 The breadcrumb above an experiment, run or report links back to Experiments.
-Use the side rail to switch pages, open an active experiment or jump to a
-held machine’s row. Idle machines are marked. The hourly total counts each
-held rental once, including idle rentals. The loop age dates the last
-scheduler heartbeat. A local database without a heartbeat shows **No server
-loop**, as when using `etude wait`. A file-only view shows **No launcher**.
-With a selected server, **On user@host** links to Machines. The rail shows
-**Awaiting launcher** or **Awaiting server** before an observation. A failed
-read shows **Launcher unavailable** or **Server unavailable** until the next
-successful read. Previously observed held machines and the last heartbeat
-age stay visible during the outage.
-The rail updates with the visible page, including
-beside a report you have already built. Below 700 px it becomes a scrollable
-top row. Printing omits it.
+The side rail switches between Experiments and Reports and lists open
+experiments. Below 700 px it becomes a scrollable top row; printing omits it.
+Machine inventory and spending live on the controller (`etude machines` and
+`etude limits`); the server shows each attempt's assigned machine and reported
+hardware without reading `launcher.sqlite`.
 
-**Experiments.** Each card at `/` shows the first drawable ML series in report order.
-An authored series keeps its title and metric keys. When no authored series
-has a drawable value, each run contributes its first drawable ungrouped metric
-in logging order. Its key titles the curve and labels the value in the run
-table’s **Latest metric** column. The curve draws bucket means. **Latest
-metric** and single-run chart headers show the last finite logged endpoint
-on the report clock. A multi-seed chart header shows the final seed mean. If a
-reduced bucket ends in a nonfinite value, the display uses its finite mean.
-A log panel uses positive values. Counters and diagnostics can lead when there
-is no drawable series. Metric curves use the report clock. When a bucket run
-finishes with new files before anyone has viewed it, opening the run loads
-its final curve. Hover over a curve to read its value.
-A panel without a curve leaves the run summary on its own. Each dot links to
-a run and names its state. Dollars sum the launcher’s recorded run costs,
-with `~` when any share is estimated.
+**Experiments.** Each card at `/` updates its primary evaluation curve as
+each evaluation block seals, about every 5 minutes per writer. Until the curve is available it shows the first drawable ML
+series in report order, or each run's first drawable ungrouped metric when no
+authored series has data.
+Cards include hover readouts and run-state dots showing push and progress ages.
+Open `/experiments/prototype?run=UID&tab=curves` to inspect a run's
+**Console**, **Curves**, **Config** or **Checkpoints** beside the run table, or
+copy the URL to share that selection. Click a command to copy it for your
+terminal.
 
-Open `/experiments/prototype?run=prototype&tab=curves` to see the coin’s curves
-beside the run table. Each row shows the run and job, state or queue reason,
-clock, last file write, **Latest metric** from training, machine and dollars.
-**Not loaded** in the Clock column means the run’s charts have yet to load.
-Once loaded, a dash means the index has no value for that cell. Select a run
-to inspect its **Console**, **Curves**, **Config** or **Checkpoints**. Picking another run
-keeps the same tab. Copy the URL to share that selection, or open the run’s
-own page from the detail heading.
+**Runs.** Open the printed `/runs/UID` link for **Overview**: clock, **Latest metric**,
+mean pace, **Ends about** (UTC ETA for a running job with a target and positive
+pace), assigned machine and last push, beside the first two report panels with
+data, checkpoints and console tail. Mean pace divides the change in the
+displayed clock between the first and latest sealed training rows of the
+current process by their elapsed seconds, so a resumed run's pace excludes the
+time between its attempts. A continued run (`etude continue`) shows
+**Continued from PARENT at CLOCK VALUE**, linked to the exact parent run once
+that run has pushed (another run sharing its name never takes the link); both runs
+belong to one learner line while the child adds its own sealed points toward
+its target. Reports count learner lines as runs, so two independent
+repetitions of seed 0 count as two runs. **Charts** shows all recorded series,
+counters and diagnostics in `ml` then `perf` order, followed by ungrouped metrics.
+**Console** shows up to 500 lines of retained output for launched runs. Live
+pushes retain up to 1 MiB of text. Stored-run replay reads the last
+1 MiB of log bytes. Plain `etude train` writes its console to your terminal.
+**Files** lists committed run records, metric blocks, checkpoint descriptors,
+JSON row tables and evaluation Parquet tables, refreshing as evidence commits. Changing
+a clock or smoothing preserves the choice in the URL across refreshes.
 
-Click a command to copy it for your terminal. The view supplies launch, eval
-and report commands when it knows the experiment file. The cancel command
-names the unfinished runs on the selected launcher.
+**Reports.** Open **Report** on an experiment or browse `/reports`. The server
+updates the report and home card in the background when evaluation blocks or
+report edits arrive. Reports include baselines named by `Report(include=...)`.
+The Reports index summarizes the primary curve or scorecard at each job's or
+external line's latest evaluated checkpoint. Different values appear as a range.
+To update a finished experiment after editing its Python file, run:
 
-Open **Report** to load the experiment report in a separate frame.
-Before the first run files arrive, the pane shows **Waiting for run files**. Once the
-view indexes its first training or evaluation run, the visible tab builds the
-report. If the build fails, the pane shows the reason and offers **Retry report**.
-After a successful build, use **Refresh report** to see newer data. Status
-refreshes keep your place in the report. An experiment stays open
-while it has unfinished launcher work or an active file-only run. A file-only
-run reads **no end recorded** and stops keeping its experiment open when the
-view confirms 10 minutes without a write and finds no outcome. It measures
-that interval from the last write to the start of the listing that supplied
-the run’s file facts. During a storage outage, the run keeps its last
-observed file state.
-
-**Runs.** Open `/runs/prototype` for **Overview**. It shows the
-clock, **Latest metric**, mean pace, dollars spent, occupied machine’s
-rental rate and last file write. The first two report panels with data sit
-beside the console tail and saved checkpoints. A dashed line marks the
-latest checkpoint when the curve’s clock places it. The default group of
-ungrouped metrics previews its first drawable metric here. Charts shows the whole group.
-Opening Overview keeps the run URL clean. Changing a clock or smoothing adds
-just that choice to the link and preserves it across refreshes.
-
-Mean pace divides the change in the displayed clock between the first and
-latest sealed training rows by their elapsed seconds. Both rows must give
-that clock. For a running job with a target and positive pace, **Ends about**
-adds the remaining clock distance divided by that pace to the latest row’s
-time. The estimate is shown in UTC.
-
-Open **Files** for the indexed storage keys belonging to the run, including
-open metric blocks. Copy a tab’s URL to share that view. **Charts** opens with the recorded series and counters from `report()`,
-in `ml` order, then `perf` order. Remaining metrics follow in first-logged
-order. The report supplies the default clock, units and scales. Performance
-appears when a diagnostic has data, such as a timer breakdown or a measured
-writer span. Checkpoint pace starts with the first measured interval on a
-step clock. A writer restart leaves a gap. Checkpoints show their saved
-clock positions. For a launched run, the page also shows placement,
-hardware, cost, attempts and source revision when available. All four pages
-show the launcher’s clock until run files appear, then the sealed file position.
-A replacement allocation shows **setting up** beside the previous curve and
-checkpoints. Its writer can confirm **running** before the next launcher
-poll. An explicit resume shows **queued** as soon as the launcher reopens
-the run. A recorded result for the current allocation can appear while its
-machine slot is still occupied.
-
-```sh
-uv run etude continue --run paced/talk@0 --until updates=200
+```bash
+etude push experiment prototype.py
 ```
 
-When the view runs on this computer, a local continuation prints the child's
-live link as soon as it queues. With a selected launcher, run
-`etude status CHILD` on this computer for the link. The child page and its experiment row
-show **Continued from paced/talk@0 at updates 150** when 150 was the inherited
-position. Follow the parent link to see its curve and checkpoints. The child
-shows its own target of 200 and adds its own sealed points as they arrive.
-Both runs belong to one learner line from submission. A copy containing only
-the child still shows its recorded parent and starting position.
+Use `--name` if the experiment was run under a different name, and `--source`
+if `eval_jobs(state)` needs runs from an explicit directory or bucket.
+The command sends the report settings from your current checkout and waits for
+the server to acknowledge them. Use `--timeout SECONDS` to bound the wait.
+An SSH controller that holds the server key sends the update even when its
+loop is stopped. If delivery fails, the controller retries when its loop runs.
 
-`last file write` dates the run files. On a run page, `files observed` dates
-the listing that supplied that run’s file facts. On the overview, experiment
-and machine pages, `Run files listed` dates the most recent successful listing.
-If a writer replaces a listed metric block before the view reads it, that
-run keeps its previous chart, file state and observation date while other runs
-advance. Its experiment row shows the older observation beside the last write.
-A recorded scheduler heartbeat appears as `last loop`. When the file and
-launcher observations differ by more than 5 seconds, `launcher observed` dates the launcher facts.
+```python
+from etude import push_experiment
 
-Open the evaluation link printed by the launcher to see its match count and
-retained console. A launch that plays several tournaments occupies one row
-on the experiment page. Its last file write includes all its tournaments.
-The experiment report shows their scores separately. After copying a new
-launch with `etude sync`, the same run path shows its recorded outcome from
-the copied files alone.
+experiment = push_experiment("prototype.py", timeout=30)
+```
 
-Opening Overview or Console for a launched training run requests the retained
-console available through
-`etude logs --run RUN`. The first visit can show **Waiting for retained console**
-until the next launcher poll. It opens at the end of the last 500 lines of
-retained output, dates the latest collection and marks gaps. Plain
-`etude train` writes its console to the terminal.
+Local `etude run`, `etude train` and `etude eval` try once from the parent before
+starting work, and again before playing new matches so the report wants the
+checkpoints they evaluate. Work continues if delivery fails. `etude launch` and `etude queue`
+save the report settings with the submission. The controller retries failed
+pushes even after jobs finish. A continuation uses the experiment's current
+settings.
 
-**Refresh.** Every 5 seconds, a visible tab checks the view’s index. A finished
-run can still receive its final metrics, and an idle overview can show a newly
-queued job. When only dates change, the run page updates them in place. When
-run details or chart inputs change, the page reloads with its chart choices
-in the URL. The experiment report stays mounted while status updates. A failed
-check keeps the current page visible and retries on the next check.
-The view indexes run files in the background under `ETUDE_HOME/views`. Reading
-a run graph uses the last published index, including during a bucket scan.
-While storage is slow or unavailable, new queue entries, placement, retained console
-and local machine inventory still appear. Charts keep their last indexed position,
-including after a view restart. Before the first successful file pass, the view shows
-known launcher runs with **File observation unavailable**. It shows any config
-the launcher supplied. Missing config, curves and checkpoints wait for the
-files. A declared experiment with no known runs says **Waiting for the first
-file observation**. A failed **Refresh report** leaves the last report visible.
-When storage recovers, the clock and curves advance together. The files in
-your directory or bucket are the portable record.
+Everyone pushing to the same experiment name shares a report. The settings
+prepared most recently win, whoever sent them. Retrying an older push preserves
+newer settings.
+The server also redraws affected training charts. The run list and run pages
+show each run's owner. **Report from** on `/reports` shows who sent the current
+settings and when they prepared them. Opening a report brings it up to date
+with new data. **Refresh report** forces a rebuild. The server uses the
+default report when you supply no settings and keeps the last successful
+report through build errors and restarts.
 
-You can edit `report()` while runs are writing. Their clocks and curves keep
-advancing while the view reads the edit. If it fails, the affected experiment
-and run pages show the error. Run charts keep the last working panels,
-including after a restart, and use default panels until the first successful
-declaration. A later index pass publishes the repaired panels.
+**Liveness and outages.** Visible pages poll every 5 seconds, updating
+timestamps in place. Charts update in the background after the server accepts
+evidence. A run page reloads when its pushed details or charts change, and
+the experiment cards redraw in place.
+The run page waits for the first push. The latest accepted attempt owns the
+live stream, and the server rejects pushes from superseded attempts. A
+successful exit reads **finished**. A failed or stopped outcome from the
+same attempt can refine the process exit.
 
-Without a launcher database the view reads runs from files, and Machines says
-“No launcher is used here.” With `etude server set`, the view polls the selected
-server for run status and requested consoles at most once every 30 seconds.
-While a reply is pending or a read fails, the view joins fresh run files to
-the last successful observation from that launcher, including after a restart.
-A failed read shows its reason. Selecting another launcher leaves your indexed
-runs and charts visible. The view clears the previous launcher’s placement,
-queued jobs and console. It keeps showing your files while it waits for the
-selected launcher.
-Use `--source` to select the matching run files. The Machines page names the
-selected server and directs you to `etude machines`.
+- **Stalled and silent runs.** Once a training writer registers or evaluation
+  reports its initial match tally, a running attempt reads **stalled** after 10
+  minutes with unchanged clocks or tally while heartbeats keep arriving
+  (showing **Last progress** beside **Last push**) and keeps its experiment
+  Open; setup, non-tracking scripts and console output alone do not trigger or
+  clear `stalled`. After 10 minutes without any push, an unfinished attempt
+  reads **no end recorded** and stops holding its experiment Open.
+- **Inline evaluation results.** Each pushed file can be up to 32 MiB.
+  Runs send Parquet tables before their block index. If a file is
+  oversized, the run logs the skipped file and leaves that block out
+  of the hosted report. The complete portable record, including replay packs
+  (`blobs.zip`), model weights and `out/`, stays in your bucket or run directory.
+- **Outage resilience.** During a server outage, training and bucket delivery
+  continue unaffected. A live or resumed worker catches up from local files,
+  including compacted blocks. The bucket courier retries its closing push for
+  up to 5 seconds within its remaining delivery allowance. When the controller
+  settles an attempt, it sends the recorded exit, even if the machine was lost.
+  If a machine exits before a push succeeds, use `etude push run` to
+  catch up from the retained run. Read that record offline with `etude report`.
+  Projection errors keep the last complete chart visible beside the error.
+
+See [the server architecture reference](dev/server.md) for the storage tiers,
+protocols and roadmap.
+
+### Recover a run after a server outage
+
+```bash
+# On the controller, use the bucket or local pool folder recorded for this run.
+etude push run prototype/prototype@0
+
+# For a run that wrote to an SSH host's disk, supply its retained directory.
+etude push run prototype/prototype@0 --root /path/to/run
+
+# For a standalone local run, use the directory containing its run.json.
+etude push run --root ~/.etude/track/prototype
+```
+
+Use a server key for the original run owner. For a launched run,
+the controller looks up the last attempt for that address and finds its
+files in the configured bucket or local pool folder. If you supply
+`--root`, use the location recorded for that attempt. The command checks
+that any retained `run.json` belongs to the selected run.
+
+The controller can send the recorded exit even if the run ended before
+writing `run.json`. When available, the push also sends the start time and
+console tail. The server refuses a replay of an older attempt once it has
+accepted a newer one. You can repeat the command as more files arrive. To restore
+the report settings from your current checkout, run `etude push experiment FILE`.
+
+For a standalone run, pass the directory containing `run.json`. The command
+uses the attempt saved by the local CLI or imports the run identified by
+its UID. It sends tracking files and evaluation tables. Weights and outputs
+stay in the bucket or run directory. Use `--timeout SECONDS` to bound the wait.
+
+```python
+from etude import push_run
+
+uid = push_run("prototype/prototype@0", timeout=30)
+```
+
+See the [server architecture reference](dev/server.md#push-protocol) for how
+the controller retries pushes and the server orders attempts.

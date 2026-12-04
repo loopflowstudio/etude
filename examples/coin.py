@@ -1,7 +1,7 @@
 """Learn the bias of a coin; stop and resume with the same model and optimizer.
 
-uv run --extra train etude train examples/coin.py --until updates=10
-uv run --extra train etude train examples/coin.py --resume --until updates=20
+uv run --with torch etude train examples/coin.py --until updates=10
+uv run --with torch etude train examples/coin.py --resume --until updates=20
 """
 
 import torch

@@ -56,7 +56,9 @@ def _torch() -> _Torch:
     try:
         module = import_module("torch")
     except ImportError as error:
-        raise ImportError("registered objects require etude-sdk[train]") from error
+        raise ImportError(
+            "registered objects require PyTorch in the training environment"
+        ) from error
     # PyTorch's untyped serialization boundary stays here, outside Run's API.
     return cast(_Torch, module)
 

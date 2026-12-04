@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const {test} = require("node:test");
 const context = vm.createContext({});
-vm.runInContext(fs.readFileSync("src/etude/charts.js", "utf8") + "\nthis.model = model; this.isolated = isolated; this.tickLabels = tickLabels; this.runMember = runMember; this.panelScore = panelScore;", context);
+vm.runInContext(fs.readFileSync("src/etude/page_assets/charts.js", "utf8") + "\nthis.model = model; this.isolated = isolated; this.tickLabels = tickLabels; this.runMember = runMember; this.panelScore = panelScore;", context);
 
 function player(name, line, updates, run = null, ordinal = null) {
   return {name, line, at: {updates}, config: "{}", run, ordinal, placed: true};
@@ -60,7 +60,7 @@ function chartBrowser(hash = "", overview = null) {
       destroy() {}
     },
   });
-  vm.runInContext(fs.readFileSync("src/etude/charts.js", "utf8"), browser);
+  vm.runInContext(fs.readFileSync("src/etude/page_assets/charts.js", "utf8"), browser);
   return {browser, document, location, plots};
 }
 
@@ -73,7 +73,7 @@ function renderPage(data, hash = "", overview = null) {
     training: {metrics: [], series: {}, bands: {}, timers: [], ...data.training, runs: data.training.runs.map(r => ({rows: 0, writers: [], ...r}))},
   };
   document.getElementById("data").textContent = JSON.stringify(full);
-  const script = fs.readFileSync("src/etude/page.html", "utf8").split("<script>\n")[1].split("</script>")[0];
+  const script = fs.readFileSync("src/etude/page_assets/page.html", "utf8").split("<script>\n")[1].split("</script>")[0];
   vm.runInContext(script, browser);
   function click(section, text) {
     const find = el => el.onclick && el.textContent === text ? el : el.children.filter(c => typeof c !== "string").map(find).find(Boolean);
@@ -102,12 +102,30 @@ test("experiment card captions name the metric once and keep its clock, units an
   }
 });
 
+test("an evaluation card plots the jobs together against the score reference and range", () => {
+  const {browser, document, plots} = chartBrowser();
+  const host = document.createElement("div"), data = document.createElement("script");
+  const title = "Score vs heuristic";
+  data.textContent = JSON.stringify([["Small model", [0, 0.75]], ["Large model", [0.25, 1]]].map(([owner, mean]) => ({
+    title, clock: "steps", range: [0, 1], reference: 0.5,
+    curves: {[title]: {owner, x: [1, 2], mean, last: mean[1]}},
+  })));
+  host.classList = {contains: () => false};
+  host.querySelector = () => data;
+  browser.drawExperimentCurves({querySelectorAll: () => [host]});
+  assert.equal(plots.length, 1);
+  const [{options, values}] = plots;
+  assert.deepEqual(Array.from(options.series.slice(1), series => series.label), ["Small model", "Large model", "reference"]);
+  assert.deepEqual(Array.from(options.scales.y.range()), [0, 1]);
+  assert.deepEqual(Array.from(values, series => Array.from(series)), [[1, 2], [0, 0.75], [0.25, 1], [0.5, 0.5]]);
+});
+
 test("single-series headers show the logged endpoint and grouped seeds keep their mean", () => {
   const data = page([], [], {
     jobs: [{name: "a", label: "Solo", runs: ["a"]}, {name: "b", label: "Pair", runs: ["b1", "b2"]}],
     runs: ["a", "b1", "b2"].map(name => ({name})), checkpoints: [], clocks: [{name: "updates"}],
     metrics: ["value"], series: {updates: {value: [{owner: "a", x: [598], mean: [299], last: 300}]}},
-    bands: {updates: {value: [{owner: "b", x: [598], mean: [150], low: [140], high: [160], seeds: [2]}]}},
+    bands: {updates: {value: [{owner: "b", x: [598], mean: [150], low: [140], high: [160], runs: [2]}]}},
   });
   for (const scale of ["linear", "log"]) {
     data.report = {clock: "updates", ml: [{kind: "series", title: "Value", keys: ["value"], scale}]};
@@ -345,8 +363,8 @@ function scenarioPage() {
     unplaced("broken"), player("saved", "outside", 30), unplaced("scripted"),
   ], [[0, 7, 0.5], [1, 7, 0], [2, 7, 0.25], [3, 7, 1], [4, 7, 0.75], [6, 7, 0.2]], {
     jobs: [
-      {name: "small", launch: "small", label: "small", runs: ["small@0"]},
-      {name: "large", launch: "large", label: "large", runs: ["large@0"]},
+      {name: "small", launch: "small", label: "small · 1 run", runs: ["small@0"]},
+      {name: "large", launch: "large", label: "large · 1 run", runs: ["large@0"]},
     ],
     runs: [{name: "small@0"}, {name: "large@0"}],
     checkpoints: [small1, small2, large].map(p => ({run: p.run, ordinal: p.ordinal, at: p.at, align: p.at.updates})),
@@ -396,16 +414,16 @@ test("Scorecard ranks jobs and baselines at the latest position and unfolds hist
   const bodies = grid.children.slice(1);
   const policies = () => bodies.flatMap(body => body.children.map(tr => tr.children[0].textContent));
   assert.deepEqual(policies(), [
-    "heuristicbaseline", "▸  Small net · 1 seed updates 20", "largeupdates 50",
+    "heuristicbaseline", "▸  Small net · 1 run updates 20", "large · 1 runupdates 50",
     "External policyupdates 30", "randombaseline", "brokenbaseline Failed · <bad & broken>",
   ]);
   const error = descendants(grid).find(e => e.className === "score-failure");
   assert.equal(error.title, "<bad & broken>\nFull failure details");
   assert.match(view.element("failures").textContent, /Full failure details/);
 
-  const cell = buttons(grid).find(b => b.attributes?.["aria-label"]?.startsWith("Small net · 1 seed · updates 20 · Overall"));
+  const cell = buttons(grid).find(b => b.attributes?.["aria-label"]?.startsWith("Small net · 1 run · updates 20 · Overall"));
   assert.match(cell.textContent, /0\.50.*3 \/ 6.*1 unscored.*1 not reported/);
-  const checkpoints = view.plots[0].values[view.plots[0].options.series.findIndex(s => s.label === "Small net · 1 seed")];
+  const checkpoints = view.plots[0].values[view.plots[0].options.series.findIndex(s => s.label === "Small net · 1 run")];
   assert.deepEqual(Array.from(checkpoints).filter(v => v != null), [1, Number(cell.children[0].textContent)]);
 
   const toggle = buttons(grid).find(b => b.className === "score-toggle");
@@ -423,6 +441,7 @@ test("Scorecard ranks jobs and baselines at the latest position and unfolds hist
 test("Scorecard averages complete seed rates and marks checkpoints scored by fewer seeds", () => {
   const d = scenarioPage(), job = d.training.jobs[0], card = d.scorecards;
   job.runs.push("small@1");
+  job.label = "small · 2 runs";
   d.training.runs.push({name: "small@1"});
   const second = player("first", "small@1", 10, "small@1", 1);
   const subject = d.players.push(second) - 1;
@@ -432,9 +451,9 @@ test("Scorecard averages complete seed rates and marks checkpoints scored by few
     ...card.matches[3], subject, columns: {solved: [2], trials: [10]},
   }) - 1);
   const view = renderPage(d), body = view.element("evals-body");
-  const score = buttons(body).find(b => b.attributes?.["aria-label"]?.startsWith("Small net · 2 seeds · updates 10 · Overall"));
+  const score = buttons(body).find(b => b.attributes?.["aria-label"]?.startsWith("Small net · 2 runs · updates 10 · Overall"));
   assert.match(score.textContent, /0\.60.*4 \/ 12/);
-  const points = view.plots[0].values[view.plots[0].options.series.findIndex(s => s.label === "Small net · 2 seeds")];
+  const points = view.plots[0].values[view.plots[0].options.series.findIndex(s => s.label === "Small net · 2 runs")];
   assert.deepEqual(Array.from(points).filter(v => v != null), [0.6]);
 
   const toggle = buttons(body).find(b => b.className === "score-toggle");
@@ -573,35 +592,35 @@ test("the index uses compact comparison cells for a Scorecard headline", () => {
     entries: [{experiment: "tactics", file: "tactics.py", page: d, headlines}],
     generated_ms: 1000, source: "runs",
   });
-  const script = fs.readFileSync("src/etude/index.html", "utf8").split("<script>\n")[1].split("</script>")[0];
+  const script = fs.readFileSync("src/etude/page_assets/index.html", "utf8").split("<script>\n")[1].split("</script>")[0];
   vm.runInContext(script, browser);
   const score = descendants(document.getElementById("rows")).find(e => e.className === "score");
   assert.match(score.textContent, /^tactics\.solved\s+Small net.*0\.50/s);
   assert.doesNotMatch(score.textContent, /vs/);
 });
 
-test("job labels retain seed counts and baseline identity", () => {
-  const data = page([], [], {jobs: [{name: "large", launch: "large", label: "large · 2 seeds", runs: ["a", "b"]}], runs: [], checkpoints: [], clocks: []});
+test("job labels retain learner-line counts and baseline identity", () => {
+  const data = page([], [], {jobs: [{name: "large", launch: "large", label: "large · 2 runs", runs: ["a", "b", "child"]}], runs: [], checkpoints: [], clocks: []});
   data.report.labels = {large: "Large model"}; data.report.baseline = "large";
   const [job] = context.model(data).JOBS;
-  assert.equal(job.label, "Large model · 2 seeds");
+  assert.equal(job.label, "Large model · 2 runs");
   assert.equal(job.name, "large"); assert.equal(job.key, "large"); assert.equal(job.baseline, true);
 });
 
 test("a launch name addresses every config job launched under it; a full name addresses one", () => {
   const jobs = [
-    {name: "ppo 1a2b3c", launch: "ppo", label: "ppo 1a2b3c · 3 seeds", runs: ["a", "b", "c"]},
-    {name: "ppo 4d5e6f", launch: "ppo", label: "ppo 4d5e6f · 1 seed", runs: ["d"]},
-    {name: "dqn", launch: "dqn", label: "dqn · 1 seed", runs: ["e"]},
+    {name: "ppo 1a2b3c", launch: "ppo", label: "ppo 1a2b3c · 3 runs", runs: ["a", "b", "c"]},
+    {name: "ppo 4d5e6f", launch: "ppo", label: "ppo 4d5e6f · 1 run", runs: ["d"]},
+    {name: "dqn", launch: "dqn", label: "dqn · 1 run", runs: ["e"]},
   ];
   const data = page([], [], {jobs, runs: [], checkpoints: [], clocks: []});
   data.report.labels = {ppo: "PPO", dqn: "DQN"}; data.report.baseline = "ppo";
   const m = context.model(data);
-  assert.deepEqual(Array.from(m.JOBS.slice(0, 2), j => j.label), ["PPO 1a2b3c · 3 seeds", "PPO 4d5e6f · 1 seed"]);
+  assert.deepEqual(Array.from(m.JOBS.slice(0, 2), j => j.label), ["PPO 1a2b3c · 3 runs", "PPO 4d5e6f · 1 run"]);
   assert.deepEqual(Array.from(m.JOBS, j => j.baseline), [true, true, false]);
-  assert.equal(m.JOBS[2].label, "DQN · 1 seed");
+  assert.equal(m.JOBS[2].label, "DQN · 1 run");
   data.report.labels = {ppo: "PPO", "ppo 4d5e6f": "High learning rate"};
-  assert.equal(context.model(data).JOBS[1].label, "High learning rate · 1 seed");
+  assert.equal(context.model(data).JOBS[1].label, "High learning rate · 1 run");
 });
 
 test("score tooltips name the interval and row unit without changing values", () => {
@@ -635,7 +654,7 @@ test("refresh failure leaves the page visible and a later success reloads once",
     location: {pathname: "/experiments/lab/report", reload: () => { reloads++; }},
     fetch: async () => { requests++; return {ok: !fail, text: async () => "source unavailable"}; },
   });
-  vm.runInContext(fs.readFileSync("src/etude/refresh_report.js", "utf8"), browser);
+  vm.runInContext(fs.readFileSync("src/etude/page_assets/refresh_report.js", "utf8"), browser);
   assert.equal(requests, 0); // loading the chart script never polls
   await button.onclick();
   assert.equal(requests, 1); assert.equal(reloads, 0);
@@ -1044,22 +1063,22 @@ test("a visible run updates dates in place and reloads only when its content cha
     id: "run-observation", dataset: {refresh: "5000", version: "step-1"},
     textContent: "files observed 1 min ago",
   };
-  const collected = {}, error = {};
+  const error = {};
   const nav = {
-    id: "view-rail", contains: () => false,
+    id: "experiment-rail", contains: () => false,
     replaceWith: next => { visibleNav = next; }, scrollTo() {},
   };
   let visibleNav = nav;
   const document = {
     hidden: false,
     querySelector: () => observation,
-    getElementById: id => ({"view-rail": visibleNav, "run-observation": observation, "console-collected": collected, "status-error": error})[id],
+    getElementById: id => ({"experiment-rail": visibleNav, "run-observation": observation, "status-error": error})[id],
     // Supply the fragment the browser would parse from the successful response.
     createElement: () => ({content: {firstElementChild: next}}),
   };
   const next = {
     nextElementSibling: {...nav, textContent: "local and lab"},
-    id: observation.id, dataset: {version: "step-1", collected: "Last collected 2 min ago"},
+    id: observation.id, dataset: {version: "step-1"},
     textContent: "files observed 2 min ago",
   };
   const url = "/runs/lab/base@0";
@@ -1076,7 +1095,7 @@ test("a visible run updates dates in place and reloads only when its content cha
       tick = () => { tick = undefined; return callback(); };
     },
   });
-  vm.runInContext(fs.readFileSync("src/etude/refresh_status.js", "utf8"), browser);
+  vm.runInContext(fs.readFileSync("src/etude/page_assets/refresh_status.js", "utf8"), browser);
 
   await tick();
   assert.match(error.textContent, /503/);
@@ -1086,7 +1105,6 @@ test("a visible run updates dates in place and reloads only when its content cha
   assert.equal(error.textContent, "");
   assert.equal(visibleNav.textContent, "local and lab");
   assert.equal(observation.textContent, "files observed 2 min ago");
-  assert.equal(collected.textContent, "Last collected 2 min ago");
   next.dataset.version = "step-2";
   document.hidden = true;
   await tick();
@@ -1101,4 +1119,59 @@ test("a visible run updates dates in place and reloads only when its content cha
   await tick();
   assert.equal(navigations, 1);
   assert.equal(tick, undefined); // A slow navigation must finish before another check.
+});
+
+test("a card observation updates status in place, redrawing its chart only when the cards change", async () => {
+  const chart = {};
+  const card = {dataset: {experiment: "lab"}, querySelector: () => chart};
+  const updated = {dataset: {experiment: "lab"}, querySelector: () => ({after: plot => { updated.chart = plot; }})};
+  const status = cards => ({
+    id: "experiment-status", dataset: {version: "old", refresh: "5000"},
+    querySelectorAll: () => cards, querySelector: () => null,
+    contains: () => false, replaceWith: next => { visible = next; }, scrollTo() {},
+  });
+  const initial = status([card]), next = status([updated]);
+  const built = status([]);
+  built.dataset.version = "report-built";
+  let visible = initial, tick, redraws = 0, reloads = 0, served = next;
+  const error = {}, requests = [];
+  const document = {
+    querySelector: () => visible,
+    getElementById: id => id === initial.id ? visible : id === "status-error" ? error : null,
+    createElement: () => ({content: {firstElementChild: served}}),
+  };
+  const browser = vm.createContext({
+    document, URLSearchParams, window: {addEventListener() {}},
+    location: {pathname: "/", search: "", reload: () => reloads++},
+    drawExperimentCurves: () => redraws++,
+    fetch: async path => {
+      requests.push(path);
+      served = path === "/status" ? built : next;
+      return {ok: true, text: async () => ""};
+    },
+    setTimeout: callback => { tick = callback; },
+  });
+  vm.runInContext(fs.readFileSync("src/etude/page_assets/refresh_status.js", "utf8"), browser);
+
+  await tick();
+  assert.equal(visible, next);
+  assert.equal(updated.chart, chart);
+  assert.equal(redraws, 1);
+  assert.equal(reloads, 0);
+  assert.equal(error.textContent, "");
+  assert.deepEqual(requests, ["/?observe=1"]);
+
+  // A built report changes the cards: fetch them whole once and redraw without a reload.
+  next.dataset.version = "report-built";
+  await tick();
+  assert.deepEqual(requests.slice(1), ["/?observe=1", "/status"]);
+  assert.equal(visible, built);
+  assert.equal(redraws, 2);
+  assert.equal(reloads, 0);
+
+  // The redrawn cards carry the new version, so the next matching observation keeps them.
+  await tick();
+  assert.deepEqual(requests.slice(3), ["/?observe=1"]);
+  assert.equal(redraws, 2);
+  assert.equal(reloads, 0);
 });

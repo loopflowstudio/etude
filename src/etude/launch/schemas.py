@@ -1,4 +1,4 @@
-"""What the launcher asks of a machine's session, and what crosses to that session.
+"""Messages between the launcher, its worker sessions and the hosted view.
 
 One packet goes out per session; one journal entry per attempt comes back. The
 service never decides anything about jobs. The `session` key and service
@@ -8,16 +8,31 @@ arguments identify one working session, on added and rented machines alike.
 from __future__ import annotations
 
 import re
+from collections import deque
 from datetime import datetime
 from decimal import Decimal
+from pathlib import Path
 
 from pydantic import Field, field_validator
 
-from etude.launch.records import Cause, Limit, Outcome, Output, Prepared
+from etude.errors import LauncherError, sanitize
+from etude.launch.logging import LIMIT, TRUNCATED, Console
+from etude.launch.records import Limit, Output, Prepared, RunAttempt, Session
 from etude.launch.storage.download import Download
+from etude.launch.storage.files import write
 from etude.launch.storage.s3 import Grant
 from etude.launch.usage import Transfer
-from etude.records import RunProgress, RunWriter, Tally
+from etude.push import AttemptContext, AttemptExit, ConsoleObservation, ServerGrantTarget
+from etude.records import (
+    Cause,
+    Outcome,
+    RunProgress,
+    RunRecord,
+    RunUid,
+    RunWriter,
+    Tally,
+    read_result,
+)
 from etude.spec import Input, Preparation, Record, Runtime, Until, Variable
 
 
@@ -40,6 +55,7 @@ class Work(Record):
     repo: str | None
     commit: str | None
     run: str  # names the run's folder in storage, shared by all its attempts
+    run_uid: RunUid | None = Field(default=None, exclude_if=lambda uid: uid is None)
     # A retry: restore its run's records and out files before starting. When
     # its latest attempt ran on this machine (`here`), the folder there is
     # newer than storage and is restored only if it is gone: a wiped disk, or
@@ -51,6 +67,12 @@ class Work(Record):
     experiment: str | None = None
     inputs: tuple[Input, ...] = ()  # delivered to SESSION/inputs/SHA256
     environment: tuple[Variable, ...] = ()
+
+    def place(self, session: Path, grant: ServerGrantTarget | None) -> None:
+        """Publish kept work only after its private grant is in place."""
+        if grant:
+            grant.place(session, self.attempt)
+        write(session / "work" / f"{self.attempt}.json", self.model_dump_json())
 
     @field_validator("commit")
     @classmethod
@@ -75,6 +97,12 @@ class Packet(Record):
     cap_units: Decimal | None = None
     max_units_per_hour: Decimal | None = None
     slots: int = Field(default=1, ge=1)  # attempts the worker runs at once
+
+    def place(self, session: Path, grants: dict[str, ServerGrantTarget]) -> None:
+        """Make the packet executable after installing its grants outside the packet."""
+        for attempt, grant in grants.items():
+            grant.place(session, attempt)
+        write(session / "packet.json", self.model_dump_json())
 
 
 class Progress(Record):
@@ -130,7 +158,7 @@ class Observation(Record):
 
 
 class Finished(Record):
-    """`attempts/<attempt>/finished.json`: how an attempt ended, written once by its worker.
+    """Terminal execution facts, stored by the worker in `attempts/<attempt>/finished.json`.
 
     Its journal entry without the attempt and start time, which its folder and
     claim supply (`progress`).
@@ -171,6 +199,94 @@ class Finished(Record):
         )
 
 
+def describe_attempt(session: Session, run: RunRecord) -> AttemptContext:
+    """Display context shared by the hosted grant and the controller's exit."""
+    spec = run.launch.spec
+    return AttemptContext(
+        machine=session.machine,
+        hardware=str(session.hardware) if session.hardware else None,
+        max_attempts=spec.max_attempts,
+        until=spec.until,
+        source=spec.revision,
+        config=sanitize(spec.config) if spec.config else spec.config,
+    )
+
+
+class ConsoleTail:
+    """Retain the latest whole sanitized lines for a hosted attempt's console."""
+
+    def __init__(self, start: int = 0, *, max_bytes: int | None = LIMIT) -> None:
+        self.position = start
+        self._max_bytes = max_bytes
+        self._gaps = self._skip_partial = start > 0
+        self._lines: deque[str] = deque()
+        self._size = 0
+        self._console = Console("job", retain=self._append)
+
+    def _append(self, line: str) -> None:
+        self._lines.append(line)
+        self._size += len(line.encode()) + 1
+        self._gaps |= TRUNCATED in line
+        while len(self._lines) > 500 or (
+            self._max_bytes is not None and self._size > self._max_bytes
+        ):
+            self._size -= len(self._lines.popleft().encode()) + 1
+            self._gaps = True
+
+    def write(self, body: bytes) -> None:
+        self.position += len(body)
+        if self._skip_partial:
+            # Starting inside a line could expose the rest of a credential.
+            _, newline, body = body.partition(b"\n")
+            self._skip_partial = not newline
+        self._console.write(body)
+
+    def observation(self, *, complete: bool) -> ConsoleObservation:
+        if complete:
+            self._console.write(b"", final=True)
+        return ConsoleObservation(
+            position=self.position, body="\n".join(self._lines), gaps=self._gaps, complete=complete
+        )
+
+
+def build_exit(
+    attempt: RunAttempt,
+    facts: Finished | RunAttempt,
+    context: AttemptContext,
+    *,
+    started_at: datetime | None = None,
+    console: ConsoleObservation | None = None,
+) -> AttemptExit:
+    """Combine terminal facts with the allocation and any retained console."""
+    if facts.finished_at is None or facts.outcome is None:
+        raise LauncherError(f"{attempt.run} has an active attempt with no recorded exit")
+    return AttemptExit(
+        started_at=attempt.started_at or started_at,
+        finished_at=facts.finished_at,
+        outcome=facts.outcome,
+        cause=facts.cause,
+        exit_code=facts.exit_code,
+        clocks=facts.clocks,
+        tally=facts.tally,
+        context=context,
+        console=console,
+    )
+
+
+def read_progress(home: Path) -> Progress:
+    """Read the attempt journal, preferring the final result as soon as it exists."""
+    claim, finished, log = home / "claim", home / "finished.json", home / "log"
+    started = datetime.fromisoformat(claim.read_text()) if claim.exists() else None
+    if not finished.exists():
+        return Progress.running(
+            home.name,
+            started,
+            read_result(home / "outputs"),
+            log_bytes=log.stat().st_size if log.exists() else 0,
+        )
+    return Finished.model_validate_json(finished.read_text()).progress(home.name, started)
+
+
 class Fetch(Record):
     """Read links to the files a session's work needs before it runs, each verified by digest."""
 
@@ -183,6 +299,7 @@ class Fetch(Record):
 # Bootstrap starts the version that wrote it. An inbox can receive work from
 # a newer scheduler while that worker is still running.
 class Bootstrap(Record):
+    server_grants: dict[str, ServerGrantTarget] = Field(default_factory=dict, repr=False)
     packet: Packet
     out: Grant  # the session's own folder: its receipt, usage and end note
     runs: dict[str, Grant] = Field(default_factory=dict)  # each run's folder, for the packet's work
@@ -192,6 +309,7 @@ class Bootstrap(Record):
 
 
 class Delivery(Record):
+    server_grant: ServerGrantTarget | None = Field(default=None, repr=False)
     work: Work
     access: Grant  # the run's folder
     fetch: Fetch = Field(default_factory=Fetch)

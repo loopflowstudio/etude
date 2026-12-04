@@ -9,7 +9,6 @@ from pathlib import Path
 import pytest
 
 from etude.cli import main
-from etude.controller.declarations import read_training_jobs
 from etude.errors import LauncherError
 from etude.launch.client import launch, queue, wait
 from etude.launch.database import launcher_file, upgrade
@@ -17,11 +16,12 @@ from etude.launch.errors import LaunchError, Refused
 from etude.launch.records import Offer, OnDemand, Pool, Stale
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import Packet, Work
+from etude.push import IssuerKey, ServerGrantTarget
+from etude.reconciler.declarations import read_training_jobs
 from etude.records import Clock
 from etude.spec import Job, RunRequest, Until
 from etude.storage import DirectoryStorage
 from etude.train.records import ParentRun
-from etude.view_link import advertise
 from tests.experiments import authored
 from tests.launch.fake import L4, bench, open_database
 from tests.train.tracking import open_run
@@ -255,6 +255,7 @@ def test_cli_continue_waits_without_capacity(
         experiment="capacity",
         clocks=[Clock(name="steps", kind="step", meaning="steps")],
         run=parent_name,
+        uid=b.scheduler.record(parent).uid,
         directory=tmp_path,
     )
     tracked.checkpoint(weights, steps=3)
@@ -270,18 +271,19 @@ def test_cli_continue_waits_without_capacity(
         )
         source = "test"
     argv = ["continue", "--run", parent, "--until", "steps=7", "--source", source]
-    with advertise("http://127.0.0.1:8765"):
-        monkeypatch.setenv("ETUDE_SERVER_LOCAL", "1")  # The receiving end of a forwarded command.
-        b.scheduler.set_limit("capacity", Decimal(1))
-        assert main(argv) == 1
-        assert "limited to $1.00" in capsys.readouterr().err
-        assert [run.id for run in b.store.runs()] == [parent]
-        b.scheduler.set_limit("capacity", Decimal(2))
-        assert main(argv) == 0
+    monkeypatch.setenv("ETUDE_CONTROLLER_LOCAL", "1")  # A forwarded command.
+    monkeypatch.setenv("ETUDE_SERVER_URL", "http://127.0.0.1:8765")
+    monkeypatch.setenv("ETUDE_SERVER_KEY", IssuerKey.generate().text())
+    b.scheduler.set_limit("capacity", Decimal(1))
+    assert main(argv) == 1
+    assert "limited to $1.00" in capsys.readouterr().err
+    assert [run.id for run in b.store.runs()] == [parent]
+    b.scheduler.set_limit("capacity", Decimal(2))
+    assert main(argv) == 0
     output = capsys.readouterr().out
-    assert "view:" not in output
     child = output.split()[0]
     record = b.scheduler.record(child)
+    assert f"server: http://127.0.0.1:8765/runs/{record.uid}" in output.splitlines()
     (given,) = record.launch.spec.environment
     handed = ParentRun.model_validate_json(given.value)
     assert handed.checkpoint is not None
@@ -322,7 +324,9 @@ def test_partial_launch_distinguishes_refusal_from_unknown_create(
     create = b.service.create
     calls = 0
 
-    def second_fails(packet: Packet) -> str:
+    def second_fails(
+        packet: Packet, server_grants: dict[str, ServerGrantTarget] | None = None
+    ) -> str:
         nonlocal calls
         calls += 1
         assert packet.work == () and packet.kept
@@ -332,7 +336,7 @@ def test_partial_launch_distinguishes_refusal_from_unknown_create(
                 b.service.lose_reply = 1
             else:
                 raise Refused("full")
-        return create(packet)
+        return create(packet, server_grants)
 
     b.service.create = second_fails  # type: ignore[method-assign]
     runs = job().runs(1, 2)
@@ -360,7 +364,7 @@ def test_launch_lock_fences_rivals_and_keeps_other_pools_working(tmp_path: Path)
     create = b.service.create
     queued: list[str] = []
 
-    def competing(packet: Packet) -> str:
+    def competing(packet: Packet, server_grants: dict[str, ServerGrantTarget] | None = None) -> str:
         with pytest.raises(LauncherError, match="it is busy"):
             other.launch(job(), rent="l4")
         with pytest.raises(LauncherError, match="busy"):
@@ -371,7 +375,7 @@ def test_launch_lock_fences_rivals_and_keeps_other_pools_working(tmp_path: Path)
         assert other.read(local).machine is not None
         assert other.read(queued[0]).machine is None
         assert packet.work == ()
-        return create(packet)
+        return create(packet, server_grants)
 
     b.service.create = competing  # type: ignore[method-assign]
     (run,) = b.scheduler.launch(job(), rent="l4")
@@ -385,8 +389,8 @@ def test_expired_launch_cannot_commit_and_orphan_is_cleaned(tmp_path: Path) -> N
     other = Scheduler(open_database(launcher_file(tmp_path)), b.scheduler._services, b.clock)
     create = b.service.create
 
-    def delayed(packet: Packet) -> str:
-        receipt = create(packet)
+    def delayed(packet: Packet, server_grants: dict[str, ServerGrantTarget] | None = None) -> str:
+        receipt = create(packet, server_grants)
         b.clock.advance(301)
         other.tick()  # expired owner cannot block recovery
         return receipt
@@ -422,12 +426,18 @@ def test_launch_confirms_first_wave_before_delivering_any_work(tmp_path: Path) -
     b = bench(tmp_path, max_machines=2)
     add = b.service.add
 
-    def delivered(session_id: str, work: Work, *, finish: bool = False) -> None:
+    def delivered(
+        session_id: str,
+        work: Work,
+        server_grant: ServerGrantTarget | None = None,
+        *,
+        finish: bool = False,
+    ) -> None:
         assert len(b.store.runs()) == 3
         assert b.service.creates == 2
         assert all(session.provider_id is not None for session in b.store.sessions())
         assert all(not held.packet.work for held in b.service.sessions.values())
-        add(session_id, work, finish=finish)
+        add(session_id, work, server_grant, finish=finish)
 
     b.service.add = delivered  # type: ignore[method-assign]
     first, second, later = b.scheduler.launch(

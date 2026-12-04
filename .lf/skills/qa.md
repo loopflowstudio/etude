@@ -60,7 +60,7 @@ publish, land or choose the next Graph step from here.
 Use `docs/getting-started.md`, `docs/training.md` and `docs/evaluation.md` as
 current author instructions. Copy `examples/prototype.py` into a fresh git/uv
 lab outside this checkout. It trains a tiny coin model without a model library.
-The `eval` extra belongs to the dependency, `etude-sdk[eval]`.
+The base package includes evaluation.
 
 ```sh
 REPO="$PWD"
@@ -73,7 +73,7 @@ cat > pyproject.toml <<EOF
 name = "etude-qa"
 version = "0.0.0"
 requires-python = ">=3.12"
-dependencies = ["etude-sdk[eval]"]
+dependencies = ["etude-sdk"]
 [tool.uv]
 package = false
 [tool.uv.sources]
@@ -120,108 +120,28 @@ Drive variants from environment toggles in one committed lab and give each a
 `cp -cR` copy of the trained home with its `tactics-*` eval runs removed. An
 unknown item, duplicate row, seat 1, wrong category and missing `"item"` each
 fail their match with a named error; without `Scenarios`, rows must name a seat.
-For the live view run `uv run etude view . --port PORT` in the lab (record its
-PID; stop that exact process before finishing). `train`, `launch` and `status RUN`
-print `view: …/runs/ADDRESS` only while it is up. A paced plain `train(config)`
-(sleep 0.2 s per update, 300 updates) gives time to watch a run page refresh in
-place; Playwright `page.wait_for_timeout` and rereading `body` shows the clock rise.
-Count each tab's full reloads with `page.on("load", …)`: a run tab reloads when a
-block seals and stops once the final block lands; `/`, experiment and Machines tabs
-update in place, so one load each while new work appears. A finished plain run trains
-again only with `etude train FILE --resume --until updates=N` (plain re-train refuses
-`run_name_taken`). Launching in a fresh lab needs `etude database upgrade --development` first.
-`launch --pool local` starts the job itself; open the tabs before `launch`, not just
-before `wait`, to see the first updates. The launcher keeps `setting_up` until a loop runs.
-To see "no end recorded" without waiting 10 minutes, SIGKILL the train's process
-group and `touch -t` its run folder's files into the past. The QA home sits inside
-the lab, so the view must not count `home/sessions/…/src` copies as experiments.
-A second view home for the same lab (e.g. a file-only `home2` with `--source`) must sit
-outside the lab: the view skips only its own home, so the first home's retained
-sources read as `experiment_named_twice`.
-When neither browser extension is connected, drive headless system Chrome:
-`uv run --python 3.12 --with playwright --no-project python driver.py` with
-`p.chromium.launch(channel="chrome")`; no browser download is needed. For older run
-files, `cp -cR ~/.etude/track` into a private folder and pass it as `--source` with a
-private `ETUDE_HOME`.
-The view's index (`home/views/*.sqlite`) is keyed by the `etude-sdk` version, not
-the code: after fixing how charts are projected, stop the view, remove
-`home/views` and restart it, or unchanged runs keep their old projection.
-A view page that differs from the run's Charts tab is a bug worth checking with the
-prototype, whose `report()` names no training panel.
-A `nohup uv run etude view … &` ignores SIGINT; stop the view by sending SIGTERM to its
-`.venv/bin/etude` child (`pgrep -P UV_PID`), or start `.venv/bin/etude view` from a
-Python driver and send SIGINT, which is what Ctrl-C does. A launched run's console reaches
-its page only when the loop collects it, about every 30 s, so a page shows a stale tail
-between collections; check its "Last collected" age rather than expecting each refresh to move.
-`etude launch` refuses a plain `train(config)` file; declare `training_jobs()` for a
-launched run. Its `max_usd` must be above zero even on the free local pool. `etude continue --run RUN --until updates=N` writes a child run named by
-a digest (`continues.parent` in its `run.json`); require each row to carry its own
-launcher facts. A launched evaluation groups every tournament with new matches into one
-`EXPERIMENT/evals-DIGEST`: add a second `Benchmark` to `eval_jobs` and raise `games` on
-both to get a two-member group, then count rows per tournament in `statsdb`. To see a broken `report()`, write a syntax error into the file while a run
-writes and restore it after. `etude server set` refuses an unreachable host, so reach a
-failed launcher read with `chmod 0 home/launcher.sqlite` (stop `etude wait` first); an
-open view shows `Launcher unavailable` within one poll and recovers without a restart.
-Restore the file's original mode (`0600`) before finishing. A Playwright driver that
-reads `inner_text` from tabs that reload itself must catch the read: a reload mid-read
-raises and ends the driver silently while the launched job keeps running.
 
-To drive the experiment page's report pane, give the experiment's `report()` QA
-instrumentation: append a line to a gitignored log per call, `time.sleep(3)`, and raise
-while a gitignored `FAIL` file exists. The log counts declaration reads as well as builds
-(one of each per view start and source version). Open `/experiments/NAME` and
-`/experiments/NAME/report` before launching: both read "Waiting for run files.", then
-"Building report…", then the failure with **Retry report**; remove `FAIL` and click it.
-The pane is the `#report` iframe (`page.frame_locator("#report")`); count its reloads with
-`page.on("framenavigated", …)` for frames other than `page.main_frame`. Two concurrent
-POSTs to the report URL should add one `report()` call. Poll `/experiments/NAME/status`
-twice a second through a live run and require no "Run files:" note: a writer folds its
-tails between the view's listing and its read.
+For live tracking, use [the Postgres server lab](#etude-the-postgres-server).
+Start the server before training and follow the `server:` link. Check the run
+Overview and Charts tabs against the static report. With an open experiment
+page, switch between run details and verify that the selected tab survives a
+refresh. The server shows sealed rows, so use the last push time and the latest
+sealed clock to explain a gap. To read older stored runs, use `etude report
+--source PATH` with a private `ETUDE_HOME`.
 
-A real selected server needs no root: run a user sshd on this Mac
-(`/usr/sbin/sshd -f CONFIG`) with `Port 2222`, `ListenAddress 127.0.0.1`, a fresh
-`HostKey`, `AuthorizedKeysFile` holding `~/.ssh/id_ed25519.pub`, `UsePAM no`,
-`StrictModes no` and `SetEnv ETUDE_HOME=/tmp/…/home`, so the server side never opens
-`~/.etude`. Put an `ssh` shim first on `PATH` (for the client, `etude view` and
-`etude wait`) that execs `/usr/bin/ssh -p 2222 -o StrictHostKeyChecking=accept-new
--o UserKnownHostsFile=… -o BatchMode=yes "$@"`. Initialise the server's home with
-`etude database upgrade --development` under its `ETUDE_HOME`, then `etude server set
-jack@127.0.0.1`. Its pool is `server`, a server launch needs `--source`, and its
-local machine delivers to the server's `home/track` whatever `--source` says; view
-those files with `--source file:///…/home/track`. Killing the sshd PID gives a failed
-launcher read; `etude server unset` and the PID ends it.
+`etude launch` needs a `training_jobs()` declaration and a positive
+`max_usd`, even on the local pool. `etude continue --run ADDRESS --until
+updates=N` writes a child run with its own launcher facts and
+`continues.parent` in `run.json`. Check for the parent link in the child's
+Overview. A launched evaluation groups tournaments with new matches under
+`EXPERIMENT/evals-DIGEST`. Add a second `Benchmark` and raise `games` for both
+to exercise discovery of two declared members in the report.
 
-To take the view's run storage away and bring it back without spend, put a bucket on
-this Mac: `uv run --no-project --python 3.12 --with "moto[server]" moto_server -p 5055`,
-create a bucket of three or more characters, and give only the view a small asyncio TCP
-forwarder (`:5056` to `:5055`) through `AWS_ENDPOINT_URL=http://127.0.0.1:5056` with
-dummy `AWS_*` keys (the lab needs `etude-sdk[eval,s3]`). Run `etude view . --source
-s3://BUCKET/runs`. Local launches still write `home/track`, so a driver thread uploads
-changed files there straight to `:5055`, standing in for delivery. Killing the forwarder is
-the outage; starting it again is recovery. A never-reached prefix shows a fresh index
-before any successful file pass. Do not name a driver after a standard module
-(`queue.py` shadows the `queue` that boto3 imports). `etude launch --pool local` refuses
-while the one local slot is busy; use `etude queue` for a queued entry. `etude wait`
-returns once the runs it started with end, so drive a later queue entry with another wait.
-
-To count what the view reads from that bucket, have the forwarder log each request line
-(`GET /BUCKET/KEY`); discovery should show listings plus `run.json`/`outcome.json` only.
-For the real Manabot history, run the branch from `~/src/manabot` with `uv run --no-sync
---with-editable 'REPO[s3]' etude view experiments/ --source r2://manabot/jobs`. That
-overlay leaves manabot's environment untouched. Use a private `ETUDE_HOME` and the
-Doppler R2 keys from `manabot/prd`. Cap `du -sm HOME/cache`, not the whole home: the
-view's index (`views/*.sqlite`) reaches ~80 MB and a temporary file briefly doubles the
-home. A cold first pass should publish ~58 experiments in about a minute on ~50 MB of
-cache (legacy `run.json` files get one 4 KiB ranged read), and a restart should publish
-within seconds with no new cache bytes. Delete the home afterwards.
-
-A directory source with an incomplete listing needs no bucket: under the view's
-`home/track`, `mkdir -p locked/inner && chmod 000 locked` beside the runs (never the
-run's own folder, which its writer needs), and `chmod 755` to recover; restore it in a
-`finally`. The "no end recorded" rule needs a real 10-minute window, so give that
-driver its own background run. Start long drivers with the shell tool's background
-option, not `nohup … &`: a shell `&` job ignores SIGINT and every child it spawns
-inherits that, so `etude view` then looks hung on SIGINT. SIGTERM stops it either way.
+To exercise report recovery, open `/experiments/NAME/report` before launching
+and check “Waiting for run files.” After a successful build, insert a syntax
+error in the lab's declaration, refresh, then restore it and retry. Check that
+the previous report survives a failed build. Use the experiment's Report tab
+to check the embedded version.
 
 For interruption, make a separate lab copy with more updates and a four-second
 pause per update so the driver can stop training between saves. Use
@@ -373,7 +293,7 @@ new declarations. Use a disposable retained-data copy, never operational state.
 
 ## Etude: local launcher and source-free continuation
 
-In a fresh lab home, run `uv run etude database upgrade --development` before
+In a fresh lab home, run `uv run etude controller upgrade --development` before
 launcher commands for unmerged SQL. Reads never initialize the database.
 `uv run etude launch experiment.py --pool local` submits pending work;
 `uv run etude wait --experiment experiment` drives it. Launch again to discover
@@ -414,10 +334,9 @@ it. Drive the queue with `wait`. Extending a finished prototype seed with
 `run --resume --job coin --seed 0 --until updates=25` should preserve its
 20-update checkpoint and play eight new matches for its 25-update checkpoint.
 
-For `etude view` disconnects, open 30 raw
-sockets that send a GET and close with `SO_LINGER (1, 0)` (RST), then require
-a 200 afterwards and no traceback in the server output; the merge base prints
-`BrokenPipeError` for the same driver.
+For HTTP disconnects, use `test_hosted_view_suppresses_aborted_client_tracebacks`
+in `tests/test_server.py`. It checks that a cancelled request leaves no traceback
+and the next request succeeds.
 
 ## Etude: an owned SSH host on this Mac
 
@@ -451,7 +370,7 @@ Controlled faults, all on the real path:
   script that sleeps 60 s on `--no-editable` while `LAB/remote/slow-sync` exists.
   `boot-claim` holds the boot PID; kill its process group to simulate death.
 - Bucket-backed host: `machine add qa-r2 qa-host --storage r2` with the R2
-  storage of the RunPod section (lab needs `etude-sdk[eval,s3]`). Freeze the
+  storage of the RunPod section (lab needs `etude-sdk[controller]`). Freeze the
   courier with SIGSTOP from a driver polling `SESSION/courier-pid`, but only
   after its ppid is 1: stopping it while its parent lives makes the parent's
   exit SIGHUP the orphaned group. Edit stored objects with boto3 against
@@ -467,7 +386,7 @@ driver that sends SIGINT. Read an SSH run's metrics from the host's track root.
 
 ## Etude: explicit launcher upgrades
 
-Use an empty lab `ETUDE_HOME` and explicitly run `etude database upgrade
+Use an empty lab `ETUDE_HOME` and explicitly run `etude controller upgrade
 --development` before launcher scenarios with unmerged SQL. Ordinary status
 and library opens must leave missing or outdated state unchanged. Real-data
 snapshots are inspection inputs only: never call wait, tick, cancel, rent or
@@ -483,7 +402,7 @@ Read-only inspection must not change scientific or operational records.
 
 Working route on the installed wheel: `uv build --wheel`, `uv venv --python 3.12`,
 `uv pip install` it, then drive `VENV/bin/etude` with `ETUDE_HOME` per scenario.
-Before merge, non-development `database upgrade` correctly refuses
+Before merge, `controller upgrade` without `--development` refuses
 (`unmerged or unproven migrations: …`): `merged.json` is `{}` in a branch wheel,
 so upgrading an existing home and the backup/rollback path stay test-only until merge.
 A newer etude's migration, simulated by a fixture, must insert the ledger row
@@ -535,6 +454,94 @@ temporary trace in `tests/launch/counting.py` to record normalized statements
 in a file named by an environment variable, then remove the trace. Fenced
 writes add `BEGIN IMMEDIATE`, `PRAGMA user_version` and `COMMIT`.
 
+## Etude: the Postgres server
+
+A lab whose dependency is `etude-sdk[server]` serves pushed runs from a
+disposable Postgres taken from the dev group's pgserver wheel (no Docker):
+`BIN=REPO/.venv/lib/python3.12/site-packages/pgserver/pginstall/bin`, then
+`$BIN/initdb -D LAB/pg -U etude -A trust --no-locale --encoding=UTF8` and
+`$BIN/pg_ctl -D LAB/pg -l LAB/sql.log -o "-k /tmp/SHORT -c listen_addresses=''" -w start`
+(a short socket folder fits Darwin's path limit). Set
+`ETUDE_SERVER_DATABASE_URL='postgresql://etude@/postgres?host=%2Ftmp%2FSHORT'`, then
+`etude server encryption-key generate > enc`, export it as `ETUDE_SERVER_ENCRYPTION_KEY`,
+`etude server upgrade` (silent) and `etude server key create --owner qa > issuer` (never
+print it). Start `etude server run --port PORT` in the background from a folder outside the
+lab with no AWS variables: the server takes no checkout, flags or bucket credentials, and
+`sys.modules` in a server driver (`from etude.cli import main` on a thread) should hold no
+`boto3` or lab module after serving a report. A different encryption key must stop
+`server run` before it listens. Pick a free port. With `ETUDE_SERVER_URL` and
+`ETUDE_SERVER_KEY="$(cat issuer)"`, run `etude run experiment.py` and follow its `server:` link. zsh does not word-split a `$PSQL` variable: put
+`exec $BIN/psql -h /tmp/SHORT -U etude postgres "$@"` in a small `psql.sh`. For a declared
+job with launcher budgets, install the `controller` extra, launch with
+`--pool local`, and drive it with `etude wait`.
+`examples/prototype.py` imports `coin_model`: copy `examples/coin_model.py` into the
+lab too. It is a plain `train(config)` file; append a `training_jobs()` before
+`etude launch`, and run `etude controller upgrade --development` first. Launched jobs
+do not inherit a lab pause variable such as `QA_PAUSE`; local `etude train` does.
+`etude train FILE --resume --until updates=N` adds a new attempt to the same run UID,
+which is how to watch Overview pace and **Ends about** across a resume. Local CLI runs
+send no console (it stays in their terminal); launched runs show **Final output**.
+Without a browser extension, `uv run --python 3.12 --with playwright --no-project
+python driver.py` with `p.chromium.launch(channel="chrome")` drives system Chrome.
+Its `page.on("load", f)` passes the page to `f`; a handler without that parameter
+raises and stops the driver.
+
+For a live curve add `time.sleep(0.5)` per update and more updates. `etude continue
+--run ADDRESS --until updates=N` gives a fresh running link off a finished run.
+To test an outage at the job's end, poll the attempt's `log` for the last update,
+stop the server and restart it on the same port at once: the run must read
+`succeeded` with its last point. The session's `session.log` holds the one
+`Etude Server:` diagnostic. `psql` from the same `$BIN` inspects `runs`,
+`run_files`, `attempts`, `reports`, `experiments` and `issuer_keys`.
+A hosted report must match `etude report` for the same file: compare **Checkpoints N of
+M evaluated**. The declaration (`experiments.tournaments`) holds the checkpoints
+`eval_jobs(state)` saw at capture; after `etude run` it must list the trained ones. To
+race training against `etude eval FILE --watch 3`, start both from a Python driver and
+SIGINT the eval (exit 130). With the server stopped, `etude run` still exits 0 and prints
+`Retry with etude push experiment FILE`; after a restart, `etude push experiment FILE` and
+`etude push run --root home/track/RUN` (no address: a standalone run) restore the page.
+For a launched run the server never saw, `etude push run ADDRESS` replays it (local pool
+runs need no `--root`). Local pool consoles live
+in `home/sessions/*/attempts/*/log`, which recovery does not read.
+`etude server key revoke KID` mid-run (a paced `etude train FILE --experiment NEW`
+driven from Python): the next push prints one `HTTP 401` diagnostic, training still
+exits 0, and the run reads `running`. Enroll a new key for the same owner and
+`etude push run --root home/track/NEW/JOB@SEED` with it to finish the page; the revoked
+key keeps getting 401. Grants on disk signed by a revoked key also get 401, so make a
+fresh run under the new key before replay checks.
+
+A continuation gets its own address, not attempt 2. To make a second attempt of
+one run, have the job `raise SystemExit(75)` once at an update (guard it with a
+marker file in the lab): exit 75 is a planned stop and retries on the local pool.
+To check a replayed or conflicting push, read the attempt's grant from
+`home/sessions/*/.server/<attempt>.json` without printing its `token`, read the
+stored `observation` from `attempts`, and POST it to `/api/attempts` with
+`Authorization: Bearer TOKEN`. An identical replay returns 200, and a changed body
+or an older `producer_seq` returns 409. Change a real field (`exit_code`): an
+added key is ignored and replays as 200. Session folder names do not order
+attempts; match the grant's file name to `attempts.attempt_id`. Every push with
+a superseded attempt's grant returns 409 `superseded_attempt`. Reports render in JavaScript, so read them
+in the browser, not with curl. Stop the server by its lab port:
+`kill $(lsof -tiTCP:PORT -sTCP:LISTEN)`.
+
+Experiment cards on `/` show the training headline until a report builds, then the
+report's primary eval curve (`reports.card_chart`). For a curve worth seeing, save a
+checkpoint every few updates (`if update % 5 == 4: run.checkpoint(path)`), give two
+`TrainingJob`s different `heads`, and `etude eval` locally with the server variables set;
+then open `/experiments/NAME/report` (or click **Refresh report**). A `report()` with
+`Score(..., reference=0.5, range=(0.0, 1.0))` and `Curve(title=...)` checks the title,
+axis and reference line on the card. Keep `/` open through a paced `etude train FILE
+--resume --until updates=N` and count its `load` events: cards redraw in place, one load.
+A second empty database (`$BIN/createdb -U etude fresh`) on another port checks a first
+visit from "Waiting for runs on the server."
+
+Claude in Chrome may be disconnected in headless runs; a Node script using an
+installed `playwright-core` (`find ~/src -name playwright-core -path '*node_modules*'`)
+with `chromium.launch({headless: true})` screenshots pages and polls one open page
+every five seconds to watch live refresh. After clicking **Refresh report**, wait
+for the navigation before reading text. Stop the server's Python child too: killing
+the `uv run` wrapper can leave it serving. Stop Postgres with `pg_ctl -m fast stop`.
+
 ## Etude: a live RunPod check, when a Task authorizes spend
 
 Clone the checkout into `scratch/qa/repo` (commit first; a clone misses
@@ -546,7 +553,7 @@ budget from the getting-started guide and commit it in the clone. Drive `repo/.v
 R2_ACCESS_KEY_ID --only-secrets R2_SECRET_ACCESS_KEY --only-secrets R2_API_TOKEN --`.
 
 ```sh
-etude database upgrade --development     # a branch build refuses without it
+etude controller upgrade --development     # a branch build refuses without it
 etude storage add r2 --bucket manabot --prefix launch/etude-r2-smoke-DATE-TASK --provider r2
 etude provider set runpod --kind runpod --storage r2
 etude ondemand add demo-cpu --provider runpod --vcpus 2 --memory-gb 4 --max 1 --max-usd-per-hour 0.20
@@ -606,7 +613,7 @@ after settlement. The machine total includes idle time. Open the lab
 ## Etude: Colab without spending
 
 Quotes, availability and `queue` cost nothing; only a server loop or `wait` assigns a VM.
-Use the RunPod Doppler wrapper and lab `ETUDE_HOME`, add the `s3` extra (R2 needs boto3),
+Use the RunPod Doppler wrapper and lab `ETUDE_HOME`, install `etude-sdk[controller]`,
 and copy `~/.etude/colab-token.json` into the lab home with `umask 077`. Delete the copy afterwards.
 
 ```sh
@@ -649,8 +656,8 @@ its machine retries on a fresh rental: set `etude ondemand max NAME 0` and
 
 Rent from the repo clone (as for RunPod), never from a `/tmp` lab whose
 `etude-sdk` source is an editable path on this Mac: the remote job's `uv`
-cannot resolve that path and the run fails after the machine boots. S3 storage
-needs the client's `s3` extra; without it a command says only `s3_requires_boto3`.
+cannot resolve that path and the run fails after the machine boots. Install
+`etude-sdk[controller]` in the lab for S3 access.
 AWS keys come from the SSO role, Lambda keys from Doppler:
 
 ```sh
@@ -680,4 +687,4 @@ session. A standard-price loss reads `2 of 3 attempts used`; a spot loss keeps
 `1 of 3`. The attempt is recorded lost only after the old volume is gone
 (about six minutes). `etude fetch RUN NAME DIR` takes the directory positionally;
 the fetched file should list both attempt ids. `status` prints `last loop: never`
-under `etude wait`: only `etude server run` writes that heartbeat.
+under `etude wait`: only `etude controller run` writes that heartbeat.

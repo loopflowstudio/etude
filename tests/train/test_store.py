@@ -72,7 +72,7 @@ def test_seed_band_reuses_the_run_traces_to_find_its_span(tmp_path: Path) -> Non
     training = build(measured, file).training
     assert [trace.mean for trace in training.series["step"]["loss"]] == [[0, 2], [2, 6]]
     (band,) = training.bands["step"]["loss"]
-    assert band.mean == [1, 2, 6] and band.seeds == [2, 1, 1]
+    assert band.mean == [1, 2, 6] and band.runs == [2, 1, 1]
     # Each seed's block is loaded once in full during training(), never via per-array range reads.
     assert measured.ranges == 0
     assert sum(key.endswith(".blk") for key in measured.got) == 4  # describe + one load per seed

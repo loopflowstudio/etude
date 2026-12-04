@@ -72,11 +72,11 @@ from etude.records import (
     Clock,
     Record,
     RunCounters,
+    RunRecord,
     RunWriter,
 )
 from etude.run import (
     Run,
-    RunFiles,
     StorageDestination,
     declare,
     declare_clock,
@@ -328,6 +328,7 @@ class TrainingRun(Run):
             started_ms=started_ms,
             host=socket.gethostname(),
             attempt=os.environ.get("ETUDE_ATTEMPT"),
+            first_row=True,
             pod=os.environ.get("RUNPOD_POD_ID"),
             commit=os.environ.get("ETUDE_COMMIT"),
             until=None if self._until_clock is None else f"{self._until_clock}={self._until_value}",
@@ -1030,7 +1031,7 @@ class TrainingRun(Run):
                     stream.flush()
                     if not self._writer_record.resumed_at:
                         self._writer_record = self._writer_record.model_copy(
-                            update={"resumed_at": dict(row.clocks), "first_row": True}
+                            update={"resumed_at": dict(row.clocks)}
                         )
                         self._save("metrics", self._writer_id, self._writer_record)
                     builder.add(row.wall_ms, row.clocks, row.values)
@@ -1100,11 +1101,11 @@ class TrainingRun(Run):
             self._folded_at = time.monotonic()
 
     def _report_progress(self) -> None:
-        """Under `etude launch`, say how far the run has got, for the launcher's status.
+        """Report clock progress to the parent that owns this attempt.
 
         `etude-result.json` in `ETUDE_OUTPUT_DIR` holds the highest value
         logged on each clock. It is progress only: checkpoints are this
-        run's records, never the launcher's.
+        run's records.
         """
         report_progress(
             outputs=os.environ.get("ETUDE_OUTPUT_DIR"),
@@ -1328,7 +1329,7 @@ def _inherited() -> ParentRun | None:
 def seal_runs(directory: Path | str) -> None:
     """Turn the local logs dead processes left in every run under `directory` into blocks."""
     for root in sorted(run_directories(directory)):
-        declared = RunFiles(root).run_file()
+        declared = RunRecord.read(root)
         if declared is not None:
             names = [clock.name for clock in declared.clocks]
             seal_logs(root, [*names, *BUILT_IN_NAMES])

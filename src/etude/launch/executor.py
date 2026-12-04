@@ -34,6 +34,7 @@ from etude.launch.records import (
 from etude.launch.schemas import Observation, Packet, Work
 from etude.launch.startup import ProcessStart
 from etude.launch.storage.disk import DirectoryJournal
+from etude.push import ServerGrantTarget
 from etude.storage_timeout import StorageUnavailable
 
 
@@ -52,14 +53,23 @@ class Execution(Protocol):
         """What a rented machine created now would be, its US dollars per hour, and whether one can be had."""
         ...
 
-    def create(self, packet: Packet) -> str:
+    def create(
+        self, packet: Packet, server_grants: dict[str, ServerGrantTarget] | None = None
+    ) -> str:
         """Get the machine for this packet's working session and return the provider's name for it.
 
         Called at most once per packet. Raise Refused only when no machine was supplied.
         """
         ...
 
-    def add(self, session_id: str, work: Work, *, finish: bool = False) -> None:
+    def add(
+        self,
+        session_id: str,
+        work: Work,
+        server_grant: ServerGrantTarget | None = None,
+        *,
+        finish: bool = False,
+    ) -> None:
         """Hand one more piece of work to a kept session. Safe to repeat."""
         ...
 
@@ -116,7 +126,14 @@ class Execution(Protocol):
 
 
 class Journal(Protocol):
-    def add(self, session_id: str, work: Work, *, finish: bool = False) -> None: ...
+    def add(
+        self,
+        session_id: str,
+        work: Work,
+        server_grant: ServerGrantTarget | None = None,
+        *,
+        finish: bool = False,
+    ) -> None: ...
     def stage(self, repo: str, commit: str) -> None: ...
     def observe(self, session_id: str) -> Observation: ...
     def held(self, run: str, key: str | None = None) -> dict[str, bytes]: ...
@@ -132,14 +149,23 @@ class Journal(Protocol):
         ...
 
     def ended(self, session_id: str) -> datetime | None: ...
-    def prepare(self, packet: Packet) -> BootstrapLinks | None: ...
+    def prepare(
+        self,
+        packet: Packet,
+        *,
+        server_grants: dict[str, ServerGrantTarget] | None = None,
+    ) -> BootstrapLinks | None: ...
     def end(self, session_id: str) -> datetime | None: ...
     def finish(self, session_id: str) -> datetime | None: ...
 
 
 class Starter(Protocol):
     def start(
-        self, machine: Allocation, packet: Packet, bootstrap: BootstrapLinks | None
+        self,
+        machine: Allocation,
+        packet: Packet,
+        bootstrap: BootstrapLinks | None,
+        server_grants: dict[str, ServerGrantTarget] | None = None,
     ) -> None: ...
 
 
@@ -155,12 +181,20 @@ class Executor:
         self.machines, self.starter, self.journal = machines, starter, journal
         self.control = control or journal
 
+    @property
+    def track_directory(self) -> Path | None:
+        if isinstance(self.journal, DirectoryJournal):
+            return self.journal.track_directory
+        return None
+
     def offer(self) -> Offer:
         return self.machines.offer()
 
-    def create(self, packet: Packet) -> str:
+    def create(
+        self, packet: Packet, server_grants: dict[str, ServerGrantTarget] | None = None
+    ) -> str:
         try:
-            bootstrap = self.journal.prepare(packet)
+            bootstrap = self.journal.prepare(packet, server_grants=server_grants)
         except StorageUnavailable as error:
             # Nothing has been asked of the provider: no machine can exist. An R2
             # storage whose keys cannot be granted fails here, before any rental.
@@ -180,7 +214,7 @@ class Executor:
         )
         if self.machines.owned:
             assert self.starter is not None
-            self.starter.start(machine, packet, bootstrap)
+            self.starter.start(machine, packet, bootstrap, None if bootstrap else server_grants)
 
         return machine.id
 
@@ -226,8 +260,15 @@ class Executor:
     def finish(self, session_id: str) -> datetime | None:
         return self.journal.finish(session_id)
 
-    def add(self, session_id: str, work: Work, *, finish: bool = False) -> None:
-        self.journal.add(session_id, work, finish=finish)
+    def add(
+        self,
+        session_id: str,
+        work: Work,
+        server_grant: ServerGrantTarget | None = None,
+        *,
+        finish: bool = False,
+    ) -> None:
+        self.journal.add(session_id, work, server_grant, finish=finish)
 
     def stage(self, repo: str, commit: str) -> None:
         self.journal.stage(repo, commit)
