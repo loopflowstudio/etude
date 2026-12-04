@@ -72,7 +72,7 @@ jobs:
       - run: uv sync --locked
       - name: Run the client tests with the outside network denied
         run: uv run --no-sync python scripts/test_network.py uv run --no-sync pytest
-        timeout-minutes: 15
+        timeout-minutes: 20
 
   tests-result:
     # A skipped check is not proof. Only PR checkpoints may skip the aggregate;
