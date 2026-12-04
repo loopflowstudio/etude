@@ -185,7 +185,9 @@ with evaluating(
 
   A report runs only the rollups its declaration's tournaments name: a
   block's other rollups are SQL from whoever sealed it, so their partial
-  totals are ignored there. Catch-up reads only the store's directory, the
+  totals are ignored there. The cached projection is keyed by the approved
+  definitions so each report can recover its own partials from sealed blocks.
+  Catch-up reads only the store's directory, the
   `statsdb` folder and temporary files, and refuses a table or rollup column
   that is not an identifier of a known type (`eval_column_refused`).
 - **Strict.** A match that returns no rows, a row with neither or both of

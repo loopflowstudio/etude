@@ -207,6 +207,7 @@ def _open_statsdb(
 
     With `approved`, only rollups of those digests are held or summed: a
     block's other rollups are untrusted SQL and their partial totals are ignored.
+    The projection is scoped to those digests because it remembers which blocks it saw.
     """
     if not SAFE_NAME.match(experiment):
         raise EtudeError("unsafe_run_or_experiment_name", 422)
@@ -216,7 +217,7 @@ def _open_statsdb(
         if isinstance(store, RunListing)
         else RunListing.read(as_storage(default_root() if store is None else store))
     )
-    path = _kept_path(experiment, listing.storage, suffix=cache_suffix)
+    path = _kept_path(experiment, listing.storage, suffix=cache_suffix, approved=approved)
     # Load DuckDB only when opening an evaluation database.
     import duckdb  # noqa: PLC0415
 
@@ -580,8 +581,17 @@ def _where_approved(approved: frozenset[Digest] | None, *, also: str = "") -> st
     return (" where " + " and ".join(terms)) if terms else ""
 
 
-def _kept_path(experiment: str, storage: Storage, *, suffix: str = "") -> Path:
-    store = hashlib.sha256(store_identity(storage).encode()).hexdigest()[:16]
+def _kept_path(
+    experiment: str,
+    storage: Storage,
+    *,
+    suffix: str = "",
+    approved: frozenset[Digest] | None = None,
+) -> Path:
+    identity = store_identity(storage)
+    if approved is not None:
+        identity += "\0" + ",".join(sorted(approved))
+    store = hashlib.sha256(identity.encode()).hexdigest()[:16]
     tail = f".{suffix}" if suffix else ""
     return home() / "statsdb" / f"{experiment}.{store}{tail}.duckdb"
 
