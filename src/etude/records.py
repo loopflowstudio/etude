@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import fcntl
 import os
+import re
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager, suppress
 from datetime import datetime
@@ -63,6 +64,12 @@ def lock_records(path: Path) -> Iterator[int]:
         yield descriptor
     finally:
         os.close(descriptor)
+
+
+# Author table and column names. A leading underscore is Etude's.
+TABLE_IDENTIFIER = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,62}$")
+TableIdentifier = Annotated[str, Field(pattern=TABLE_IDENTIFIER.pattern)]
+type TableValue = bool | int | float | str | None
 
 
 class Record(BaseModel):

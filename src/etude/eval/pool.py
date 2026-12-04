@@ -387,8 +387,9 @@ def _check_stop(plays: Sequence[Playing]) -> None:
 
 
 def play_pool(plays: Sequence[Playing], *, workers: int | None, checkout: str | None) -> None:
+    environments = [playing.run.environment.identity for playing in plays]
     buckets = bucket_matches(
-        (playing.play, playing.batch, playing.run.environment.identity, Scheduled(index, match))
+        (playing.play, playing.batch, environments[index], Scheduled(index, match))
         for index, playing in enumerate(plays)
         for match in playing.run._pending_matches()
     )

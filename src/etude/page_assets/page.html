@@ -22,6 +22,7 @@ __PAGE_CSS__
   <details id="coverage-box" data-report-only><summary>Evaluated checkpoints</summary><div class="scroll"><table id="coverage"></table></div></details>
   <details id="failures-box" open data-report-only><summary>Failed matches</summary><div class="scroll"><table id="failures"></table></div></details>
 </div>
+<dialog id="scorecard-items" class="score-drawer" aria-labelledby="scorecard-item-title" data-report-only></dialog>
 <script type="application/json" id="data">__DATA__</script>
 <script>__UPLOT_JS__</script>
 <script>__CHARTS_JS__</script>
@@ -71,14 +72,6 @@ const oppFor = (E, sel) => { const o = opponents(E, sel); return (o.find(([v]) =
 const versusOf = (sel, opp) => M.seated(sel) ? "first seat against the second, as seated" : opp === "" ? "vs all opponents" : `vs ${D.players[+opp].name}`;
 let F = {}; try { F = JSON.parse(S.filter) || {}; } catch { F = {}; }
 const evalValue = (E, sel, extra, opponent) => M.evalValue(E.score, sel, {...F, ...extra}, opponent);
-// Other unplaced players' scores against the curve's opponent, as reference lines.
-function anchorLines(E, sel, opp, extra = {}) {
-  if (opp === "" || sel == null || M.seated(sel)) return [];
-  const split = {...F, ...extra};
-  return unplacedPlayers.map(b => cellOf(sel, E.score, b, +opp, false, split))
-    .filter(c => c && isAnchorCell(c))
-    .map(c => ({y: c.value, label: D.players[c.subject].name}));
-}
 // The values of `column` among scores split by it, the filters and `other`, under the
 // filters on every other column. Split values are scalars, so a Set keeps each once.
 function values(E, sel, column, other = null) {
@@ -91,11 +84,11 @@ function values(E, sel, column, other = null) {
   return [...found].sort((a, b) => typeof a === "number" && typeof b === "number" ? a - b : String(a).localeCompare(String(b)));
 }
 // Diverging around the score's reference, else sequential over what is shown.
-function painter(found, ref) {
-  const lo = Math.min(...found), hi = Math.max(...found);
+function painter(found, ref, range = null) {
+  const [lo, hi] = range ?? [Math.min(...found), Math.max(...found)];
   return v => ref != null
     ? mixHex(css("--div-mid"), v >= ref ? css("--div-pos") : css("--div-neg"), Math.min(1, Math.abs(v - ref) / (Math.max(hi - ref, ref - lo) || 1)) ** 0.85)
-    : mixHex(css("--div-mid"), css("--seq-hi"), hi > lo ? (v - lo) / (hi - lo) : 0.5);
+    : mixHex(css("--div-mid"), css("--seq-hi"), hi > lo ? Math.max(0, Math.min(1, (v - lo) / (hi - lo))) : 0.5);
 }
 function paintCell(cell, p, ref, paint) {
   // Faded where the band includes the reference: not distinguishable from even.
@@ -112,11 +105,22 @@ function rampLegend(c, ref, found, tail) {
 // ---------------------------------------------------------------- page
 const caption = (...parts) => parts.filter(Boolean).join(" · ");
 function card(host, title, sub, cls = "") { const c = node("div", "card " + cls), h = node("h3", null, title); if (sub) h.appendChild(node("span", null, sub)); c.appendChild(h); host.appendChild(c); return c; }
+function segments(label, options, selected, choose) {
+  const group = node("div", "seg"); group.setAttribute("role", "group"); group.setAttribute("aria-label", label);
+  for (const [value, label] of options) {
+    const button = node("button", null, label);
+    button.setAttribute("aria-pressed", String(selected === value));
+    button.onclick = () => {
+      for (const b of group.children) b.setAttribute("aria-pressed", String(b === button));
+      choose(value);
+    };
+    group.appendChild(button);
+  }
+  return group;
+}
 function control(host, label, options, key, apply = render) {
   if (options.length < 2) return;
-  const group = node("div", "seg"); group.setAttribute("role", "group"); group.setAttribute("aria-label", label);
-  for (const [value, text] of options) { const b = node("button", null, text); b.setAttribute("aria-pressed", String(S[key] === value)); b.onclick = () => { S[key] = value; apply(); }; group.appendChild(b); }
-  host.append(node("span", "lbl", label), group);
+  host.append(node("span", "lbl", label), segments(label, options, S[key], value => { S[key] = value; apply(); }));
 }
 const CLOCKS = clockNames.map(c => [c, c]);
 // Clock and smoothing choices redraw the same ordered set of metrics.
@@ -142,6 +146,136 @@ const swatch = j => { const s = node("i", "sw" + (j.baseline ? " dot" : "")); s.
 
 function series(jobs, points) {
   return jobs.map(j => ({label: j.label, color: color(j), dotted: j.baseline, points: points(j)}));
+}
+
+const fraction = (value, opportunities) => `${fmt(value)} / ${fmt(opportunities)}`;
+const openScorecardRows = new Map();
+const noResults = "Nothing recorded for this selection";
+
+function showScorecardItems(panel, label, position, column, items) {
+  const drawer = document.getElementById("scorecard-items");
+  const title = node("h2", null, caption(column.label, label, position));
+  title.id = "scorecard-item-title";
+  const close = node("button", "jbtn", "Close"); close.autofocus = true; close.onclick = () => drawer.close();
+  const head = node("div", "score-drawer-head"); head.append(title, close);
+  drawer.replaceChildren(head);
+  const list = node("div", "scroll"), table = node("table"), thead = node("thead"), body = node("tbody");
+  table.append(thead, body); list.appendChild(table);
+  const outcomes = items.map(item => ({item, status: itemStatus(item)}));
+  const missed = outcomes.filter(outcome => outcome.status === "missed");
+  const seeds = new Set(items.map(item => item.member)).size > 1;
+  const draw = selection => {
+    const shown = selection === "missed" ? missed : outcomes;
+    const details = [...new Set(panel.details)].filter(k => shown.some(({item}) => item.details[k]?.[item.index] != null));
+    const headers = node("tr");
+    for (const label of ["Item", ...(column.overall ? ["Category"] : []), ...(seeds ? ["Seed"] : []), "Result", ...details]) {
+      const th = node("th", null, label); th.scope = "col"; headers.appendChild(th);
+    }
+    thead.replaceChildren(headers); body.replaceChildren();
+    for (const {item, status} of shown) {
+      const tr = node("tr"), name = node("th", null, item.name);
+      name.scope = "row"; tr.appendChild(name);
+      if (column.overall) tr.appendChild(node("td", null, item.category));
+      if (seeds) tr.appendChild(node("td", null, item.member));
+      const result = node("td"); result.appendChild(node("span", `pill ${status === "not reported" ? "missing" : status}`, status));
+      if (item.value != null) result.append(` ${fraction(item.value, item.per)}`);
+      tr.appendChild(result);
+      for (const k of details) {
+        const value = item.details[k]?.[item.index];
+        tr.appendChild(node("td", null, value == null ? "" : show(value)));
+      }
+      body.appendChild(tr);
+    }
+  };
+  if (missed.length && missed.length < outcomes.length) drawer.appendChild(segments("Items", [["all", "All"], ["missed", "Missed"]], "all", draw));
+  drawer.appendChild(list);
+  draw("all");
+  drawer.showModal();
+}
+
+function renderScorecard(host, panel, number, ranked, categories, score) {
+  const columns = [{label: "Overall", overall: true}, ...categories];
+  const rates = ranked.flatMap(g => [g.current, ...g.history].flatMap(r =>
+    [r.overall, ...r.cells.values()].map(c => c.rate))).filter(v => v != null);
+  // A declared score range keeps the colour of a rate stable as jobs are hidden.
+  const paint = painter(rates, null, score.range);
+  const wrap = node("div", "scroll score-grid"), table = node("table"), head = node("thead"), top = node("tr");
+  wrap.tabIndex = 0;
+  wrap.setAttribute("role", "region");
+  wrap.setAttribute("aria-label", panel.title || "Scenario scores");
+  const header = (text, scope) => { const th = node("th", null, text); th.scope = scope; return th; };
+  top.appendChild(header("Policy", "col"));
+  for (const col of columns) {
+    const th = header(col.label, "col");
+    if (col.count != null) th.appendChild(node("small", null, `${col.count} item${col.count === 1 ? "" : "s"}`));
+    top.appendChild(th);
+  }
+  head.appendChild(top); table.appendChild(head);
+
+  function cell(row, label, col) {
+    const td = node("td", "score-td"), summary = col.overall ? row.overall : row.cells.get(col.label);
+    if (!summary?.items.length) { td.textContent = "—"; return td; }
+    const value = node("button", "score-value");
+    const rate = scoreFormat(summary.rate);
+    const count = summary.rate == null ? "" :
+      fraction(summary.value, summary.opportunities) + (row.split?.length > 1 ? " total" : "");
+    const unscored = summary.unscored ? `${summary.unscored} unscored` : "";
+    const missing = summary.missing ? `${summary.missing} not reported` : "";
+    if (summary.rate != null) {
+      const color = paint(summary.rate); value.style.background = color; value.style.color = inkOn(color);
+    }
+    value.append(node("b", null, rate), node("small", null, caption(count, unscored, missing)));
+    value.type = "button";
+    value.setAttribute("aria-label", caption(label, row.position, col.label, rate, count, unscored, missing));
+    value.onclick = () => showScorecardItems(panel, label, row.position, col, summary.items);
+    td.appendChild(value); return td;
+  }
+
+  function resultRow(row, label, detail, toggle, job = null) {
+    const tr = node("tr", job ? "score-history" : null), th = header(toggle ? "" : label, "row");
+    if (toggle) th.appendChild(toggle);
+    if (detail) th.appendChild(node("small", null, detail));
+    if (row.failure) {
+      const error = row.failure.error ?? "";
+      const message = node("small", "score-failure", caption("Failed", error.split(/\r?\n/, 1)[0]));
+      message.title = error;
+      th.appendChild(message);
+    }
+    const policy = job ? caption(job, row.split == null ? row.member : null) : label;
+    tr.append(th, ...columns.map(col => cell(row, policy, col)));
+    return tr;
+  }
+
+  if (!openScorecardRows.has(number)) openScorecardRows.set(number, new Set());
+  const expanded = openScorecardRows.get(number);
+  for (const {key, label, baseline, current, history} of ranked) {
+    const body = node("tbody");
+    const toggle = history.length ? node("button", "score-toggle") : null;
+    const detail = caption(baseline ? "baseline" : "", current.position, current.seedNote);
+    body.appendChild(resultRow(current, label, detail, toggle));
+    table.appendChild(body);
+    if (!toggle) continue;
+    const entries = node("tbody"), arrow = node("span");
+    entries.id = `scorecard-${number}-history-${table.children.length}`;
+    toggle.type = "button";
+    arrow.setAttribute("aria-hidden", "true");
+    toggle.setAttribute("aria-controls", entries.id);
+    toggle.append(arrow, label);
+    const update = () => {
+      const open = expanded.has(key);
+      toggle.setAttribute("aria-expanded", String(open));
+      arrow.textContent = open ? "▾ " : "▸ ";
+      entries.replaceChildren(...(open ? history.map(row => {
+        const seed = row.split == null;
+        return resultRow(row, seed ? row.member : row.position || row.name,
+          seed ? caption(row.seedNote, row.name) : row.seedNote, null, label);
+      }) : []));
+    };
+    toggle.onclick = () => { expanded.has(key) ? expanded.delete(key) : expanded.add(key); update(); };
+    update();
+    table.appendChild(entries);
+  }
+  wrap.appendChild(table); host.appendChild(wrap);
 }
 
 function render() {
@@ -203,7 +337,7 @@ function renderReport(hidden, vis) {
   defaults.opp = opponents(section, section.sel)[0]?.[0] ?? "";
   S.opp = oppFor(section, section.sel);
   control(ec, "Opponent", opponents(section, section.sel), "opp");
-  let hasAnchorLines = false;
+  let hasAnchors = false;
   const body = document.getElementById("evals-body"); body.replaceChildren();
   const nameOf = info => info ? `${info.table}.${info.value}${info.per ? " per " + info.per : ""}` : "";
   document.getElementById("evals-sub").textContent = !M.usesSelection ? "" : section.sel == null ? "no eval run yet" : caption(selName(D.selections[section.sel]), nameOf(section.info));
@@ -216,19 +350,17 @@ function renderReport(hidden, vis) {
   const unselected = panel => { const m = panel.matches || {}; return node("div", "na", `No eval run holds the matches this panel names (${[m.tournament && "tournament " + m.tournament, m.seating && "seating " + m.seating, m.tag && "tag " + m.tag].filter(Boolean).join(", ")}).`); };
   if (!D.selections.length) card(body, "No evaluations", "", "full").appendChild(node("div", "na", `${D.file} defines no eval_jobs(state) yet. Define one and run etude eval on the file; its matches appear here.`));
   else for (const [k, panel] of R.evals.entries()) {
-    const number = curveScore(D, panel, section.score), E = {score: number, info: D.scores[number]};
+    const number = panelScore(D, panel, section.score), E = {score: number, info: D.scores[number]};
     const ref = E.info?.reference, scoreName = nameOf(E.info);
     const eOpts = {xLabel: S.eclock, yFormat: scoreFormat, ref, range: E.info?.range, sync: "evals"};
     const curveOf = (j, sel, extra = {}, opp = S.opp) => jobPoints(j, S.eclock, evalValue(E, sel, extra, opp));
     const sel = M.panelSelection(k, section.sel), opp = oppFor(E, sel), versus = versusOf(sel, opp), where = sel == null ? "" : selName(D.selections[sel]);
     const score = [scoreName, versus].filter(Boolean).join(" ");
     function drawCurve(host, extra, options) {
-      const refs = anchorLines(E, sel, opp, extra);
-      later(() => {
-        const plotted = line(host, series(vis, j => curveOf(j, sel, extra, opp)),
-          {...eOpts, ...options, refs: S.lines === "on" ? refs : []});
-        if (plotted && refs.length) hasAnchorLines = true;
-      });
+      const refs = M.references(E.score, sel, opp, {...F, ...extra});
+      if (refs.length) hasAnchors = true;
+      later(() => line(host, series(vis, j => curveOf(j, sel, extra, opp)),
+        {...eOpts, ...options, refs: S.lines === "on" ? refs : []}));
     }
     if (panel.kind === "curve" && !panel.split) {
       const c = card(body, panel.title, caption(where, score, BAND, GAPS), "full");
@@ -239,15 +371,28 @@ function renderReport(hidden, vis) {
       const c = card(body, panel.title, caption(where, `one chart per ${panel.split}`, score), "full");
       if (sel == null) { c.appendChild(unselected(panel)); continue; }
       const vals = values(E, sel, panel.split);
-      if (!vals.length) { c.appendChild(node("div", "na", absentNote(E, panel.split))); continue; }
+      if (!vals.length) { c.appendChild(node("div", "na", absentNote(E, panel.split) ?? noResults)); continue; }
       const grid = node("div", "grid multiples"); c.appendChild(grid);
       for (const v of vals) { const m = node("div"), host = node("div"); m.append(node("div", "mini-title", `${panel.split} = ${show(v)}`), host); grid.appendChild(m); drawCurve(host, {[panel.split]: v}, {compact: true, height: 140}); }
+    } else if (panel.kind === "scorecard") {
+      const c = card(body, panel.title || "Scenario scores", caption(where, scoreName), "full");
+      if (sel == null) { c.appendChild(unselected(panel)); continue; }
+      const view = D.scorecards.views.find(v => v.panel === k && v.score === number && v.selection === sel && inView(v));
+      if (!view) {
+        const table = E.info?.table;
+        c.appendChild(node("div", "na", table ? `No scenarios declared for ${table} in these matches` : noResults)); continue;
+      }
+      const absent = absentNote(E, E.info?.value, E.info?.per);
+      if (absent) c.appendChild(node("div", "na", absent));
+      const {ranked, columns} = scorecardRows(D, M, E.info, view, S.eclock, new Set(vis.map(j => j.key)));
+      if (ranked.length) renderScorecard(c, panel, k, ranked, columns, E.info);
+      else c.appendChild(node("div", "na", "No scores for the visible jobs"));
     } else if (panel.kind === "matrix") {
       const c = card(body, panel.title || `${panel.columns} × ${panel.rows}`, caption(where, `${panel.columns} across`, `${panel.rows} down`, score), "full");
       if (sel == null) { c.appendChild(unselected(panel)); continue; }
       const both = (r, col) => ({[panel.rows]: r, [panel.columns]: col});
       const colsAt = values(E, sel, panel.columns, panel.rows), rowsAt = values(E, sel, panel.rows, panel.columns);
-      if (!colsAt.length || !rowsAt.length) { c.appendChild(node("div", "na", absentNote(E, panel.rows, panel.columns))); continue; }
+      if (!colsAt.length || !rowsAt.length) { c.appendChild(node("div", "na", absentNote(E, panel.rows, panel.columns) ?? noResults)); continue; }
       defaults.mjob = vis[0]?.key ?? "";
       if (!vis.some(j => j.key === S.mjob)) S.mjob = vis[0].key;
       const job = vis.find(j => j.key === S.mjob), done = evaluated(curveOf(job, sel, {}, opp)).map(p => p.key), last = finalKey(job);
@@ -289,7 +434,7 @@ function renderReport(hidden, vis) {
       const c = card(body, panel.title || `By ${panel.by}`, caption(where, commonKey != null ? `at ${keyName(commonKey)}, which every job evaluated` : "each job at its latest", versus));
       if (sel == null) { c.appendChild(unselected(panel)); continue; }
       const vals = values(E, sel, panel.by);
-      if (!vals.length) { c.appendChild(node("div", "na", absentNote(E, panel.by))); continue; }
+      if (!vals.length) { c.appendChild(node("div", "na", absentNote(E, panel.by) ?? noResults)); continue; }
       const rows = vals.map(v => {
         const by = vis.map(j => { const pts = curveOf(j, sel, {[panel.by]: v}, opp), k = commonKey ?? latestKey(curveOf(j, sel, {}, opp)); return [j, pts.find(p => p.key === k && !p.missing && !p.skip)]; });
         const got = by.filter(([, p]) => p); return {v, by, mean: got.length ? mean(got.map(([, p]) => p.y)) : -Infinity};
@@ -376,13 +521,11 @@ function renderReport(hidden, vis) {
       rampLegend(c, ref, found, `· ${met.length} anchor${met.length > 1 ? "s" : ""}: code, or checkpoints with no position`);
     } else card(body, `Unknown panel kind ${JSON.stringify(panel.kind)}`, "not drawn");
   }
-  later(() => {
-    if (hasAnchorLines) control(ec, "Anchor lines", [["on", "On"], ["off", "Off"]], "lines");
-    control(ec, "X axis", CLOCKS, "eclock");
-  });
+  if (hasAnchors) control(ec, "Anchor lines", [["on", "On"], ["off", "Off"]], "lines");
+  control(ec, "X axis", CLOCKS, "eclock");
   function absentNote(E, ...cols) {
-    const gone = cols.filter(col => D.absent.some(a => a.table === E.info?.table && a.column === col));
-    return gone.length ? `${gone.join(", ")} ${gone.length > 1 ? "are not columns" : "is not a column"} of ${E.info.table}` : "Nothing recorded for this selection";
+    const gone = [...new Set(cols)].filter(col => D.absent.some(a => a.table === E.info?.table && a.column === col));
+    return gone.length ? `${gone.join(", ")} ${gone.length > 1 ? "are not columns" : "is not a column"} of ${E.info.table}` : null;
   }
 
   tables();

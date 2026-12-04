@@ -31,9 +31,9 @@ seats the same checkpoint on both sides and names the seating `self`.
 order. Give each short job a distinct `name=` when one declaration returns
 several tournaments. One job can take the experiment's name by default.
 
-Use an explicit `Benchmark` or `RoundRobin` with `tournament=` when you need
-a custom game environment, seat orders, seating names or tags, or a round robin.
-This example expands a short job named `prediction` with `games=100`,
+Use an explicit `Benchmark` or `RoundRobin` with `tournament=` for a
+custom environment, seating names, seat order, or tags.
+This example expands a short benchmark named `prediction` with `games=100`,
 `base_seed=42` and the `fair` baseline as its opponent. Its `play` takes `Match[Rules]`.
 
 ```python
@@ -61,10 +61,11 @@ mapping. If the short job supplied a config, pass that config to the seating.
 
 `Benchmark` generates matches by filling `CheckpointSlot()` with each supplied
 checkpoint. `RoundRobin` generates matches for every unordered pair of entrants
-(pass `enter=(a, b, c)` instead of `checkpoints=`). Neither designates a player
-as the subject: both sides contribute results, and your report chooses whose
-score to show. With `tournament=`, set the game environment and seating options
-on the tournament. On every job, `environment=` sets process variables.
+(pass `enter=(a, b, c)` instead of `checkpoints=`). Both seats can
+contribute results. A scorecard reads seat 0, and other panels can show both
+sides. With `tournament=`, set the game
+environment and seating options on the tournament. On every job, `environment=`
+sets process variables.
 
 An `EvalJob` declares the match generator and how to play: pass `play=` for a
 one-match function `def play(match) -> Tables`, or `play_batch=` for a
@@ -80,6 +81,98 @@ compute automatically. See [Grouping and shared matches](#grouping-and-shared-ma
 
 Ctrl-C during local `etude eval` saves completed matches and exits with code 75.
 Re-run the same command to play the remaining matches.
+
+## Scenarios
+
+Benchmark policies against a scripted opponent from versioned, categorized
+starting positions. Seat the policy first, including each code baseline.
+
+```python
+import etude
+from tactics_game import evaluate_scenario, load_positions
+
+POSITIONS = load_positions()
+SCENARIOS = etude.Scenarios(
+    table="tactics",
+    version=POSITIONS.identity,
+    items=tuple(
+        etude.Scenario(name=position.name, category=position.category)
+        for position in POSITIONS.items
+    ),
+)
+TRAINING_SEEDS = (0, 1)
+OPPONENT = etude.Code(name="scripted-search")
+TACTICS = etude.Benchmark(
+    name=f"tactics-{SCENARIOS.identity[:8]}",
+    environment=etude.environment("tactics", scenarios=SCENARIOS),
+    seatings=tuple(
+        etude.Seating(name=name, players=(policy, OPPONENT), games=games)
+        for name, policy, games in (
+            ("checkpoints", etude.CheckpointSlot(), len(TRAINING_SEEDS)),
+            ("random", etude.Code(name="random"), 1),
+            ("heuristic", etude.Code(name="heuristic"), 1),
+        )
+    ),
+)
+
+
+def play_scenarios(match: etude.Match) -> etude.Tables:
+    policy, opponent = match.players
+    rows = []
+    for position in POSITIONS.items:
+        outcome = evaluate_scenario(policy, opponent, position, seed=match.seed)
+        rows.append(
+            {
+                "item": position.name,
+                "solved": outcome.solved,
+                "trials": outcome.trials,
+                "reason": outcome.reason,
+            }
+        )
+    return {"tactics": rows}
+
+
+def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
+    return etude.EvalJob(
+        tournament=TACTICS,
+        play=play_scenarios,
+        checkpoints=state.checkpoints,
+        max_hours=0.5,
+    )
+```
+
+Your game owns the starting positions. Use their content revision as
+`version` and declare the item names and categories in `Scenarios`. Etude
+derives the record's identity from the declaration and includes it in the
+environment. A content change gives the matches a new environment and the
+benchmark a new name. Reusing a tournament name with a different environment
+raises `tournament_conflict`.
+
+```text
+$ uv run etude check tactics.py --source ./runs
+tactics.py: ok, from local runs in ./runs
+eval
+  tactics-21ba8c1e  benchmark  4 checkpoints  6 matches  6 games  max_hours 0.5  no max_usd: owned pools only
+$ uv run etude eval tactics.py --source ./runs
+eval tactics-21ba8c1e: 6 new, 0 running, 0 failed, 6 played
+$ uv run etude eval tactics.py --source ./runs
+eval tactics-21ba8c1e: nothing to play
+```
+
+Return one row for each item the match reports. Etude fills in seat 0 and
+the declared category. It refuses other seats, unknown items, duplicate
+rows and conflicting categories. A null score marks an unscored item.
+An omitted item appears as **not reported** in the scorecard.
+
+The checkpoint seating fills the first seat from `state.checkpoints`. Its
+`games` counts per training step of a job and is shared by the job's seeds,
+so the example gives two games for two seeds; a job with one seed wants
+`games=1`. When only one seed has saved a checkpoint at a step, that
+checkpoint plays both games and its items are counted twice. Each baseline
+plays once.
+
+Add a [scorecard](tracking.md#scenario-scorecards) to see how each policy
+scored by category and open the outcomes behind each cell.
 
 ## Grouping and shared matches
 

@@ -51,7 +51,15 @@ from etude.cli import main
 from etude.errors import EtudeError, LauncherError, sanitize
 from etude.eval.block import Block, file_key
 from etude.eval.query import _CHECKPOINT_PRODUCERS, _open_statsdb, statsdb
-from etude.eval.records import Environment, Match, Rollup, Version, checkpoint_player
+from etude.eval.records import (
+    Environment,
+    Match,
+    Rollup,
+    Scenario,
+    Scenarios,
+    Version,
+    checkpoint_player,
+)
 from etude.eval.result import Result, Row
 from etude.eval.tournament import StoredRuns, _open_evaluation
 from etude.experiment_declaration import ExperimentDeclaration
@@ -101,7 +109,7 @@ from etude.records import (
     RunRecord,
     RunWriter,
 )
-from etude.report import Curve, Include, Matches, Report, Score, Series
+from etude.report import Curve, Include, Matches, Report, Score, Scorecard, Series
 from etude.run import RunListing
 from etude.server import http as server_http
 from etude.server import reports as server_reports
@@ -1211,22 +1219,18 @@ def test_experiment_declaration_redraws_training_runs(postgres: str, tmp_path: P
 def test_experiment_cards_pick_up_the_first_drawable_evaluation_curve(
     postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    declaration = (
-        ExperimentDeclaration(
-            experiment="lab",
-            declared_at=datetime.now(UTC),
-            report=Report(
-                score=Score(table="plays", value="won", reference=0.5, range=(0, 1)),
-                evals=(
-                    Curve(title="Future ladder", matches=Matches(tournament="future")),
-                    Curve(title="Score vs heuristic"),
-                ),
-                ml=(Series(title="Total loss", keys=("loss",)),),
-                labels={"small": "Small model", "large": "Large model"},
+    declaration = ExperimentDeclaration(
+        experiment="lab",
+        declared_at=datetime.now(UTC),
+        report=Report(
+            score=Score(table="plays", value="won", reference=0.5, range=(0, 1)),
+            evals=(
+                Curve(title="Future ladder", matches=Matches(tournament="future")),
+                Curve(title="Score vs heuristic"),
             ),
-        )
-        .model_dump_json()
-        .encode()
+            ml=(Series(title="Total loss", keys=("loss",)),),
+            labels={"small": "Small model", "large": "Large model"},
+        ),
     )
     root = tmp_path.resolve() / "runs"
     matches: list[tuple[Match, int]] = []
@@ -1270,20 +1274,24 @@ def test_experiment_cards_pick_up_the_first_drawable_evaluation_curve(
             _wait_projection(postgres, _run_uid(folder))
 
         home = origin + "/"
-        declared = _experiment_token(origin, "lab", declaration)
-        assert _post(origin, declared, None, declaration, route="/api/experiments") == 200
+        payload = declaration.model_dump_json().encode()
+        declared = _experiment_token(origin, "lab", payload)
+        assert _post(origin, declared, None, payload, route="/api/experiments") == 200
         _wait_for(lambda: "<td>loss 1</td>" in _get(origin + "/reports"))
         _wait_for(lambda: "Total loss" in _get(home))
         initial = _card_charts(_get(home))
         assert [p["title"] for p in initial["lab"]] == ["Total loss"] * 2
         assert [p["title"] for p in initial["training"]] == ["loss"]
 
-        env = Environment(name="duel", files="0" * 64)
+        scenarios = Scenarios(
+            table="plays", version="v1", items=(Scenario(name="opening", category="tactics"),)
+        )
+        env = Environment(name="duel", files="0" * 64, scenarios=scenarios)
         address = "lab/eval@0"
         with _open_evaluation(env, experiment="lab", run=address, directory=root,
                               matches=[match for match, _ in matches], assigned=False) as evaluation:  # fmt: skip
             for match, won in matches:
-                evaluation.store(match, Result(tables={"plays": [{"seat": 0, "won": won}]}))
+                evaluation.store(match, Result(tables={"plays": [{"item": "opening", "won": won}]}))
                 evaluation._seal()
         folder = root / address
         grant = token(address, _run_uid(folder))
@@ -1386,6 +1394,27 @@ def test_experiment_cards_pick_up_the_first_drawable_evaluation_curve(
         assert "NULL AS headline" in sql
         assert updated["training"] == training
         assert sorted(updated["lab"], key=lambda panel: str(panel["curves"])) == expected
+
+        report = declaration.report
+        assert report is not None
+        with_scorecard = (
+            ExperimentDeclaration(
+                experiment="lab",
+                declared_at=datetime.now(UTC),
+                report=report.model_copy(
+                    update={"evals": (*report.evals, Scorecard(title="Tactics"))}
+                ),
+            )
+            .model_dump_json()
+            .encode()
+        )
+        declared = _experiment_token(origin, "lab", with_scorecard)
+        assert _post(origin, declared, None, with_scorecard, route="/api/experiments") == 200
+        _wait_for(lambda: "<td>plays.won 1</td>" in _get(origin + "/reports"))
+        page = _training(_get(origin + "/experiments/lab/report"))
+        assert list(page.scorecards.items.values()) == [scenarios.items]
+        assert len(page.scorecards.matches) == 4
+        assert curves_arrived()
 
 
 def test_server_serves_health_while_startup_reconciles(

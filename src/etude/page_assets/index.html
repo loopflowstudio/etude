@@ -97,12 +97,13 @@ function render() {
     fact("Latest activity", r.latest ? `${when(r.latest)} (${ago(r.latest, D.generated_ms)})` : "none");
     if (P.notes.length) fact("Note", P.notes.join(" "));
     row.appendChild(facts);
-    // The headline: each job's latest score, as its report's first curve draws it.
-    const score = node("div", "score"), info = P.scores[curveScore(P, P.report.evals?.[headlinePanel(P)], 0)];
-    const heads = headline(P, M);
-    if (!info || !heads.some(x => x.points.length)) score.appendChild(node("span", "na", P.selections.length ? "No score yet" : "No evaluations yet"));
+    // Each job's latest evaluated checkpoint from the report's headline panel.
+    const score = node("div", "score"), heads = headline(P, M, r.e.headlines);
+    const info = heads[0]?.info;
+    if (!info) score.appendChild(node("span", "na", P.selections.length ? "No score yet" : "No evaluations yet"));
     else {
-      const t = node("span", "at", `${info.table}.${info.value} vs ${heads[0].against}`); t.style.gridColumn = "1 / -1"; score.appendChild(t);
+      const against = heads[0].against;
+      const t = node("span", "at", `${info.table}.${info.value}${against ? ` vs ${against}` : ""}`); t.style.gridColumn = "1 / -1"; score.appendChild(t);
       for (const x of heads) {
         const color = css(x.job.color), label = node("span"), sw = node("i", "sw" + (x.job.baseline ? " dot" : ""));
         sw.style.background = x.job.baseline ? "" : color; sw.style.color = color; label.append(sw, " ", x.job.label);

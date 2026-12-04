@@ -22,7 +22,7 @@ from etude.errors import (
     LauncherError,
     SourceLocation,
 )
-from etude.eval.records import Match, RoundRobin
+from etude.eval.records import Match, RoundRobin, TournamentKind
 from etude.eval.tournament import StoredRuns, played
 from etude.eval.worker import _released_import_fix
 from etude.experiment import TrainingRuns, read_tournament_lines, stored_state
@@ -56,7 +56,7 @@ class PlannedRun(Record):
 
 class PlannedTournament(Record):
     name: str
-    kind: Literal["round_robin", "benchmark"]
+    kind: TournamentKind
     entrants: int | None = None
     checkpoints: int | None = None
     matches: int
@@ -224,7 +224,7 @@ def _plan_tournament(job: Job, spec: Evaluation) -> PlannedTournament:
     robin = isinstance(held.tournament, RoundRobin)
     return PlannedTournament(
         name=held.tournament.name,
-        kind="round_robin" if robin else "benchmark",
+        kind=held.tournament.kind,
         entrants=len({player.key for player in held.entrants}) if robin else None,
         checkpoints=None if robin else len({ref.key for ref in held.checkpoints}),
         matches=len(matches),

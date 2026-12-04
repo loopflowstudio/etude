@@ -113,10 +113,8 @@ from etude.eval.match import KIND
 from etude.eval.records import (
     ADDED,
     COLUMN_TYPES,
-    IDENTIFIER,
     ROLLUP_ROWS,
     TOURNAMENT_FILE,
-    Benchmark,
     ColumnType,
     Environment,
     Player,
@@ -131,7 +129,7 @@ from etude.eval.records import (
 from etude.eval.run import ETUDE_TABLES
 from etude.home import home
 from etude.identity import SAFE_NAME
-from etude.records import Digest, Record, RunOutcome
+from etude.records import TABLE_IDENTIFIER, Digest, Record, RunOutcome
 from etude.run import RunListing, as_storage, run_key
 from etude.storage import DirectoryStorage, Storage, default_root, store_identity
 
@@ -1492,7 +1490,7 @@ def _stage_rows(
     if refused := sorted(
         column
         for column, kind in columns.items()
-        if not IDENTIFIER.match(column) or kind not in _ARRIVED_TYPES
+        if not TABLE_IDENTIFIER.match(column) or kind not in _ARRIVED_TYPES
     ):
         raise EtudeError("eval_column_refused", 422) from ValueError(f"{path.name}: {refused[:5]}")
     if not players or not db.execute("select 1 from _qualified_players limit 1").fetchone():
@@ -1895,9 +1893,8 @@ def _summaries(db: duckdb.DuckDBPyConnection) -> None:
             conflict, schedule = refused.code, []
         db.execute(
             "insert into tournaments values (?, ?, ?, ?)",
-            [name, "benchmark" if isinstance(first, Benchmark) else "round_robin",
-             first.environment.identity, conflict],
-        )  # fmt: skip
+            [name, first.kind, first.environment.identity, conflict],
+        )
         _put(
             db,
             "schedule",
@@ -2160,7 +2157,7 @@ class _MatchScores:
 
 def _score_columns(table: str, value: str, per: str | None, by: Sequence[str] = ()) -> None:
     for name in (table, value, *([per] if per else []), *by):
-        if not IDENTIFIER.match(name):
+        if not TABLE_IDENTIFIER.match(name):
             raise EtudeError("column_name_refused", 422) from ValueError(name)
     if table in ETUDE_TABLES:
         raise EtudeError("compare_needs_an_author_table", 422)

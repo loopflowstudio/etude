@@ -387,6 +387,12 @@ stopped run's outcome intact.
   the players given once per config; seat swaps belong inside `play`.
   `evaluating(round_robin)` then plays every pair of every entrant so far that no
   eval run delivered, such as a late entrant against the earlier ones.
+- **Scenarios.** Seat the policy first and the scripted opponent second in a
+  `Benchmark`. Code baselines use fixed seatings. The environment's
+  `Scenarios` record stores the position revision, item names and categories
+  and contributes to environment identity. The parent checks the declared
+  table's rows before staging and supplies seat 0 and the declared category. A
+  `Scorecard` uses the declaration to show missing rows.
 - **CheckpointSlot for an experiment.** A tournament only decides which matches to
   play. `evaluating(..., experiment=...)` makes its eval run the experiment's, so
   its results sit beside the experiment's training runs and their
@@ -442,8 +448,9 @@ the experiment, beside Etude's own:
 `config.KEY` column per scalar config key, dotted when nested), `matches`
 (`newest = 1` marks the latest successful winner in its environment, using
 `run` to break equal record times), `seats` (including the checkpoint key and
-artifact digest recorded by that play),
-`groups`, `tournaments` (with any `conflict` among its eval runs), `schedule`
+artifact digest recorded by that play), `groups`, `tournaments` (with
+`format` of `'benchmark'` or `'round_robin'` and any `conflict` among its
+eval runs), `schedule`
 (every match a tournament calls for, with its seating and checkpoint) and
 `training_checkpoints` (each producer's retained checkpoint versions, including
 checkpoints that share an ordinal). Evaluation joins a player to its producer
