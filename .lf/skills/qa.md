@@ -613,7 +613,7 @@ after settlement. The machine total includes idle time. Open the lab
 ## Etude: Colab without spending
 
 Quotes, availability and `queue` cost nothing; only a server loop or `wait` assigns a VM.
-Use the RunPod Doppler wrapper and lab `ETUDE_HOME`, add the `s3` extra (R2 needs boto3),
+Use the RunPod Doppler wrapper and lab `ETUDE_HOME`, install `etude-sdk[controller]`,
 and copy `~/.etude/colab-token.json` into the lab home with `umask 077`. Delete the copy afterwards.
 
 ```sh
@@ -656,8 +656,8 @@ its machine retries on a fresh rental: set `etude ondemand max NAME 0` and
 
 Rent from the repo clone (as for RunPod), never from a `/tmp` lab whose
 `etude-sdk` source is an editable path on this Mac: the remote job's `uv`
-cannot resolve that path and the run fails after the machine boots. S3 storage
-needs the client's `s3` extra; without it a command says only `s3_requires_boto3`.
+cannot resolve that path and the run fails after the machine boots. Install
+`etude-sdk[controller]` in the lab for S3 access.
 AWS keys come from the SSO role, Lambda keys from Doppler:
 
 ```sh

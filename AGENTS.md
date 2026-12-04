@@ -236,13 +236,12 @@ documented finite default is justified; every finite default must be overridable
 Children and retries share remaining time. No hidden per-call caps. Caller wait
 expiry does not prove remote cancellation. Rental deadlines remain binding.
 
-**Dependencies.** Manage them with uv. The launcher and tracking use one set of
-versions for every dependency, from one lock file, whether they ship as one
-package or several. Each must work without the other being used. Code Etude runs on someone else's
-machine gets its own environment, separate from the job's. The one exception
-is anything that must start before an install can finish, such as the process
-that deletes a rented machine at its deadline: that stays standard library
-only.
+**Dependencies.** Keep launcher and tracking dependencies in one uv lock file.
+Group SDK extras by role. The base install supports authors and workers.
+`[controller]` and `[server]` add what each role needs. Tracking and launching
+must each work independently. On a remote machine, give Etude its own
+environment separate from the job's. Processes that must start before
+installation, including rental guardians, use only the standard library.
 An SSH controller installs the controller extra in a separate digest
 environment so the same host can run workers with the base package.
 
