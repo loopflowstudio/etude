@@ -491,8 +491,7 @@ active under its name. Otherwise it is **online** while heartbeats arrive,
 **stale** after 120 seconds without a heartbeat, or **offline** after a clean
 stop. Hosts with active runs and no recent heartbeat appear as **seen through its runs**.
 
-`join` sends a heartbeat every 30 seconds by default. Use `--heartbeat-seconds`
-to change the interval and repeat `--label` to add more labels. It retries
+`join` sends a heartbeat every 30 seconds. Repeat `--label` to add labels. It retries
 outages with exponential backoff up to 30 seconds. On `SIGINT` or `SIGTERM`
 it has 5 seconds to record the end time.
 After 14 days without a heartbeat, a machine appears only while it has active
