@@ -39,7 +39,7 @@ Local results live below `~/.etude/track`; `ETUDE_HOME` relocates Etude's home.
 Add destinations with
 `storages=[storage_from_uri("s3://bucket/runs")]` (from `etude.storage`).
 Install `etude-sdk[controller]` for S3 or R2 bucket access—including
-`storage_from_uri`, `etude sync`, `etude report --source` and launching. S3
+`storage_from_uri`, `etude sync` and launching. S3
 uses normal AWS configuration; R2 uses `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and
 `R2_SECRET_ACCESS_KEY`. Inject secrets from your secret store; never put them
 in a declaration or checkpoint.
@@ -77,7 +77,10 @@ address, pass `uid=...` to `read` or read from the specific directory or bucket.
 `etude.experiment.observe(storage, experiment)` supplies the `ExperimentState`
 used in declarations. Use `state.run(uid)` to select one repetition and
 `state.checkpoint(key, uid=uid)` when several producers recorded the same
-checkpoint key. [Evaluation](evaluation.md#querying) owns match SQL.
+checkpoint key. For a large S3 or R2 source, Etude remembers key boundaries in
+its local cache to divide later listings into parallel requests across
+`read_all` and `statsdb` reads. [Evaluation](evaluation.md#querying) owns match
+SQL.
 
 ## Reports
 
@@ -101,27 +104,18 @@ def report() -> etude.Report:
 ```
 
 ```sh
-uv run etude report examples/prototype.py --open
-uv run etude report --experiment coin --open
-uv run etude report examples/prototype.py --source s3://bucket/runs
-uv run etude report examples --open
+uv run etude push experiment examples/prototype.py
+uv run etude push experiment examples/prototype.py --name coin
 ```
 
-`etude report` writes a self-contained, printable HTML page you can archive or
-commit to git, and is how you read stored runs that predate the Etude Server or
-were missed during an outage. Omit the file path and pass `--experiment NAME` to
-build the default report for an experiment written by
-`evaluating(..., experiment=NAME)` (or any stored experiment without a
-declaration file).
-For a folder, it writes one page per experiment file and an `index.html` with
-their scores. `--watch SECONDS` rewrites on change. Passing a bucket `--source`
-uses `etude-sdk[controller]` for S3 or R2 access.
-
-Each build lists the source once. Training, tournaments and the evaluation database
-share that listing across the reports in the build. For a large S3 or R2 source, Etude
-remembers key boundaries in its local cache to divide later listings into
-parallel requests across reports and `statsdb` reads.
-Added, replaced and deleted records show up on the next build.
+`report()` declares the panels the [Etude Server](#etude-server) draws at
+`/experiments/NAME/report` and summarizes on `/` and `/reports`. `etude run`,
+`etude train`, `etude eval`, `etude launch` and `etude queue` capture and push
+the declaration automatically when `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` are
+set. After editing `report()`, run `etude push experiment FILE` to update the
+hosted report without re-running training or evaluation. Experiments without a
+pushed declaration use the default report. `etude smoke FILE` validates
+`report()` and renders it in memory before spending money.
 
 The report joins training progress with eval results. `Score` names the table
 and value; add `per="opportunities"` for a sum(value)/sum(per) rate.
@@ -360,9 +354,10 @@ and prints a `server:` link:
 `train --json` prints the link on stderr. `quote` prints no link. A declared
 run uses `EXPERIMENT/JOB@SEED` (such as `prototype/prototype@0`); a plain
 `train(config)` file uses `EXPERIMENT` (such as `prototype`). Without a
-configured server, runs write files locally or to your bucket as usual, and
-`etude report` builds offline static HTML reports—including for stored runs
-that predate the server or were missed during an outage.
+configured server, runs write files locally or to your bucket as usual,
+readable with `etude.train.read` and `etude.statsdb`. To view stored runs that
+predate the server or were missed during an outage, start an Etude Server and
+push each run with `etude push run` (or `etude push run --root PATH_OR_URI`).
 
 The link names your run by its UID, which it keeps across retries and
 resumes, even after moving to another bucket. Runs with the same address from
@@ -499,14 +494,18 @@ same attempt can refine the process exit.
   Runs send Parquet tables before their block index. If a file is
   oversized, the run logs the skipped file and leaves that block out
   of the hosted report. The complete portable record, including replay packs
-  (`blobs.zip`), model weights and `out/`, stays in your bucket or run directory.
+  (`blobs.zip`), model weights and `out/`, stays in your bucket or run directory
+  and remains readable locally with `etude.statsdb` and `etude.train.read`.
 - **Outage resilience.** During a server outage, training and bucket delivery
   continue unaffected. A live or resumed worker catches up from local files,
   including compacted blocks. The bucket courier retries its closing push for
   up to 5 seconds within its remaining delivery allowance. When the controller
   settles an attempt, it sends the recorded exit, even if the machine was lost.
-  If a machine exits before a push succeeds, use `etude push run` to
-  catch up from the retained run. Read that record offline with `etude report`.
+  If a machine exits before a push succeeds, use `etude push run` (or
+  `etude push run --root PATH_OR_URI`) to catch up from the retained run into a
+  running server. Files over 32 MiB are skipped on push and do not appear in
+  hosted reports; read the complete retained record with `etude.statsdb` and
+  `etude.train.read`.
   Projection errors keep the last complete chart visible beside the error.
 
 See [the server architecture reference](dev/server.md) for the storage tiers,

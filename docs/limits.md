@@ -57,8 +57,11 @@ failure recovery requires.
   `ETUDE_SERVER_DATABASE_URL` to use external Postgres, including on platforms
   without the bundled database.
   The UI has no login. Its default bind address is `127.0.0.1`. Put
-  authentication or a private network in front of it when exposing it further. `uv add etude-sdk` alone gives
-  terminal progress and static `etude report` HTML, not live browser curves.
+  authentication or a private network in front of it when exposing it further.
+  `uv add etude-sdk` alone gives terminal progress, local records and
+  `etude.statsdb` SQL querying, not browser curves or reports; viewing reports
+  requires running an [Etude Server](tracking.md#etude-server)
+  (`etude-sdk[server]`).
   When `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` are set, both local CLI runs
   (`etude run`, `etude train`, `etude eval`) and launched workers push
   best-effort HTTP observations authenticated by attempt-scoped tokens. The
@@ -85,8 +88,11 @@ failure recovery requires.
   Local CLI runs write their console to the terminal. Launched runs stream
   retained console tails. The scheduler posts each settled attempt's exit once
   with a one-second wait allowance. Server outages never block training or
-  bucket delivery. `etude push run` can recover missed pushes from a retained
-  run directory or bucket. Read that record offline with `etude report`.
+  bucket delivery. `etude push run` (or `etude push run --root PATH_OR_URI`)
+  can recover missed pushes from a retained run directory or bucket into a
+  running server. Files over 32 MiB are skipped on push and do not appear in
+  hosted reports; read the complete retained record locally with `etude.statsdb`
+  and `etude.train.read`.
   Because the server never reads `launcher.sqlite`,
   controller rental management and dollar totals stay on the controller
   (`etude machines`, `etude limits`), and live CPU, GPU and memory utilization

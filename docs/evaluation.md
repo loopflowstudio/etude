@@ -597,11 +597,17 @@ played=0 skipped=100
 [(0, 0.55), (1, 0.43)]
 ```
 
-Render the default report without an experiment file:
+To view the default report in the [Etude Server](tracking.md#etude-server),
+push the finished eval run after the `with` block (with `ETUDE_SERVER_URL` and
+`ETUDE_SERVER_KEY` set):
 
-```sh
-uv run etude report --experiment prototype --open
+```python
+etude.push_run(root=run.root)
 ```
+
+You can also push any retained run directory from the command line with
+`uv run etude push run --root PATH`. The server serves the default report at
+`/experiments/prototype/report`.
 
 Use `checkpoint=` for one benchmark checkpoint or `enter=` for round-robin
 entrants. These calls plan from the supplied players. With `resume=True`,

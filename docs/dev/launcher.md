@@ -993,6 +993,9 @@ etude/
 - Guardian imports, including `provisioner/providers/runpod/pod.py`, use only
   the standard library. `environment.py` is also independent of dependencies.
 - Storage cannot reach machine connections or startup through imports.
+- `etude.page` is a pure projection over run evidence and validated
+  declarations: it imports nothing from `etude.reconciler`, `etude.launch`,
+  `etude.experiment_file` or `etude.home`.
 - Imports use full module paths and all package initializers stay empty.
 
 Shared records and bootstrap facts stay outside level folders so their consumers
@@ -1021,7 +1024,7 @@ loop's last pass and prints when that was (`last loop: ...`); run `etude wait` o
 | --- | --- | --- | --- |
 | Read | `status`, `runs`, `logs`, `pools`, `ondemands`, `machines`, `providers`, `storages`, `controller`, `usage`, `limits` | database only | immediate answer with freshness |
 | Ask | `queue`, `cancel`, `terminate`, `rent`, `pool` and `ondemand` mutations, `limit set`, `limit unset`, `default`, `machine add`, `provider set`, `storage add` | database only | recorded intent and an id where applicable |
-| Wait | `run`, `wait`, `launch` (with or without `--quote` or `--resume`), `availability`, `fetch`, `logs --follow`, `source`, `continue`, `report`, `view` | other machines with a time limit | completion or the limit |
+| Wait | `run`, `wait`, `launch` (with or without `--quote` or `--resume`), `availability`, `fetch`, `logs --follow`, `source`, `continue` | other machines with a time limit | completion or the limit |
 
 Controller selection mutations are asks. `worker` and `controller run` are waits
 because they deliberately execute long-lived loops; they retain their existing
@@ -1175,8 +1178,8 @@ A run displayed by `etude status` includes a source line, for example:
 
 `status` defaults to unfinished launched runs. `runs` lists every launched run,
 finished ones included, and replaces `status --all`. Runs started with
-`etude train` are files outside the launcher database; read them with
-`etude report FILE` or `etude checkpoints`.
+`etude train` are files outside the launcher database; inspect them with
+`etude checkpoints`, `etude.train.read`, `etude.statsdb`, or the Etude Server.
 Filters combine with AND; `--job` accepts a
 job digest or display name.
 
@@ -1593,7 +1596,7 @@ members (`RUN/out/NAME`, fingerprinted in `RUN/out.json`). Both download
 through the same verified path; an out member costs one membership read and
 one object read. An unknown name raises with the names that exist, outputs
 then out members, at most 20 followed by `and N more`. The CLI prints
-`StorageUnavailable` as one line, here and for `report --source`.
+`StorageUnavailable` as one line.
 
 `etude usage --run RUN` reads the same retained evidence. `observed_at` is the
 latest included event timestamp, not a claim that remote evidence is current.

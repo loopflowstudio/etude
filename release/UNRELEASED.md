@@ -2,6 +2,35 @@
 
 These notes help existing Etude users upgrade their experiments to the next release.
 
+## Standalone offline `etude report` removed
+
+`etude server` (hosted or with local embedded Postgres) is now the single
+report UI. The standalone offline `etude report` command, `--open` on
+`etude run`, folder `index.html` generation, the `~/.etude/pages/` page cache
+and static `reports/<experiment>.html` side-writes during `etude run` and
+`etude smoke` are removed.
+
+```sh
+# Start a local server (see docs/tracking.md#etude-server for one-time key setup):
+uv run --extra server etude server run
+
+# Push an updated report() declaration without re-running training or eval:
+uv run etude push experiment examples/prototype.py
+
+# Import a retained local or bucket run into a running server:
+uv run etude push run --root ~/.etude/track/prototype
+```
+
+- `etude smoke` still validates `report()` and renders the page in memory
+  through the same declaration pipeline as `etude server`, without writing HTML
+  files.
+- `etude check` on a report-only file now suggests `etude push experiment FILE`.
+- Pushed files remain capped at 32 MiB; oversized files stay in the retained
+  run directory or bucket (readable locally via `etude.statsdb` and
+  `etude.train.read`) and are omitted from hosted reports.
+- Upgraders can delete any orphaned `~/.etude/pages/` cache and old
+  `reports/*.html` files.
+
 ## TLS 1.3 floor, Ubuntu 26.04 stock image and SSH hardening
 
 ```sh
@@ -189,7 +218,7 @@ eval equal-updates: 0 new, 12 running, 0 failed, recorded
 ## One streaming command: `etude run`
 
 ```sh
-uv run etude run examples/prototype.py --open
+uv run etude run examples/prototype.py
 
 export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo
 uv run etude run experiment.py --gpu L4 --quote
@@ -197,11 +226,11 @@ uv run etude limit set experiment --max-usd 2
 uv run etude run experiment.py --gpu L4
 ```
 
-`etude run FILE.py` trains every available stage, evaluates saved checkpoints
-and writes the report. Local training needs only a records directory. On a
+`etude run FILE.py` trains every available stage and evaluates saved
+checkpoints. Local training needs only a records directory. On a
 rental, Etude streams job output, queues evals as checkpoints arrive and
 waits for confirmed machine deletion. Repeat the command to follow active
-work or rebuild the report after completion.
+work or finish remaining matches.
 
 - **Renting.** Set the experiment ceiling with `etude limit set`. With
   `--gpu NAME`, Etude checks providers with credentials in the environment,
@@ -274,8 +303,9 @@ Use `environment=` on the job to set process variables.
 - **Script-driven evaluation.** Replace `Arena.score` with `evaluating(...)`
   from `etude.eval.tournament` — `run.play` and `run.play_batch` return
   `played` and `skipped` counts in place of `MatchScore`. Query results with
-  `etude.statsdb(NAME)` and `etude.compare`, and render a default report
-  without an experiment file via `etude report --experiment NAME`. Reports
+  `etude.statsdb(NAME)` and `etude.compare`, and push the run with
+  `etude.push_run(root=run.root)` (or `etude push run --root PATH`) to view a
+  default report on `etude server`. Reports
   still include stored matches outside tournaments. With `checkpoint=` or
   `enter=`, pass `resume=True` to reuse matches in the same run. Batch
   benchmarks with `checkpoints=` also reuse deliveries from other runs in
@@ -751,16 +781,18 @@ and print `server:` links.
   by wall time for each ordinal. Coverage credits the same sealed play as the
   report.
 - **Role-based extras.** `etude-sdk` base now includes DuckDB for evaluation
-  and local reports. Install `etude-sdk[controller]` for launching and any
-  S3/R2 bucket access (including `storage_from_uri`, `etude sync` and
-  `etude report --source`). Install `etude-sdk[server]` on the server host
+  and `statsdb` queries. Install `etude-sdk[controller]` for launching and any
+  S3/R2 bucket access (including `storage_from_uri` and `etude sync`). Install
+  `etude-sdk[server]` on the server host
   (Postgres and Alembic, with DuckDB from base). The old
   `s3`, `eval`, `train` and `hanabi` extras are removed. Supply
   example libraries such as PyTorch and OpenSpiel in your project or via
   `uv run --with`.
-- **Etude Server replaces `etude view`.** `uv add etude-sdk` gives terminal
-  progress and static HTML reports. Use `etude report` to read runs that predate the
-  server or were missed during an outage. Rental management and spend live
+- **Etude Server replaces `etude view` and offline `etude report`.**
+  `uv add etude-sdk` gives terminal progress, local records and `etude.statsdb`
+  queries. Start `etude server` and use `etude push run` (or
+  `etude push run --root PATH_OR_URI`) to view runs that predate the server or
+  were missed during an outage. Rental management and spend live
   on the controller (`etude machines`, `etude limits`).
 - **Machines on Etude Server.** Run `etude server upgrade` to enable machine
   heartbeats and one-time join tokens. Create a token on the server with
@@ -818,7 +850,7 @@ and print `server:` links.
 | `etude-sdk[train]`, `etude-sdk[hanabi]` | project dependencies or `uv run --with` |
 | `etude database status` / `etude database upgrade` | `etude controller` / `etude controller upgrade` (breaking rename; forwards to SSH controller) |
 | `etude server`, `server set`, `unset`, `run`, `ETUDE_SERVER_LOCAL` | `etude controller`, `controller set`, `unset`, `run`, `ETUDE_CONTROLLER_LOCAL` |
-| `etude view` | `etude server run` (or `etude report` for offline runs) |
+| `etude view` | `etude server run` |
 
 If you ran a Postgres preview with `etude-sdk[hosted]`, install
 `etude-sdk[server]` and follow the setup above with a fresh database and new
@@ -922,4 +954,4 @@ names what to use now.
 | `run.checkpoint_due(every)` | compare `run.at("running_hours")` with your own next mark |
 | `rent`, `terminate`, `availability`, `diagnostics` in `etude.launch.client` | the `etude rent`, `terminate` and `availability` commands; `logs(...).diagnostics` |
 | `Planned`, `PlannedPoint` report panels | removed; plot a schedule as a logged metric with `Series` |
-| `etude report PATH --serve [--host] [--port]` | `etude server run [--host HOST] [--port PORT]` (or `etude report PATH --watch SECONDS`) |
+| `etude report ...`, `etude run --open` | `etude server run`, `etude push experiment FILE`, `etude push run [--root PATH_OR_URI]`; `etude.statsdb` and `etude.train.read` for direct offline reads |

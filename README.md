@@ -11,7 +11,7 @@ and job budgets as shown there, and supply provider and bucket credentials.
 ```sh
 uv add etude-sdk                                       # Python 3.12, in your project
 uv run etude check experiment.py                       # validate declarations offline
-uv run etude run experiment.py --open                  # train, eval and static report locally
+uv run etude run experiment.py                         # train and evaluate locally
 uv add 'etude-sdk[controller]'                         # launcher and S3/R2 bucket access
 export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo       # delivery bucket for --gpu
 uv run etude limit set experiment --max-usd 2          # set the experiment spending ceiling

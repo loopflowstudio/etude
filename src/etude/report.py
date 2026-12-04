@@ -11,9 +11,10 @@
             ),
         )
 
-`etude report ppo.py` imports `report()` from the file (`etude.page`), and
-draws the page in two parts: Evals, over the experiment's eval runs, then Perf
-and ML details over what the training runs logged and Etude recorded. A job
+`etude run`, `etude launch`, `etude push experiment ppo.py` and `etude smoke`
+capture `report()` into an `ExperimentDeclaration`, and `etude server` draws
+the page (`etude.page`) in two parts: Evals, over the experiment's eval runs,
+then Perf and ML details over what the training runs logged and Etude recorded. A job
 groups its runs across seeds; evaluated checkpoints no training run saved
 draw a curve per learner line, including on pages with no training runs.
 

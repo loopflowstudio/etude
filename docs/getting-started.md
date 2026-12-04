@@ -12,11 +12,10 @@ From this repository checkout, run:
 ```text
 $ uv sync
 $ uv run etude check examples/prototype.py
-$ uv run etude run examples/prototype.py --open
+$ uv run etude run examples/prototype.py
 prototype
 ... training output ...
 eval prototype: 8 new, 0 running, 0 failed, 8 played
-report: ~/.etude/track/reports/prototype.html
 ```
 
 [`examples/prototype.py`](../examples/prototype.py) is the local
@@ -46,14 +45,15 @@ def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
     )
 ```
 
-`etude run` trains at the compact address `prototype`, plays the matches from
-`state.checkpoints` against `fair`, and renders the report. Repeat it to skip
-completed training and delivered matches. Increase `games` to add seed
-indices while keeping matches you've already played. Use `--source DIR` to
-choose where the records and report go. To run the steps separately, use
-`etude train`, `etude eval` and `etude report`.
-For live curves and shared reports, start the [Etude Server](tracking.md#etude-server)
-before running the prototype.
+`etude run` trains at the compact address `prototype` and plays the matches from
+`state.checkpoints` against `fair`. Repeat it to skip completed training and
+delivered matches. Increase `games` to add seed indices while keeping matches
+you've already played. Use `--source DIR` to choose where the records go. To run
+the steps separately, use `etude train` and `etude eval`.
+For live curves and reports, start the [Etude Server](tracking.md#etude-server)
+and set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` before running the prototype;
+each run prints a `server:` link to its curves and report. Query stored match
+tables locally with `etude.statsdb("prototype")`.
 
 Repeat the same `etude run` command after a saved stop. For a failed run, use
 the printed `etude run --resume` command to finish in the same records directory.
@@ -105,12 +105,14 @@ export AWS_REGION=us-west-2
 export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo
 uv run etude run examples/prototype.py --gpu L4 --quote
 uv run etude limit set prototype --max-usd 2
-uv run etude run examples/prototype.py --gpu L4 --open
+uv run etude run examples/prototype.py --gpu L4
 ```
 
 The quote previews offers. The last command rents the cheapest available L4,
 streams job output, queues evals as checkpoints land, and confirms the
-rentals were deleted. Repeat it to rebuild the report from delivered results.
+rentals were deleted. Repeat it to finish any remaining runs or matches; with
+the [Etude Server](tracking.md#etude-server) configured, the experiment's
+report updates as evaluations land.
 
 If you've synced the compact local run to the delivery bucket, seed 0 can
 reuse that run by job name and seed. A fresh rental trains at
