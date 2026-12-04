@@ -1,5 +1,16 @@
 # Etude Server
 
+```text
+controller (operator key) ──ExperimentGrant──▶ POST /api/experiments ──▶ server ──▶ Postgres
+  │                                                                       ▲  ▲       (external URL or
+  └─AttemptGrant─▶ worker ──observations/files──▶ POST /api/attempts,     │  │        $ETUDE_HOME/postgres)
+                                                  POST /api/files ────────┘  │
+                                                                             │
+owned host ──Bearer etudejoin_…──▶ POST /api/machines/join ──────────────────┤
+  │ (saves $ETUDE_HOME/machine.json: origin, name, machine key)              │
+  └──────────MachineGrant (pinned name)──▶ PUT /api/machines/{name} ─────────┘
+```
+
 ```bash
 export ETUDE_SERVER_ENCRYPTION_KEY="$(uv run --extra server etude server encryption-key generate)"
 uv run --extra server etude server upgrade
@@ -7,11 +18,14 @@ issuer_key="$(uv run --extra server etude server key create --owner alice)"
 uv run --extra server etude server run
 ```
 
-Run these commands on the server host with `ETUDE_SERVER_DATABASE_URL` set.
-The `key create` command uses the database URL and `ETUDE_SERVER_ENCRYPTION_KEY`.
-Save the server's `etudeenc_` encryption key and pass the issuer key to the
-controller as `ETUDE_SERVER_KEY`. The [tracking guide](../tracking.md#etude-server)
-covers the full local setup and the live pages.
+Run these commands on the server host. Set `ETUDE_SERVER_DATABASE_URL` or pass
+`--database-url` to use an external Postgres database. With both omitted,
+`etude server upgrade` creates and migrates `$ETUDE_HOME/postgres` using
+`pgserver` with Python 3.12 on macOS and Linux x86_64. Subsequent server commands
+attach over a private Unix socket. Save the server's `etudeenc_` encryption
+key and pass the issuer key to the controller as `ETUDE_SERVER_KEY`. The
+[tracking guide](../tracking.md#etude-server) covers the full local setup,
+machine joining and live pages.
 
 ## Deployment
 
@@ -45,19 +59,45 @@ covers the full local setup and the live pages.
   console tails, reports and the Machines page. Shared deployments put the UI behind an
   authentication proxy or on a private network.
 
-An issuer signs `AttemptGrant`, `ExperimentGrant` and `MachineGrant` with its 384-bit HMAC-SHA384 key in
-`ETUDE_SERVER_KEY`. The controller signs for workers, and local CLI runs sign
-in the parent process. All grants name one origin, issue time and expiration.
-An attempt grant names a run UID and attempt. An experiment grant names the
-experiment and the SHA256 of the exact declaration bytes and lasts 60 seconds.
-The server uses its 256-bit `ETUDE_SERVER_ENCRYPTION_KEY` to unwrap each key
-with AES-256-GCM.
-The wrapping authenticates the key ID and owner. Before listening, the server
-unwraps every active key and caches them in memory. If startup reports a key
-unwrap failure, check `ETUDE_SERVER_ENCRYPTION_KEY` against the key saved for
-this database. The server rereads `issuer_keys` for an unknown `kid` at most
-every five seconds. The accepting transaction checks revocation and enforces
-the run's owner.
+An issuer signs `AttemptGrant`, `ExperimentGrant` and `MachineGrant` with its
+384-bit HMAC-SHA384 key in `ETUDE_SERVER_KEY` (or, for joined hosts, the
+machine-scoped key saved in `$ETUDE_HOME/machine.json`). The controller signs
+for workers, and local CLI runs sign in the parent process. All grants name one
+origin, issue time and expiration. An attempt grant names a run UID and attempt.
+An experiment grant names the experiment and the SHA256 of the exact declaration
+bytes and lasts 60 seconds.
+
+Each `issuer_keys` row carries a `role` (`operator`, `machine`, or `attempt`,
+reserved for future attempt-scoped key minting) and a nullable `machine_name`
+enforced by `issuer_keys_machine_scope` (`machine` rows must carry a non-empty
+`machine_name`; other roles must leave it `NULL`). `operator` keys authorize
+all evidence writes. `machine` keys authorize only `PUT /api/machines/{name}`
+for their pinned `machine_name`. After validating the evidence, the accepting
+transaction checks revocation (`401`) before role and machine scope
+(`403 server_key_role_refused` on other evidence writes,
+`403 server_machine_scope_refused` on another machine's heartbeat).
+
+`etude.server.keys` parses `ETUDE_SERVER_ENCRYPTION_KEY` into an
+`EncryptionKeyring` from a comma-separated list of 256-bit AES-GCM keys.
+Malformed lists fail before Etude opens Postgres. If the setting is empty or
+unset, Etude checks the issuer table. Existing rows prompt for the server's
+saved key. An empty table prompts for `etude server encryption-key generate`.
+New keys wrap under the first key, and unwrapping tries each key in order.
+AES-GCM authenticates the JSON array `[kid, owner]` for operator keys,
+preserving the wrapping used before roles were introduced. For scoped keys,
+the array is `[kid, owner, role, machine_name]`. Changing the scope makes
+unwrapping fail.
+
+Before listening, the server unwraps and caches every active issuer. It
+refreshes the cache for an unknown key ID at most once every five seconds.
+Each write checks revocation in its transaction and enforces the issuer's
+authenticated scope and the run's owner.
+
+For rotation, deploy `NEW_ENC,OLD_ENC` to all replicas and key issuers. Run
+`etude server encryption-key rewrap` to lock and re-encrypt every active row
+in one transaction. Drop the old key after success. If any row fails to
+unwrap, the transaction rolls back. Diagnostics redact encryption keys, join
+tokens and issuer secrets while preserving the issuer key ID.
 
 Controller grants carry the allocation's attempt number. Postgres assigns
 local attempts a number on their first accepted push. The run row lock
@@ -90,13 +130,36 @@ The server retains the submitted bytes and validates the fields it understands.
 | `POST /api/attempts/exit` | Controller `AttemptExit` JSON for one numbered attempt, authorized by a grant with `repair: true`. |
 | `POST /api/experiments` | Issuer-authorized `ExperimentDeclaration` JSON, up to 32 MiB. The signed body names the experiment. |
 | `POST /api/files` | Bounded binary run files, including `run.json`, outcomes, sealed metrics, checkpoint descriptors and evaluation Parquet tables and indexes. Headers give the run-relative key, SHA256 and modification time. |
+| `POST /api/machines/join` | `MachineJoinRequest` JSON up to 64 KiB, authorized by `Authorization: Bearer etudejoin_…`. Burns the one-time token and returns `MachineCredential` (with `Cache-Control: no-store`) containing the resolved machine name and a minted `machine`-scoped issuer key. |
 | `PUT /api/machines/{name}` | `MachineHeartbeat` JSON, up to 64 KiB, with labels, hardware and an optional clean-stop marker. |
 
+A one-time join token is `"etudejoin_" + base64url(os.urandom(48))` (384 bits);
+Postgres stores only `"sha384:" + sha384(raw).hexdigest()` in `join_tokens` with
+`owner`, optional `machine_name`, optional `pool`, `expires_at` (from `--hours`,
+default 1), `used_at` and `created_at`. `POST /api/machines/join` locks the row
+with `SELECT ... FOR UPDATE` in one transaction, checks state, sets `used_at`,
+inserts the minted `machine`-scoped key wrapped under the first encryption key,
+commits, and populates the in-memory key cache immediately. Missing or
+non-Bearer headers return `401 missing_join_token`; unknown or malformed tokens
+return `401 invalid_join_token`; expired rows return `401 join_token_expired`;
+already-used rows return `401 join_token_used`. A token's `machine_name` takes
+precedence over the name in `MachineJoinRequest`. `post_machine_join` in
+`etude.push` enforces TLS 1.3 minimum (for HTTPS) and refuses HTTP redirects.
+
+`etude.join` stores a host's membership as a frozen Pydantic
+`Membership(origin, name, key)` at `$ETUDE_HOME/machine.json`, written via a
+mode `0600` temp file and atomic replace. `etude machine join` checks `--token`
+first (always exchanging and replacing `machine.json`), then an existing
+`machine.json` (taking precedence over `ETUDE_SERVER_KEY` in the shell so a
+joined host keeps heartbeating with its narrow machine key), and finally
+`ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` from the environment.
+
 Each heartbeat uses a fresh `MachineGrant` for the machine name, valid for up
-to 60 seconds. The grant must match the decoded route name. The accepting
-transaction checks key revocation and replaces the named machine's labels,
-hardware and heartbeat time. A live heartbeat after a clean stop starts a
-new join. If the row was deleted, the next heartbeat recreates it.
+to 60 seconds. The grant must match the decoded route name (and, for a `machine`
+key, its pinned `machine_name`). The accepting transaction checks key
+revocation and scope, and replaces the named machine's labels, hardware and
+heartbeat time. A live heartbeat after a clean stop starts a new join. If the
+row was deleted, the next heartbeat recreates it.
 
 Each attempt has one publisher. Local commands and directory or SSH workers
 publish directly from the run folder. Bucket couriers also publish blocks
@@ -155,7 +218,8 @@ Hosted reports stage Parquet from Postgres for sandboxed DuckDB reads.
 
 | Postgres table | Contents |
 | --- | --- |
-| `issuer_keys` | Each wrapped issuer key with its owner and revocation |
+| `issuer_keys` | Each wrapped issuer key with its owner, role, optional pinned machine name and revocation |
+| `join_tokens` | SHA-384 digests of single-use join tokens with owner, optional machine pin and pool, expiry and burn time |
 | `runs` | Run identity, active attempt, state, liveness and projection diagnostics |
 | `attempts` | Ordered worker observations and controller exits |
 | `run_files` | Validated run files, sealed training metrics and evaluation files |
@@ -164,11 +228,18 @@ Hosted reports stage Parquet from Postgres for sandboxed DuckDB reads.
 | `reports` | Cached HTML, evaluation card chart and input revisions |
 | `machines` | Each joined machine's latest labels, hardware, join, heartbeat and end times |
 
-`http.py` owns the routes. `store.py` owns ingest and snapshots, `pages.py`
-renders the live UI, and `schema.py` applies Alembic revisions from
-`migrations/`. For a database created before the first server release, create
-a fresh database, run `etude server upgrade` and create issuer keys for each
-owner. Replay retained run evidence with `etude push run` and capture the current
+`http.py` owns the routes, `store.py` owns ingest and snapshots, `pages.py`
+renders the live UI, `keys.py` owns key wrapping and join tokens, `postgres.py`
+resolves external URLs and local `pgserver` lifecycle, and `schema.py` applies
+Alembic revisions from `migrations/`. `server_database(url, *, create=...)`
+initializes `$ETUDE_HOME/postgres` with an owner-only socket during
+`etude server upgrade`. Each command holds a reference-counted
+`pgserver.get_server(pgdata, cleanup_mode="stop")` handle. On SIGTERM,
+`server run` finishes its HTTP request handoff and closes its connection pool before
+releasing the handle. The last command to release its handle stops Postgres.
+For a database created before the first server release, create a fresh
+database, run `etude server upgrade` and create issuer keys for each owner.
+Replay retained run evidence with `etude push run` and capture the current
 experiment declaration with `etude push experiment FILE`.
 The server derives progress time on its own clock. A successful
 push acknowledges committed evidence. The chart worker coalesces pending
@@ -232,6 +303,7 @@ directly:
 
 ## Deferred
 
-Controller queue or spend updates, standalone SDK push, evaluation rollup
-projections and replay serving, and workspace
-authorization are future work.
+Dispatching work to joined machines, reading `join_tokens.pool`, minting
+`attempt`-scoped keys, reading `machine.json` from `etude.identity.machine_name()`,
+controller queue or spend updates, standalone SDK push, evaluation rollup
+projections and replay serving, and workspace authorization are future work.

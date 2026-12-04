@@ -83,6 +83,8 @@ class RetryRequested(Exception):
 
 
 def sanitize(text: str) -> str:
+    text = re.sub(r"\b(etudekey_[0-9a-f]{32}:)[A-Za-z0-9_-]+", r"\1[redacted]", text)
+    text = re.sub(r"\betude(?:enc|join)_[A-Za-z0-9_-]+", "[redacted]", text)
     for name, value in os.environ.items():
         if (
             value

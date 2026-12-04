@@ -8,7 +8,6 @@ controller, and turns expected failures into one line on stderr.
 
 from __future__ import annotations
 
-import os
 import sys
 from collections.abc import Iterator, Sequence
 from inspect import getdoc
@@ -474,13 +473,6 @@ def smoke_experiment(
     )
 
 
-def _server_database_url(value: str | None) -> str:
-    url = value or os.environ.get("ETUDE_SERVER_DATABASE_URL")
-    if not url:
-        raise ValueError("set ETUDE_SERVER_DATABASE_URL or pass --database-url")
-    return url
-
-
 @server_app.command("run")
 @kind(Kind.wait)
 def server_run(
@@ -491,9 +483,7 @@ def server_run(
     request_limit: Annotated[int, typer.Option(min=1, help="simultaneous HTTP requests")] = 8,
 ) -> None:
     """Receive live run evidence and serve charts and reports."""
-    url = _server_database_url(database_url)
-    from contextlib import closing
-
+    # This command loads the optional server dependencies.
     from etude.push import configured_origin
 
     origin = configured_origin()
@@ -504,7 +494,7 @@ def server_run(
         raise ValueError("install etude-sdk[server] to run the Etude Server") from error
 
     with (
-        closing(ServerStore(url)) as store,
+        ServerStore.open(database_url) as store,
         EtudeServer(
             (host, port),
             store,
@@ -522,14 +512,16 @@ def server_upgrade(
     database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
 ) -> None:
     """Apply the Etude Server's Postgres migrations."""
-    url = _server_database_url(database_url)
     # This command loads the optional server dependencies.
     try:
+        from etude.server.postgres import server_database
         from etude.server.schema import upgrade
-
-        upgrade(url)
     except ModuleNotFoundError as error:
         raise ValueError("install etude-sdk[server] to upgrade the Etude Server") from error
+    with server_database(database_url, create=True) as database:
+        upgrade(database.url)
+    if database.created:
+        print(f"created local Postgres at {database.path}")
 
 
 push_app = launch_cli._app(help="Send an experiment declaration or recover one run's evidence.")
@@ -570,7 +562,7 @@ def push_run(
     print_server(uid, origin=configured_origin())
 
 
-encryption_key_app = launch_cli._app(help="Generate the server's encryption key.")
+encryption_key_app = launch_cli._app(help="Generate or rotate the server's encryption key.")
 server_app.add_typer(encryption_key_app, name="encryption-key")
 
 
@@ -578,9 +570,23 @@ server_app.add_typer(encryption_key_app, name="encryption-key")
 @kind(Kind.read)
 def encryption_key_generate() -> None:
     """Print a fresh 256-bit key for ETUDE_SERVER_ENCRYPTION_KEY."""
+    # Entry points load only the command being run.
     from etude.server.keys import generate_encryption_key
 
     print(generate_encryption_key())
+
+
+@encryption_key_app.command("rewrap")
+@kind(Kind.wait)
+def encryption_key_rewrap(
+    database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
+) -> None:
+    """Re-encrypt active issuer keys with the first configured encryption key."""
+    # Entry points load only the command being run.
+    from etude.server.keys import rewrap_keys
+
+    count = rewrap_keys(database_url)
+    print(f"Rewrapped {count} active issuer {'key' if count == 1 else 'keys'}.")
 
 
 key_app = launch_cli._app(help="Create, revoke or list issuer keys.")
@@ -591,14 +597,19 @@ server_app.add_typer(key_app, name="key")
 @kind(Kind.wait)
 def key_create(
     owner: Annotated[str, typer.Option(help="who the runs belong to across keys")],
+    role: Annotated[Literal["operator", "machine"], typer.Option(help="issuer role")] = "operator",
+    machine: Annotated[
+        str | None, typer.Option(help="the name a machine key can heartbeat")
+    ] = None,
     database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
 ) -> None:
     """Create an issuer key and print its ETUDE_SERVER_KEY value once."""
+    # Entry points load only the command being run.
     from etude.push import IssuerKey
     from etude.server.keys import create_key
 
     key = IssuerKey.generate()
-    create_key(_server_database_url(database_url), key, owner=owner)
+    create_key(database_url, key, owner=owner, role=role, machine_name=machine)
     print(key.text())
 
 
@@ -609,9 +620,10 @@ def key_revoke(
     database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
 ) -> None:
     """Refuse a key's grants from the next request on."""
+    # Entry points load only the command being run.
     from etude.server.keys import revoke_key
 
-    owner = revoke_key(_server_database_url(database_url), kid)
+    owner = revoke_key(database_url, kid)
     print(f"revoked {kid} of {owner}")
 
 
@@ -620,12 +632,57 @@ def key_revoke(
 def key_list(
     database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
 ) -> None:
-    """Show issuer keys, their owners and status."""
+    """Show issuer keys, their owners, roles, machine pins and status."""
+    # Entry points load only the command being run.
     from etude.server.keys import list_keys
 
-    for key in list_keys(_server_database_url(database_url)):
+    for key in list_keys(database_url):
         state = "revoked" if key.revoked_at else "active"
-        print(f"{key.kid}  {key.owner}  {state}")
+        print(f"{key.kid}  {key.owner}  {key.role}  {key.machine_name or '—'}  {state}")
+
+
+token_app = launch_cli._app(help="Issue and list one-time machine join tokens.")
+server_app.add_typer(token_app, name="token")
+
+
+@token_app.command("create")
+@kind(Kind.wait)
+def token_create(
+    owner: Annotated[str, typer.Option(help="who owns the issuer key created at join")],
+    machine: Annotated[str | None, typer.Option(help="pin the token to this machine name")] = None,
+    pool: Annotated[str | None, typer.Option(help="record a pool label on the token")] = None,
+    hours: Annotated[float, typer.Option(help="how many hours the token can be exchanged")] = 1,
+    database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
+) -> None:
+    """Create a one-time join token and print its value once."""
+    # Entry points load only the command being run.
+    from etude.server.keys import create_join_token
+
+    token = create_join_token(
+        database_url,
+        owner=owner,
+        machine_name=machine,
+        pool=pool,
+        hours=hours,
+    )
+    print(token)
+
+
+@token_app.command("list")
+@kind(Kind.wait)
+def token_list(
+    database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
+) -> None:
+    """Show join token metadata and state."""
+    # Entry points load only the command being run.
+    from etude.server.keys import list_join_tokens
+
+    for token in list_join_tokens(database_url):
+        state = "used" if token.used_at else "expired" if token.expired else "unused"
+        print(
+            f"{token.owner}  {token.machine_name or '—'}  {token.pool or '—'}  "
+            f"{token.expires_at.isoformat()}  {state}"
+        )
 
 
 @app.command()
