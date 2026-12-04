@@ -72,8 +72,9 @@ reserved for future attempt-scoped key minting) and a nullable `machine_name`
 enforced by `issuer_keys_machine_scope` (`machine` rows must carry a non-empty
 `machine_name`; other roles must leave it `NULL`). `operator` keys authorize
 all evidence writes. `machine` keys authorize only `PUT /api/machines/{name}`
-for their pinned `machine_name`. Authorization checks revocation first (`401`), then role
-and machine scope (`403 server_key_role_refused` on non-heartbeat routes,
+for their pinned `machine_name`. After validating the evidence, the accepting
+transaction checks revocation (`401`) before role and machine scope
+(`403 server_key_role_refused` on other evidence writes,
 `403 server_machine_scope_refused` on another machine's heartbeat).
 
 `etude.server.keys` parses `ETUDE_SERVER_ENCRYPTION_KEY` into an

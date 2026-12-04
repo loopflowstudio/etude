@@ -306,10 +306,10 @@ on the server host with `ETUDE_SERVER_ENCRYPTION_KEY` set (and
 issuer key once and stores it in Postgres encrypted with AES-256-GCM. Keys
 default to the `operator` role, which can push runs, experiment declarations and
 machine heartbeats. Pass `--role machine --machine NAME` to create a key that
-may only heartbeat `NAME`; pushing run files, observations, exits, experiment
-declarations or another machine's heartbeat returns `403`. Inject the same
-256-bit encryption key into every server replica and keep it in your secret
-store alongside your database backup procedures.
+may only heartbeat `NAME`. The server returns `403` for well-formed evidence
+writes outside the key's scope. Inject the same 256-bit encryption key into
+every server replica and keep it in your secret store alongside your database
+backup procedures.
 
 A run belongs to the owner whose key created it. To rotate an issuer key, create
 a key with the same owner, switch the issuer to it, then revoke the old key.

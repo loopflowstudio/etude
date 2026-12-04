@@ -698,9 +698,9 @@ upgrade. The bundled database is available with Python 3.12 on macOS and Linux
 x86_64. Set `ETUDE_SERVER_DATABASE_URL` to use external Postgres.
 `etude server key create` prints a 384-bit issuer key once for the issuer's
 `ETUDE_SERVER_KEY`. Keys default to the `operator` role; pass
-`--role machine --machine NAME` for a heartbeat-only key pinned to `NAME`
-(non-heartbeat routes and other machine names return `403`). `etude server key list`
-shows each key's role and pinned machine. Postgres stores keys with AES-256-GCM
+`--role machine --machine NAME` for a heartbeat-only key pinned to `NAME`.
+`etude server key list` shows each key's role and pinned machine.
+Postgres stores keys with AES-256-GCM
 encryption under `ETUDE_SERVER_ENCRYPTION_KEY`. The server validates that it can
 unwrap every active issuer key before listening. A run belongs to the key's
 owner. Rotate an issuer key by creating one for the same owner and revoking the
