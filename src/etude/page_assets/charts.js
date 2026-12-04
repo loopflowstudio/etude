@@ -58,8 +58,9 @@ function missingText(g) {
 }
 
 // ---------------------------------------------------------------- tooltips
-let tipNode;
-function showTip(evt, rows, title) {
+let tipNode, tipHost;
+function showTip(evt, rows, title, host) {
+  tipHost = host;
   if (!tipNode) { tipNode = node("div", "tip"); document.body.appendChild(tipNode); }
   const t = tipNode; t.replaceChildren();
   if (title) t.appendChild(node("div", "tip-title", title));
@@ -76,7 +77,10 @@ function showTip(evt, rows, title) {
   if (top + h > innerHeight - 8) top = Math.max(8, evt.clientY - h - pad);
   t.style.left = left + "px"; t.style.top = top + "px";
 }
-const hideTip = () => { if (tipNode) tipNode.style.display = "none"; };
+const hideTip = () => {
+  if (tipNode) tipNode.style.display = "none";
+  tipHost = undefined;
+};
 
 // ---------------------------------------------------------------- line charts (uPlot)
 // The indices of `ys` holding a value with no value beside it on either side: a line draws
@@ -107,11 +111,20 @@ function breakBeside(ys) {
 // only, | not evaluated. `lo`/`hi` are a band, or whiskers on a line of five points or fewer.
 // o: {height, compact, xLabel, yFormat, xFormat, ref, refs: [{y, label}], range: [lo, hi], log, band, sync, dots, spark}.
 // Charts in one `sync` group share a cursor; dragging zooms, a double click zooms out.
-const charts = [];
-function destroyCharts() { for (const u of charts) u.destroy(); charts.length = 0; }
+// A page redraw releases every plot. A card refresh releases only its own host.
+const charts = new Map();
+function destroyChart(host) {
+  if (tipHost === host) hideTip();
+  charts.get(host)?.destroy();
+  charts.delete(host);
+}
+function destroyCharts() { for (const host of charts.keys()) destroyChart(host); }
+const plotWidth = host => Math.max(120, host.clientWidth || 600);
 function line(host, series, o = {}) {
+  destroyChart(host);
   host.replaceChildren();
-  const width = Math.max(120, host.clientWidth || 600), height = o.height || 200;
+  const width = plotWidth(host), height = o.height || 200;
+  const leave = () => { if (tipHost === host) hideTip(); };
   const drawn = p => !p.missing && !p.skip && p.x != null && p.y != null && (!o.log || p.y > 0);
   if (!series.some(s => s.points.some(drawn))) {
     const notes = series.flatMap(s => {
@@ -164,7 +177,7 @@ function line(host, series, o = {}) {
       // A log axis labels its powers of ten; the ticks between stay unlabelled.
       {...axis, values: (u, vs, a, space, incr) => o.log ? vs.map(v => Math.abs(Math.log10(v) % 1) < 1e-9 ? yf(v) : "") : tickLabels(vs, yf, incr), size: o.compact ? 40 : 52, space: o.compact ? 24 : 32},
     ],
-    cursor: o.spark ? {show: false} : {sync: o.sync ? {key: o.sync} : undefined, drag: {x: true, y: false}, points: {size: 6}},
+    cursor: o.spark ? {show: false} : {sync: o.sync ? {key: o.sync} : undefined, drag: {x: o.zoom !== false, y: false}, points: {size: 6}},
     hooks: {
       draw: [u => {
         const c = u.ctx, base = u.bbox.top + u.bbox.height - toPx(6);
@@ -209,7 +222,7 @@ function line(host, series, o = {}) {
       }],
       setCursor: [u => {
         const i = u.cursor.idx;
-        if (i == null || u.cursor.left < 0 || !u.over.matches(":hover")) { hideTip(); return; }
+        if (i == null || u.cursor.left < 0 || !u.over.matches(":hover")) { leave(); return; }
         const xv = xs[i], box = u.over.getBoundingClientRect();
         const rows = series.flatMap((s, k) => {
           const p = maps[k].get(xv);
@@ -219,13 +232,14 @@ function line(host, series, o = {}) {
         })
           .concat((o.refs || []).map(r => ({value: yf(r.y), label: `${r.label} (anchor)`, y: r.y})))
           .sort((a, b) => b.y - a.y);
-        showTip({clientX: box.left + u.cursor.left, clientY: box.top + u.cursor.top}, rows.length ? rows : [{value: "no point here", label: ""}], (o.xLabel || "x") + " " + xf(xv));
+        showTip({clientX: box.left + u.cursor.left, clientY: box.top + u.cursor.top}, rows.length ? rows : [{value: "no point here", label: ""}], (o.xLabel || "x") + " " + xf(xv), host);
       }],
     },
   };
   const u = new uPlot(opts, data, host);
-  u.over.addEventListener("pointerleave", hideTip);
-  charts.push(u);
+  u.over.addEventListener("pointerleave", leave);
+  charts.set(host, u);
+  return true;
 }
 
 // ---------------------------------------------------------------- an experiment's page data
@@ -727,18 +741,15 @@ function latestMetric(trace, log) {
   return {value, bucket: trace.x[i]};
 }
 
-// Keep different metrics and clocks on separate axes, even across a held file observation.
-function drawExperimentCurves(root) {
+function drawRunCurves(root) {
   destroyCharts();
   hideTip();
-  for (const host of root.querySelectorAll(".card-charts, .run-curves")) {
+  for (const host of root.querySelectorAll(".run-curves")) {
     const data = host.querySelector("script");
-    const detail = host.classList.contains("run-curves");
-    const payload = JSON.parse(data.textContent);
-    const panels = detail ? runCurvePanels(payload) : payload;
+    const panels = runCurvePanels(JSON.parse(data.textContent));
     host.replaceChildren(data);
     const plots = new Map();
-    panels.forEach((panel, run) => {
+    for (const panel of panels) {
       for (const [key, trace] of Object.entries(panel.curves)) {
         const id = JSON.stringify([panel.title, key, panel.clock, panel.unit, panel.log]);
         const points = trace.x.map((x, i) => ({x, y: trace.mean[i]}));
@@ -746,11 +757,11 @@ function drawExperimentCurves(root) {
         if (!last) continue;
         if (!plots.has(id)) plots.set(id, {panel, key, lines: [], latest: []});
         const {lines, latest} = plots.get(id);
-        lines.push({label: trace.owner, color: css(`--j${detail ? 1 : run % 8 + 1}`), points});
+        lines.push({label: trace.owner, color: css("--j1"), points});
         latest.push(`${trace.owner}: ${fmt(last.value)}, last plotted bucket at ${panel.clock} ${num(last.bucket)}`);
       }
-    });
-    if (detail && !plots.size) host.appendChild(node("p", "na", "No metric curves recorded."));
+    }
+    if (!plots.size) host.appendChild(node("p", "na", "No metric curves recorded."));
     for (const {panel, key, lines, latest} of plots.values()) {
       const figure = node("figure"), plot = node("div");
       const caption = node("figcaption", null, panel.title);
@@ -759,7 +770,56 @@ function drawExperimentCurves(root) {
       plot.setAttribute("aria-label", latest.join(", "));
       figure.append(caption, plot);
       host.appendChild(figure);
-      line(plot, lines, {compact: true, height: detail ? 156 : 116, xLabel: panel.clock, log: panel.log, range: panel.range, ref: panel.reference});
+      line(plot, lines, {compact: true, height: 156, xLabel: panel.clock, log: panel.log});
     }
+  }
+}
+
+const cardHeight = 140;
+
+function drawCardCharts(root) {
+  for (const figure of root.querySelectorAll(".card-charts")) {
+    const host = figure.querySelector(".card-plot");
+    const mounted = charts.get(host);
+    if (mounted) {
+      const width = plotWidth(host);
+      if (width !== mounted.width) mounted.setSize({width, height: cardHeight});
+      continue;
+    }
+    const data = figure.querySelector("script");
+    const card = JSON.parse(data.textContent);
+    const caption = node("figcaption");
+    const heading = node("div", "card-chart-heading");
+    heading.append(node("span", null, card.title), node("strong", null, card.value));
+    const meta = [card.metric, card.unit, card.log && "log scale", card.clock].filter(Boolean).join(" · ");
+    caption.append(heading, node("small", null, meta));
+
+    const jobs = new Map();
+    const series = card.series.map((trace, i) => {
+      const key = trace.run == null ? i : trace.owner;
+      if (!jobs.has(key)) {
+        jobs.set(key, {label: trace.owner, color: css(`--j${jobs.size % 8 + 1}`), dotted: card.baseline?.includes(i)});
+      }
+      return {...jobs.get(key), label: trace.run ?? trace.owner, points: trace.x.map((x, j) => ({x, y: trace.mean[j]}))};
+    });
+    const legend = node("div", "card-legend");
+    const shown = [...jobs.values()];
+    for (const job of shown.length > 6 ? shown.slice(0, 5) : shown) {
+      const item = node("span");
+      const swatch = node("i", job.dotted ? "sw dot" : "sw");
+      swatch.style.color = swatch.style.background = job.color;
+      item.append(swatch, node("span", null, job.label));
+      legend.appendChild(item);
+    }
+    if (shown.length > 6) legend.appendChild(node("span", null, `+${shown.length - 5} more`));
+    const plot = node("div", "card-plot");
+    plot.setAttribute("role", "img");
+    plot.setAttribute("aria-label", `${card.metric} over ${card.clock}, current value ${card.value}`);
+    figure.replaceChildren(data, caption, plot, legend);
+    line(plot, series, {
+      compact: true, height: cardHeight, xLabel: card.clock, log: card.log,
+      range: card.range, ref: card.reference, zoom: false,
+      yFormat: card.kind === "evaluation" ? scoreFormat : fmt,
+    });
   }
 }

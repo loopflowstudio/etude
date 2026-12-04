@@ -11,10 +11,19 @@ from itertools import groupby
 from urllib.parse import quote
 
 from etude.identity import SAFE_NAME, run_address
-from etude.page import read_asset, render_overview, render_run
+from etude.page import (
+    CardChart,
+    CardTrace,
+    Headline,
+    format_value_range,
+    read_asset,
+    render_overview,
+    render_run,
+)
 from etude.push import AttemptStatus, run_path
 from etude.server.markup import table
 from etude.server.projection import RunDetail, RunLink, RunRow
+from etude.server.reports import ReportCard
 from etude.server.store import Snapshot
 from etude.spec import number
 
@@ -61,8 +70,8 @@ class Pages:
         message = _freshness(chart.received, chart.last_progress_at, now)
         if chart.error:
             message += f" · {chart.error}"
-        details = json.dumps((chart.error, chart.parent.uid if chart.parent else None))
-        token = f"{chart.revision}-{sha256(details.encode()).hexdigest()[:12]}"
+        details = (chart.error, chart.parent.uid if chart.parent else None)
+        token = f"{chart.revision}-{_version(details)}"
         if tab in ("files", "overview", "console", "config"):
             token += f"-{chart.evidence_revision}"
         state = chart.display_state(now)
@@ -109,32 +118,28 @@ class Pages:
         versions = []
         for name, members in groupby(rows, lambda r: r.experiment):
             runs = list(members)
-            panel = _headline_panel(runs)
             report = reports.get(name)
-            versions.append(
-                (
-                    name,
-                    panel,
-                    [(r.uid, r.revision) for r in runs],
-                    report.built.isoformat() if report else None,
-                )
-            )
-            chart = report.chart if report else None
-            if chart is None and not observe:
-                panels = [
-                    r.headline for r in runs if r.headline and (r.definition, r.order) == panel
+            chart = None
+            if report and report.evaluated_at:
+                version = report.evaluated_at.isoformat()
+                chart = report.chart
+            else:
+                panel = _headline_panel(runs)
+                candidates = [
+                    r for r in runs if r.order is not None and (r.definition, r.order) == panel
                 ]
-                if panels:
-                    chart = "[" + ",".join(panels) + "]"
+                version = _version((panel, [(r.uid, r.revision) for r in candidates]))
+                if not observe and (training := _training_card_chart(candidates)):
+                    chart = training.model_dump_json(exclude_defaults=True)
+            versions.append((name, version))
             cards = opened if name in self.open_experiments else completed
-            cards.append(_card(name, chart, runs, now))
-        inputs = json.dumps((self.open_experiments, versions))
+            cards.append(_card(name, chart, runs, now, version=version, report=report))
         body = (
             _experiment_cards("Open", opened) + _experiment_cards("Completed", completed)
             if rows
             else "<p>Waiting for runs on the server.</p>"
         )
-        return _live_status(body, version=sha256(inputs.encode()).hexdigest()[:12])
+        return _live_status(body, version=_version((self.open_experiments, versions)))
 
     def reports(self) -> str:
         rows = []
@@ -373,7 +378,65 @@ def _live_status(body: str, *, version: str | None = None) -> str:
     return f'<div id="experiment-status" data-refresh="{_REFRESH * 1000}"{token}>{body}</div>'
 
 
-def _card(name: str, data: str | None, runs: list[RunRow], now: datetime) -> str:
+def _version(inputs: object) -> str:
+    return sha256(json.dumps(inputs).encode()).hexdigest()[:12]
+
+
+def _training_card_chart(runs: list[RunRow]) -> CardChart | None:
+    # All candidates share a declaration, clock and panel rank. Only ungrouped
+    # metrics can differ at that rank, and each uses its key as its title.
+    groups: dict[str, list[tuple[RunRow, Headline]]] = {}
+    for run in runs:
+        if run.headline is not None:
+            headline = Headline.model_validate_json(run.headline)
+            groups.setdefault(headline.title, []).append((run, headline))
+    if not groups:
+        return None
+    # Ungrouped metrics share a rank. Prefer coverage, then the newest run,
+    # so a status-only push cannot switch the metric on a mounted chart.
+    group = max(groups.values(), key=lambda g: (len(g), max(r.first_push_at for r, _ in g)))
+    panel = group[0][1]
+    for key in panel.keys:
+        series = []
+        values = []
+        for run, headline in group:
+            trace = headline.curves.get(key)
+            if trace is None or (value := trace.latest(log=panel.log)) is None:
+                continue
+            name = run.address.removeprefix(run.experiment + "/")
+            series.append(
+                CardTrace(
+                    owner=headline.job or name,
+                    run=name if headline.job else None,
+                    x=trace.x,
+                    mean=trace.mean,
+                    last=trace.last,
+                )
+            )
+            values.append(value)
+        if series:
+            return CardChart(
+                kind="training",
+                title=panel.title,
+                metric=key,
+                value=format_value_range(values, panel.unit),
+                clock=panel.clock,
+                unit=panel.unit,
+                log=panel.log,
+                series=tuple(series),
+            )
+    return None
+
+
+def _card(
+    name: str,
+    data: str | None,
+    runs: list[RunRow],
+    now: datetime,
+    *,
+    version: str,
+    report: ReportCard | None,
+) -> str:
     counts = Counter[str]()
     dots = []
     for run in runs:
@@ -388,25 +451,39 @@ def _card(name: str, data: str | None, runs: list[RunRow], now: datetime) -> str
         )
     totals = " · ".join(f"{count} {escape(state)}" for state, count in sorted(counts.items()))
     age = _age(max(r.received for r in runs), now)
+    link = f"/experiments/{quote(name, safe='')}"
+    footer = f"Last push {age}"
+    if report and report.evaluated_at:
+        built = report.evaluated_at.astimezone(UTC)
+        fmt = "%H:%M UTC" if built.date() == now.astimezone(UTC).date() else "%Y-%m-%d %H:%M UTC"
+        footer += f' · Evaluations as of <time datetime="{built.isoformat()}">{built:{fmt}}</time>'
+    if any(r.kind == "evaluation" for r in runs) and not (report and report.evaluations_current):
+        footer += f' · <a href="{link}#report">Update report</a>'
+    badge = ""
     chart = ""
     if data is not None:
+        tag = "Evaluation" if report and report.evaluated_at else "Training"
+        badge = f'<span class="tag">{tag}</span>'
         data = data.replace("<", "\\u003c")
-        chart = f'<div class="card-charts"><script type="application/json">{data}</script></div>'
+        chart = (
+            f'<figure class="card-charts"><script type="application/json">{data}</script></figure>'
+        )
     return (
-        f'<article class="card experiment-card" data-experiment="{escape(name)}">'
-        f'<h3><a href="/experiments/{quote(name)}">{escape(name)}</a></h3>'
-        f'{chart}<div class="run-dots">{"".join(dots)}</div>'
-        f"<p>{totals}</p><footer>Last push {age}</footer></article>"
+        f'<article class="card experiment-card" data-experiment="{escape(name)}" '
+        f'data-chart-version="{version}">'
+        f'<header class="card-head"><h3><a href="{link}">{escape(name)}</a></h3>{badge}</header>'
+        f'{chart}<div class="card-status"><div class="run-dots">{"".join(dots)}</div>'
+        f"<p>{totals}</p><footer>{footer}</footer></div></article>"
     )
 
 
 def _experiment_cards(title: str, cards: list[str]) -> str:
     body = (
-        f'<div class="grid multiples">{"".join(cards)}</div>'
+        f'<div class="grid experiment-cards">{"".join(cards)}</div>'
         if cards
         else f"<p>No {title.lower()} experiments.</p>"
     )
-    return f'<section class="sec"><h2>{title}</h2>{body}</section>'
+    return f'<section class="sec" id="experiments-{title.lower()}"><h2>{title}</h2>{body}</section>'
 
 
 def _retained_output(body: str, gaps: bool) -> str:

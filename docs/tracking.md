@@ -343,7 +343,7 @@ attempts stop pushing.
 
 | Path | What you see |
 | --- | --- |
-| `/` | Experiment cards, Open before Completed, with live curves, run states and latest push |
+| `/` | Experiment cards, Open before Completed, with one chart per experiment, run states and freshness |
 | `/experiments/NAME` | Run table and selected run detail on Status, with a separate Report tab |
 | `/experiments/NAME/report` | The same report pane, opened on its own |
 | `/runs/UID` | Training Overview, or an evaluation's status and link to its report |
@@ -358,15 +358,32 @@ Machine inventory and spending live on the controller (`etude machines` and
 `etude limits`); the server shows each attempt's assigned machine and reported
 hardware without reading `launcher.sqlite`.
 
-**Experiments.** Each card at `/` updates its primary evaluation curve as
-each evaluation block seals, about every 5 minutes per writer. Until the curve is available it shows the first drawable ML
-series in report order, or each run's first drawable ungrouped metric when no
-authored series has data.
-Cards include hover readouts and run-state dots showing push and progress ages.
-Open `/experiments/prototype?run=UID&tab=curves` to inspect a run's
-**Console**, **Curves**, **Config** or **Checkpoints** beside the run table, or
-copy the URL to share that selection. Click a command to copy it for your
-terminal.
+**Experiments.** A card on `/` shows one metric, its current value or range
+(such as `0.42–0.61 nats`), its clock and any log scale. Its tag tells you
+where the chart came from.
+
+- **Evaluation** shows the report's first drawable evaluation curve, including
+  its score key, reference, range and dotted baseline when declared. The footer
+  shows the build time in UTC and includes the date for earlier days.
+- **Training** shows one line per matching run until the report has an evaluation
+  curve. Etude picks the first drawable ML series and key in report order, then
+  falls back to the ungrouped metric shared by the most runs. The newest first
+  push breaks a tie. Seeds share their job's colour and legend entry. Hover to
+  see each run's name. A plain `etude train` run gets its own entry.
+
+Above six jobs, the legend shows five and `+N more`. Every line still plots.
+Cards omit the chart and tag until a metric is drawable.
+
+**Update report** opens the Report tab when a report is missing evaluation
+evidence, including a first evaluation run. The cached chart and its
+**Evaluations as of** time stay visible until the report builds. A training
+push leaves this notice unchanged.
+
+The server queues a report build when it accepts an evaluation block.
+Below each chart, run-state dots show push and progress ages. Open
+`/experiments/prototype?run=UID&tab=curves` to inspect a run's **Console**,
+**Curves**, **Config** or **Checkpoints** beside the run table, or copy the URL
+to share that selection. Click a command to copy it for your terminal.
 
 **Runs.** Open the printed `/runs/UID` link for **Overview**: clock, **Latest metric**,
 mean pace, **Ends about** (UTC ETA for a running job with a target and positive
@@ -430,9 +447,10 @@ default report when you supply no settings and keeps the last successful
 report through build errors and restarts.
 
 **Liveness and outages.** Visible pages poll every 5 seconds, updating
-timestamps in place. Charts update in the background after the server accepts
-evidence. A run page reloads when its pushed details or charts change, and
-the experiment cards redraw in place.
+timestamps and any **Update report** notice in place without redrawing charts.
+A run page reloads when its details or chart inputs change; on `/`, only
+experiment cards whose chart inputs changed redraw in place, keeping unchanged
+cards and active hover tooltips intact.
 The run page waits for the first push. The latest accepted attempt owns the
 live stream, and the server rejects pushes from superseded attempts. A
 successful exit reads **finished**. A failed or stopped outcome from the

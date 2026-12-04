@@ -178,8 +178,17 @@ the same Postgres snapshot. Pushed eval blocks contribute rows, and only the
 issuer-authorized declaration's rollups run as SQL.
 Report builds release the Postgres snapshot before fetching Parquet and row
 table bodies by digest or opening DuckDB. A failed rebuild retains the last
-successful report. Experiment cards read the cached chart from Postgres. Polls read its build
-timestamp with the run summaries and load the chart when that version changes.
+successful report.
+
+Experiment cards read the report's cached evaluation chart or merge training
+run headlines from Postgres. The four queries on `/?observe=1` skip blob
+payloads. An evaluation card's version is its chart's build time. A training
+card's version fingerprints its panel and run revisions. The browser fetches
+`/status` when the page version changes and keeps plots with matching versions.
+The **Update report** notice tracks evaluation revisions across the report's
+dependencies independently of the plotted data. Upgrading a database with
+cached evaluation cards clears those charts. The next evaluation block or
+report visit rebuilds them from retained evidence.
 
 Each connection takes one request slot through response or disconnect. The
 server returns `503` when all slots are occupied (`--request-limit`, default
