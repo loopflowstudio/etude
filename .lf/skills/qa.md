@@ -574,6 +574,14 @@ etude limit set prototype --max-usd 2
 etude launch examples/prototype.py --rent demo-cpu && etude wait
 ```
 
+The CPU launch trains in about a minute; launch again for the eval. For bucket
+access without a rental, `etude sync --directory home/track --to URI` and a cold
+`etude report FILE --source URI --out DIR` from a fresh `ETUDE_HOME` cover R2
+(the Doppler R2 variables) and S3 (the local SSO `default` profile, which Etude
+exports through `aws configure export-credentials`, about 3 s). Use a prefix
+with literal `%25?#`. Purge each prefix with `storage_from_uri(URI)`, its
+`keys("")` and `delete(key)`, and check that none are left.
+
 With the R2 and RunPod credentials loaded, use a fresh `ETUDE_HOME` to check
 automatic GPU setup. Repeat `etude run` without `RUNPOD_API_KEY` to confirm
 that completed work can be reopened without a provider key.
