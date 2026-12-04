@@ -222,10 +222,11 @@ from their defining modules.
 **Records.** Anything stored or sent between machines is a frozen Pydantic
 model. Do not keep a second kind of record beside them.
 
-**Command line.** Use Typer. A command's one required input may be positional
+**Command line.** Group related actions under their domain noun using Typer's
+public command API. A command's one required input may be positional
 (`etude storage add NAME`). Use `--flag`s for the rest. Avoid a bare `--` or
-`name=value`. Keep output plain. Text and JSON diagnostics use the same file
-path, relative to the working directory for files beneath it and absolute elsewhere.
+`name=value`. Keep output plain. Text and JSON diagnostics use the same path,
+relative to the working directory for files beneath it and absolute elsewhere.
 
 **Python is the interface.** Describe work in Python. Build automatic entry
 points on the Python operations authors can call from their own training loop
