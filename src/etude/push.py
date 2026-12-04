@@ -509,7 +509,7 @@ def put_heartbeat(
         )
     except ValueError:
         raise LauncherError(
-            "The machine name must be 1-255 characters without '/' or controls"
+            "machine name must be 1-255 characters without '/' or controls"
         ) from None
     route = "/api/machines/" + quote(name, safe="")
     _send("PUT", signer.origin, grant.sign(signer.key), route, body, seconds=seconds)

@@ -473,7 +473,9 @@ lab with no AWS variables: the server takes no checkout, flags or bucket credent
 `ETUDE_MACHINE=lab` for the clients. Start `etude machine join` in the background
 and open its `/machines` link. Run `etude run experiment.py`, check that the same
 row turns busy, and follow the run link. Stop join with `SIGTERM` and check its end
-time. zsh does not word-split a `$PSQL` variable: put
+time. join takes about 2 s to its first heartbeat: wait for its `server:` line before
+a SIGKILL that should leave a stale row (stale shows after 120 s). Age a row past
+the 14-day cutoff with `update machines set seen_at = now() - interval '15 days'`. zsh does not word-split a `$PSQL` variable: put
 `exec $BIN/psql -h /tmp/SHORT -U etude postgres "$@"` in a small `psql.sh`. For a declared
 job with launcher budgets, install the `controller` extra, launch with
 `--pool local`, and drive it with `etude wait`.
