@@ -28,7 +28,7 @@ from etude.launch.provisioner.machines import (
     check_creation,
 )
 from etude.launch.provisioner.providers.lium.api import Create, LiumAPI, LiumOffer, Pod
-from etude.launch.provisioner.providers.program import Program
+from etude.launch.provisioner.providers.startup import Startup
 from etude.launch.records import STOCK_IMAGE, MachineTemplate, Offer, Session
 from etude.launch.storage.s3 import Bucket
 from etude.spec import Record
@@ -113,7 +113,7 @@ class LiumMachines:
         self, template: MachineTemplate, api: LiumAPI, bucket: Bucket, prefix: str
     ) -> None:
         self._template, self._api, self._bucket, self._prefix = template, api, bucket, prefix
-        self._program = Program(bucket, prefix)
+        self._startup = Startup(bucket, prefix)
 
     def offer(self) -> Offer:
         selected = self._api.offer(self._template)
@@ -209,8 +209,8 @@ class LiumMachines:
                     _start(
                         request.session,
                         pod,
-                        self._program.prepare(request, self._template.image or STOCK_IMAGE),
-                        self._program.boot_source(),
+                        self._startup.prepare(request, self._template.image or STOCK_IMAGE),
+                        self._startup.boot_source(),
                     )
                 self._bucket.put(self._key(request.session, "booted"), b"true")
         return self._allocation(intent, pod)

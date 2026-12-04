@@ -22,7 +22,7 @@ from etude.launch.provisioner.providers.lambda_cloud.api import (
     LambdaOffer,
     Launch,
 )
-from etude.launch.provisioner.providers.program import Program
+from etude.launch.provisioner.providers.startup import Startup
 from etude.launch.records import GPU, STOCK_IMAGE, MachineTemplate, Offer
 from etude.launch.storage.s3 import AlreadyThere, Bucket
 from etude.spec import Record
@@ -76,7 +76,7 @@ class LambdaMachines(Machines):
     ) -> None:
         self.template, self.api, self.key = template, api, key
         self.bucket, self.prefix = bucket, prefix
-        self.program = Program(bucket, prefix)
+        self._startup = Startup(bucket, prefix)
         self._quote: LambdaOffer | None = None
 
     def offer(self) -> Offer:
@@ -125,8 +125,8 @@ class LambdaMachines(Machines):
         ):
             raise Refused("Lambda rental exceeds the reserved budget")
         image = self.template.image or STOCK_IMAGE
-        env = self.program.prepare(request, image)
-        boot = container_boot(image.resolved, env, self.program.boot_source())
+        env = self._startup.prepare(request, image)
+        boot = container_boot(image.resolved, env, self._startup.boot_source())
         launch = Launch(
             name=f"etude-{request.session}",
             region_name=quote.region,

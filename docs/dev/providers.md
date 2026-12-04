@@ -594,10 +594,12 @@ session logs under it. On versioned S3 buckets, expire noncurrent versions as we
 [R2 lifecycle rules](https://developers.cloudflare.com/r2/buckets/object-lifecycles/),
 [R2 temporary credentials](https://developers.cloudflare.com/api/resources/r2/subresources/temporary_credentials/methods/create/)
 
-The launcher stores its private package in the on-demand's storage under
-`PREFIX/programs/DIGEST.zip`, once per digest. Boot fetches it by a scoped link,
-checks its digest, installs with `uv sync --frozen` into
-`~/.etude/programs/DIGEST/.venv`, then runs `etude worker --bootstrap URL`.
+The provider's `Startup` prepares the rental environment and entrypoint. It
+sends the guardian archive in `ETUDE_PROGRAM` and stores the private client
+package in the on-demand's storage under `PREFIX/programs/DIGEST.zip`, once per
+digest. Boot fetches it by a scoped link, checks its digest, installs with
+`uv sync --frozen` into `~/.etude/programs/DIGEST/.venv`, then runs
+`etude worker --bootstrap URL`.
 Etude is never fetched by package name from an index. The client and each job
 use separate environments. RunPod/Vast start commands, Lium's SSH start and the
 EC2/Lambda host script carry or fetch a small standard-library bootstrap; no

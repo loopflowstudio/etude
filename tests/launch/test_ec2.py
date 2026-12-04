@@ -386,7 +386,7 @@ def test_startup_window_ending_during_preparation_leaves_no_boot_object(
         now = cutoff
         return b"fixture client archive"
 
-    monkeypatch.setattr("etude.launch.provisioner.providers.program.program_archive", prepare)
+    monkeypatch.setattr("etude.launch.provisioner.providers.startup.program_archive", prepare)
     monkeypatch.setattr("etude.launch.provisioner.providers.ec2.machines.datetime", Clock)
     request = MachineRequest(
         session="one",

@@ -1,7 +1,8 @@
-"""Publish the client program and prepare rental bootstrap inputs.
+"""Prepare the package, environment and entrypoint for starting a rental.
 
-Program owns package publication for one provider composition. Remote archive
-unpacking and bootstrap stay independent of this server-side module.
+Each Startup publishes the client archive once and signs a fresh link for
+each rental. The remote entrypoint unpacks the selected guardian without
+importing this module.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ from etude.launch.storage.s3 import Bucket
 from etude.storage_timeout import storage_environment
 
 
-class Program:
+class Startup:
     def __init__(
         self, bucket: Bucket, prefix: str, *, guardian: GuardianModule = "watchdog"
     ) -> None:

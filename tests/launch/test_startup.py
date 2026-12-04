@@ -16,7 +16,7 @@ from etude.launch.database import launcher_file
 from etude.launch.environment import install, startup_timeout
 from etude.launch.errors import LaunchError
 from etude.launch.logging import Console
-from etude.launch.provisioner.providers import program
+from etude.launch.provisioner.providers import startup
 from etude.launch.provisioner.providers.package import program_archive
 from etude.launch.provisioner.providers.runpod import machines
 from etude.launch.records import Pool
@@ -182,7 +182,7 @@ def test_delayed_preparation_cannot_create_after_authority_or_startup_expires(
         elapsed = elapsed_seconds
         return b"fixture client archive"
 
-    monkeypatch.setattr(program, "program_archive", prepare)
+    monkeypatch.setattr(startup, "program_archive", prepare)
     monkeypatch.setattr(machines, "datetime", Clock)
     monkeypatch.setattr(b.scheduler, "_clock", Clock.now)
     with pytest.raises(LaunchError):
