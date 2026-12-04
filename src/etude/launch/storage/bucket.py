@@ -51,20 +51,14 @@ from etude.out import MEMBERSHIP, OutFiles, recovery
 from etude.push import ServerGrantTarget
 from etude.storage_timeout import StorageUnavailable
 
-# How long a link lasts where no rental bounds it: a session on a machine you
-# own, and links the launcher reads itself. A rented session's grants last
-# until its deadline instead.
-_GRANT_SECONDS = 13 * 3600
 # Sessions whose last-read versions stay in memory. Logs are the bulk; one
 # beyond this is read again, once, when it is next asked about.
 _SESSIONS_KEPT = 64
 
 
-def _seconds_until(deadline: datetime | None) -> int:
-    """How long a grant must last to reach `deadline`, or `_GRANT_SECONDS` without one."""
-    if deadline is None:
-        return _GRANT_SECONDS
-    return max(1, int((deadline - datetime.now(UTC)).total_seconds()))
+def _grant_expiry(deadline: datetime | None = None) -> datetime:
+    """Owned sessions and the launcher's own reads get 13 hours without a rental deadline."""
+    return deadline or datetime.now(UTC) + timedelta(hours=13)
 
 
 def _attribute_session[**P, R](
@@ -117,46 +111,41 @@ class BucketJournal:
     def _run_prefix(self, run: str) -> str:
         return f"{self._prefix}/{run}/"
 
-    def _run_grant(self, run: str, seconds: int) -> Grant:
+    def _run_grant(self, run: str, until: datetime) -> Grant:
         """What a machine may write for one run: everything under its folder."""
-        return self._bucket.grant(self._run_prefix(run), seconds, run)
+        return self._bucket.grant(self._run_prefix(run), until, run)
 
     def prepare(
         self,
         packet: Packet,
         *,
-        expires_at: datetime | None = None,
         server_grants: dict[str, ServerGrantTarget] | None = None,
     ) -> BootstrapLinks:
-        """Write a session's instructions and grants that last until `expires_at`.
-
-        `expires_at` defaults to the packet's deadline; without either, grants
-        last `_GRANT_SECONDS`.
-        """
+        """Write the packet and grants. A session without a deadline gets 13 hours of storage access."""
         with attribute(session=packet.session, purpose="control"):
             root = self._session_prefix(packet.session)
-            seconds = _seconds_until(expires_at or packet.deadline)
+            until = _grant_expiry(packet.deadline)
             # Grants first: where none can be issued, nothing is written and nothing rented.
-            out = self._bucket.grant(root + "out/", seconds, packet.session)
-            runs = {work.run: self._run_grant(work.run, seconds) for work in packet.work}
+            out = self._bucket.grant(root + "out/", until, packet.session)
+            runs = {work.run: self._run_grant(work.run, until) for work in packet.work}
             self._bucket.put(root + "packet.json", packet.model_dump_json().encode(), once=True)
             bootstrap = Bootstrap(
                 server_grants=server_grants or {},
                 packet=packet,
                 out=out,
                 runs=runs,
-                inbox_url=self._bucket.get_url(root + "inbox.json", seconds),
-                fetch=self._fetch(packet.work),
-                restore=self._restore(packet.work),
+                inbox_url=self._bucket.get_url(root + "inbox.json", until),
+                fetch=self._fetch(packet.work, until),
+                restore=self._restore(packet.work, until),
             )
             self._bucket.put(root + "inbox.json", Inbox().model_dump_json().encode())
             self._bucket.put(
                 root + "bootstrap.json", bootstrap.model_dump_json(round_trip=True).encode()
             )
             return BootstrapLinks(
-                url=self._bucket.get_url(root + "bootstrap.json", seconds),
-                log_url=self._bucket.put_url(root + "out/bootstrap.log", seconds),
-                worker_log_url=self._bucket.put_url(root + "out/worker.log", seconds),
+                url=self._bucket.get_url(root + "bootstrap.json", until),
+                log_url=self._bucket.put_url(root + "out/bootstrap.log", until),
+                worker_log_url=self._bucket.put_url(root + "out/worker.log", until),
             )
 
     @_attribute_session
@@ -194,9 +183,6 @@ class BucketJournal:
 
         The launcher stages before renting, so no paid machine waits on the upload.
         """
-        self._source(repo, commit)
-
-    def _source(self, repo: str, commit: str) -> Download:
         if (repo, commit) not in self._sources:
             with attribute(purpose="source"):
                 archive = source_archive(repo, commit)
@@ -205,19 +191,19 @@ class BucketJournal:
                 if key not in self._bucket.list(key):
                     self._bucket.put(key, archive)
             self._sources[repo, commit] = (key, digest, len(archive))
-        key, digest, size = self._sources[repo, commit]
-        return Download(
-            url=self._bucket.get_url(key, _GRANT_SECONDS), sha256=digest, size_bytes=size
-        )
 
-    def _fetch(self, works: Sequence[Work]) -> Fetch:
+    def _fetch(self, works: Sequence[Work], until: datetime) -> Fetch:
         """Links to the files this work needs."""
         sources: dict[str, Download] = {}
         inputs: dict[str, Download] = {}
         for work in works:
             # Runs share sources and inputs; link each only once.
             if work.repo is not None and work.commit is not None and work.commit not in sources:
-                sources[work.commit] = self._source(work.repo, work.commit)
+                self.stage(work.repo, work.commit)
+                key, digest, size = self._sources[work.repo, work.commit]
+                sources[work.commit] = Download(
+                    url=self._bucket.get_url(key, until), sha256=digest, size_bytes=size
+                )
             for given in work.inputs:
                 # A run's file is where its folder was carried.
                 key = given.key if given.run is None else self._run_prefix(given.run) + given.key
@@ -234,13 +220,13 @@ class BucketJournal:
                         key = source_key
                 # Named by digest, so attempts given the same file share one download.
                 inputs[given.sha256] = Download(
-                    url=self._bucket.get_url(key, _GRANT_SECONDS),
+                    url=self._bucket.get_url(key, until),
                     sha256=given.sha256,
                     size_bytes=given.size_bytes,
                 )
         return Fetch(sources=sources, inputs=tuple(inputs.values()))
 
-    def _restore(self, works: Sequence[Work]) -> dict[str, str]:
+    def _restore(self, works: Sequence[Work], until: datetime) -> dict[str, str]:
         """One listing per resumed run: read links to records, checkpoints and all out files."""
         links: dict[str, str] = {}
         for work in works:
@@ -267,9 +253,7 @@ class BucketJournal:
                     or relative in ("run.json", MEMBERSHIP)
                     or relative.startswith(("checkpoints/", "out/"))
                 ):
-                    links[f"{work.run}/{relative}"] = self._bucket.get_url(
-                        folder + relative, _GRANT_SECONDS
-                    )
+                    links[f"{work.run}/{relative}"] = self._bucket.get_url(folder + relative, until)
         return links
 
     def held(self, run: str, key: str | None = None) -> dict[str, bytes]:
@@ -335,7 +319,7 @@ class BucketJournal:
                 with attribute(purpose="checkpoint"):
                     download(
                         Download(
-                            url=self._bucket.get_url(folder + wanted.key, _GRANT_SECONDS),
+                            url=self._bucket.get_url(folder + wanted.key, _grant_expiry()),
                             sha256=wanted.sha256,
                             size_bytes=wanted.size_bytes,
                         ),
@@ -499,17 +483,13 @@ class BucketJournal:
         updates: dict[str, object] = {}
         if all(entry.work.attempt != work.attempt for entry in inbox.work):
             raw = self._once(self._session_prefix(session_id) + "packet.json")
-            packet = Packet.model_validate_json(raw) if raw else None
-            deadline = None
-            if packet is not None and packet.deadline is not None:
-                # The machine delivers for this long after the deadline it was given.
-                deadline = packet.deadline + timedelta(seconds=packet.delivery_seconds or 0)
+            until = _grant_expiry(Packet.model_validate_json(raw).deadline if raw else None)
             entry = Delivery(
                 server_grant=server_grant,
                 work=work,
-                access=self._run_grant(work.run, _seconds_until(deadline)),
-                fetch=self._fetch([work]),
-                restore=self._restore([work]),
+                access=self._run_grant(work.run, until),
+                fetch=self._fetch([work], until),
+                restore=self._restore([work], until),
             )
             updates["work"] = (*inbox.work, entry)
         if finish and not inbox.finish:
@@ -571,7 +551,7 @@ class BucketJournal:
         with attribute(run=run, attempt=attempt, purpose="result"):
             return download(
                 Download(
-                    url=self._bucket.get_url(key, _GRANT_SECONDS),
+                    url=self._bucket.get_url(key, _grant_expiry()),
                     sha256=expected.sha256,
                     size_bytes=expected.size_bytes,
                 ),

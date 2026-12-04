@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import lzma
@@ -241,7 +242,7 @@ def test_rental_keeps_identity_and_package_without_account_credentials() -> None
     machine = machines(market, storage)
     machine.offer()
     # AWS session credentials add the same large token to each signed URL.
-    token = "session-token-" * 130
+    token = base64.urlsafe_b64encode(hashlib.shake_256(b"session token").digest(1450)).decode()
     links = BootstrapLinks(
         url=f"https://fixture/bootstrap?token={token}",
         log_url=f"https://fixture/log?token={token}",
@@ -254,7 +255,8 @@ def test_rental_keeps_identity_and_package_without_account_credentials() -> None
     assert market.counts == {"POST": 1, "PUT": 1, "GET": 1}
     assert len(storage.asked) == 5  # intent read, package read/write, intent and receipt writes
     created = market.created
-    assert created is not None and created.image == STOCK_IMAGE.resolved and created.disk == 40
+    assert created is not None and created.disk == 40
+    assert created.image == STOCK_IMAGE.resolved
     assert created.cancel_unavail and created.runtype == "ssh_direct"
     assert len(created.onstart) < 4048
     assert "fixture-account-key" not in created.model_dump_json()
@@ -263,8 +265,9 @@ def test_rental_keeps_identity_and_package_without_account_credentials() -> None
     assert env["ETUDE_BOOTSTRAP_URL"] == links.url
     assert rental.deadline is not None
     assert env["ETUDE_DEADLINE"] == rental.deadline.isoformat()
-    with zipfile.ZipFile(io.BytesIO(base64.b64decode(env["ETUDE_PROGRAM"]))) as archive:
+    with zipfile.ZipFile(io.BytesIO(base64.b64decode(env["ETUDE_GUARDIAN"]))) as archive:
         assert "etude/launch/provisioner/providers/vast/instance.py" in archive.namelist()
+        assert "etude/launch/provisioner/providers/runpod/pod.py" not in archive.namelist()
         assert "etude/launch/worker/main.py" not in archive.namelist()
     assert b"fixture-not-retained" not in storage.objects["test/sessions/session/receipt.json"]
     market.counts.clear()
@@ -464,15 +467,17 @@ def test_refusal_has_no_paid_effect(change: str) -> None:
     market, storage = Marketplace(), Storage()
     machine = machines(market, storage)
     wanted = request()
+    reason = None
     if change == "expired":
         wanted = wanted.model_copy(update={"deadline": datetime.now(UTC) - timedelta(seconds=1)})
+        reason = "deadline expired; no Vast instance created"
     elif change == "budget":
         wanted = wanted.model_copy(update={"cap_usd": Decimal("0.0001")})
     elif change == "capacity":
         market.offers = []
     else:
         market.offers = [{**OFFER, "end_date": datetime.now(UTC).timestamp() + 5}]
-    with pytest.raises(Refused):
+    with pytest.raises(Refused, match=reason):
         machine.create(wanted)
     assert machine.find(wanted.session) is None
     assert market.counts["PUT"] == 0 and market.instances == {}

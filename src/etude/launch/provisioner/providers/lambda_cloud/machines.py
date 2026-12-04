@@ -22,7 +22,7 @@ from etude.launch.provisioner.providers.lambda_cloud.api import (
     LambdaOffer,
     Launch,
 )
-from etude.launch.provisioner.providers.program import Program
+from etude.launch.provisioner.providers.startup import Startup
 from etude.launch.records import GPU, STOCK_IMAGE, MachineTemplate, Offer
 from etude.launch.storage.s3 import AlreadyThere, Bucket
 from etude.spec import Record
@@ -56,7 +56,7 @@ cat >/run/etude-terminate <<'END'
 set -eu -o pipefail
 id=$(cloud-init query instance_id | tr -d '-')
 [[ $id =~ ^[a-fA-F0-9]{{32}}$ ]]
-curl -fsS --max-time 20 -H @/run/etude-lambda-auth -H 'Content-Type: application/json' \\
+curl --tlsv1.3 -fsS --max-time 20 -H @/run/etude-lambda-auth -H 'Content-Type: application/json' \\
     -d "{{\\"instance_ids\\":[\\"$id\\"]}}" {BASE}instance-operations/terminate >/dev/null
 END"""
 
@@ -76,7 +76,7 @@ class LambdaMachines(Machines):
     ) -> None:
         self.template, self.api, self.key = template, api, key
         self.bucket, self.prefix = bucket, prefix
-        self.program = Program(bucket, prefix)
+        self._startup = Startup(bucket, prefix)
         self._quote: LambdaOffer | None = None
 
     def offer(self) -> Offer:
@@ -125,7 +125,7 @@ class LambdaMachines(Machines):
         ):
             raise Refused("Lambda rental exceeds the reserved budget")
         image = self.template.image or STOCK_IMAGE
-        boot = container_boot(image.resolved, self.program.prepare(request, image))
+        boot = container_boot(image.resolved, self._startup.prepare(request, image))
         launch = Launch(
             name=f"etude-{request.session}",
             region_name=quote.region,
@@ -154,7 +154,7 @@ class LambdaMachines(Machines):
             intent, launch = self._prepare(request)
         except (OSError, ProviderUnavailable, StorageUnavailable) as error:
             raise Refused(f"Lambda preparation failed: {sanitize(str(error))}") from None
-        cutoff = min(intent.deadline, request.startup_deadline or intent.deadline)
+        cutoff = request.rental_startup_deadline
         if datetime.now(UTC) >= cutoff:
             raise Refused("Lambda create window expired")
         check_creation()

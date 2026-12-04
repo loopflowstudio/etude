@@ -17,8 +17,13 @@ from pydantic import ValidationError
 from etude.launch.client import _open
 from etude.launch.database import upgrade
 from etude.launch.environment import install
+from etude.launch.logging import log_to
 from etude.launch.provisioner.providers import bootstrap, package
-from etude.launch.provisioner.providers.package import program_archive
+from etude.launch.provisioner.providers.package import (
+    GuardianModule,
+    guardian_archive,
+    program_archive,
+)
 from etude.launch.provisioner.providers.runpod import pod
 from etude.launch.provisioner.providers.vast import instance
 from etude.launch.schemas import Packet
@@ -74,9 +79,11 @@ def test_job_uses_its_own_python_path(tmp_path: Path, monkeypatch: pytest.Monkey
     assert job_text(scheduler.logs(refresh=True, run=id)) == "job-python\n"
 
 
-@pytest.mark.parametrize("module", ["runpod.pod", "vast.instance"])
-def test_guardian_payload_runs_without_site_packages(tmp_path: Path, module: str) -> None:
-    code = program_archive(guardian=True)
+@pytest.mark.parametrize("module", ["watchdog", "runpod.pod", "vast.instance"])
+def test_guardian_payload_runs_without_site_packages(
+    tmp_path: Path, module: GuardianModule
+) -> None:
+    code = guardian_archive(module)
     assert len(code) < 32_000  # startup environment must stay below Linux per-value limits
     with zipfile.ZipFile(io.BytesIO(code)) as archive:
         archive.extractall(tmp_path)
@@ -92,11 +99,17 @@ from etude.launch.provisioner.providers import bootstrap
 from etude.launch.storage.transport import HTTPReply
 import etude.launch.provisioner.providers.{module} as provider
 
-calls = []
-api = provider.GuardianAPI("fixture", lambda method, *args:
-    (calls.append(method) or HTTPReply(200, b'{{"success":true}}')))
-provider.GuardianAPI = lambda key: api
 bootstrap.GUARDIAN_MARKER = Path("guardian-started")
+calls = []
+if {module!r} == "watchdog":
+    provider.GUARDIAN_MARKER = bootstrap.GUARDIAN_MARKER
+    provider.os.killpg = lambda group, signal: calls.append("SIGTERM")
+    expected = "SIGTERM"
+else:
+    api = provider.GuardianAPI("fixture", lambda method, *args:
+        (calls.append(method) or HTTPReply(200, b'{{"success":true}}')))
+    provider.GuardianAPI = lambda key: api
+    expected = "DELETE"
 os.environ.update(
     RUNPOD_POD_ID="12", RUNPOD_API_KEY="fixture",
     CONTAINER_ID="12", CONTAINER_API_KEY="fixture",
@@ -104,7 +117,7 @@ os.environ.update(
 )
 assert provider.main(["rental", "guard"]) == 0
 assert bootstrap.GUARDIAN_MARKER.exists()
-assert calls == ["DELETE"]
+assert calls == [expected]
 assert "pydantic" not in sys.modules and "typer" not in sys.modules
 """,
         ],
@@ -229,7 +242,6 @@ def test_stock_boot_requires_guardian_before_download_and_install(
 def test_ssh_keeps_authorized_keys_private_and_reports_startup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
     failure: bool,
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -256,7 +268,9 @@ def test_ssh_keeps_authorized_keys_private_and_reports_startup(
 
     monkeypatch.setattr(Path, "mkdir", make_directory)
     monkeypatch.setattr(subprocess, "run", run)
-    pod._start_ssh()
+    bootstrap = tmp_path / "bootstrap.log"
+    with log_to(bootstrap):
+        pod._start_ssh()
     assert authorized.read_text().splitlines() == [
         "ssh-ed25519 existing-public-key",
         key,
@@ -264,18 +278,20 @@ def test_ssh_keeps_authorized_keys_private_and_reports_startup(
     ]
     assert directory.stat().st_mode & 0o777 == 0o700
     assert authorized.stat().st_mode & 0o777 == 0o600
-    output = capsys.readouterr().out
+    output = bootstrap.read_text()
     assert ("SSH unavailable" if failure else "SSH ready") in output
     assert "public-key" not in output
 
 
 def test_ssh_without_account_keys_explains_setup_without_touching_disk(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("PUBLIC_KEY", raising=False)
-    pod._start_ssh()
-    assert "add a public key to your RunPod account" in capsys.readouterr().out
+    bootstrap = tmp_path / "bootstrap.log"
+    with log_to(bootstrap):
+        pod._start_ssh()
+    assert "Add a public key to your RunPod account" in bootstrap.read_text()
     assert not (tmp_path / ".ssh").exists()
 
 

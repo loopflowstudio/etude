@@ -30,6 +30,7 @@ _PREINSTALL_MODULES = (
     "etude.errors",
     "etude.deadline",
     "etude.storage_timeout",
+    "etude.launch.tls",
     "etude.launch.logging",
     "etude.launch.ssh_boot",
 )

@@ -70,6 +70,16 @@ GRANT_LIMIT = 36 * 3600  # the longest AWS federation keys last
 PART_BYTES = 64 * 1024**2
 
 
+def _stamp(now: datetime) -> str:
+    return now.strftime("%Y%m%dT%H%M%SZ")
+
+
+def _expiration(now: datetime, until: datetime) -> datetime:
+    earliest = now + timedelta(seconds=1)
+    latest = now + timedelta(seconds=WEEK)
+    return min(max(until, earliest), latest).astimezone(UTC)
+
+
 def longest_grant(storage: Storage) -> int:
     """Seconds a machine's grant on this storage can last, and so the longest rental it serves.
 
@@ -204,9 +214,6 @@ class Bucket:
         )
         self.host = host or default
 
-    def _stamp(self) -> str:
-        return self._clock().astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
-
     def _ask(
         self,
         method: str,
@@ -219,7 +226,7 @@ class Bucket:
     ) -> HTTPReply:
         """One signed request, to the bucket or, with `service`, to another AWS service."""
         host = self.host if service == "s3" else f"{service}.{self.region}.amazonaws.com"
-        stamp = self._stamp()
+        stamp = _stamp(self._clock().astimezone(UTC))
         signed = self._signer.request(method, host, key, stamp, service, body, query, extra)
         try:
             if method == "GET":
@@ -301,21 +308,24 @@ class Bucket:
                 pass  # the bucket's own rule for unfinished uploads is the backstop
             raise
 
-    def grant(self, prefix: str, seconds: int, name: str) -> Grant:
-        """What a machine may write under `prefix` for `seconds`, and nowhere else.
+    def grant(self, prefix: str, until: datetime, name: str) -> Grant:
+        """What a machine may write under `prefix` until `until`, subject to provider limits.
 
         On S3, a form, and keys too where AWS issues them. On R2, keys from
         Cloudflare's API; raises StorageUnavailable when they cannot be had,
         since R2 has nothing to fall back on. The keys can do no more than the
         caller's own.
         """
+        now = self._clock().astimezone(UTC)
+        expires = _expiration(now, until)
+        seconds = int((expires - now).total_seconds())
         if self.account is not None:
             return Grant(prefix=prefix, bucket=self._bucket_access(self._r2_keys(prefix, seconds)))
-        keys = self._federation_keys(prefix, seconds, name)
+        keys = self._federation_keys(prefix, expires, seconds, name)
         return Grant(
             prefix=prefix,
             bucket=None if keys is None else self._bucket_access(keys),
-            form=self.post_form(prefix, seconds),
+            form=self._post_form(prefix, expires, _stamp(now)),
         )
 
     def _bucket_access(self, keys: Keys) -> BucketAccess:
@@ -332,7 +342,7 @@ class Bucket:
             "bucket": self.name,
             "parentAccessKeyId": self._keys.access_key,
             "permission": "object-read-write",
-            "ttlSeconds": max(1, min(seconds, WEEK)),
+            "ttlSeconds": seconds,
             "prefixes": [prefix],
         }
         url = f"https://api.cloudflare.com/client/v4/accounts/{self.account}/r2/temp-access-credentials"
@@ -357,7 +367,9 @@ class Bucket:
         except (ValueError, KeyError, TypeError):
             raise StorageUnavailable("R2 grant: unreadable reply") from None
 
-    def _federation_keys(self, prefix: str, seconds: int, name: str) -> Keys | None:
+    def _federation_keys(
+        self, prefix: str, expires: datetime, seconds: int, name: str
+    ) -> Keys | None:
         """Temporary S3 keys that can write, send in parts and delete under `prefix` only.
 
         None when AWS will not issue them: the caller is not an IAM user (keys
@@ -377,7 +389,19 @@ class Bucket:
                         "s3:AbortMultipartUpload",
                     ],
                     "Resource": f"arn:aws:s3:::{self.name}/{prefix}*",
-                }
+                },
+                # STS credentials last at least 15 minutes. This deny also
+                # applies if a bucket grants access directly to the session.
+                {
+                    "Effect": "Deny",
+                    "Action": "s3:*",
+                    "Resource": "*",
+                    "Condition": {
+                        "DateGreaterThanEquals": {
+                            "aws:CurrentTime": expires.strftime("%Y-%m-%dT%H:%M:%SZ")
+                        }
+                    },
+                },
             ],
         }
         form = {
@@ -439,21 +463,26 @@ class Bucket:
             query["continuation-token"] = more
         raise StorageUnavailable(f"list {prefix}: did not end")
 
-    def put_url(self, key: str, seconds: int) -> str:
+    def put_url(self, key: str, until: datetime) -> str:
         """Write-only capability for exactly one object, without a prefix grant."""
-        return self._url(key, seconds, "PUT")
+        return self._url(key, until, "PUT")
 
-    def get_url(self, key: str, seconds: int) -> str:
-        return self._url(key, seconds, "GET")
+    def get_url(self, key: str, until: datetime) -> str:
+        return self._url(key, until, "GET")
 
-    def _url(self, key: str, seconds: int, method: str) -> str:
-        """A capability for one method and object, valid for `seconds`."""
-        stamp = self._stamp()
+    def _url(self, key: str, until: datetime, method: str) -> str:
+        """A capability for one method and object, valid until the deadline."""
+        now = self._clock().astimezone(UTC)
+        expires = _expiration(now, until)
+        # SigV4 measures expiry from the whole second written into the stamp.
+        signed_at = now.replace(microsecond=0)
+        stamp = _stamp(signed_at)
+        seconds = int((expires - signed_at).total_seconds())
         query = {
             "X-Amz-Algorithm": "AWS4-HMAC-SHA256",
             "X-Amz-Credential": self._signer.credential(stamp),
             "X-Amz-Date": stamp,
-            "X-Amz-Expires": str(min(seconds, WEEK)),
+            "X-Amz-Expires": str(seconds),
             "X-Amz-SignedHeaders": "host",
         }
         if self._keys.session_token:
@@ -466,9 +495,7 @@ class Bucket:
         signature = self._signer.signature(stamp, canonical)
         return f"https://{self.host}{path}?{text_query}&X-Amz-Signature={signature}"
 
-    def post_form(self, prefix: str, seconds: int) -> PostForm:
-        """A form that writes objects under `prefix` for `seconds`, and nowhere else."""
-        stamp = self._stamp()
+    def _post_form(self, prefix: str, expires: datetime, stamp: str) -> PostForm:
         fields = {
             "x-amz-algorithm": "AWS4-HMAC-SHA256",
             "x-amz-credential": self._signer.credential(stamp),
@@ -476,7 +503,6 @@ class Bucket:
         }
         if self._keys.session_token:
             fields["x-amz-security-token"] = self._keys.session_token
-        expires = self._clock().astimezone(UTC) + timedelta(seconds=min(seconds, WEEK))
         policy = {
             "expiration": expires.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "conditions": [

@@ -22,7 +22,6 @@ from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.listing import show_machines
 from etude.launch.provisioner.machines import MachineRequest
 from etude.launch.provisioner.providers.http import MAX_ERROR_BYTES, send_to_provider
-from etude.launch.provisioner.providers.program import boot_source
 from etude.launch.provisioner.providers.runpod.api import PodFact, RunPodAPI
 from etude.launch.provisioner.providers.runpod.machines import STOCK_IMAGE, RunPodMachines
 from etude.launch.records import CPU, GPU, BootstrapLinks, MachineTemplate
@@ -31,7 +30,7 @@ from etude.launch.storage.s3 import Bucket
 from etude.launch.storage.transport import HTTPReply
 from tests.launch.counting import Counting, Counts
 from tests.launch.fake import bench, claimed_session, open_database
-from tests.launch.test_runpod_machines import RunPod, Storage
+from tests.launch.test_runpod_machines import RunPod, Storage, signed_url_expiry
 
 POD = {
     "id": "abc123",
@@ -369,8 +368,8 @@ def test_stock_create_counts_package_reuse_without_waiting_for_ssh(
     machines = RunPodMachines(account, template, api, bucket, "test")
     request = MachineRequest(
         session="7f3a",
-        deadline=datetime.now(UTC) + timedelta(minutes=5),
-        cap_usd=Decimal(1),
+        deadline=datetime.now(UTC) + timedelta(hours=14),
+        cap_usd=Decimal(10),
         bootstrap=BootstrapLinks(
             url="https://fixture/bootstrap",
             log_url="https://fixture/bootstrap.log",
@@ -408,16 +407,27 @@ def test_stock_create_counts_package_reuse_without_waiting_for_ssh(
         identity = machines.find("7f3a")
         assert identity == POD["id"]
         assert counting.snapshot() == Counts(provider=1, bucket=2)
+    expired = request.model_copy(update={"session": "expired", "deadline": datetime.now(UTC)})
+    with counting.record():
+        with pytest.raises(Refused, match="deadline expired during preparation"):
+            machines.create(expired)
+        assert counting.snapshot() == Counts(provider=1, bucket=0)
     payloads = [payload for method, path, payload in provider.asked if method == "POST"]
     assert len([key for key in storage.objects if "/programs/" in key]) == 1
     for payload in payloads:
         assert payload["image"] == STOCK_IMAGE and payload["registry"] == ""
         assert payload["ports"] == ["22/tcp"] and payload["startSsh"] is True
         assert "PUBLIC_KEY" not in payload["env"]  # RunPod injects the account's keys.
-        boot = boot_source("etude.launch.provisioner.providers.runpod.pod")
-        assert payload["entrypoint"] == ["python3.12", "-c", boot]
+        python, option, boot = payload["entrypoint"]
+        assert (python, option) == ("python3.12", "-c")
+        assert "from etude.launch.provisioner.providers.runpod.pod import main" in boot
+        assert "os.environ.pop('ETUDE_GUARDIAN')" in boot
         assert len(boot.encode()) < 512  # below the previously accepted small bootstrap
-        assert len(base64.b64decode(payload["env"]["ETUDE_PROGRAM"])) < 32_000
+        assert len(base64.b64decode(payload["env"]["ETUDE_GUARDIAN"])) < 32_000
+        assert request.deadline is not None
+        assert signed_url_expiry(payload["env"]["ETUDE_PACKAGE_URL"]) == request.deadline.replace(
+            microsecond=0
+        )
 
 
 @pytest.mark.parametrize("recover_facts", [False, True])
@@ -553,7 +563,7 @@ def test_a_create_refusal_carries_bounded_sanitized_provider_words(
 def test_provider_transport_reads_only_a_bounded_error_body(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def fail(request: object, timeout: float | None, context: object = None) -> None:
+    def fail(request: object, *, timeout: float | None, context: object) -> None:
         raise urllib.error.HTTPError(
             "https://fixture", 400, "Bad Request", Message(), io.BytesIO(b"x" * 8192)
         )

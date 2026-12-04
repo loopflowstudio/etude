@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
+import json
 import os
 import select
 import signal
@@ -12,11 +14,10 @@ import sys
 import time
 from collections.abc import Sequence
 from contextlib import redirect_stderr, redirect_stdout
-from datetime import UTC, datetime, timedelta, tzinfo
-from decimal import Decimal
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import IO
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 from urllib.request import Request
 
 import pytest
@@ -42,6 +43,7 @@ from etude.launch.schemas import (
     AttemptRecord,
     Bootstrap,
     Finished,
+    Inbox,
     Packet,
     Work,
     WorkerLog,
@@ -56,11 +58,12 @@ from etude.launch.storage.transport import HTTPReply
 from etude.launch.worker import courier as courier_module
 from etude.launch.worker.courier import Courier
 from etude.launch.worker.main import work
-from etude.push import ServerGrantTarget
+from etude.push import AttemptContext, ServerGrantTarget
 from etude.spec import RunRequest
 from tests.launch.counting import Counting, Counts, job_text
 from tests.launch.fake import Clock, FakeService, bench, open_database
 from tests.launch.test_runpod_machines import Storage as MemoryStorage
+from tests.launch.test_runpod_machines import signed_url_expiry
 from tests.launch.test_scheduler import job
 from tests.launch.test_source import repository  # noqa: F401
 
@@ -465,7 +468,7 @@ def test_worker_leaves_cleanup_to_parent_only_when_explicit(
         status = 200
         headers: dict[str, str] = {}
 
-    def read(request: Request, *, timeout: float, context: object = None) -> _Response:
+    def read(request: Request, *, timeout: float, context: object) -> _Response:
         return _Response(b"{}")  # malformed bootstrap fails before a receipt or user code
 
     def delete(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
@@ -635,13 +638,13 @@ def test_bootstrap_publication_is_one_bounded_request_and_keeps_local_evidence(
     monkeypatch.setenv("ETUDE_LOG_SECONDS", "2")
     allowances: list[float] = []
 
-    def denied(request: Request, *, timeout: float, context: object = None) -> io.BytesIO:
+    def denied(request: Request, *, timeout: float) -> io.BytesIO:
         assert isinstance(request.data, bytes)
         received.append(request.data)
         allowances.append(timeout)
         raise OSError("storage unavailable")
 
-    monkeypatch.setattr(logging, "urlopen", denied)
+    monkeypatch.setattr(logging, "open_http", denied)
     logging.publish(path, "https://fixture/write-only")
     assert received == [b"install failed\n"]
     assert len(allowances) == 1 and 0 < allowances[0] <= 2
@@ -760,7 +763,7 @@ def test_bootstrap_failure_remains_readable_after_deletion_and_restart(
     monkeypatch.setenv("ETUDE_LOG_SECONDS", "2")
     allowances: list[float] = []
 
-    def upload(request: Request, *, timeout: float, context: object = None) -> io.BytesIO:
+    def upload(request: Request, *, timeout: float) -> io.BytesIO:
         assert isinstance(request.data, bytes)
         allowances.append(timeout)
         if storage_denied:
@@ -816,7 +819,7 @@ def test_bootstrap_failure_remains_readable_after_deletion_and_restart(
     )
     monkeypatch.setattr(bootstrap, "install", install)
     monkeypatch.setattr(pod.GuardianAPI, "delete_self", delete)
-    monkeypatch.setattr(logging, "urlopen", upload)
+    monkeypatch.setattr(logging, "open_http", upload)
     assert pod.main(["pod", "boot"]) == (23 if failure == "entry" else 1)
     assert len(allowances) == (1 if failure == "install" else 2)
     assert all(0 < allowance <= 2 for allowance in allowances)
@@ -912,17 +915,9 @@ def test_failure_after_atomic_admission_does_not_relabel_it_as_failed_admission(
     assert b.service.creates == 1
 
 
-def test_log_capabilities_cover_final_delivery_but_not_extra_rental_time(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_initial_and_added_capabilities_share_the_rental_deadline() -> None:
     now = datetime(2026, 10, 17, tzinfo=UTC)
 
-    class FrozenDateTime(datetime):
-        @classmethod
-        def now(cls, tz: tzinfo | None = None) -> FrozenDateTime:
-            return cls(2026, 10, 17, tzinfo=tz)
-
-    monkeypatch.setattr("etude.launch.storage.bucket.datetime", FrozenDateTime)
     storage = MemoryStorage()
     bucket = Bucket(
         "fixture",
@@ -931,25 +926,63 @@ def test_log_capabilities_cover_final_delivery_but_not_extra_rental_time(
         storage,
         clock=lambda: now,
     )
-    journal = BucketJournal(
-        StorageRecord(
-            name="fixture", bucket="fixture", prefix="p", provider="s3", region="us-east-1"
+    place = StorageRecord(
+        name="fixture", bucket="fixture", prefix="p", provider="s3", region="us-east-1"
+    )
+    journal = BucketJournal(place, bucket)
+    until = now + timedelta(seconds=120)
+    work = Work(
+        attempt="a",
+        run="r",
+        command="true",
+        limit_seconds=60,
+        limit_kind="out_of_time",
+        seed=None,
+        until=None,
+        config=None,
+        repo=None,
+        commit=None,
+    )
+    initial_grant = ServerGrantTarget(
+        origin="https://fixture.invalid",
+        token="initial-fixture-token",
+        context=AttemptContext(
+            machine="fixture",
+            hardware=None,
+            max_attempts=None,
+            until=None,
+            source=None,
+            config=None,
         ),
-        bucket,
     )
     packet = Packet(
         session="s",
-        deadline=now + timedelta(seconds=180),
-        cap_usd=Decimal(1),
-        work=(),
-        kept=False,
-        autorun=True,
+        deadline=until,
+        # A short rental may have less time than the configured delivery buffer.
+        delivery_seconds=150,
+        work=(work,),
     )
-    links = journal.prepare(packet, expires_at=now + timedelta(seconds=300))
-    for url in (links.log_url, links.worker_log_url):
-        assert parse_qs(url.split("?", 1)[1])["X-Amz-Expires"] == ["300"]
-    # The session folder's grant, packet, inbox and bootstrap; signing makes no requests.
-    assert len(storage.asked) == 4
+    links = journal.prepare(packet, server_grants={work.attempt: initial_grant})
+    key = "p/sessions/s/packet.json"
+    assert Packet.model_validate_json(storage.objects[key]) == packet
+    for url in (links.url, links.log_url, links.worker_log_url):
+        assert signed_url_expiry(url) == until
+    # Two storage grants, packet, inbox and bootstrap. Signing makes no requests.
+    assert len(storage.asked) == 5
+    bootstrap = Bootstrap.model_validate_json(storage.objects["p/sessions/s/bootstrap.json"])
+    assert bootstrap.server_grants == {work.attempt: initial_grant}
+    assert signed_url_expiry(bootstrap.inbox_url) == until
+    added_work = work.model_copy(update={"attempt": "b", "run": "r2"})
+    added_grant = initial_grant.model_copy(update={"token": "added-fixture-token"})
+    BucketJournal(place, bucket).add("s", added_work, added_grant)
+    inbox = Inbox.model_validate_json(storage.objects["p/sessions/s/inbox.json"])
+    (added,) = inbox.work
+    assert added.work == added_work
+    assert added.server_grant == added_grant
+    for grant in (bootstrap.out, bootstrap.runs[work.run], added.access):
+        assert grant.form is not None
+        policy = json.loads(base64.b64decode(grant.form.fields["policy"]))
+        assert datetime.fromisoformat(policy["expiration"]) == until
 
 
 @pytest.mark.parametrize("failure", ["pid", "loop", "console", "none"])
@@ -983,7 +1016,7 @@ def test_courier_owns_child_through_failure_cleanup_and_cached_restart(
     monkeypatch.setenv("ETUDE_LOG_SECONDS", "2")
     allowances: list[float] = []
 
-    def upload(request: Request, *, timeout: float, context: object = None) -> io.BytesIO:
+    def upload(request: Request, *, timeout: float) -> io.BytesIO:
         assert isinstance(request.data, bytes)
         uploaded.append(request.data)
         allowances.append(timeout)
@@ -1091,7 +1124,7 @@ signal.pause()
         if failure == "pid":
             raise OSError("cleanup reply unavailable")  # cannot replace the pid error
 
-    monkeypatch.setattr(logging, "urlopen", upload)
+    monkeypatch.setattr(logging, "open_http", upload)
     monkeypatch.setattr(courier_module, "read", read)
     monkeypatch.setattr(courier_module, "post", post)
     monkeypatch.setattr(courier_module, "write", persist)

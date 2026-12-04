@@ -45,6 +45,7 @@ from etude.launch.provisioner.providers.colab.machines import (
     Receipt,
     _kernel_bootstrap_code,
 )
+from etude.launch.provisioner.providers.startup import Boot
 from etude.launch.records import (
     CPU,
     GPU,
@@ -1230,7 +1231,7 @@ def test_provider_units_migration_preserves_existing_rows(
 
 
 def test_kernel_bootstrap_code_is_valid_python() -> None:
-    code = _kernel_bootstrap_code({"ETUDE_SESSION": "s1"}, "print('hi')")
+    code = _kernel_bootstrap_code(Boot(env={"ETUDE_SESSION": "s1"}, code="print('hi')"))
     compile(code, "<colab-bootstrap>", "exec")
     assert "boot-claim" in code and "start_new_session=True" in code
 

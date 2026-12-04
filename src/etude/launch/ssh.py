@@ -347,7 +347,6 @@ class SSHJournal:
         self,
         packet: Packet,
         *,
-        expires_at: datetime | None = None,
         server_grants: dict[str, ServerGrantTarget] | None = None,
     ) -> BootstrapLinks | None:
         return None

@@ -30,6 +30,7 @@ from etude.launch.provisioner.providers import bootstrap as bootstrap_module
 from etude.launch.provisioner.providers.bootstrap import guard
 from etude.launch.provisioner.providers.lium.api import Create, LiumAPI, Pod
 from etude.launch.provisioner.providers.lium.machines import _START, LiumMachines, Receipt
+from etude.launch.provisioner.providers.startup import Boot
 from etude.launch.provisioner.providers.watchdog import Watchdog
 from etude.launch.provisioner.providers.watchdog import main as pod_main
 from etude.launch.records import GPU, BootstrapLinks, MachineTemplate, OnDemand, Provider
@@ -322,6 +323,23 @@ def test_create_revalidates_price_and_reserves_whole_hour() -> None:
     assert market.counts == {"GET public/v1/nodes": 2, f"GET executors/{NODE}/quote": 2}
 
 
+@pytest.mark.parametrize(
+    "key", ["", "ssh-rsa Zml4dHVyZQ==", "ssh-ed25519 Zml4dHVyZQ==\nssh-ed25519 YW5vdGhlcg=="]
+)
+def test_invalid_key_is_refused_before_writing_intent_or_renting(
+    monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    monkeypatch.setenv("LIUM_SSH_PUBLIC_KEY", key)
+    market, storage = Marketplace(), Storage()
+    with pytest.raises(
+        Refused,
+        match="LIUM_SSH_PUBLIC_KEY must be one ssh-ed25519 or ecdsa-sha2 public key; "
+        "ssh-rsa is not accepted",
+    ):
+        machines(market, storage).create(request())
+    assert not storage.objects and not market.counts
+
+
 def test_create_acknowledges_timer_and_keeps_secrets_off_provider() -> None:
     market, storage = Marketplace(), Storage()
     wanted = request()
@@ -457,8 +475,8 @@ def test_ssh_bootstrap_starts_once_after_running(monkeypatch: pytest.MonkeyPatch
     market.pod.update(status="RUNNING", ssh_connect_cmd="ssh root@192.0.2.1 -p 2200")
     environments: list[dict[str, str]] = []
 
-    def start(session: str, pod: Pod, env: dict[str, str]) -> None:
-        environments.append(env)
+    def start(session: str, pod: Pod, boot: Boot) -> None:
+        environments.append(boot.env)
 
     monkeypatch.setattr("etude.launch.provisioner.providers.lium.machines._start", start)
     machine.allocation("session")
@@ -796,8 +814,8 @@ def test_lium_executes_and_retains_outputs_before_server_deletion(
     scheduler = _scheduler(store, market, storage)
     environments: list[dict[str, str]] = []
 
-    def start(session: str, pod: Pod, env: dict[str, str]) -> None:
-        environments.append(env)
+    def start(session: str, pod: Pod, boot: Boot) -> None:
+        environments.append(boot.env)
 
     monkeypatch.setattr("etude.launch.provisioner.providers.lium.machines._start", start)
     errors: list[Exception] = []
@@ -890,7 +908,7 @@ def test_failed_ssh_reply_can_recover_without_renting_again(
     market.pod.update(status="RUNNING", ssh_connect_cmd="ssh -p 2200 root@192.0.2.1")
     attempts = [0]
 
-    def start(session: str, pod: Pod, env: dict[str, str]) -> None:
+    def start(session: str, pod: Pod, boot: Boot) -> None:
         attempts[0] += 1
         if attempts[0] == 1:
             raise ProviderUnavailable("fixture lost SSH reply")
@@ -994,9 +1012,9 @@ def test_replayed_remote_start_cannot_start_a_second_worker(
     monkeypatch.setattr("os.setsid", lambda: None)
     monkeypatch.setattr("os.dup2", lambda source, destination: None)
     output = tmp_path / "starts"
-    payload = json.dumps(
-        {"env": {}, "code": f"pathlib.Path({str(output)!r}).write_text('started')"}
-    )
+    payload = Boot(
+        env={}, code=f"pathlib.Path({str(output)!r}).write_text('started')"
+    ).model_dump_json()
     code = _START.replace("'/run/etude'", repr(str(tmp_path / "run")))
     monkeypatch.setattr("sys.stdin", io.StringIO(payload))
     exec(code, {})
@@ -1066,7 +1084,7 @@ def test_unreadable_created_pod_is_recorded_and_deleted_by_identity(
     clock = [datetime.now(UTC)]
     starts: list[str] = []
 
-    def start(session: str, pod: Pod, env: dict[str, str]) -> None:
+    def start(session: str, pod: Pod, boot: Boot) -> None:
         starts.append(str(pod.id))
 
     monkeypatch.setattr("etude.launch.provisioner.providers.lium.machines._start", start)

@@ -6,7 +6,6 @@ only confirmed deletion releases ownership. No account credential leaves here.
 
 from __future__ import annotations
 
-import json
 import math
 import os
 import shlex
@@ -28,7 +27,7 @@ from etude.launch.provisioner.machines import (
     check_creation,
 )
 from etude.launch.provisioner.providers.lium.api import Create, LiumAPI, LiumOffer, Pod
-from etude.launch.provisioner.providers.program import Program, boot_source
+from etude.launch.provisioner.providers.startup import Boot, Startup
 from etude.launch.records import STOCK_IMAGE, MachineTemplate, Offer, Session
 from etude.launch.storage.s3 import Bucket
 from etude.spec import Record
@@ -64,7 +63,7 @@ exec(payload['code'])
 """
 
 
-def _start(session: str, pod: Pod, env: dict[str, str]) -> None:
+def _start(session: str, pod: Pod, boot: Boot) -> None:
     address = pod.address
     if address is None:
         raise ProviderUnavailable("running Lium pod has no SSH address")
@@ -90,9 +89,7 @@ def _start(session: str, pod: Pod, env: dict[str, str]) -> None:
         )
         result = subprocess.run(
             argv,
-            input=json.dumps(
-                {"env": env, "code": boot_source("etude.launch.provisioner.providers.watchdog")}
-            ).encode(),
+            input=boot.model_dump_json().encode(),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             timeout=remaining(),
@@ -115,7 +112,7 @@ class LiumMachines:
         self, template: MachineTemplate, api: LiumAPI, bucket: Bucket, prefix: str
     ) -> None:
         self._template, self._api, self._bucket, self._prefix = template, api, bucket, prefix
-        self._program = Program(bucket, prefix)
+        self._startup = Startup(bucket, prefix)
 
     def offer(self) -> Offer:
         selected = self._api.offer(self._template)
@@ -151,12 +148,13 @@ class LiumMachines:
         public_key = os.environ.get("LIUM_SSH_PUBLIC_KEY", "").strip()
         if not public_key.startswith(("ssh-ed25519 ", "ecdsa-sha2-")) or "\n" in public_key:
             raise Refused(
-                "LIUM_SSH_PUBLIC_KEY must contain an ssh-ed25519 or ecdsa-sha2 public SSH key"
+                "LIUM_SSH_PUBLIC_KEY must be one ssh-ed25519 or ecdsa-sha2 public key; "
+                "ssh-rsa is not accepted"
             )
         offer = self._api.offer(self._template)  # revalidate current stock, resources and price
         if offer is None:
             raise Refused("no compatible Lium allocation")
-        cutoff = min(request.deadline, request.startup_deadline or request.deadline)
+        cutoff = request.rental_startup_deadline
         now = datetime.now(UTC)
         hours = math.ceil((request.deadline - now).total_seconds() / 3600)
         if now >= cutoff or not 1 <= hours <= 720:
@@ -193,7 +191,7 @@ class LiumMachines:
         if pod.executor_id != intent.offer.node.id or pod.gpu_count != intent.offer.quote.gpu_count:
             self._api.delete(pod.id)
             raise ProviderUnavailable("Lium allocated a different node or GPU count")
-        cutoff = min(request.deadline, request.startup_deadline or request.deadline)
+        cutoff = request.rental_startup_deadline
         if datetime.now(UTC) < cutoff:
             if pod.removal_scheduled_at is None or pod.removal_scheduled_at > request.deadline:
                 pod = self._api.schedule(pod.id, request.deadline)
@@ -210,7 +208,7 @@ class LiumMachines:
                     _start(
                         request.session,
                         pod,
-                        self._program.prepare(request, self._template.image or STOCK_IMAGE),
+                        self._startup.prepare(request, self._template.image or STOCK_IMAGE),
                     )
                 self._bucket.put(self._key(request.session, "booted"), b"true")
         return self._allocation(intent, pod)
