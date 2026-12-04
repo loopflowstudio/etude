@@ -1,13 +1,12 @@
 """Credential sources, refresh, and bounded requests with local fixtures."""
 
-import hashlib
 import json
 import os
 import shlex
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -92,157 +91,77 @@ def test_s3_custom_endpoints_are_refused(variable: str, monkeypatch: pytest.Monk
         S3Storage("trial.data")
 
 
-def _sts_keys(action: str) -> HTTPReply:
-    until = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
-    return HTTPReply(
-        200,
-        f'<{action}Response xmlns="https://sts.amazonaws.com/doc/2011-06-15/">'
-        f"<{action}Result><Credentials><AccessKeyId>assumed</AccessKeyId>"
-        f"<SecretAccessKey>fixture-secret</SecretAccessKey><SessionToken>assumed-token</SessionToken>"
-        f"<Expiration>{until}</Expiration></Credentials></{action}Result></{action}Response>".encode(),
+@pytest.mark.parametrize(
+    ("profile_settings", "environment_source"),
+    [
+        ("sso_session = work\n", False),
+        (f"role_arn = {_ROLE}\nsource_profile = base\n", False),
+        (f"role_arn = {_ROLE}\nweb_identity_token_file = fixture-token\n", False),
+        ("login_session = fixture\n", False),
+        ("region = us-west-2\n", True),
+    ],
+)
+def test_complex_credential_sources_use_the_aws_cli(
+    profile_settings: str,
+    environment_source: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("AWS_PROFILE", "fixture profile")
+    if environment_source:
+        monkeypatch.setenv("AWS_WEB_IDENTITY_TOKEN_FILE", str(tmp_path / "fixture-token"))
+        monkeypatch.setenv("AWS_ROLE_ARN", _ROLE)
+    (tmp_path / "config").write_text('[profile "fixture profile"]\n' + profile_settings)
+    program = tmp_path / "aws"
+    expected = "configure export-credentials --format process"
+    if not environment_source:
+        expected += " --profile fixture profile"
+    reply = {
+        "Version": 1,
+        "AccessKeyId": "cli-keys",
+        "SecretAccessKey": "fixture-secret",
+        "SessionToken": "cli-token",
+        "Expiration": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+    }
+    program.write_text(
+        f'#!/bin/sh\n[ "$*" = {shlex.quote(expected)} ] && printf "%s" {shlex.quote(json.dumps(reply))}\n'
     )
+    program.chmod(0o700)
+    assert Credentials("s3").keys().session_token == "cli-token"
 
 
-def test_assume_role_signs_with_its_source_profile(
+def test_missing_aws_cli_names_the_profile_and_gives_a_fix(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (tmp_path / "config").write_text(
-        f"[default]\nrole_arn = {_ROLE}\nsource_profile = base\nregion = eu-west-1\n"
-        "external_id = etude-test\n"
-    )
-    (tmp_path / "credentials").write_text(
-        "[base]\naws_access_key_id = base\naws_secret_access_key = base-secret\n"
-    )
-    calls = 0
-
-    def sts(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
-        nonlocal calls
-        calls += 1
-        assert (method, url) == ("POST", "https://sts.eu-west-1.amazonaws.com/")
-        assert "Credential=base/" in headers["authorization"]
-        assert parse_qs((body or b"").decode()) == {
-            "Action": ["AssumeRole"],
-            "Version": ["2011-06-15"],
-            "RoleArn": [_ROLE],
-            "RoleSessionName": ["etude"],
-            "ExternalId": ["etude-test"],
-        }
-        return _sts_keys("AssumeRole")
-
-    monkeypatch.setattr(aws, "send", sts)
-    credentials = Credentials("s3")
-    assert credentials.keys().access_key == "assumed"
-    assert credentials.keys().session_token == "assumed-token"
-    assert calls == 1
-
-
-@pytest.mark.parametrize("from_profile", [True, False])
-def test_web_identity_exchanges_a_token_file_without_a_signing_key(
-    from_profile: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    token = tmp_path / "oidc"
-    token.write_text("fixture-oidc-token\n")
-    if from_profile:
-        (tmp_path / "config").write_text(
-            f"[default]\nrole_arn = {_ROLE}\nweb_identity_token_file = {token}\n"
-            "role_session_name = test-session\n"
-        )
-    else:
-        monkeypatch.setenv("AWS_ROLE_ARN", _ROLE)
-        monkeypatch.setenv("AWS_WEB_IDENTITY_TOKEN_FILE", str(token))
-        monkeypatch.setenv("AWS_ROLE_SESSION_NAME", "test-session")
-    calls = 0
-
-    def sts(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
-        nonlocal calls
-        calls += 1
-        assert (method, url) == ("POST", "https://sts.us-east-1.amazonaws.com/")
-        assert "authorization" not in headers
-        assert parse_qs((body or b"").decode()) == {
-            "Action": ["AssumeRoleWithWebIdentity"],
-            "Version": ["2011-06-15"],
-            "RoleArn": [_ROLE],
-            "RoleSessionName": ["test-session"],
-            "WebIdentityToken": ["fixture-oidc-token"],
-        }
-        return _sts_keys("AssumeRoleWithWebIdentity")
-
-    monkeypatch.setattr(aws, "send", sts)
-    assert Credentials("s3").keys().session_token == "assumed-token"
-    assert calls == 1
-
-
-def test_source_profile_cycles_and_unsupported_sources_are_reported(tmp_path: Path) -> None:
-    config = tmp_path / "config"
-    config.write_text(
-        f"[default]\nrole_arn = {_ROLE}\nsource_profile = next\n"
-        f"[profile next]\nrole_arn = {_ROLE}\nsource_profile = default\n"
-    )
-    with pytest.raises(EtudeError, match="source_profile cycle"):
-        Credentials("s3").keys()
-    config.write_text(f"[default]\nrole_arn = {_ROLE}\ncredential_source = Ec2InstanceMetadata\n")
-    with pytest.raises(EtudeError, match="credential_source") as error:
-        Credentials("s3").keys()
-    assert "export-credentials" in (error.value.fix or "")
-
-
-@pytest.mark.parametrize("named_session", [True, False])
-def test_sso_login_cache_supplies_keys_and_names_expired_sessions(
-    named_session: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    start = "https://example.awsapps.com/start"
-    profile = "[default]\nsso_account_id = 123456789012\nsso_role_name = Run Operator\n"
-    if named_session:
-        profile += "sso_session = work\n[sso-session work]\n"
-    (tmp_path / "config").write_text(profile + f"sso_region = us-east-2\nsso_start_url = {start}\n")
-    key = hashlib.sha1(
-        ("work" if named_session else start).encode(), usedforsecurity=False
-    ).hexdigest()
-    cache = tmp_path / ".aws" / "sso" / "cache" / f"{key}.json"
-    cache.parent.mkdir(parents=True)
-    expires = datetime.now(UTC) + timedelta(hours=1)
-    cache.write_text(
-        json.dumps({"accessToken": "fixture-sso-token", "expiresAt": expires.isoformat()})
-    )
-    calls = 0
-
-    def portal(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
-        nonlocal calls
-        calls += 1
-        address = urlsplit(url)
-        assert (method, address.hostname, address.path) == (
-            "GET",
-            "portal.sso.us-east-2.amazonaws.com",
-            "/federation/credentials",
-        )
-        assert parse_qs(address.query) == {
-            "account_id": ["123456789012"],
-            "role_name": ["Run Operator"],
-        }
-        assert headers["x-amz-sso_bearer_token"] == "fixture-sso-token"
-        return HTTPReply(
-            200,
-            json.dumps(
-                {
-                    "roleCredentials": {
-                        "accessKeyId": "sso",
-                        "secretAccessKey": "fixture-secret",
-                        "sessionToken": "sso-token",
-                        "expiration": int(expires.timestamp() * 1000),
-                    }
-                }
-            ).encode(),
-        )
-
-    monkeypatch.setattr(aws, "send", portal)
-    assert Credentials("s3").keys().session_token == "sso-token"
-    cache.write_text(
-        json.dumps({"accessToken": "fixture-sso-token", "expiresAt": _NOW.isoformat()})
-    )
-    with pytest.raises(EtudeError, match="SSO session expired") as error:
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("AWS_PROFILE", "work")
+    (tmp_path / "config").write_text("[profile work]\nsso_session = work\n")
+    with pytest.raises(EtudeError, match="AWS profile 'work' via AWS CLI v2 failed") as error:
         Credentials("s3").keys()
     assert "aws sso login" in (error.value.fix or "")
-    assert calls == 1
+
+
+def test_native_keys_do_not_run_a_credential_subprocess(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker = tmp_path / "ran"
+    program = tmp_path / "aws"
+    program.write_text(f"#!/bin/sh\nprintf ran > {shlex.quote(str(marker))}\n")
+    program.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    (tmp_path / "config").write_text("[default]\nsso_session = work\ncredential_process = aws\n")
+    (tmp_path / "credentials").write_text(
+        "[default]\naws_access_key_id = shared\naws_secret_access_key = fixture-secret\n"
+    )
+    assert Credentials("s3").keys().access_key == "shared"
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "environment")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "fixture-secret")
+    assert Credentials("s3").keys().access_key == "environment"
+    monkeypatch.setenv("R2_ACCESS_KEY_ID", "r2")
+    monkeypatch.setenv("R2_SECRET_ACCESS_KEY", "fixture-secret")
+    assert Credentials("r2").keys().access_key == "r2"
+    assert not marker.exists()
 
 
 def test_credential_process_refresh_reaches_an_existing_ec2_client(
@@ -313,9 +232,10 @@ def test_invalid_credential_process_output_never_appears_in_errors(tmp_path: Pat
     assert error.value.__suppress_context__
 
 
-def test_instance_role_uses_only_direct_imdsv2_with_one_shared_allowance(
-    monkeypatch: pytest.MonkeyPatch,
+def test_region_only_profile_uses_direct_imdsv2_with_one_shared_allowance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    (tmp_path / "config").write_text("[default]\nregion = us-west-2\n")
     calls: list[tuple[str, str]] = []
 
     def metadata(

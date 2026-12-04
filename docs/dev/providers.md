@@ -273,9 +273,10 @@ l4-41840a01c3b1  l4  deleted, g6.xlarge: L4 with at least 4 vCPUs, 16 GB, rented
 
 EC2 uses the same [AWS credential resolver](../tracking.md#storage)
 (`etude.aws.Credentials`) that S3 storage reads: environment keys, active AWS
-profile (including `aws sso login`, `role_arn` + `source_profile`, web identity
-and `credential_process`), environment web identity, or EC2 IMDSv2. One identity
-then needs the bucket and these actions:
+profile, environment web identity, or EC2 IMDSv2.
+Etude reads static profile keys and runs `credential_process` directly.
+AWS CLI v2 supplies SSO, IAM role and web-identity credentials.
+One identity then needs the bucket and these actions:
 
 | Action | Used for |
 | --- | --- |
@@ -629,7 +630,7 @@ Custom images need Python 3.12 on `PATH`. When `uv` is absent, boot fetches `uv`
 before installing it. The guardian starts before either download.
 
 Every S3/R2 storage request (tracking, reports, sync, launcher, workers and
-guardians), AWS STS/SSO call, provider API, log publication and Colab WebSocket
+guardians), Etude's AWS STS call, provider API, log publication and Colab WebSocket
 requires TLS 1.3 (`etude.tls`). Host `curl` calls on EC2 and Lambda pass
 `--tlsv1.3`. OpenSSL 3.5 offers hybrid `X25519MLKEM768` by default,
 and the group that the handshake selects depends on both peers. Etude uses

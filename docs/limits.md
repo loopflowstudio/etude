@@ -111,8 +111,8 @@ failure recovery requires.
   scheduling loop (`etude run`, `etude wait`, or `etude controller run`) to keep
   advancing; otherwise a rented machine runs to its deadline guardian.
 - Etude requires TLS 1.3 for all S3/R2 storage traffic (tracking, reports,
-  `etude sync`, `etude push run`, the launcher, workers and guardians), AWS
-  STS/SSO calls, provider APIs, log publication and Colab WebSockets. The TLS
+  `etude sync`, `etude push run`, the launcher, workers and guardians),
+  Etude's STS calls, provider APIs, log publication and Colab WebSockets. The TLS
   handshake selects the key exchange group from those supported by both peers.
   Signed storage links and grants given to a rented machine end at its deadline.
   See [rental startup](dev/providers.md#rental-startup) for expiry and bucket

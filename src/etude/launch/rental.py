@@ -33,9 +33,9 @@ from etude.launch.records import (
 from etude.launch.remote_controller import retained_scheduler
 from etude.launch.scheduler.placement import quote_new_rental
 from etude.launch.source import freeze
-from etude.launch.storage.bucket import longest_grant, open_bucket
+from etude.launch.storage.bucket import longest_grant
 from etude.push import ExperimentCapture
-from etude.s3 import require_grant_credentials, send_s3
+from etude.s3 import open_bucket, require_grant_credentials, send_s3
 from etude.spec import RunRequest
 from etude.storage_timeout import StorageUnavailable
 
@@ -268,7 +268,9 @@ class AutomaticRental:
                         )
                     choices.append(Candidate(kind, gpu, rental=rental, reason=reason))
                     continue
-                bucket = open_bucket(self.storage)
+                bucket = open_bucket(
+                    self.storage.bucket, self.storage.provider, region=self.storage.region
+                )
                 offer = service.machines(
                     rental.account,
                     ondemand.template,

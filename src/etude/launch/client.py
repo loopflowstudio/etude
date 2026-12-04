@@ -66,10 +66,10 @@ from etude.launch.remote_controller import (
 )
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.ssh import SSH, SSHJournal, SSHStart
-from etude.launch.storage.bucket import BucketJournal, open_bucket
+from etude.launch.storage.bucket import BucketJournal
 from etude.launch.usage import Usage
 from etude.push import ExperimentCapture
-from etude.s3 import Bucket, send_s3
+from etude.s3 import Bucket, open_bucket, send_s3
 from etude.spec import Job, RunRequest
 from etude.transport import HTTPReply, Send, observe
 
@@ -124,7 +124,7 @@ def _ec2(
     region, zone = location(template, storage.region)
     return EC2Machines(
         template,
-        EC2API(Credentials("s3", region=region), region, send),
+        EC2API(Credentials("s3"), region, send),
         zone,
         bucket,
         storage.prefix,
@@ -203,7 +203,7 @@ def _open(home: Path) -> Scheduler:
                 raise LauncherError("rentals need an on-demand with storage")
             account = store.provider(held.template.provider)
             storage = store.storage(held.storage)
-            bucket = open_bucket(storage, send)
+            bucket = open_bucket(storage.bucket, storage.provider, region=storage.region, send=send)
             return Executor(
                 service.machines(account, held.template, bucket, storage, send),
                 None,
@@ -225,7 +225,7 @@ def _open(home: Path) -> Scheduler:
         journal = SSHJournal(connection)
         if machine.storage:
             storage = store.storage(machine.storage)
-            bucket = open_bucket(storage, send)
+            bucket = open_bucket(storage.bucket, storage.provider, region=storage.region, send=send)
             return Executor(
                 OwnedMachine(machine.address),
                 SSHStart(connection),

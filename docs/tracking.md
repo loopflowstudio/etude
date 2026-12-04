@@ -59,10 +59,13 @@ For S3 and EC2, Etude checks these sources in order.
    `AWS_SESSION_TOKEN`. Partial environment keys fail immediately.
 2. The active profile (`AWS_PROFILE`, `AWS_DEFAULT_PROFILE`, or `default`)
    in `~/.aws/credentials` and `~/.aws/config`. Override the file paths
-   with `AWS_SHARED_CREDENTIALS_FILE` and `AWS_CONFIG_FILE`. A profile can
-   use static keys, `role_arn` with `source_profile`, `role_arn` with
-   `web_identity_token_file`, an `aws sso login` session, or `credential_process`.
-3. `AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_ARN`.
+   with `AWS_SHARED_CREDENTIALS_FILE` and `AWS_CONFIG_FILE`. Etude reads
+   static keys and runs `credential_process` directly. IAM Identity Center
+   (SSO), IAM role and web-identity profiles use AWS CLI v2 to export
+   credentials from the selected profile. Run `aws sso login --profile NAME`
+   to sign in to an SSO profile.
+3. Web identity configured in the environment (`AWS_WEB_IDENTITY_TOKEN_FILE`
+   and `AWS_ROLE_ARN`), through AWS CLI v2.
 4. An EC2 instance role via IMDSv2. Set `AWS_EC2_METADATA_DISABLED=true`
    to skip it. The probe shares one second by default, configurable with
    `AWS_METADATA_SERVICE_TIMEOUT`.
@@ -71,11 +74,8 @@ S3 uses an explicit region, then `AWS_REGION`, `AWS_DEFAULT_REGION`, the
 profile's `region`, or `us-east-1`. It follows bucket-region hints. Dotted
 bucket names use the regional AWS host and put the bucket name in the path.
 
-Re-run `aws sso login` when the cached login expires. A profile that needs
-ECS credentials, interactive MFA, `aws login`, or `credential_source` can use
-`credential_process = aws configure export-credentials --profile NAME --format process`,
-where `NAME` is a separate AWS CLI profile. S3 rejects
-`AWS_ENDPOINT_URL_S3` and `AWS_ENDPOINT_URL` with a diagnostic naming the variable.
+S3 rejects `AWS_ENDPOINT_URL_S3` and `AWS_ENDPOINT_URL` with a diagnostic
+naming the variable.
 
 Storage writes files, not an Etude-hosted database. A launched run's courier
 carries those files to its bucket. Readers see only delivered results. Sync is

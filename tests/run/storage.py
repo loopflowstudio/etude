@@ -107,11 +107,9 @@ class MemoryBucket:
         self.requests = 0
         self.read: dict[str, int] = {}
 
-    def bucket(self, name: str, region: str = "us-east-1", *, account: str | None = None) -> Bucket:
+    def bucket(self, name: str, region: str = "us-east-1") -> Bucket:
         self.name = name
-        return Bucket(
-            name, region, Keys(access_key="fixture", secret_key="fixture"), self, account=account
-        )
+        return Bucket(name, region, Keys(access_key="fixture", secret_key="fixture"), self)
 
     def stored(self) -> int:
         with self._lock:

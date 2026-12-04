@@ -371,7 +371,7 @@ def cloud(
     )
     keys = Keys(access_key="access", secret_key="secret")
     bucket = (
-        Bucket("journals", "auto", keys, storage, account="account")
+        Bucket("journals", "auto", keys, storage, account="account", provider="r2")
         if r2
         else Bucket("journals", "us-west-2", keys, storage)
     )

@@ -301,9 +301,9 @@ uv run etude run experiment.py --gpu L4
   spaces and hyphens, so `rtx4090` matches `4090`).
 - **Source.** Resolved from `--source`, else `ETUDE_STORAGE`, else the sole
   stored storage. Pass either a stored storage name or an `s3://bucket/prefix`
-  or `r2://bucket/prefix` URI. An S3 region comes from `AWS_REGION`,
-  `AWS_DEFAULT_REGION`, or the active AWS profile's region. `ETUDE_STORAGE`
-  applies only to `etude run --gpu`.
+  or `r2://bucket/prefix` URI. When launching with an S3 URI that has no
+  configured storage record, set `AWS_REGION` (or `AWS_DEFAULT_REGION`) to
+  the bucket's region. `ETUDE_STORAGE` applies only to `etude run --gpu`.
   Configured targets deliver to their configured storage. Set up bucket
   credentials as described in [tracking](tracking.md#storage).
 - **Provider selection.** When new work needs a machine, `etude run --gpu`

@@ -77,10 +77,10 @@ from etude.publisher import AttemptPublisher
 from etude.records import RESULT, read_result
 from etude.s3 import (
     PART_BYTES,
-    Bucket,
     Denied,
     Grant,
     Version,
+    open_granted,
     post,
     read,
     read_version,
@@ -146,18 +146,7 @@ class _Folder:
     def __init__(self, grant: Grant, send: Send) -> None:
         self.prefix, self.form, self._send = grant.prefix, grant.form, send
         granted = grant.bucket
-        self.bucket = (
-            None
-            if granted is None
-            else Bucket(
-                granted.name,
-                granted.region,
-                granted.keys,
-                send,
-                host=granted.host,
-                provider="r2" if granted.region == "auto" else "s3",
-            )
-        )
+        self.bucket = None if granted is None else open_granted(granted, send)
 
     def write(self, key: str, stream: IO[bytes]) -> None:
         """Store one object from an open file, read from its start: in parts with keys."""

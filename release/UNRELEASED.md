@@ -21,7 +21,7 @@ same = S3Storage("YOUR_BUCKET", "runs", provider="r2")
 - **TLS 1.3 required for all S3 and R2 traffic.** Tracking (`track`,
   `etude sync`), checkpoints, offline reports (`etude report --source`),
   recovery (`etude push run`), the launcher, workers and guardians use one
-  SigV4 client. S3, R2 and AWS STS/SSO requests share a standard-library TLS
+  SigV4 client. S3, R2 and Etude's AWS STS requests share a standard-library TLS
   1.3 transport that refuses TLS 1.2 servers and untrusted certificates.
 - **`boto3` removed; bucket access is in base `etude-sdk`.** `boto3`,
   `botocore` and `s3transfer` are no longer dependencies. S3/R2 storage and
@@ -35,23 +35,17 @@ same = S3Storage("YOUR_BUCKET", "runs", provider="r2")
   - **S3 (`s3://`)**, in order: `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`
     (and optional `AWS_SESSION_TOKEN`; partial env keys fail immediately); the
     active profile (`AWS_PROFILE`, `AWS_DEFAULT_PROFILE`, or `default`) in
-    `~/.aws/credentials` and `~/.aws/config` (static keys,
-    `role_arn` + `source_profile` STS `AssumeRole`,
-    `web_identity_token_file` STS `AssumeRoleWithWebIdentity`, cached
-    `aws sso login` sessions, `credential_process`); env web identity
-    (`AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN`); and EC2 IMDSv2 (skipped
-    when `AWS_EC2_METADATA_DISABLED=true`). `AWS_SHARED_CREDENTIALS_FILE`
-    and `AWS_CONFIG_FILE` override the profile paths.
+    `~/.aws/credentials` and `~/.aws/config`; web identity configured in the
+    environment; and EC2 IMDSv2 (skipped when
+    `AWS_EC2_METADATA_DISABLED=true`). Etude reads static keys and runs
+    `credential_process` directly. SSO, IAM role and web identity require
+    AWS CLI v2. `AWS_SHARED_CREDENTIALS_FILE` and
+    `AWS_CONFIG_FILE` override the profile paths.
   - **Dotted S3 bucket names:** requests and links put the bucket name in
     the path at the regional AWS host. The first read after upgrade uses
     the new cache locator.
-  - **Unsupported sources and endpoints:** ECS container credentials, IMDSv1,
-    automatic SSO token refresh (re-run `aws sso login` when expired),
-    `credential_source`, and custom S3 endpoints (`AWS_ENDPOINT_URL` and
-    `AWS_ENDPOINT_URL_S3` fail for `s3://`). Bridge an unsupported AWS profile
-    source with
-    `credential_process = aws configure export-credentials --profile NAME --format process`,
-    using a separate AWS CLI profile for `NAME`.
+  - **Custom endpoints:** S3 rejects `AWS_ENDPOINT_URL` and `AWS_ENDPOINT_URL_S3`
+    for `s3://` stores.
 - **Unified deadlines and retries.** `S3Storage` shares
   `ETUDE_STORAGE_TIMEOUT_SECONDS`, `ETUDE_STORAGE_BYTES_PER_SECOND`,
   `limit_time` deadlines, and 3-attempt transient retries with workers and the
@@ -83,8 +77,8 @@ export LIUM_SSH_PUBLIC_KEY="$(cat ~/.ssh/id_ed25519.pub)"
   project or pin the previous image as shown above. It still meets the TLS
   1.3 floor; its OpenSSL 3.0 lacks only the hybrid key-exchange group.
 - **TLS 1.3 required for rental and storage traffic.** Provider APIs, all S3/R2
-  storage (tracking, reports, sync, launcher, workers and guardians), AWS
-  STS/SSO calls, log publication, Colab WebSockets and EC2/Lambda host `curl`
+  storage (tracking, reports, sync, launcher, workers and guardians), Etude's
+  AWS STS calls, log publication, Colab WebSockets and EC2/Lambda host `curl`
   calls require TLS 1.3. Vast now
   connects to `https://cloud.vast.ai/` for TLS 1.3 support. OpenSSL 3.5 offers
   the hybrid group `X25519MLKEM768` by default. The group the TLS handshake

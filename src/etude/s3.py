@@ -238,12 +238,32 @@ def open_bucket(
             raise EtudeError("invalid_r2_account_id", 422)
         if len(name) < 3 or not _DNS_LABEL.fullmatch(name):
             raise EtudeError("invalid_r2_bucket_name", 422)
-        return Bucket(name, "auto", Credentials(provider), send, account=account, token=_r2_token())
+        return Bucket(
+            name,
+            "auto",
+            Credentials(provider),
+            send,
+            account=account,
+            token=_r2_token(),
+            provider=provider,
+        )
     for variable in ("AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL"):
         if os.environ.get(variable):
             raise EtudeError("custom_s3_endpoint_unsupported", 422, detail=variable)
     region = aws_region(region)
-    return Bucket(name, region, Credentials(provider, region=region), send)
+    return Bucket(name, region, Credentials(provider), send, provider=provider)
+
+
+def open_granted(access: BucketAccess, send: Send = send_s3) -> Bucket:
+    """Open the bucket described by a serialized worker grant."""
+    return Bucket(
+        access.name,
+        access.region,
+        access.keys,
+        send,
+        host=access.host,
+        provider="r2" if access.region == "auto" else "s3",
+    )
 
 
 def _r2_token() -> str | None:
@@ -257,7 +277,7 @@ def require_grant_credentials(provider: BucketProvider) -> None:
 
 
 class Bucket:
-    """One bucket on S3, or on R2 when `account` names the Cloudflare account that holds it.
+    """One bucket on S3 or R2.
 
     `token`, a Cloudflare API token, is needed only to `grant` on R2.
     """
@@ -281,7 +301,7 @@ class Bucket:
         self._region_lock = Lock()
         self.send, self._clock = send, clock
         self.account, self._token = account, token
-        self.provider: BucketProvider = "r2" if account is not None else provider
+        self.provider = provider
 
     @property
     def _keys(self) -> Keys:

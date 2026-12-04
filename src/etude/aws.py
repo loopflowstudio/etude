@@ -15,8 +15,7 @@ import re
 import shlex
 import subprocess
 import urllib.parse
-import xml.etree.ElementTree as ET
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -50,15 +49,14 @@ def credentials_refused(reason: str) -> EtudeError:
         "storage_credentials_refused",
         401,
         detail=reason,
-        fix="refresh the bucket credentials in this environment (AWS SSO: aws sso login)",
+        fix="refresh the bucket credentials (AWS: inject environment keys or run aws sso login)",
     )
 
 
 class Credentials:
     """Lazily resolve keys, serializing renewal for concurrent readers."""
 
-    def __init__(self, provider: BucketProvider, *, region: str | None = None) -> None:
-        self._region = region
+    def __init__(self, provider: BucketProvider) -> None:
         self._profile = _profile_name()
         self._lock = Lock()
         keys = (
@@ -96,19 +94,28 @@ class Credentials:
             self._lock.release()
 
     def _resolve(self) -> _Lease:
-        profiles = _Profiles()
-        region = aws_region(self._region, config=profiles.config, profile=self._profile)
-        lease = profiles.resolve(self._profile, region)
-        if lease is not None:
-            return lease
-        role = os.environ.get("AWS_ROLE_ARN")
-        token_file = os.environ.get("AWS_WEB_IDENTITY_TOKEN_FILE")
-        if role or token_file:
-            return _web_identity(region, role, token_file, os.environ.get("AWS_ROLE_SESSION_NAME"))
-        if os.environ.get("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI") or os.environ.get(
-            "AWS_CONTAINER_CREDENTIALS_FULL_URI"
+        fields = _profile_fields(self._profile)
+        keys = _static_keys(
+            fields.get("aws_access_key_id"),
+            fields.get("aws_secret_access_key"),
+            fields.get("aws_session_token"),
+        )
+        if keys is not None:
+            return _Lease(keys)
+        command = ["aws", "configure", "export-credentials", "--format", "process"]
+        cli_profile = f"AWS profile {self._profile!r} via AWS CLI v2"
+        if any(
+            field.startswith("sso_")
+            or field
+            in {"role_arn", "web_identity_token_file", "credential_source", "login_session"}
+            for field in fields
         ):
-            raise _unsupported("ECS container credentials")
+            return _credential_process(command + ["--profile", self._profile], cli_profile)
+        if process := fields.get("credential_process"):
+            return _profile_process(process)
+        if os.environ.get("AWS_WEB_IDENTITY_TOKEN_FILE") or os.environ.get("AWS_ROLE_ARN"):
+            # An explicit CLI --profile disables its environment web-identity source.
+            return _credential_process(command, cli_profile)
         lease = _instance_role()
         if lease is None:
             raise credentials_refused("NoCredentialsError")
@@ -125,23 +132,15 @@ class _Lease:
 
 
 class _CredentialReply(Record):
-    access_key: str = Field(
-        validation_alias=AliasChoices("AccessKeyId", "accessKeyId"), min_length=1
-    )
-    secret_key: str = Field(
-        validation_alias=AliasChoices("SecretAccessKey", "secretAccessKey"),
-        min_length=1,
-        repr=False,
-    )
+    access_key: str = Field(alias="AccessKeyId", min_length=1)
+    secret_key: str = Field(alias="SecretAccessKey", min_length=1, repr=False)
     session_token: str | None = Field(
         default=None,
-        validation_alias=AliasChoices("SessionToken", "sessionToken", "Token"),
+        validation_alias=AliasChoices("SessionToken", "Token"),
         min_length=1,
         repr=False,
     )
-    expires: AwareDatetime | None = Field(
-        default=None, validation_alias=AliasChoices("Expiration", "expiration")
-    )
+    expires: AwareDatetime | None = Field(default=None, alias="Expiration")
 
     def lease(self, source: str, *, temporary: bool = True) -> _Lease:
         if temporary and (self.session_token is None or self.expires is None):
@@ -178,17 +177,10 @@ def _profile_name() -> str:
     return os.environ.get("AWS_PROFILE") or os.environ.get("AWS_DEFAULT_PROFILE") or "default"
 
 
-def aws_region(
-    explicit: str | None = None,
-    *,
-    config: configparser.ConfigParser | None = None,
-    profile: str | None = None,
-) -> str:
+def aws_region(explicit: str | None = None) -> str:
     region = explicit or os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION")
     if not region:
-        settings = _config_profile(
-            config if config is not None else _read_config(*_CONFIG), profile or _profile_name()
-        )
+        settings = _config_profile(_read_config(*_CONFIG), _profile_name())
         region = settings.get("region") or "us-east-1"
     if not re.fullmatch(r"[a-z0-9-]+", region):
         raise EtudeError("invalid_aws_region", 422)
@@ -207,63 +199,17 @@ def _read_config(variable: str, default: str) -> configparser.ConfigParser:
     return config
 
 
-class _Profiles:
-    def __init__(self) -> None:
-        self.config = _read_config(*_CONFIG)
-        self.shared = _read_config(*_SHARED)
-
-    def get(self, name: str) -> dict[str, str]:
-        fields = dict(_config_profile(self.config, name))
-        if name in self.shared:
-            shared = self.shared[name]
-            # Keep a partial shared-file key pair from borrowing a config secret.
-            if any(field in shared for field in ("aws_access_key_id", "aws_secret_access_key")):
-                for field in ("aws_access_key_id", "aws_secret_access_key", "aws_session_token"):
-                    fields.pop(field, None)
-            fields.update(shared)
-        return fields
-
-    def resolve(self, name: str, region: str, seen: frozenset[str] = frozenset()) -> _Lease | None:
-        if name in seen:
-            raise credentials_refused("AWS source_profile cycle")
-        fields = self.get(name)
-        keys = _static_keys(
-            fields.get("aws_access_key_id"),
-            fields.get("aws_secret_access_key"),
-            fields.get("aws_session_token"),
-        )
-        if keys is not None:
-            return _Lease(keys)
-        for field in ("credential_source", "mfa_serial", "login_session"):
-            if field in fields:
-                raise _unsupported(field)
-        role, token_file = fields.get("role_arn"), fields.get("web_identity_token_file")
-        if token_file:
-            return _web_identity(region, role, token_file, fields.get("role_session_name"))
-        if role:
-            source = fields.get("source_profile")
-            if not source or (lease := self.resolve(source, region, seen | {name})) is None:
-                raise credentials_refused("AssumeRole needs a source_profile with credentials")
-            form = _role_form("AssumeRole", role, fields.get("role_session_name"))
-            for key, field in (
-                ("ExternalId", "external_id"),
-                ("DurationSeconds", "duration_seconds"),
-            ):
-                if field in fields:
-                    form[key] = fields[field]
-            return _assume_role(region, form, lease.keys)
-        if any(field.startswith("sso_") for field in fields):
-            session = fields.get("sso_session")
-            settings: Mapping[str, str] = fields
-            if session:
-                section = f"sso-session {session}"
-                if section not in self.config:
-                    raise credentials_refused("AWS profile names a missing SSO session")
-                settings = self.config[section]
-            return _sso(fields, settings, session)
-        if process := fields.get("credential_process"):
-            return _credential_process(process)
-        return None
+def _profile_fields(name: str) -> dict[str, str]:
+    fields = dict(_config_profile(_read_config(*_CONFIG), name))
+    shared = _read_config(*_SHARED)
+    if name in shared:
+        section = shared[name]
+        # Keep a partial shared-file key pair from borrowing a config secret.
+        if any(field in section for field in ("aws_access_key_id", "aws_secret_access_key")):
+            for field in ("aws_access_key_id", "aws_secret_access_key", "aws_session_token"):
+                fields.pop(field, None)
+        fields.update(section)
+    return fields
 
 
 def _config_profile(config: configparser.ConfigParser, name: str) -> Mapping[str, str]:
@@ -278,25 +224,23 @@ def _config_profile(config: configparser.ConfigParser, name: str) -> Mapping[str
     return {}
 
 
-def _unsupported(source: str) -> EtudeError:
-    return EtudeError(
-        "storage_credentials_refused",
-        401,
-        detail=f"unsupported AWS credential source: {source}",
-        fix="use credential_process = aws configure export-credentials --profile NAME --format process",
-    )
-
-
 class _ProcessReply(_CredentialReply):
     version: Literal[1] = Field(alias="Version")
 
 
-def _credential_process(command: str) -> _Lease:
-    source = "AWS credential_process"
+def _profile_process(command: str) -> _Lease:
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        raise credentials_refused("invalid AWS credential_process command") from None
+    return _credential_process(argv, "AWS credential_process")
+
+
+def _credential_process(argv: list[str], source: str) -> _Lease:
     timeout = remaining()
     try:
         result = subprocess.run(
-            shlex.split(command),
+            argv,
             check=True,
             shell=False,
             timeout=timeout,
@@ -312,107 +256,14 @@ def _credential_process(command: str) -> _Lease:
     return parsed.lease(source, temporary=parsed.expires is not None)
 
 
-class _SSOToken(Record):
-    access_token: str = Field(alias="accessToken", pattern=r"^[!-~]+$", repr=False)
-    expires: AwareDatetime = Field(alias="expiresAt")
-
-
-class _SSOReply(Record):
-    role_credentials: _CredentialReply = Field(alias="roleCredentials")
-
-
-def _sso(fields: Mapping[str, str], settings: Mapping[str, str], session: str | None) -> _Lease:
-    start, region = settings.get("sso_start_url"), settings.get("sso_region")
-    account, role = fields.get("sso_account_id"), fields.get("sso_role_name")
-    if not start or not region or not account or not role:
-        raise credentials_refused("incomplete AWS SSO profile")
-    if not re.fullmatch(r"[a-z0-9-]+", region):
-        raise credentials_refused("invalid AWS SSO region")
-    # The AWS CLI hashes the session name, or the start URL for a legacy profile.
-    cache_key = hashlib.sha1((session or start).encode(), usedforsecurity=False).hexdigest()
-    cache = Path.home() / ".aws" / "sso" / "cache" / f"{cache_key}.json"
-    try:
-        token = _SSOToken.model_validate_json(cache.read_bytes())
-    except (OSError, ValueError):
-        raise credentials_refused("AWS SSO session missing or unreadable") from None
-    if token.expires <= datetime.now(UTC):
-        raise credentials_refused("AWS SSO session expired")
-    query = urllib.parse.urlencode({"account_id": account, "role_name": role})
-    reply = _credential_request(
-        "AWS SSO",
-        lambda: send(
-            "GET",
-            f"https://portal.sso.{region}.amazonaws.com/federation/credentials?{query}",
-            None,
-            {"x-amz-sso_bearer_token": token.access_token},
-        ),
-    )
-    try:
-        parsed = _SSOReply.model_validate_json(reply)
-    except ValueError:
-        raise credentials_refused("AWS SSO returned invalid credentials") from None
-    return parsed.role_credentials.lease("AWS SSO")
-
-
-def _role_form(action: str, role: str, session: str | None) -> dict[str, str]:
-    return {"Action": action, "RoleArn": role, "RoleSessionName": session or "etude"}
-
-
-def _web_identity(
-    region: str, role: str | None, token_file: str | None, session: str | None
-) -> _Lease:
-    if not token_file or not role:
-        raise credentials_refused("AWS web identity needs both a role ARN and a token file")
-    try:
-        token = Path(token_file).expanduser().read_text().strip()
-    except (OSError, ValueError, RuntimeError):
-        raise credentials_refused("cannot read AWS web identity token file") from None
-    if not token:
-        raise credentials_refused("empty AWS web identity token file")
-    form = _role_form("AssumeRoleWithWebIdentity", role, session)
-    return _assume_role(region, {**form, "WebIdentityToken": token}, None)
-
-
 def sts_request(
-    region: str, form: dict[str, str], keys: Keys | None, stamp: str, transmit: Send
+    region: str, form: dict[str, str], keys: Keys, stamp: str, transmit: Send
 ) -> HTTPReply:
     host = f"sts.{region}.amazonaws.com"
     body = urllib.parse.urlencode({"Version": "2011-06-15", **form}).encode()
     headers = {"content-type": "application/x-www-form-urlencoded"}
-    url = f"https://{host}/"
-    if keys is not None:
-        signed = Signer(keys, region).request("POST", host, "/", stamp, "sts", body, None, headers)
-        url, headers = signed.url, signed.headers
-    return transmit("POST", url, body, headers)
-
-
-def _assume_role(region: str, form: dict[str, str], keys: Keys | None) -> _Lease:
-    source = f"AWS {form['Action']}"
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    reply = _credential_request(source, lambda: sts_request(region, form, keys, stamp, send))
-    try:
-        root = ET.fromstring(reply)
-        parsed = _CredentialReply.model_validate(
-            {
-                field: root.findtext(f".//{{*}}Credentials/{{*}}{field}")
-                for field in ("AccessKeyId", "SecretAccessKey", "SessionToken", "Expiration")
-            }
-        )
-    except (ET.ParseError, ValueError):
-        raise credentials_refused(f"{source}: invalid credentials reply") from None
-    return parsed.lease(source)
-
-
-def _credential_request(source: str, request: Callable[[], HTTPReply]) -> bytes:
-    try:
-        reply = request()
-    except TimeoutError:
-        raise
-    except (OSError, StorageUnavailable):
-        raise credentials_refused(f"{source}: no usable reply") from None
-    if reply.status != 200:
-        raise credentials_refused(f"{source}: HTTP {reply.status}")
-    return reply.body
+    signed = Signer(keys, region).request("POST", host, "/", stamp, "sts", body, None, headers)
+    return transmit("POST", signed.url, body, signed.headers)
 
 
 def _imds_send(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
@@ -456,10 +307,10 @@ def _instance_role() -> _Lease | None:
             name = role.body.decode("ascii").strip()
             if role.status != 200 or not re.fullmatch(r"[A-Za-z0-9_+=,.@-]+", name):
                 raise credentials_refused(f"{source}: unusable instance role")
-            data = _credential_request(
-                source, lambda: _imds_send("GET", url + uri_encode(name), None, headers)
-            )
-            return _CredentialReply.model_validate_json(data).lease(source)
+            reply = _imds_send("GET", url + uri_encode(name), None, headers)
+            if reply.status != 200:
+                raise credentials_refused(f"{source}: HTTP {reply.status}")
+            return _CredentialReply.model_validate_json(reply.body).lease(source)
         except TimeoutError:
             raise
         except (OSError, StorageUnavailable):

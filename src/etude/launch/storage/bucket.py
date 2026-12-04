@@ -47,10 +47,9 @@ from etude.launch.storage.files import select_output
 from etude.launch.usage import Transfer
 from etude.out import MEMBERSHIP, OutFiles, recovery
 from etude.push import ServerGrantTarget
-from etude.s3 import GRANT_LIMIT, WEEK, Bucket, Grant, Version, send_s3
-from etude.s3 import open_bucket as open_storage_bucket
+from etude.s3 import GRANT_LIMIT, WEEK, Bucket, Grant, Version
 from etude.storage_timeout import StorageUnavailable
-from etude.transport import Send, attribute
+from etude.transport import attribute
 
 # Sessions whose last-read versions stay in memory. Logs are the bulk; one
 # beyond this is read again, once, when it is next asked about.
@@ -63,11 +62,6 @@ def longest_grant(storage: Storage) -> int:
     R2 issues temporary keys for up to a week; AWS federation keys last 36 hours.
     """
     return WEEK if storage.provider == "r2" else GRANT_LIMIT
-
-
-def open_bucket(storage: Storage, send: Send = send_s3) -> Bucket:
-    """Open the bucket named by a launcher storage."""
-    return open_storage_bucket(storage.bucket, storage.provider, region=storage.region, send=send)
 
 
 def _grant_expiry(deadline: datetime | None = None) -> datetime:

@@ -17,9 +17,9 @@ from etude.cache import Cache
 from etude.errors import EtudeError
 from etude.launch.records import Storage as Place
 from etude.launch.schemas import Work
-from etude.launch.storage.bucket import BucketJournal, open_bucket
+from etude.launch.storage.bucket import BucketJournal
 from etude.launch.worker.courier import _Folder
-from etude.s3 import AlreadyThere, Bucket, Denied, Grant, post
+from etude.s3 import AlreadyThere, Bucket, Denied, Grant, open_bucket, post
 from etude.spec import Input
 from etude.storage import S3Storage, store_identity
 from etude.storage_timeout import StorageUnavailable
@@ -285,7 +285,14 @@ def test_an_s3_grant_is_a_form_alone_when_sts_refuses_or_the_caller_holds_tempor
 
 def r2(storage: Storage, token: str | None = "cloudflare-token") -> Bucket:
     return Bucket(
-        "manabot", "auto", KEYS, storage, clock=lambda: WHEN, account="0123abcd", token=token
+        "manabot",
+        "auto",
+        KEYS,
+        storage,
+        clock=lambda: WHEN,
+        account="0123abcd",
+        token=token,
+        provider="r2",
     )
 
 
@@ -315,9 +322,8 @@ def test_an_r2_grant_is_cloudflare_keys_for_one_folder_and_no_form(seconds: int,
     }
     # The machine's bucket signs for R2's region at R2's host.
     held = Storage([HTTPReply(status=200, body=b"")])
-    Bucket(
-        grant.bucket.name, grant.bucket.region, grant.bucket.keys, held, host=grant.bucket.host
-    ).put("launch/run1/x", b"x")
+    received = Grant.model_validate_json(grant.model_dump_json())
+    _Folder(received, held).write("x", io.BytesIO(b"x"))
     assert held.asked[0][1] == "https://manabot.0123abcd.r2.cloudflarestorage.com/launch/run1/x"
     assert "/auto/s3/aws4_request" in held.asked[0][3]["authorization"]
 
@@ -445,19 +451,17 @@ def test_a_storage_opens_its_providers_bucket_with_keys_from_the_environment(
     for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
         monkeypatch.setenv(name, "fixture")
     monkeypatch.delenv("AWS_SESSION_TOKEN", raising=False)
-    r2 = open_bucket(Place(name="r", bucket="manabot", prefix="launch", provider="r2"))
-    s3 = open_bucket(
-        Place(name="s", bucket="runs", prefix="launch", provider="s3", region="us-west-2")
-    )
+    r2 = open_bucket("manabot", "r2")
+    s3 = open_bucket("runs", "s3", region="us-west-2")
     assert (r2.host, r2.region) == ("manabot.fixture.r2.cloudflarestorage.com", "auto")
     assert (s3.host, s3.region) == ("runs.s3.us-west-2.amazonaws.com", "us-west-2")
     assert r2.url("key") == "https://manabot.fixture.r2.cloudflarestorage.com/key"
     assert s3.url("key") == "https://runs.s3.us-west-2.amazonaws.com/key"
     with pytest.raises(EtudeError, match="invalid_r2_bucket_name"):
-        open_bucket(Place(name="r", bucket="trial.data", prefix="launch", provider="r2"))
+        open_bucket("trial.data", "r2")
     monkeypatch.delenv("R2_ACCOUNT_ID")
     with pytest.raises(EtudeError, match="R2_ACCOUNT_ID"):
-        open_bucket(Place(name="r", bucket="manabot", prefix="launch", provider="r2"))
+        open_bucket("manabot", "r2")
     with pytest.raises(ValueError, match="region"):
         Place(name="r", bucket="manabot", prefix="launch", provider="r2", region="us-west-2")
 

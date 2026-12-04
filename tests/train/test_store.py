@@ -989,6 +989,7 @@ def test_bucket_listing_parses_aws_and_r2_timestamps() -> None:
             Keys(access_key="fixture", secret_key="fixture"),
             send,
             account="fixture",
+            provider="r2",
         )
     )
     found = storage.versions("")

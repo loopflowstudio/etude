@@ -197,7 +197,7 @@ class DirectoryStorage:
 
 
 @contextmanager
-def _bucket_access() -> Iterator[None]:
+def _translate_refusal() -> Iterator[None]:
     try:
         yield
     except Denied as error:
@@ -271,13 +271,13 @@ class S3Storage:
     def put(self, key: str, data: bytes) -> None:
         if self._listed_versions is not None:
             self._listed_versions.pop(key, None)
-        with _bucket_access():
+        with _translate_refusal():
             self._bucket.put(self.prefix + key, data)
 
     def put_file(self, key: str, path: Path) -> None:
         if self._listed_versions is not None:
             self._listed_versions.pop(key, None)
-        with _bucket_access(), path.open("rb") as stream:
+        with _translate_refusal(), path.open("rb") as stream:
             self._bucket.put_file(self.prefix + key, stream)
 
     def uri(self, key: str) -> str:
@@ -304,7 +304,7 @@ class S3Storage:
     def delete(self, key: str) -> bool:
         if self._listed_versions is not None:
             self._listed_versions.pop(key, None)
-        with _bucket_access():
+        with _translate_refusal():
             try:
                 self._bucket.delete(self.prefix + key)
             except Denied as error:
@@ -464,7 +464,7 @@ class S3Storage:
                     found.update(read.result())
             return found
 
-        with _bucket_access():
+        with _translate_refusal():
             found = collect()
         if split_points is None:
             self._write_listing_hint(prefix, found, prior)
@@ -501,7 +501,7 @@ class _Object:
         etag: str | None = None,
         kept: Version | None = None,
     ) -> Version:
-        with _bucket_access():
+        with _translate_refusal():
             found = self.storage._bucket.get_object(
                 self.storage.prefix + self.key,
                 start=start,
