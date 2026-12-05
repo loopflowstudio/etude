@@ -98,7 +98,7 @@ def eval_jobs(state):
 def _rental(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Bench, list[str]]:
     file = tmp_path / "attached.py"
     file.write_text(FILE)
-    b = bench(tmp_path, max_machines=1)
+    b = bench(max_machines=1)
     b.service.seconds = 2
     b.service.finish_seconds = 5
     clock = SimpleNamespace(monotonic=lambda: b.clock().timestamp(), sleep=b.clock.advance)
@@ -584,7 +584,7 @@ def test_automatic_detach_leaves_pool_active_work_without_submitting(
     b, args = _rental(tmp_path, monkeypatch)
     file, _, _, _, directory = args
     Path(file).write_text(TRAINING)
-    b.scheduler.add_machine("shared", "owned")
+    b.join("shared")
     assert main(["launch", file, "--pool", "shared", "--source", directory]) == 0
     (before,) = b.scheduler.standing("attached")
     assert not before.status.done and before.record.launch.pool == "shared"
@@ -832,7 +832,7 @@ def test_run_waits_for_a_busy_pool_when_the_rental_fallback_is_disabled(
 ) -> None:
     b, args = _rental(tmp_path, monkeypatch)
     Path(args[0]).write_text(TRAINING)
-    b.scheduler.add_machine("shared", "owned")
+    b.join("shared")
     b.scheduler.set_ondemand_max("l4", 0)
     b.scheduler.launch(Job(command="true", experiment="other", max_hours=1), pool="shared")
     args.extend(("--pool", "shared"))

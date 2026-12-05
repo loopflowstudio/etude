@@ -3505,7 +3505,7 @@ def test_bucket_delivery_finishes_with_view_offline(
 def test_scheduler_publishes_a_preempted_attempt_in_one_pass(
     postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, superseded: bool
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.scheduler.add_ondemand(
         OnDemand(
             name="spot",
@@ -4838,7 +4838,7 @@ def test_a_scheduler_resume_keeps_its_server_address_across_buckets(
     c.scheduler.add_storage(
         Place(name="east", bucket="other", prefix="etude/e", provider="s3", region="us-east-1")
     )
-    c.scheduler.add_machine("mini", "mini.lan", storage="east")
+    c.join("mini", storage="east")
     job = Job(
         experiment="capacity",
         command=shlex.join([sys.executable, "train.py"]),

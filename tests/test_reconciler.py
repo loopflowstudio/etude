@@ -54,7 +54,7 @@ def training_jobs(state):
 def test_out_member_inputs_queue_after_a_producer_stores_its_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     monkeypatch.setattr(client, "_client", lambda: b.scheduler)
     monkeypatch.setattr(client, "standing", b.scheduler.standing)
     file = tmp_path / "packs.py"
@@ -168,7 +168,7 @@ def training_jobs(state: ExperimentState) -> list[TrainingJob]:
 def test_a_pass_leaves_known_runs_alone_and_queues_only_a_new_stage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.scheduler.add_pool(Pool(name="waiting"))
     monkeypatch.setattr(client, "_client", lambda: b.scheduler)
     monkeypatch.setattr(client, "standing", b.scheduler.standing)
@@ -204,7 +204,7 @@ def test_a_pass_leaves_known_runs_alone_and_queues_only_a_new_stage(
 def test_declared_queue_and_resume_leave_an_independent_same_seed_request_alone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    backend = bench(tmp_path)
+    backend = bench()
     backend.scheduler.add_pool(Pool(name="waiting"))
     monkeypatch.setattr(client, "_client", lambda: backend.scheduler)
     monkeypatch.setattr(client, "standing", backend.scheduler.standing)
@@ -243,7 +243,7 @@ def test_declared_queue_and_resume_leave_an_independent_same_seed_request_alone(
 def test_an_experiment_limit_refuses_hand_down_before_any_rental(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], quote: bool
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
     monkeypatch.setattr(client, "_client", lambda: b.scheduler)
     monkeypatch.setattr(client, "standing", b.scheduler.standing)
@@ -265,7 +265,7 @@ def test_an_experiment_limit_refuses_hand_down_before_any_rental(
 def test_a_pass_prints_one_line_per_run_in_declared_order(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
     b.scheduler.set_limit("two", Decimal("1.5"))
     b.scheduler.set_default(rent="l4")
@@ -299,7 +299,7 @@ def test_a_pass_prints_one_line_per_run_in_declared_order(
 def test_a_pass_shows_the_in_flight_hold_that_prevents_admission(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.clock.now = datetime.now(UTC)
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
     monkeypatch.setattr(client, "standing", b.scheduler.standing)
@@ -509,7 +509,7 @@ def test_cancel_requires_a_run_selection(
 def test_cli_hands_down_unaffected_work_before_reporting_failed_eval(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.scheduler.add_pool(Pool(name="waiting"))
     monkeypatch.setattr(client, "_client", lambda: b.scheduler)
     monkeypatch.setattr(client, "standing", b.scheduler.standing)
@@ -829,7 +829,7 @@ def test_known_run_address_survives_a_changed_job_name(
     capsys: pytest.CaptureFixture[str],
     command: str,
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
     b.scheduler.add_pool(Pool(name="waiting"))
     monkeypatch.setattr(client, "_client", lambda: b.scheduler)
@@ -859,7 +859,7 @@ def test_known_run_address_survives_a_changed_job_name(
 def test_a_launch_cancelled_before_its_first_save_resumes_here(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
     b.scheduler.add_pool(Pool(name="waiting"))
     monkeypatch.setattr(client, "_client", lambda: b.scheduler)
@@ -942,7 +942,7 @@ def test_queue_resumes_on_a_busy_pool(
 ) -> None:
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
     upgrade(tmp_path / "home", development=True)
-    b = bench(tmp_path)
+    b = bench()
     b.scheduler.add_pool(Pool(name="busy"))  # no free machine: launch would refuse
     monkeypatch.setattr(client, "_client", lambda: b.scheduler)
     monkeypatch.setattr(client, "standing", b.scheduler.standing)
@@ -978,7 +978,7 @@ def training_jobs() -> list[TrainingJob]:
 def test_policy_key_fresh_experiment_submits_training_then_evaluates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.scheduler.add_pool(Pool(name="waiting"))
     monkeypatch.setattr(client, "_client", lambda: b.scheduler)
     monkeypatch.setattr(client, "standing", b.scheduler.standing)
@@ -1040,7 +1040,7 @@ def eval_jobs(state: ExperimentState) -> list[EvalJob]:
 def test_policy_key_of_a_job_added_to_a_started_experiment_is_queued(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.scheduler.add_pool(Pool(name="waiting"))
     monkeypatch.setattr(client, "_client", lambda: b.scheduler)
     monkeypatch.setattr(client, "standing", b.scheduler.standing)
@@ -1094,7 +1094,7 @@ def eval_jobs(state: ExperimentState) -> list[EvalJob]:
 def test_policy_key_of_a_run_over_budget_says_why_it_is_missing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
     b.scheduler.set_limit("over_budget", Decimal("1.5"))
     monkeypatch.setattr(client, "_client", lambda: b.scheduler)

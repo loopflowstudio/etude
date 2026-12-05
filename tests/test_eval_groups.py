@@ -350,7 +350,7 @@ def shared_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> DirectoryS
 
 @pytest.fixture
 def waiting_pool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Bench]:
-    backend = bench(tmp_path / "home")
+    backend = bench()
     backend.scheduler.add_pool(Pool(name="waiting"))
 
     def standing(experiment: str | None = None, *, local: bool = False) -> tuple[Standing, ...]:
@@ -656,7 +656,7 @@ def test_a_stopped_shared_schedule_is_recorded_once_and_still_needs_a_retry(
 def test_a_pass_groups_by_worker_override_and_keeps_group_limits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.scheduler.add_pool(Pool(name="waiting"))
     monkeypatch.setattr(client, "_client", lambda: b.scheduler)
     monkeypatch.setattr(client, "standing", b.scheduler.standing)
@@ -696,7 +696,7 @@ def test_a_pass_groups_by_worker_override_and_keeps_group_limits(
 def test_pending_group_queues_during_training_within_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, history: bool, budget: str
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
     b.scheduler.add_pool(Pool(name="waiting"))
     b.scheduler.set_limit("grouped", Decimal(budget))
@@ -757,7 +757,7 @@ def test_pending_group_queues_during_training_within_budget(
 def test_pending_group_uses_existing_room_or_one_rental(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capacity: str
 ) -> None:
-    b = bench(tmp_path, slots=2 if capacity == "free" else 1)
+    b = bench(slots=2 if capacity == "free" else 1)
     monkeypatch.setattr(client, "_client", lambda: b.scheduler)
     monkeypatch.setattr(client, "standing", b.scheduler.standing)
     if capacity in {"free", "occupied"}:
@@ -803,7 +803,7 @@ def test_pending_group_uses_existing_room_or_one_rental(
 def test_group_admission_skips_deliveries_and_preserves_retry_rules(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transient: bool
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.scheduler.add_pool(Pool(name="waiting"))
     monkeypatch.setattr(client, "_client", lambda: b.scheduler)
     monkeypatch.setattr(client, "standing", b.scheduler.standing)
@@ -1056,7 +1056,7 @@ def play(match: Match) -> Tables:
 def test_unknown_durations_rent_instead_of_stranding_new_tournaments(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.scheduler.add_pool(Pool(name="waiting"))
     monkeypatch.setattr(client, "_client", lambda: b.scheduler)
     monkeypatch.setattr(client, "standing", b.scheduler.standing)
@@ -1516,7 +1516,7 @@ def test_legacy_group_ownership_requires_the_retained_address_and_member_folder(
     submitted = definition.lower(ExperimentState(experiment="grouped")).model_copy(
         update={"config": EvalGroup(evaluations=(spec,)).model_dump_json()}
     )
-    backend = bench(tmp_path / "launcher")
+    backend = bench()
     backend.scheduler.queue(
         [RunRequest(id=address, job=submitted) for address in addresses], rent="l4"
     )
