@@ -60,3 +60,6 @@ Use `--source` to read a joined parent's files from a directory the CLI can reac
 
 ## 37. A joined session keeps the console source it started with (3i)
 Use the pushed attempt's bounded console for sessions without a bucket journal. Keep bucket logs authoritative where present so cursors never switch coordinate systems. A raw-byte jump advances the sanitized cursor by one gap position, not by a guessed number of characters. `--job-only --follow` waits for final job output and settlement. Startup and worker files on a storage-less host stay local and are not marked complete by inference.
+
+## 38. Lium keeps its rental SSH bootstrap, with one OpenSSH invocation (3j)
+Use the existing startup/rental deadline to bound Lium's subprocess, and leave connection liveness settings to OpenSSH configuration. No separate `ssh -G` probe or launcher-owned liveness defaults. Owned hosts have no SSH transport.
