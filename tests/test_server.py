@@ -1884,15 +1884,23 @@ def test_http_security_headers_on_pages_and_errors(
 def test_http_request_slots_bound_waiters_and_release_capacity(
     postgres: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    entered, release = threading.Event(), threading.Event()
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
     read = _ServerHandler._read_body
+    process = EtudeServer.process_request_thread
 
     def pause(handler: _ServerHandler, size: int) -> bytes:
         entered.set()
         assert release.wait(5)
         return read(handler, size)
 
+    def process_and_signal(
+        server: EtudeServer, request: socket.socket | tuple[bytes, socket.socket], address: object
+    ) -> None:
+        process(server, request, address)
+        finished.set()
+
     monkeypatch.setattr(_ServerHandler, "_read_body", pause)
+    monkeypatch.setattr(EtudeServer, "process_request_thread", process_and_signal)
     audience = "https://etude.example"
     with (
         live_server(postgres, audience=audience, request_limit=1) as origin,
@@ -1916,6 +1924,8 @@ def test_http_request_slots_bound_waiters_and_release_capacity(
         finally:
             release.set()
         assert writing.result(5) == 200
+        # The client can read the reply before the serving thread releases the slot.
+        assert finished.wait(5)
         assert _get(origin + "/healthz") == "ok"
 
 
