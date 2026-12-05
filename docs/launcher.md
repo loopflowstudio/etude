@@ -693,7 +693,7 @@ explicitly lists that whole prefix so experiment-folder sources
 | `machine join [NAME] [--token TOKEN] [--label TAG]` | Joins an owned machine to Etude Server over outbound HTTPS, polls for assigned work, and runs jobs in isolated child workers. `--token` exchanges a one-time pool-bound join token and saves `$ETUDE_HOME/machine.json`. |
 | `machine off NAME`, `machine on NAME` | Stops or restores new run placement on a joined machine. |
 | `cancel RUN` | Records a cancellation request on Etude Server for the provisioner to settle. |
-| `fetch RUN FILE DIRECTORY` | Asks Etude Server for the file's unsigned locator and fingerprint, then reads and verifies bytes from storage with your laptop's bucket credentials. |
+| `fetch RUN FILE DIRECTORY` | Asks Etude Server where the latest attempt delivered its files, then reads and verifies the named file with your laptop's bucket credentials. |
 
 Queued work—on both owned pools and cloud rentals—advances while
 `etude server provisioner` runs. `rent NAME --hours H --max-usd D` records a
@@ -734,13 +734,13 @@ etude: run experiment/base@0 has no output 'nope.json'; it has: model.json, summ
 `FILE` names a file the run kept: one its latest attempt wrote to
 `ETUDE_OUTPUT_DIR`, or one in `run.out`, by its path below that folder (the
 prototype's `coin-20.json`, for example). A name in both is the attempt's file.
-Etude Server returns the file's unsigned bucket locator, SHA256 and length
-(`GET /api/runs/{uid}/files/{name}`); your laptop then reads the bytes through
-`etude.cache` with its own storage credentials and checks the SHA256 and length
-before publishing into `DIRECTORY`. Web never touches the bucket. For a run on a
-storage-less owned pool, the reply names the joined machine and local path where
-the file lives instead of transferring bytes. A wrong name lists up to 20 of the
-names that exist. A storage failure is one line and exit status 1.
+Etude Server returns the latest attempt's location (`GET /api/outputs?run=RUN`).
+Your laptop uses its own bucket credentials to look up the named file, then
+copies it through `etude.cache`, checking its recorded SHA256 and length before
+publishing into `DIRECTORY`. Web never touches the bucket, and these laptop
+transfers do not appear in `etude usage`. In a pool without storage, `etude fetch`
+names the joined machine where the files stay. A wrong name lists up to 20 of
+the names that exist. A storage failure is one line and exit status 1.
 
 ## Inputs and continuation
 

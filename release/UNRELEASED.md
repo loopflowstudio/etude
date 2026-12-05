@@ -53,9 +53,9 @@ to `ETUDE_SERVER_URL`. Standalone local commands (`check`, `smoke`, `train`,
   `availability`, `usage`, `pools`, `ondemands`, `providers`, `storages`) is
   one HTTP request to Etude Server with no provider or bucket calls behind it.
   `etude availability` reads the cached offer refreshed by the provisioner;
-  `etude fetch` asks the server for the file's unsigned locator and fingerprint
-  and reads bytes from S3/R2 using your laptop's own bucket credentials
-  (storage-less pools report the machine and local path).
+  `etude fetch` asks the server where the latest attempt delivered its files
+  and reads and verifies the named file using your laptop's own S3/R2
+  credentials (pools without storage report the machine instead).
 - **Removed dual-controller stack.** `launcher.sqlite`, `etude controller`
   (`show`, `set`, `unset`, `run`, `upgrade`), `etude machine add`,
   `etude push run` / `etude.push_run`, `etude.launch.database`, SSH host

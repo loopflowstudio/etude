@@ -851,10 +851,9 @@ freshness timestamp (`observed_at` or `offer_observed_at`).
 An experiment file's `training_jobs()` and `eval_jobs(state)` are input
 functions, not launcher commands. `queue` and `launch` stay asks for a file that
 takes no state; for one whose declarations take `state` they read the source
-once before recording. `fetch` reads the file's unsigned locator and fingerprint
-from `GET /api/runs/{uid}/files/{name}` and then downloads and verifies the
-bytes from storage using the laptop's own bucket credentials (`409
-file_on_machine` on storage-less pools). `source` reads the recorded commit from
+once before recording. `fetch` reads the latest attempt's location from
+`GET /api/outputs?run=RUN`, then resolves and verifies the file using the
+laptop's own bucket credentials. `source` reads the recorded commit from
 Etude Server and checks it out locally via git. `eval`, `smoke`, `train` and
 `check` run locally on this computer with zero server, zero database and zero
 provider keys. `run` runs in process on this computer with no target flags, or
@@ -1343,23 +1342,24 @@ for event in (*report.events, *report.shared_events):
 ```
 
 `fetch(run, name, directory)` and `etude fetch RUN NAME DIRECTORY` first call
-`GET /api/runs/{uid}/files/{name}` on Etude Server to get the file's unsigned
-locator, SHA256 and length (resolving first among the latest attempt's recorded
-outputs `RUN/attempts/ATTEMPT/NAME`, then among `RUN/out/NAME`). Your laptop
-then downloads and verifies the bytes through `etude.cache` using its own
-storage credentials; Web never touches the bucket. For a storage-less owned
-pool, the server replies `409 file_on_machine` naming the joined machine and
-local path instead. An unknown name raises with the names that exist, outputs
-then out members, at most 20 followed by `and N more`. The CLI prints
-`StorageUnavailable` as one line, here and for `report --source`.
+`GET /api/outputs?run=RUN` on Etude Server for the latest attempt's location.
+Using its own bucket credentials, the client looks up the SHA256 and length
+first among the attempt's recorded outputs (`RUN/attempts/ATTEMPT/NAME`), then
+among `RUN/out/NAME` members. It downloads and verifies the bytes through
+`etude.cache`. Web never touches the bucket. When the server returns no
+storage, `fetch` names the joined machine and does not transfer bytes. An
+unknown name raises with the names that exist, outputs then out members, at
+most 20 followed by `and N more`. The CLI prints `StorageUnavailable` as one
+line, here and for `report --source`.
 
 `etude usage --run RUN` reads retained Postgres `transfers` in one HTTP request
 (`GET /api/usage`). `observed_at` is the latest included event timestamp, not a
 claim that remote evidence is current. The provisioner's ordinary tick retains
 session events; the read never refreshes them and contacts no worker, provider
-or artifact store. Failed downloads and bootstrap runtime reads remain in
-session evidence when publication succeeds. Hard kills, missing journals and
-truncated operational logs leave unknown intervals.
+or artifact store. Failed worker downloads and bootstrap runtime reads remain
+in session evidence when publication succeeds. Laptop downloads, including
+`etude fetch`, are outside the retained totals. Hard kills, missing journals
+and truncated operational logs leave unknown intervals.
 
 Run totals include that run's events. Shared source/runtime traffic appears in
 `shared_events`, outside run totals; it has no fabricated per-run allocation.
