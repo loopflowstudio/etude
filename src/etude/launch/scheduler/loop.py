@@ -272,6 +272,14 @@ def _tries(attempts: Sequence[RunAttempt]) -> int:
     return sum(attempt.cause not in TRY_EXEMPT for attempt in attempts)
 
 
+_NO_CUDA = "no free machine with CUDA"
+
+
+def _accepted(machine: Machine, runs: Sequence[RunRecord]) -> list[RunRecord]:
+    """The runs whose jobs this machine can run, in their order."""
+    return [run for run in runs if machine.accepts(run.launch.spec)]
+
+
 def _new_session(id: str, supply: Supply, machine: Machine, now: datetime) -> Session:
     """A session not yet claimed; only a rented machine's starts by itself."""
     return Session(
@@ -555,7 +563,8 @@ class Scheduler:
         """Where a queue or launch goes when it names neither a pool nor an on-demand."""
         return self._store.default_target()
 
-    def _target(self, pool: str | None, rent: str | None) -> Target:
+    def target(self, pool: str | None, rent: str | None) -> Target:
+        """The named pool and on-demand, or the default target with a turned-off pool left out."""
         if pool is not None or rent is not None:
             return Target(pool=pool, rent=rent)
         target = self._store.default_target()
@@ -809,13 +818,13 @@ class Scheduler:
         rate and timely deletion, and exclude external storage. Provider delays
         can exceed the admitted rental budget.
         """
-        target = self._target(pool, rent)
+        target = self.target(pool, rent)
         records = []
         labels = {}
         requested = self._address_requests(runs, target)
         asks = []
         for index, (run, addressed) in enumerate(zip(runs, requested, strict=True)):
-            prior = self._resumed(addressed) if run.resume else None
+            prior = self.resumed(addressed) if run.resume else None
             asks.append(LaunchRequest.for_run(addressed, target, prior))
             assert addressed.id is not None
             identity = addressed.id
@@ -857,11 +866,14 @@ class Scheduler:
         self,
         records: Sequence[RunRecord],
         *,
-        offer: Offer,
-        terms: RentalTerms,
-        limit_usd: Decimal,
+        offer: Offer | None,
+        terms: RentalTerms | None,
+        limit_usd: Decimal | None,
     ) -> Quote:
-        """Price a rental using only the caller's database snapshot and cached offer."""
+        """Place and price using only the caller's database snapshot and cached offer.
+
+        A target with an on-demand needs its offer and terms; a pool needs neither.
+        """
         return quote_placements(
             self._capacity(records, offer=offer, terms=terms),
             {run.id: run.id for run in records},
@@ -904,7 +916,7 @@ class Scheduler:
     ) -> Launch:
         """Retain valid intent before the submitting client publishes source."""
         ServerSigner.configured()  # Validate before retaining intent or acquiring a machine.
-        target = self._target(pool, rent)
+        target = self.target(pool, rent)
         requested = self._address_requests(runs, target)
         experiment = None
         if require_ceiling:
@@ -917,7 +929,7 @@ class Scheduler:
             created_at=self._clock(),
             target=target,
             requests=tuple(
-                LaunchRequest.for_run(run, target, self._resumed(run) if run.resume else None)
+                LaunchRequest.for_run(run, target, self.resumed(run) if run.resume else None)
                 for run in requested
             ),
         )
@@ -1286,6 +1298,9 @@ class Scheduler:
             session: Session | None = None,
         ) -> None:
             nonlocal reason, funding_reason
+            if not (fit := _accepted(machine, [w.run for w in pending.values()])):
+                reason = _NO_CUDA
+                return
             rental = self._store.rental_for(session) if session is not None else None
             peers = (
                 self._places(session, rental, now, project=True).values()
@@ -1301,7 +1316,7 @@ class Scheduler:
 
             rate = rental or HourlyRate(usd_per_hour=Decimal(0))
             planned = funded_group(
-                (joining(candidate) for candidate in pending.values()),
+                (joining(pending[run.id]) for run in fit),
                 free,
                 rate.usd_per_hour or Decimal(0),
                 now,
@@ -1348,7 +1363,7 @@ class Scheduler:
             while pending:
                 owned = self._free_owned(pool, now, excluded=used, allow_refused=allow_refused)
                 if owned is None:
-                    if not allow_refused:
+                    if not allow_refused and reason != _NO_CUDA:
                         reason = self._trouble[pool.name].message
                     break
                 used.add(owned.name)
@@ -2079,16 +2094,23 @@ class Scheduler:
         for held, free in self._open_sessions(supply, now):
             if not waiting:
                 return
+            fit = (
+                _accepted(self._store.machine(held.machine), waiting)
+                if isinstance(supply, Pool)
+                else waiting
+            )
+            if not fit:
+                continue
             rental = self._store.rental_for(held)
             left = (rental.deadline - now).total_seconds() if rental else math.inf
             price = Decimal(0) if rental is None else rental.usd_per_hour
             places = (
                 self._places(held, rental, now, project=True)
-                if rental is not None and any(r.launch.spec.max_hours is None for r in waiting)
+                if rental is not None and any(r.launch.spec.max_hours is None for r in fit)
                 else None
             )
             batch = funded_group(
-                (WaitingRun(run=run, budget=self._remaining(run, now)) for run in waiting),
+                (WaitingRun(run=run, budget=self._remaining(run, now)) for run in fit),
                 free,
                 price,
                 now,
@@ -2131,12 +2153,19 @@ class Scheduler:
             if waiting:
                 self._plan_rentals(supply, waiting, now)
             return
+        tried: set[str] = set()
         while waiting:
-            owned = self._free_owned(supply, now)
+            owned = self._free_owned(supply, now, excluded=tried)
             if owned is None:
+                if tried:
+                    self._trouble[supply.name] = PlacementWait(_NO_CUDA)
                 return
+            fit = _accepted(owned, waiting)
+            if not fit:
+                tried.add(owned.name)
+                continue
             batch = funded_group(
-                (WaitingRun(run=run, budget=self._remaining(run, now)) for run in waiting),
+                (WaitingRun(run=run, budget=self._remaining(run, now)) for run in fit),
                 supply.slots,
                 Decimal(0),
                 now,
@@ -3410,7 +3439,7 @@ class Scheduler:
                 ondemand.startup_reserve(provider.startup_seconds),
             )
 
-    def _resumed(self, request: RunRequest) -> RunRecord:
+    def resumed(self, request: RunRequest) -> RunRecord:
         """Check identity and cumulative allowances before source publication or renting."""
         if request.id is None:
             raise LauncherError("resume needs the existing run id")
@@ -3452,7 +3481,7 @@ class Scheduler:
     def _freeze(self, run: RunRequest, target: Target) -> RunRecord:
         job = run.job
         self._validate_job(job, target)
-        prior = self._resumed(run) if run.resume else None
+        prior = self.resumed(run) if run.resume else None
         if prior is not None and job.until is None:
             run = run.model_copy(
                 update={"job": job.model_copy(update={"until": prior.launch.spec.until})}
@@ -3461,21 +3490,7 @@ class Scheduler:
         job = run.job
         assert run.id is not None  # source.freeze assigns the submitting client's identity
         if prior is not None:
-            return prior.model_copy(
-                update={
-                    "submission": prior.launch.model_copy(
-                        update={
-                            "spec": job,
-                            "source": run.source,
-                            "pool": target.pool,
-                            "rent": target.rent,
-                            "cancel_requested_at": None,
-                            "params": dict(run.params),
-                            "smoke": run.smoke,
-                        }
-                    )
-                }
-            )
+            return source.resubmitted_run(prior, run, target)
         return source.submitted_run(run, target, self._clock())
 
     def _latest(self, run: str) -> tuple[RunAttempt, Session]:

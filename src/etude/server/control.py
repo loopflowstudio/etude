@@ -9,6 +9,7 @@ from base64 import b64decode
 from binascii import Error as Base64Error
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
@@ -59,7 +60,7 @@ from etude.launch.records import (
 from etude.launch.scheduler.costs import Place
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.scheduler.placement import validate_rental_job
-from etude.launch.source import address_runs, submitted_run, validate_commit
+from etude.launch.source import address_runs, resubmitted_run, submitted_run, validate_commit
 from etude.launch.storage.bucket import longest_grant
 from etude.launch.store import LauncherStore
 from etude.launch.usage import Transfer
@@ -81,6 +82,7 @@ _SESSIONS = """SELECT w.*, COALESCE(m.pool, m.ondemand) AS supply
 _MACHINES = """SELECT m.name, m.pool, m.ondemand, m.kind, m.cost_usd, m.expires_at,
     m.provider, m.address, m.storage, m.image, w.claimed_at, w.provider_id,
     w.started_at, w.hardware, w.refused_at, w.ended_at AS deleted_at, m.off,
+    m.hardware ->> 'accelerator' AS accelerator,
     (m.kind <> 'joined' OR (m.ended_at IS NULL
         AND m.seen_at > statement_timestamp() - interval '120 seconds')) AS online
     FROM machines m LEFT JOIN sessions w ON w.machine=m.name AND m.kind='rented'"""
@@ -148,10 +150,13 @@ _PASS_STALE = timedelta(seconds=30)
 
 
 class QuoteRequest(Record):
+    """Runs for one experiment on a pool, an on-demand, both, or the default target."""
+
     model_config = ConfigDict(extra="forbid")
 
     experiment: _Name
-    rent: _Name
+    pool: _Name | None = None
+    rent: _Name | None = None
     runs: tuple[RunRequest, ...] = Field(min_length=1)
 
     @model_validator(mode="after")
@@ -163,6 +168,13 @@ class QuoteRequest(Record):
 
 class LaunchOrder(QuoteRequest):
     source_archive: str | None = Field(default=None, min_length=1, repr=False)
+    declaration: ExperimentCapture | None = None
+
+    @model_validator(mode="after")
+    def _declares_the_experiment(self) -> "LaunchOrder":
+        if self.declaration is not None and self.declaration.experiment != self.experiment:
+            raise ValueError("the declaration must name the request's experiment")
+        return self
 
     def archive(self) -> bytes | None:
         sources = {
@@ -190,13 +202,14 @@ class ControlQuote(Quote):
     experiment: str
     ask_usd: Decimal
     observed_at: datetime
-    offer_observed_at: datetime
+    offer_observed_at: datetime | None  # None when the quote rents nothing
 
 
 class ControlRun(Record):
     uid: str
     address: str
     experiment: str
+    pool: str | None = None
     rent: str | None
     state: Literal["queued", "renting", "setting_up", "running", "stopping"]
     attempt: str | None = None
@@ -258,6 +271,18 @@ class SpendingRefused(EtudeError):
         super().__init__("experiment_limit_exceeded", 409)
         self.limit = limit
         self.ask = ask
+
+
+@dataclass(frozen=True)
+class _Order:
+    """A checked quote or launch: its target, addressed runs and the records they become."""
+
+    target: Target
+    runs: tuple[RunRequest, ...]
+    records: tuple[RunRecord, ...]
+    requests: tuple[LaunchRequest, ...]
+    demand: OnDemand | None
+    account: Provider | None
 
 
 def _json(record: BaseModel | None) -> Jsonb | None:
@@ -782,46 +807,76 @@ class PostgresLauncherStore(LauncherStore):
         if limit is not None and not limit.allows(limit.committed_usd, ask):
             raise SpendingRefused(limit, ask)
 
-    def _prepare_order(
-        self, order: QuoteRequest
-    ) -> tuple[tuple[RunRequest, ...], OnDemand, Provider]:
-        demand = self.ondemand(order.rent)
-        account = self.find_provider(demand.template.provider)
-        if account is None:
-            raise RuntimeError("on-demand has no provider")
-        longest = longest_grant(self.storage(demand.storage or account.storage))
-        startup = demand.startup_reserve(RentalTerms.for_provider(account.kind).startup_seconds)
+    def _prepare_order(self, order: QuoteRequest, at: datetime) -> _Order:
+        """Check the runs against their target; resumed runs read their prior record."""
+        scheduler = Scheduler(self, {}, clock=lambda: at)
+        target = scheduler.target(order.pool, order.rent)
+        if target.pool is not None and self.pool(target.pool).off:
+            raise LauncherError(f"pool {target.pool!r} is turned off")
+        demand = account = None
+        if target.rent is not None:
+            demand = self.ondemand(target.rent)
+            account = self.find_provider(demand.template.provider)
+            if account is None:
+                raise RuntimeError("on-demand has no provider")
+            longest = longest_grant(self.storage(demand.storage or account.storage))
+            startup = demand.startup_reserve(RentalTerms.for_provider(account.kind).startup_seconds)
         for run in order.runs:
-            if run.resume:
-                raise ValueError("hosted admission requires new runs")
             if run.seed is not None and not -(2**63) <= run.seed < 2**63:
                 raise ValueError("seed is outside the supported range")
             if run.job.max_attempts >= 2**63:
                 raise ValueError("max_attempts is outside the supported range")
-            validate_rental_job(run.job, demand, longest, startup)
-        return address_runs(order.runs), demand, account
+            if run.resume and run.id is None:
+                raise ValueError("resume needs the existing run id")
+            if target.pool is not None:
+                run.job.require_hours()
+            if demand is not None:
+                validate_rental_job(run.job, demand, longest, startup)
+        runs = address_runs(order.runs)
+        priors = {run.id: scheduler.resumed(run) for run in runs if run.resume}
+        records = []
+        for run in runs:
+            prior = priors.get(run.id)
+            if prior is None:
+                records.append(submitted_run(run, target, at, queued=True))
+                continue
+            if run.job.until is None:
+                job = run.job.model_copy(update={"until": prior.launch.spec.until})
+                run = run.model_copy(update={"job": job})
+            records.append(resubmitted_run(prior, run, target))
+        return _Order(
+            target=target,
+            runs=runs,
+            records=tuple(records),
+            requests=tuple(LaunchRequest.for_run(run, target, priors.get(run.id)) for run in runs),
+            demand=demand,
+            account=account,
+        )
 
     def quote_request(self, order: QuoteRequest, at: datetime) -> ControlQuote:
-        runs, demand, account = self._prepare_order(order)
-        target = Target(rent=demand.name)
-        ask = sum((target.ask_usd(run.job) for run in runs), Decimal(0))
+        prepared = self._prepare_order(order, at)
+        ask = sum((request.ask_usd for request in prepared.requests), Decimal(0))
         self._check_spending(order.experiment, ask)
-        row = self._db.execute(
-            "SELECT offer,offer_observed_at,wait FROM ondemands WHERE name=%s", (demand.name,)
-        ).fetchone()
-        if row is None:
-            raise RuntimeError("on-demand disappeared while quoting")
-        offer, offer_at, wait = row
-        if offer is None:
-            reason = wait or f"no cached offer for on-demand {demand.name!r} yet"
-            raise EtudeError("ondemand_offer_unavailable", 409, detail=reason)
-        records = tuple(submitted_run(run, target, at) for run in runs)
+        offer = terms = offer_at = None
+        if (demand := prepared.demand) is not None and (account := prepared.account) is not None:
+            row = self._db.execute(
+                "SELECT offer,offer_observed_at,wait FROM ondemands WHERE name=%s",
+                (demand.name,),
+            ).fetchone()
+            if row is None:
+                raise RuntimeError("on-demand disappeared while quoting")
+            cached, offer_at, wait = row
+            if cached is None:
+                reason = wait or f"no cached offer for on-demand {demand.name!r} yet"
+                raise EtudeError("ondemand_offer_unavailable", 409, detail=reason)
+            offer = Offer.model_validate(cached).priced(account)
+            terms = RentalTerms.for_provider(account.kind)
         try:
             quote = Scheduler(self, {}, clock=lambda: at).preview(
-                records,
-                limit_usd=ask,
-                offer=Offer.model_validate(offer).priced(account),
-                terms=RentalTerms.for_provider(account.kind),
+                prepared.records,
+                limit_usd=ask if prepared.target.rent is not None else None,
+                offer=offer,
+                terms=terms,
             )
         except LauncherError as error:
             reason = str(error).removesuffix("; etude queue would wait")
@@ -839,14 +894,11 @@ class PostgresLauncherStore(LauncherStore):
     def submit_request(self, order: LaunchOrder) -> LaunchAdmission:
         archive = order.archive()
         with self._db.transaction():
-            runs, demand, _ = self._prepare_order(order)
-            target = Target(rent=demand.name)
             now = self._clock()
+            prepared = self._prepare_order(order, now)
+            target = prepared.target
             launch = Launch(
-                id=uuid4().hex,
-                created_at=now,
-                target=target,
-                requests=tuple(LaunchRequest.for_run(run, target) for run in runs),
+                id=uuid4().hex, created_at=now, target=target, requests=prepared.requests
             )
             ask = sum((request.ask_usd for request in launch.requests), Decimal(0))
             self.claim_launch(
@@ -855,16 +907,22 @@ class PostgresLauncherStore(LauncherStore):
                 lambda requests, at: self._check_spending(order.experiment, ask),
             )
             self.finish_preparation(launch.id, self._clock)
-            records = tuple(submitted_run(run, target, now, queued=True) for run in runs)
-            self.launch(records, launch=launch.id, clock=self._clock, source_archive=archive)
+            self.launch(
+                prepared.records,
+                launch=launch.id,
+                clock=self._clock,
+                source_archive=archive,
+                declaration=order.declaration,
+            )
         admitted = []
-        for run in records:
+        for run in prepared.records:
             assert run.uid is not None
             admitted.append(
                 ControlRun(
                     uid=run.uid,
                     address=run.id,
                     experiment=run.experiment,
+                    pool=target.pool,
                     rent=target.rent,
                     state="queued",
                 )
@@ -889,7 +947,7 @@ class PostgresLauncherStore(LauncherStore):
     def control_status(self, at: datetime) -> ControlStatus:
         runs = self._records(
             ControlRun,
-            f"""SELECT e.uid,r.id AS address,e.experiment,r.rent,r.cancel_requested_at,
+            f"""SELECT e.uid,r.id AS address,e.experiment,r.pool,r.rent,r.cancel_requested_at,
                        a.id AS attempt,a.machine,
                        {_ACTIVE_STATE} AS state
                 FROM launcher_runs r JOIN runs e ON e.uid=r.run_uid

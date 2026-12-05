@@ -594,18 +594,18 @@ def test_operator_quotes_and_admits_under_the_shared_ceiling(
             "rent": "gpu",
             "runs": [request.model_dump(mode="json")],
         }
-        for route in ("/api/quote", "/api/launch"):
-            with pytest.raises(EtudeError, match=r"invalid_request.*pool: Extra"):
-                operator_request(signer, "POST", route, body={**quote_body, "pool": "owned"})
-            with pytest.raises(EtudeError, match=r"invalid_request.*rent: Field required"):
-                operator_request(
-                    signer, "POST", route, body={"experiment": "demo", "runs": quote_body["runs"]}
-                )
+        route = "/api/quote"
+        with pytest.raises(EtudeError, match=r"invalid_request.*no pool named 'owned'"):
+            operator_request(signer, "POST", route, body={**quote_body, "pool": "owned"})
+        with pytest.raises(EtudeError, match=r"invalid_request.*no default; name a pool"):
+            operator_request(
+                signer, "POST", route, body={"experiment": "demo", "runs": quote_body["runs"]}
+            )
         encoded_archive = b64encode(b"fixture private archive").decode()
         run_body = request.model_dump(mode="json")
         for changed, reason in (
             ({"job": {**job.model_dump(mode="json"), "max_usd": None}}, "job needs max_usd"),
-            ({"resume": True}, "hosted admission requires new runs"),
+            ({"resume": True}, "no run named"),
             ({"seed": encoded_archive}, r"runs\.0\.seed: Input should be a valid integer"),
             (
                 {
@@ -742,7 +742,7 @@ def test_operator_quotes_and_admits_under_the_shared_ceiling(
         assert all(table not in queries for table in ("source_archives", "run_files", "run_charts"))
         assert status["runs"] == admitted["runs"]
         assert isinstance(admitted["runs"], list)
-        assert "pools" not in status and "pool" not in admitted["runs"][0]
+        assert "pools" not in status and admitted["runs"][0]["pool"] is None
         assert status["warning"] == "work is waiting and no pass has completed in 30 seconds"
         assert status["rentals"] == []
         assert status["diagnostics"] == []

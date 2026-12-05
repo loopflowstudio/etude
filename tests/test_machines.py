@@ -49,6 +49,7 @@ from etude.push import (
     AttemptContext,
     AttemptExit,
     AttemptObservation,
+    ExperimentCapture,
     IssuerKey,
     MachineCredential,
     MachineGPU,
@@ -61,7 +62,13 @@ from etude.push import (
     post_machine_join,
     put_heartbeat,
 )
-from etude.server.control import PostgresLauncherStore
+from etude.server.control import (
+    ControlQuote,
+    LaunchAdmission,
+    LaunchOrder,
+    PostgresLauncherStore,
+    QuoteRequest,
+)
 from etude.server.journal import PostgresJournal
 from etude.server.keys import (
     configured_encryption_keyring,
@@ -70,7 +77,7 @@ from etude.server.keys import (
     run_issuer,
 )
 from etude.server.schema import _migrations, head
-from etude.spec import Job
+from etude.spec import Job, RunRequest, Runtime
 from tests.launch.fake import L4, Clock, FakeService
 from tests.test_control_plane import _browser_ask
 from tests.test_server import (
@@ -1041,6 +1048,27 @@ def test_a_run_that_may_rent_takes_a_free_joined_machine_first(
         assert pool.rentals.creates == 0 and pool.rentals.offers == 0
 
 
+def test_a_cuda_job_waits_for_a_joined_machine_that_reported_cuda(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        scheduler = pool.scheduler
+        cuda = Job(
+            command="true",
+            max_hours=1,
+            experiment="demo",
+            runtime=Runtime(python="python3", cuda="12.4"),
+        )
+        (run,) = scheduler.queue(cuda, "mini")
+        scheduler.tick()
+        assert scheduler.read(run).reason == "waiting for mini: no free machine with CUDA"
+        with pytest.raises(LauncherError, match="no free machine with CUDA"):
+            scheduler.launch(cuda.model_copy(update={"name": "now"}), "mini")
+        pool.db.execute("""UPDATE machines SET hardware = hardware || '{"accelerator": "cuda"}'""")
+        scheduler.tick()
+        assert [a.machine for a in scheduler.attempts(run)] == ["mini-host"]
+
+
 def test_a_cancelled_run_whose_host_goes_silent_settles_cancelled(
     postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1117,6 +1145,51 @@ def test_operators_create_and_change_pools_over_http(
         with pytest.raises(EtudeError) as unknown:
             operator_request(signer, "PUT", "/api/pools/mini", body={"storage": "nowhere"})
         assert unknown.value.status == 422
+
+
+def test_operators_quote_launch_and_resume_pool_runs_over_http(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        scheduler = pool.scheduler
+        signer = ServerSigner.configured()
+        assert signer is not None
+        failing = Job(command="exit 3", max_hours=1, max_attempts=1, experiment="demo")
+        order = QuoteRequest(experiment="demo", pool="mini", runs=(RunRequest(job=failing),))
+        quote = ControlQuote.model_validate(
+            operator_request(signer, "POST", "/api/quote", body=order)
+        )
+        assert [m.machine for m in quote.machines] == ["mini-host"]
+        assert quote.ask_usd == 0 and quote.offer_observed_at is None
+        unbounded = RunRequest(job=Job(command="true", experiment="demo"))
+        with pytest.raises(EtudeError, match="needs max_hours"):
+            operator_request(
+                signer, "POST", "/api/quote", body=order.model_copy(update={"runs": (unbounded,)})
+            )
+
+        declared = ExperimentCapture(experiment="demo", declared_at=datetime.now(UTC), body="{}")
+        launch = LaunchOrder(**dict(order), declaration=declared)
+        (admitted,) = LaunchAdmission.model_validate(
+            operator_request(signer, "POST", "/api/launch", body=launch)
+        ).runs
+        assert (admitted.pool, admitted.rent, admitted.state) == ("mini", None, "queued")
+        run = admitted.address
+        _until(pool.step, lambda: scheduler.read(run).done)
+        assert scheduler.read(run).outcome == "failed"
+        stored = pool.db.execute("SELECT experiment FROM launcher_experiment_declarations")
+        assert stored.fetchall() == [("demo",)]
+
+        fixed = Job(command="true", max_hours=1, max_attempts=2, experiment="demo")
+        resume = RunRequest(job=fixed, id=run, resume=True)
+        (again,) = LaunchAdmission.model_validate(
+            operator_request(
+                signer, "POST", "/api/launch", body=order.model_copy(update={"runs": (resume,)})
+            )
+        ).runs
+        assert again.uid == admitted.uid
+        _until(pool.step, lambda: scheduler.read(run).done)
+        assert scheduler.read(run).outcome == "succeeded"
+        assert len(scheduler.attempts(run)) == 2
 
 
 def test_join_token_binds_only_an_existing_pool(postgres: str) -> None:

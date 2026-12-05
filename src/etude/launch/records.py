@@ -463,6 +463,12 @@ class Machine(Record):
     deleted_at: datetime | None = None  # only a rented machine is ever deleted
     off: bool = False  # a joined machine its owner turned off: it takes no new work
     online: bool = True  # False for a joined machine whose host stopped or went quiet
+    accelerator: Literal["cuda", "metal", "cpu"] | None = None  # a joined host's last report
+
+    def accepts(self, job: Job) -> bool:
+        """A job pinned to a CUDA build runs on a joined host only if it reported CUDA."""
+        cuda = job.runtime is not None and job.runtime.cuda is not None
+        return not cuda or self.kind != "joined" or self.accelerator == "cuda"
 
     @property
     def supply(self) -> str:

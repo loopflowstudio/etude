@@ -294,6 +294,25 @@ def submitted_run(
     )
 
 
+def resubmitted_run(prior: RunRecord, run: RunRequest, target: Target) -> RunRecord:
+    """Take up an existing run with a prepared request; its UID and history stay."""
+    return prior.model_copy(
+        update={
+            "submission": prior.launch.model_copy(
+                update={
+                    "spec": run.job,
+                    "source": run.source,
+                    "pool": target.pool,
+                    "rent": target.rent,
+                    "cancel_requested_at": None,
+                    "params": dict(run.params),
+                    "smoke": run.smoke,
+                }
+            )
+        }
+    )
+
+
 def line(source: SourcePosition | None, commit: str) -> str:
     """Where a run's source sits in history, in words.
 
