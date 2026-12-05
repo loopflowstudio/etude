@@ -278,9 +278,11 @@ The host needs Python 3.12, `uv`, and the base `etude-sdk` install.
 - **Storage-less vs storage-backed pools.** A pool without `--storage` needs no
   bucket credentials anywhere: live metrics, console tails and inline evaluation
   Parquet (up to 32 MiB) stream to Etude Server, while full outputs and
-  checkpoints remain on the joined host's disk. Retries or continuations that
-  need a run folder stored only on one machine wait for that machine. Pass
-  `--storage NAME` on `pool add` to give joined workers scoped bucket grants so
+  checkpoints remain on the joined host's disk. To follow the retained job
+  console, run `etude logs --run ADDRESS --job-only --follow`. Startup and
+  worker logs stay on the host unless the pool has storage. Retries or
+  continuations that need a run folder stored only on one machine wait for that
+  machine. Pass `--storage NAME` on `pool add` to give joined workers scoped bucket grants so
   checkpoints and outputs are delivered to S3 or R2 just like cloud rentals.
 - **Disk cleanup and outages.** After an attempt finishes, Etude deletes its
   working trees (`src/`, `prepared-source/`, `prepared-inputs/` and `inputs/`)

@@ -14,6 +14,7 @@ def upgrade() -> None:
     # the outbox is written, so a host that never answers reads as gone.
     # A pool's `storage` holds its runs' folders, so they can move between its
     # machines; its machines then speak the bucket journal as rentals do.
+    # Pin the console's source for each started session, even if its pool later changes storage.
     # A machine enters a pool only by joining, so a `local` or `ssh` row (only
     # development fixtures made them) becomes a joined machine that has not yet
     # sent a heartbeat.
@@ -27,7 +28,9 @@ def upgrade() -> None:
         ALTER TABLE sessions
             ADD COLUMN outbox bytea,
             ADD COLUMN report jsonb,
-            ADD COLUMN reported_at timestamptz;
+            ADD COLUMN reported_at timestamptz,
+            ADD COLUMN pushed_console boolean NOT NULL DEFAULT false;
+        ALTER TABLE attempts ADD COLUMN observed_at timestamptz;
         CREATE TABLE rental_requests (
             id text PRIMARY KEY,
             ondemand text NOT NULL REFERENCES ondemands(name),

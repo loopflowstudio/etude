@@ -408,10 +408,11 @@ class AttemptContext(Record):
 
 
 class ConsoleObservation(Record):
-    position: int = Field(ge=0, le=2**63 - 1)
+    position: int = Field(ge=0, le=2**63 - 1)  # raw file bytes, for the ingest fence
     body: str
     gaps: bool
     complete: bool
+    text_offset: int = Field(default=0, ge=0, le=2**63 - 1)  # sanitized characters before body
 
 
 class AttemptStatus(Record):

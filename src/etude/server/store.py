@@ -703,7 +703,8 @@ class ServerStore:
             # Render headers on every tab without reading a retained console or job config.
             accepted = db.execute(
                 """UPDATE attempts SET producer_seq=%s,console_position=%s,finished=%s,
-                   summary=CASE WHEN controller_exit IS NULL THEN %s ELSE summary END,observation=%s
+                   summary=CASE WHEN controller_exit IS NULL THEN %s ELSE summary END,
+                   observation=%s,observed_at=statement_timestamp()
                    WHERE run_uid=%s AND number=%s
                    AND producer_seq < %s AND console_position <= %s
                    AND ((NOT finished AND controller_exit IS NULL) OR %s)

@@ -267,6 +267,10 @@ settling an attempt. It gives the request up to one second and records failures
 in the run's diagnostics. The exit can be recorded before the worker has
 published any tracking data. The exit endpoint preserves the worker sequence and
 console cursors. Ownership and attempt fencing apply to run evidence.
+For a joined session without a bucket journal, operator log reads use the
+allocated attempt's published console and its database receipt time. The
+console's raw byte position fences publication. Its retained text has a
+separate character offset for `--follow`, and only the producer closes it.
 
 ## Control-plane API
 
@@ -384,7 +388,7 @@ admitted = operator_request(
 | `POST /api/ondemands/{name}/rent` | `OperatorGrant` (ask) | Store a `rental_requests` row (`hours`, optional `max_usd`) and return its `RentalRequest`; `404 ondemand_not_found`. The provisioner takes each request once and settles it with the kept machine or a refusal; `GET /api/status` lists waiting requests and those refused in the last day. A request taken by a provisioner that then stopped is refused, never retried. |
 | `GET /api/status` | `OperatorGrant` (read) | Return `default_target`, `pools` (with member machines & `off`), `machines` (joined + active rentals), `storages`, `providers`, `ondemands` (with cached `offer`, `offer_observed_at` and nullable `wait`), `spending`, `runs`, `rentals`, `observed_at`, the last completed pass, and up to 20 sanitized diagnostics ordered by `last_seen_at`. |
 | `GET /api/runs` | `OperatorGrant` (read) | Filtered `RunStandings` (`experiment`, `job`, `done`, `ids`) returning `Standing` (`RunRecord` + `Status`) and `finishing` run IDs. |
-| `GET /api/logs` | `OperatorGrant` (read) | Filtered `LogSnapshot` (`run`, `machine`, `experiment`, `job`) merging `log_streams`, `attempts.observation->console` and `diagnostics`. |
+| `GET /api/logs` | `OperatorGrant` (read) | `LogSnapshot` for one `run` or `machine`, using retained journal streams, published joined-job consoles and diagnostics. |
 | `GET /api/outputs` | `OperatorGrant` (read) | `RunFiles` for one `run`: its latest attempt, session, machine and the `Storage` it delivered to (`null` in a storage-less pool). `etude fetch` then reads the attempt's outputs or `out` members from that bucket with the laptop's own storage credentials and checks each digest; Web holds no bucket key. `404 run_not_found`, `409 run_not_started`. |
 | `GET /api/usage` | `OperatorGrant` (read) | Filtered `Usage` (`run`, `machine`) from Postgres `transfers`. |
 | `GET /api/machines` | `OperatorGrant` (read) | Full machine status list (`all=0\|1`) covering joined hosts and active/ended rentals. |

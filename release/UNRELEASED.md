@@ -56,6 +56,10 @@ to `ETUDE_SERVER_URL`. Standalone local commands (`check`, `smoke`, `train`,
   `etude fetch` asks the server where the latest attempt delivered its files
   and reads and verifies the named file using your laptop's own S3/R2
   credentials (pools without storage report the machine instead).
+- **Joined job logs without a bucket.** `etude logs --run ADDRESS --job-only
+  --follow` streams the console Etude Server retained and exits after receiving
+  the job's final output and settlement. Startup and worker logs stay on the
+  host in pools without storage.
 - **Removed dual-controller stack.** `launcher.sqlite`, `etude controller`
   (`show`, `set`, `unset`, `run`, `upgrade`), `etude machine add`,
   `etude push run` / `etude.push_run`, `etude.launch.database`, SSH host

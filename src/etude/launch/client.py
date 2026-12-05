@@ -407,7 +407,7 @@ def cancel(run: str) -> Status:
 
 
 def logs(*, run: str | None = None, machine: str | None = None) -> LogSnapshot:
-    """Evidence Etude Server retains; its provisioner collects it from machines."""
+    """Read log evidence from Etude Server without reaching the machines."""
     return server().logs(run=run, machine=machine)
 
 

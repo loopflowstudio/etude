@@ -68,9 +68,10 @@ class PostgresJournal:
         with self._db.transaction():
             name = self._machine(packet.session)
             self._db.execute(
-                """UPDATE sessions SET outbox=%s, reported_at=statement_timestamp()
+                """UPDATE sessions SET outbox=%s, reported_at=statement_timestamp(),
+                   pushed_console=%s
                    WHERE id=%s AND outbox IS NULL""",
-                (seal_outbox(self._keyring(), name, outbox), packet.session),
+                (seal_outbox(self._keyring(), name, outbox), bootstrap is None, packet.session),
             )
 
     def prepare(

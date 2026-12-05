@@ -36,6 +36,7 @@ from etude.launch.records import (
     Hardware,
     Launch,
     LaunchRequest,
+    LogChunk,
     LogSnapshot,
     LogStream,
     Machine,
@@ -85,7 +86,7 @@ from etude.launch.source import address_runs, resubmitted_run, submitted_run, va
 from etude.launch.storage.bucket import longest_grant
 from etude.launch.store import LauncherStore
 from etude.launch.usage import Transfer, Usage
-from etude.push import ExperimentCapture
+from etude.push import ConsoleObservation, ExperimentCapture
 from etude.records import Cause, Outcome, RunRecord, RunWriter, Tally
 from etude.server.billing import billing_hours
 from etude.server.schema import check
@@ -2000,8 +2001,52 @@ class PostgresLauncherStore(LauncherStore):
             (stream.id, _json(stream)),
         )
 
-    def log(self, identity: str) -> LogStream | None:
-        return self._body(LogStream, "SELECT body FROM log_streams WHERE id=%s", identity)
+    def journal_logs(self, identities: Sequence[str]) -> dict[str, LogStream]:
+        if not identities:
+            return {}
+        return {
+            identity: LogStream.model_validate(body)
+            for identity, body in self._db.execute(
+                "SELECT id,body FROM log_streams WHERE id=ANY(%s)", (list(identities),)
+            )
+        }
+
+    def pushed_logs(self, attempts: Sequence[RunAttempt]) -> dict[str, LogStream]:
+        """Project joined job streams from their existing evidence, without copying it."""
+        selected = {attempt.id: attempt for attempt in attempts}
+        if not selected:
+            return {}
+        streams: dict[str, LogStream] = {}
+        for identity, observed_at, body in self._db.execute(
+            # Probe the selected attempt, not the run's history of published consoles.
+            """SELECT t.id,a.observed_at,a.console
+               FROM launcher_attempts t JOIN launcher_runs r ON r.id=t.run
+               JOIN LATERAL (
+                   SELECT observed_at,observation->'console' AS console FROM attempts
+                   WHERE run_uid=r.run_uid AND number=t.number AND attempt_id=t.id LIMIT 1
+               ) a ON a.console<>'null'::jsonb
+               WHERE t.id=ANY(%s)""",
+            (list(selected),),
+        ):
+            attempt = selected[identity]
+            console = ConsoleObservation.model_validate(body)
+            stream_id = f"{attempt.session}/{attempt.id}"
+            streams[stream_id] = LogStream(
+                id=stream_id,
+                producer="job",
+                session=attempt.session,
+                attempt=attempt.id,
+                machine=attempt.machine,
+                chunks=(LogChunk(offset=console.text_offset, text=console.body),)
+                if console.body
+                else (),
+                position=console.text_offset + len(console.body),
+                observed_at=observed_at,
+                received=True,
+                complete=console.complete,
+                truncated=console.gaps,
+            )
+        return streams
 
     def _stage_source_archive(self, body: bytes) -> str:
         digest = sha256(body).hexdigest()

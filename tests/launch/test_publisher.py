@@ -244,7 +244,7 @@ def test_publisher_dates_progress_independently_of_heartbeats_and_retries(
         (journal / "log").write_text("Still working\n")
         observe()
         console = receiver.observations[-1]
-        assert console.console and console.console.body == "Still working"
+        assert console.console and console.console.body == "Still working\n"
         assert console.progress_idle_seconds == 121
 
         result.write_text(RunProgress(writers=(writer,), clocks={"steps": 1}).model_dump_json())
@@ -265,23 +265,30 @@ def test_publisher_dates_progress_independently_of_heartbeats_and_retries(
 
 
 def test_console_tail_drops_a_partial_first_line_and_keeps_the_final_line() -> None:
-    tail = ConsoleTail(start=17)
+    tail = ConsoleTail()
+    tail.write(b"first\n")
+    first = tail.observation(complete=False)
+    tail.skip_to(17)
     tail.write(b"partial ")
     tail.write(b"line\nready\nwork")
     live = tail.observation(complete=False)
-    assert live.body == "ready" and live.gaps and not live.complete
+    assert live.body == "ready\n" and live.gaps and not live.complete
     tail.write(b" done")
     final = tail.observation(complete=True)
-    assert final.body == "ready\nwork done" and final.gaps and final.complete
+    assert final.body == "ready\nwork done\n" and final.gaps and final.complete
     assert final.position == 17 + len(b"partial line\nready\nwork done")
+    assert live.text_offset == final.text_offset == len(first.body) + 1
 
 
-@pytest.mark.parametrize(("max_bytes", "body"), [(4, "x"), (None, "��\nx")])
-def test_console_byte_limit_counts_retained_text(max_bytes: int | None, body: str) -> None:
+@pytest.mark.parametrize(("max_bytes", "body", "offset"), [(4, "x\n", 3), (None, "��\nx\n", 0)])
+def test_console_byte_limit_counts_retained_text(
+    max_bytes: int | None, body: str, offset: int
+) -> None:
     tail = ConsoleTail(max_bytes=max_bytes)
     tail.write(b"\xff\xff\nx")
     seen = tail.observation(complete=True)
     assert seen.body == body and seen.position == 4
+    assert seen.text_offset == offset
     assert seen.gaps == (max_bytes is not None)
 
 

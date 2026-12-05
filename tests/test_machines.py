@@ -45,11 +45,13 @@ from etude.home import home
 from etude.launch import client
 from etude.launch.executor import Executor, ProviderService
 from etude.launch.logging import log_to
+from etude.launch.logs import LogCursor
 from etude.launch.provisioner.machines import OwnedMachine, Safeguards
-from etude.launch.records import Offer, OnDemand, Pool, Provider, Storage, Target
+from etude.launch.records import LogStream, Offer, OnDemand, Pool, Provider, Storage, Target
 from etude.launch.rental import AutomaticRental
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import (
+    ConsoleTail,
     ControlQuote,
     LaunchAdmission,
     LaunchOrder,
@@ -64,6 +66,7 @@ from etude.push import (
     AttemptContext,
     AttemptExit,
     AttemptObservation,
+    ConsoleObservation,
     IssuerKey,
     MachineCredential,
     MachineGrant,
@@ -73,6 +76,7 @@ from etude.push import (
     ServerSigner,
     decode_base64url,
     operator_request,
+    post_observation,
     put_heartbeat,
 )
 from etude.records import Clock as RecordClock
@@ -89,6 +93,7 @@ from etude.server.keys import (
 from etude.server.provisioner import rent_requested, run_provisioner
 from etude.server.schema import _migrations, head
 from etude.spec import Job, RunRequest, Runtime, Until
+from tests.launch.counting import query_plan
 from tests.launch.fake import L4, Clock, FakeService
 from tests.launch.test_runpod_machines import Storage as BucketFixture
 from tests.served import HARDWARE, KEY, JoinedHost, join_host, live_server
@@ -995,6 +1000,74 @@ def test_joined_machine_runs_pool_work_without_server_credentials(
         assert b"mini-host" not in bytes(sealed) and command.encode() not in bytes(sealed)
 
 
+def test_joined_console_follows_retained_positions_and_only_closes_on_final_output(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        (run,) = pool.scheduler.queue(Job(command="true", max_hours=1, experiment="demo"), "mini")
+        pool.scheduler.tick()
+        beat = MachineHeartbeat(hardware=HARDWARE).model_dump_json().encode()
+        reply = put_heartbeat(pool.joined.signer, "mini-host", beat, seconds=5)
+        (outbox,) = MachineReply.model_validate_json(reply).sessions
+        (target,) = outbox.grants.values()
+        (attempt,) = pool.scheduler.attempts(run)
+        cursor = LogCursor()
+        started_at = datetime.now(UTC)
+
+        def publish(sequence: int, console: ConsoleObservation, *, done: bool = False) -> None:
+            observation = AttemptObservation(
+                producer_seq=sequence,
+                phase="done" if done else "running",
+                started_at=started_at,
+                finished_at=datetime.now(UTC) if done else None,
+                outcome="succeeded" if done else None,
+                cause=None,
+                exit_code=0 if done else None,
+                clocks={},
+                tally=None,
+                context=target.context,
+                console=console,
+            )
+            post_observation(target, observation, seconds=5)
+
+        def read_job() -> LogStream:
+            (stream,) = (s for s in client.logs(run=run).streams if s.producer == "job")
+            return stream
+
+        assert not read_job().received
+        tail = ConsoleTail(max_bytes=46)
+        publish(1, tail.observation(complete=False))
+        silent = read_job()
+        assert silent.received and silent.text == "" and not silent.complete
+        assert silent.observed_at is not None
+
+        tail.write("café\ntoken=fixture-value-to-omit\n".encode())
+        publish(2, tail.observation(complete=False))
+        assert "".join(cursor.changes(read_job())) == "café\ntoken=[redacted]\n"
+        tail.write("new: 雪\nlast complete line\n".encode())
+        publish(3, tail.observation(complete=False), done=True)
+        exited = read_job()
+        assert exited.truncated and not exited.complete
+        assert "".join(cursor.changes(exited)) == "new: 雪\nlast complete line\n"
+        publish(4, tail.observation(complete=True), done=True)
+        closed = read_job()
+        assert closed.complete and "".join(cursor.changes(closed)) == ""
+        assert closed.id == f"{attempt.session}/{attempt.id}"
+
+        # Read just the selected allocation and its one evidence row out of attempt history.
+        store = PostgresLauncherStore(pool.db)
+        plan = query_plan(store, lambda: store.pushed_logs([attempt]))
+        assert any("Index Scan using launcher_attempts_pkey" in row for row in plan), "\n".join(
+            plan
+        )
+        assert any(
+            "Index Cond:" in row
+            and "run_uid = r.run_uid" in row
+            and ("attempt_id = t.id" in row or "number = t.number" in row)
+            for row in plan
+        ), "\n".join(plan)
+
+
 def test_cancelling_a_joined_run_stops_its_worker(
     postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1161,7 +1234,8 @@ def test_a_pool_with_storage_runs_its_work_through_a_courier(
             **Pool(name="mini", storage="bucket").model_dump(mode="json")
         }
         job = Job(
-            command='test -f "$ETUDE_SOURCE_DIR/train.txt" && echo kept > "$ETUDE_OUTPUT_DIR/r.txt"',
+            command='test -f "$ETUDE_SOURCE_DIR/train.txt" '
+            '&& echo kept > "$ETUDE_OUTPUT_DIR/r.txt" && echo bucket-console',
             max_hours=1,
             max_attempts=1,
             experiment="demo",
@@ -1210,6 +1284,8 @@ def test_a_pool_with_storage_runs_its_work_through_a_courier(
         _until(step, lambda: scheduler.read(run).done)
         assert scheduler.read(run).outcome == "succeeded"
         assert [a.machine for a in scheduler.attempts(run)] == ["mini-host"]
+        (stream,) = (s for s in client.logs(run=run).streams if s.producer == "job")
+        assert "bucket-console\n" in stream.text
 
         # Etude Server names where the files are; this computer's own keys read them.
         monkeypatch.setattr(client, "open_bucket", lambda *args, **kwargs: bucket)

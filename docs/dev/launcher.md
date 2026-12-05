@@ -86,14 +86,16 @@ and `.runs` identify the retained evidence when admission fails.
 `etude logs` is a read: one HTTP request (`GET /api/logs`) to Etude Server
 returning retained `log_streams`, `attempts` console tails and `diagnostics`
 with each stream's collection time, with no provider or bucket call behind it.
-Each provisioner pass retains a running job's new output at most every 30
-seconds and a stream's last output when its session ends; each read takes at
-most the supply's `log_seconds`, or 30 seconds without one. `--follow` is the
+For bucket journals, the provisioner retains new job output at most every 30
+seconds and final output when the session ends. Collection uses the supply's
+`log_seconds`, or 30 seconds without one. In a pool without storage, the
+worker publishes a bounded job console directly to Etude Server. Startup and
+worker logs remain on the host. `--follow` is the
 wait: it polls Etude Server incrementally until the snapshot is complete, with
-no time limit unless `--timeout 30` bounds it; in Python,
-`logs(run=..., refresh=True, timeout=30)` polls once. Follow uses the same
-selection and absolute positions in each sanitized producer, stops at its time
-limit, and never schedules or retries work. It prints new evidence without
+no time limit unless `--timeout 30` bounds it. Use `--job-only --follow` to
+wait for the jobs' final output without waiting for startup or worker logs.
+Follow uses positions in each sanitized producer, stops at its time limit,
+and never schedules or retries work. It prints new evidence without
 replaying already seen output. Job exit alone does not close startup or cleanup
 producers. A queued run or a missing final stream is incomplete.
 
@@ -101,7 +103,8 @@ Headers distinguish output not received, a silent producer, retrieval failure an
 retention truncation. A failed refresh returns the last received content with its
 collection time. Startup snapshots and scheduler log caches retain at most 1 MiB
 of text per stream: opening milestones and a recent tail, with omitted positions
-marked. Worker observations retain producer timestamps separately from scheduler
+marked. Direct job consoles keep at most 500 recent lines within the same byte
+limit. Worker observations retain producer timestamps separately from scheduler
 observation times; clocks on different machines do not establish a total order.
 
 Bootstrap uses a write-only capability for one log object, independent of reading

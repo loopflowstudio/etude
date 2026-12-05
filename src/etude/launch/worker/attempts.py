@@ -643,9 +643,9 @@ class AttemptJournal:
         with stream:
             # Snapshot the end so a noisy producer cannot monopolize publication.
             end = os.fstat(stream.fileno()).st_size
-            if end - self._tail.position > LIMIT:
-                self._tail = ConsoleTail(end - LIMIT)
             tail = self._tail
+            if end - tail.position > LIMIT:
+                tail.skip_to(end - LIMIT)
             stream.seek(tail.position)
             while tail.position < end:
                 chunk = stream.read(min(end - tail.position, 65536))

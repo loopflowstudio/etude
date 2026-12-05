@@ -1527,19 +1527,42 @@ class Scheduler:
     def _collect_logs(
         self, sessions: Sequence[Session], attempts: Sequence[RunAttempt], timeout: float | None
     ) -> tuple[LogStream, ...]:
+        pushed = self._pushed_logs(sessions, attempts)
         with limit_time(timeout):
             return tuple(
-                self._collect_log(session, attempt, producer)
+                (
+                    pushed.get(f"{session.id}/{attempt or producer}")
+                    or self._unreceived(session, attempt, producer)
+                )
+                if session.pushed_console
+                else self._collect_log(session, attempt, producer)
                 for session, attempt, producer in self._producers(sessions, attempts)
             )
 
     def _retained_logs(
         self, sessions: Sequence[Session], attempts: Sequence[RunAttempt]
     ) -> tuple[LogStream, ...]:
+        producers = tuple(self._producers(sessions, attempts))
+        streams = self._store.journal_logs(
+            [
+                f"{session.id}/{attempt or producer}"
+                for session, attempt, producer in producers
+                if not session.pushed_console
+            ]
+        )
+        streams.update(self._pushed_logs(sessions, attempts))
         return tuple(
-            self._store.log(f"{session.id}/{attempt or producer}")
+            streams.get(f"{session.id}/{attempt or producer}")
             or self._unreceived(session, attempt, producer)
-            for session, attempt, producer in self._producers(sessions, attempts)
+            for session, attempt, producer in producers
+        )
+
+    def _pushed_logs(
+        self, sessions: Sequence[Session], attempts: Sequence[RunAttempt]
+    ) -> dict[str, LogStream]:
+        direct = {session.id for session in sessions if session.pushed_console}
+        return self._store.pushed_logs(
+            [attempt for attempt in attempts if attempt.session in direct]
         )
 
     @staticmethod
@@ -1570,7 +1593,8 @@ class Scheduler:
         self, session: Session, attempt: str | None, producer: LogProducer
     ) -> LogStream:
         """Refresh one producer under the caller's deadline, preserving its cached evidence."""
-        cached = self._store.log(f"{session.id}/{attempt or producer}")
+        identity = f"{session.id}/{attempt or producer}"
+        cached = self._store.journal_logs([identity]).get(identity)
         if cached is not None and cached.complete:
             return cached
         try:
@@ -3000,6 +3024,8 @@ class Scheduler:
         Fetches only when more of the log is stored, at most every
         `_JOB_LOG_SECONDS`. Each stored piece is read once per server.
         """
+        if session.pushed_console:
+            return  # The worker publishes directly; never collect or retain a second copy.
         size, at = self._job_logs.get(seen.attempt, (0, None))
         if seen.log_bytes == size:
             return
@@ -3011,6 +3037,8 @@ class Scheduler:
 
     def _final_logs(self, session: Session) -> None:
         """Retain each producer's last output, within the supply's `log_seconds`."""
+        if session.pushed_console:
+            return
         attempts = self._store.attempts(session=session.id)
         self._collect_logs((session,), attempts, self._log_seconds(session))
 

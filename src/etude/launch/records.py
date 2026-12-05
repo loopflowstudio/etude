@@ -596,6 +596,8 @@ class Session(Record):
     version: int
     autorun: bool = False
     hardware: Hardware | None = None
+    # A joined session without a bucket journal publishes its job console directly.
+    pushed_console: bool = False
 
 
 class Prepared(Record):

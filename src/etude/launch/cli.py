@@ -209,6 +209,7 @@ def logs(
     from etude.launch.client import logs as read_logs
     from etude.launch.client import standing
     from etude.launch.logs import LogCursor, render
+    from etude.launch.records import LogSnapshot
 
     if machine is not None and any(value is not None for value in (run, experiment, job)):
         raise typer.BadParameter("select a machine or runs")
@@ -221,13 +222,26 @@ def logs(
         if run is not None or machine is not None
         else [r.record.id for r in standing(experiment, job=job)]
     )
+
+    def read(identity: str | None) -> LogSnapshot:
+        snapshot = read_logs(run=identity, machine=machine)
+        if not job_only:
+            return snapshot
+        return snapshot.model_copy(
+            update={
+                "launches": (),
+                "diagnostics": (),
+                "streams": tuple(s for s in snapshot.streams if s.producer == "job"),
+            }
+        )
+
     if not follow:
-        snapshots = [read_logs(run=identity, machine=machine) for identity in runs]
-        sys.stdout.write("".join(render(snapshot, job_only=job_only) for snapshot in snapshots))
+        snapshots = [read(identity) for identity in runs]
+        sys.stdout.write("".join(render(snapshot) for snapshot in snapshots))
         if not all(snapshot.complete for snapshot in snapshots):
             print("retained evidence only; --follow waits for the rest")
         return
-    # Etude Server's provisioner collects evidence; following it rereads what it retained.
+    # Workers and the provisioner publish independently of this poll.
     cursors = {identity: LogCursor() for identity in runs}
     deadline = time.monotonic() + timeout if timeout else None
     while True:
@@ -237,9 +251,9 @@ def logs(
             if left is not None and left <= 0:
                 print("log time limit reached; incomplete")
                 return
-            snapshot = read_logs(run=identity, machine=machine)
+            snapshot = read(identity)
             complete = complete and snapshot.complete
-            sys.stdout.write(cursors[identity].render(snapshot, job_only=job_only))
+            sys.stdout.write(cursors[identity].render(snapshot))
         sys.stdout.flush()
         if complete:
             return

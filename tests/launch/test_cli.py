@@ -145,10 +145,9 @@ def test_a_job_file_launches_runs_and_continues_one_seed_on_its_host(
             assert result.outcome == "succeeded", live.scheduler.logs(run=result.run)
         done = run(capsys, "wait", *ids)
         assert all("done: succeeded, steps 26000" in line for line in done[:4])
-        assert any(
-            line.startswith("launch ") and line.endswith(": admitted")
-            for line in run(capsys, "logs", "--run", ids[3])
-        )
+        logs = run(capsys, "logs", "--run", ids[3])
+        assert any(line.startswith("launch ") and line.endswith(": admitted") for line in logs)
+        assert logs.count("arm = large seed 2 from 0 to 26000") == 1
 
         (empty,) = run(capsys, "status")
         assert empty.startswith("read at ")
@@ -165,6 +164,10 @@ def test_a_job_file_launches_runs_and_continues_one_seed_on_its_host(
         (result,) = wait(child, every=0.05, timeout=30)
         assert result.outcome == "succeeded", live.scheduler.logs(run=child)
         assert result.clocks["steps"] == 63000
+        followed = run(capsys, "logs", "--run", child, "--job-only", "--follow", "--timeout", "5")
+        assert followed.count("arm = large seed 2 from 26000 to 63000") == 1
+        assert any("collected final output" in line for line in followed)
+        assert not any("incomplete" in line or "retrieval failed" in line for line in followed)
         tracked = read(source, "capacity", child)
         assert tracked.points("start", "steps").y.tolist() == [26000]
         assert tracked.points("seed", "steps").y.tolist() == [2]

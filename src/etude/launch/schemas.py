@@ -250,22 +250,36 @@ def describe_attempt(session: Session, run: RunRecord) -> AttemptContext:
 class ConsoleTail:
     """Retain the latest whole sanitized lines for a hosted attempt's console."""
 
-    def __init__(self, start: int = 0, *, max_bytes: int | None = LIMIT) -> None:
-        self.position = start
+    def __init__(self, *, max_bytes: int | None = LIMIT) -> None:
+        self.position = 0
         self._max_bytes = max_bytes
-        self._gaps = self._skip_partial = start > 0
+        self._gaps = self._skip_partial = False
         self._lines: deque[str] = deque()
         self._size = 0
+        self._offset = 0
+        self._console = Console("job", retain=self._append)
+
+    def skip_to(self, position: int) -> None:
+        """Jump over an unscanned prefix without treating raw bytes as sanitized text."""
+        self.position = position
+        self._offset += sum(map(len, self._lines)) + 1  # one position marks the unknown gap
+        self._lines.clear()
+        self._size = 0
+        self._gaps = self._skip_partial = True
         self._console = Console("job", retain=self._append)
 
     def _append(self, line: str) -> None:
+        # A live snapshot ends at a line boundary, including its newline.
+        line += "\n"
         self._lines.append(line)
-        self._size += len(line.encode()) + 1
+        self._size += len(line.encode())
         self._gaps |= TRUNCATED in line
         while len(self._lines) > 500 or (
             self._max_bytes is not None and self._size > self._max_bytes
         ):
-            self._size -= len(self._lines.popleft().encode()) + 1
+            removed = self._lines.popleft()
+            self._size -= len(removed.encode())
+            self._offset += len(removed)
             self._gaps = True
 
     def write(self, body: bytes) -> None:
@@ -280,7 +294,11 @@ class ConsoleTail:
         if complete:
             self._console.write(b"", final=True)
         return ConsoleObservation(
-            position=self.position, body="\n".join(self._lines), gaps=self._gaps, complete=complete
+            position=self.position,
+            body="".join(self._lines),
+            gaps=self._gaps,
+            complete=complete,
+            text_offset=self._offset,
         )
 
 

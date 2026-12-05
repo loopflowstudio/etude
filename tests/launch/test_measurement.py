@@ -290,7 +290,7 @@ def test_reads_need_only_one_request_and_no_provider_keys(
         "availability": (["availability", "l4"], 19),
         "usage": (["usage", "--machine", machine], 5),
         "limits": (["limits"], 4),
-        "logs": (["logs", "--run", run], 12),
+        "logs": (["logs", "--run", run], 10),
     }
     declared = {
         command.callback.__name__
