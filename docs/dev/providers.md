@@ -354,9 +354,11 @@ the rental deadline. When the launcher notices a spot reclaim late, its cost
 estimate uses the quoted rate through the time it noticed the loss.
 
 The host schedules power-off for the rental deadline before fetching the signed,
-digest-checked boot script with `curl --tlsv1.3`. The URL expires at the startup
-deadline. The host also powers off when the worker exits. The scheduler can
-terminate the instance by its
+digest-checked boot script with `curl --tlsv1.3`. The bucket script carries the
+guardian, not the join token or storage links. Those capabilities go directly
+in EC2 user data and are inherited by the container. The boot script's URL
+expires at the startup deadline. The host also powers off when the worker
+exits. The scheduler can terminate the instance by its
 `etude-session` tag as the third path, and `RunInstances` carries the session
 id (with the zone, for a request that names one) as its idempotency token, so a
 lost reply never rents a second instance.

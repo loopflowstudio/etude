@@ -18,8 +18,13 @@ from etude.launch.provisioner.machines import (
     check_creation,
 )
 from etude.launch.provisioner.providers.ec2.api import EC2API, EC2Offer, Instance
-from etude.launch.provisioner.providers.host import container_boot, fetch_boot, user_data
-from etude.launch.provisioner.providers.startup import Startup
+from etude.launch.provisioner.providers.host import (
+    container_boot,
+    export_environment,
+    fetch_boot,
+    user_data,
+)
+from etude.launch.provisioner.providers.startup import Boot, Startup
 from etude.launch.records import GPU, STOCK_IMAGE, MachineTemplate, RentalTerms
 from etude.s3 import AlreadyThere, Bucket
 from etude.spec import Record
@@ -96,7 +101,12 @@ class EC2Machines(Machines):
             raise Refused("EC2 deadline or reserved budget does not cover this rental")
 
         image = self.template.image or STOCK_IMAGE
-        boot = container_boot(image.resolved, self._startup.prepare(request, image)).encode()
+        prepared = self._startup.prepare(request, image)
+        # Only the guardian needs the bucket for size. Keep join and signed
+        # storage capabilities in the provider's host user data.
+        environment = prepared.env.copy()
+        staged = Boot(env={"ETUDE_GUARDIAN": environment.pop("ETUDE_GUARDIAN")}, code=prepared.code)
+        boot = container_boot(image.resolved, staged, inherited=tuple(environment)).encode()
         sha = hashlib.sha256(boot).hexdigest()
         key = f"{self.prefix}/sessions/{request.session}/boot/{sha}"
         if datetime.now(UTC) >= cutoff:
@@ -104,7 +114,9 @@ class EC2Machines(Machines):
         script = user_data(
             request.deadline,
             "systemctl --no-block poweroff",
-            fetch_boot(self.bucket.get_url(key, cutoff), sha),
+            export_environment(environment)
+            + "\n"
+            + fetch_boot(self.bucket.get_url(key, cutoff), sha),
         ).encode()
         if len(script) > 16 * 1024:
             raise Refused("EC2 user data exceeds 16 KiB")

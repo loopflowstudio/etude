@@ -222,7 +222,15 @@ def test_retry_recovers_one_rental_and_waits_for_guest_shutdown(
     region, storage = Region(), Storage()
     keys = Keys(access_key="fixture", secret_key="fixture")
     api = EC2API(keys, "us-west-2", region)
-    bucket = Bucket("test", "us-west-2", keys, storage)
+    # All three signed URLs must fit in the 16 KiB provider payload even with
+    # a long STS session token.
+    session_token = base64.b64encode(hashlib.shake_256(b"session token").digest(1450)).decode()
+    bucket = Bucket(
+        "test",
+        "us-west-2",
+        Keys(access_key="fixture", secret_key="fixture", session_token=session_token),
+        storage,
+    )
     if spot_price:
         region.spot_price = spot_price
     template = MachineTemplate(provider="aws", gpu="L4", spot=spot_price is not None)
@@ -250,8 +258,17 @@ def test_retry_recovers_one_rental_and_waits_for_guest_shutdown(
     assert signed_url_expiry(url) == request.startup_deadline.replace(microsecond=0)
     boot = storage.objects[urlsplit(url).path.lstrip("/")]
     assert b"--gpus all" in boot and b"providers.watchdog" in boot
+    join = fixture_join(request.session, request.startup_deadline)
+    if any(join.token.encode() in body for body in storage.objects.values()):
+        pytest.fail("EC2 retained a raw join token in the bucket")
+    for name in ("ETUDE_JOIN_TOKEN", "ETUDE_PACKAGE_URL", "ETUDE_BOOTSTRAP_LOG_URL"):
+        assert f"export {name}=" in region.boot
+        assert f"export {name}=".encode() not in boot
+        assert f"--env {name}".encode() in boot
+    assert f"export ETUDE_JOIN_TOKEN={shlex.quote(join.token)}" in region.boot
+    assert "export ETUDE_GUARDIAN=" not in region.boot
     package = next(
-        line for line in boot.decode().splitlines() if line.startswith("export ETUDE_PACKAGE_URL=")
+        line for line in region.boot.splitlines() if line.startswith("export ETUDE_PACKAGE_URL=")
     )
     package_url = shlex.split(package)[-1].partition("=")[2]
     assert request.deadline is not None
