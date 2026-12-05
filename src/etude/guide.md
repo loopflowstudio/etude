@@ -9,14 +9,16 @@ Save the example below as `experiment.py` in a uv project with
 
 ```sh
 uv run etude check experiment.py
-uv run etude run experiment.py --open
+uv run etude run experiment.py
+uv run etude report experiment.py --open
 ```
 
 - `etude check` executes the declarations locally and prints planned runs
   and matches. Errors name the source line and include a fix when available.
   Pass `--source ./runs` to count remaining work from local results.
-- `etude run` trains, evaluates and writes the report in one command. With no
-  target flags it runs in process on this computer (with no database, keys,
+- `etude run` trains and evaluates in one command. With a configured Etude
+  Server it pushes live curves and report declarations. With no target flags
+  it runs in process on this computer (with no database, keys,
   git or network). Pass `--source DIR` to choose where those records go.
   With `--gpu NAME` it uses `ETUDE_STORAGE` unless you pass `--source`, probes
   providers whose keys are set,
@@ -28,8 +30,10 @@ uv run etude run experiment.py --open
   with `etude limit set` before renting with `--gpu`. Follow the printed
   `etude run --resume` command to recover failed or interrupted training
   and finish the experiment.
-- `etude train`, `etude eval` and `etude report` run those local steps
-  individually.
+- `etude train` and `etude eval` run those local steps individually.
+- `etude report` exports one self-contained HTML file. Use the experiment
+  file for authored panels or `--experiment NAME` for the default report.
+  `--source` reads from a directory or bucket and `--open` opens the export.
 - `etude launch` starts what fits and queues the rest (`--quote` prices the
   pass without submitting or renting); `etude queue` records intent without
   waiting for a provider. Running either again submits only missing work.
@@ -77,7 +81,9 @@ uv run etude run experiment.py --open
   `with evaluating(tournament, experiment=NAME, checkpoint=ref, resume=True) as run:`
   (from `etude.eval.tournament`) under `if __name__ == "__main__":`, call
   `run.play(play)` or `run.play_batch(play_batch)`, query with
-  `etude.statsdb(NAME)`, and render with `etude report --experiment NAME`.
+  `etude.statsdb(NAME)`, and export the default report with
+  `etude report --experiment NAME`. Use `etude.push_run(root=run.root)` or
+  `etude push run --root PATH` to add the results to a running server.
 - **Addresses and seeds.** Every declared run's address is
   `EXPERIMENT/JOB@SEED` (`EXPERIMENT` defaults to the file stem; `--experiment`
   overrides it). Training `seeds` must be nonempty and distinct; each makes an

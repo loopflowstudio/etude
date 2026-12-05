@@ -24,6 +24,21 @@ from etude.storage import DirectoryStorage, default_root
 from tests.run.storage import MeasuredStorage
 
 
+@pytest.mark.parametrize("module", ["check", "declarations"])
+def test_declaration_commands_do_not_import_the_page(module: str) -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            f"import sys; import etude.reconciler.{module}; assert 'etude.page' not in sys.modules",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_guide_lists_registered_commands(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["guide"]) == 0
     captured = capsys.readouterr()
@@ -127,7 +142,7 @@ def test_check_requires_distinct_names_for_short_eval_jobs(
     assert [panel["name"] for panel in result["evals"]] == ["comparisons", "longer"]
 
 
-def test_short_prototype_trains_evaluates_and_reports(
+def test_short_prototype_trains_and_evaluates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     file = Path(__file__).resolve().parents[1] / "examples/prototype.py"
@@ -151,9 +166,6 @@ def test_short_prototype_trains_evaluates_and_reports(
     assert panel["matches"] == 0
     assert main(["eval", str(file)]) == 0
     assert "eval prototype: nothing to play" in capsys.readouterr().out
-    # Report refreshes checkout imports. Keep that process separate from pytest's modules.
-    subprocess.run([sys.executable, "-m", "etude", "report", str(file)], check=True)
-    assert (tmp_path / "reports/prototype.html").is_file()
 
 
 def _experiment(folder: Path, *, module: str, play: str = "def play(match)") -> Path:
@@ -364,7 +376,11 @@ def test_check_reports_a_report_only_file(
         'from etude.report import Report\ntrain = "base@0"\ndef report(): return Report()\n'
     )
     assert main(["check", str(file)]) == 0
-    assert f"ok, report only: etude report {file}; nothing to launch" in capsys.readouterr().out
+    assert f"ok, report only: etude report {file}" in capsys.readouterr().out
+    assert main(["check", str(file), "--experiment", "variant", "--source", str(tmp_path)]) == 0
+    assert (
+        f"etude report {file} --experiment variant --source {tmp_path}" in capsys.readouterr().out
+    )
     assert main(["check", str(file), "--format", "json"]) == 0
     checked = json.loads(capsys.readouterr().out)
     assert checked["kind"] == "report_only"

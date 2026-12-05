@@ -597,11 +597,23 @@ played=0 skipped=100
 [(0, 0.55), (1, 0.43)]
 ```
 
-Render the default report without an experiment file:
+Export the default report for a script-driven evaluation by experiment name:
 
 ```sh
 uv run etude report --experiment prototype --open
 ```
+
+To see the results in the [Etude Server](tracking.md#etude-server), set
+`ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` and push the finished eval run after
+the `with` block:
+
+```python
+etude.push_run(root=run.root)
+```
+
+You can also push any retained run directory from the command line with
+`uv run etude push run --root PATH`. The server serves the default report at
+`/experiments/prototype/report`.
 
 Use `checkpoint=` for one benchmark checkpoint or `enter=` for round-robin
 entrants. These calls plan from the supplied players. With `resume=True`,

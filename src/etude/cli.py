@@ -1,9 +1,7 @@
-"""The `etude` command: launcher and tracking commands, and an experiment's report.
+"""Register Etude's command groups and route commands to their Python operations.
 
-Each half registers its own commands (`etude.launch.cli`, `etude.train.cli`);
-this module joins them, adds `etude report` (`etude.page`), which draws
-training and evaluation together, sends launcher commands to a chosen
-controller, and turns expected failures into one line on stderr.
+The entry point forwards launcher commands to the selected controller and
+turns expected failures into one line on stderr.
 """
 
 from __future__ import annotations
@@ -308,10 +306,9 @@ def run_experiment(
     retry_failed: RetryFailedOption = False,
     detach: Annotated[bool, typer.Option(help="submit the first pass and exit")] = False,
     timeout: Annotated[float | None, typer.Option(help="stop waiting after SECONDS")] = None,
-    open_: Annotated[bool, typer.Option("--open", help="show the report in the browser")] = False,
     help: FileHelp = False,
 ) -> None:
-    """Train, evaluate and write the report here or on another machine."""
+    """Train and evaluate here or on another machine."""
     _reject_max_usd(file, ctx.args)
     file = _training_file(ctx, file, help)
     # Entry points load only the command being run.
@@ -332,7 +329,6 @@ def run_experiment(
             source=source,
             detach=detach,
             timeout=timeout,
-            open_=open_,
             retry_failed=retry_failed,
             gpu=gpu,
             spot=spot,
@@ -688,89 +684,47 @@ def token_list(
 @app.command()
 @kind(Kind.wait)
 def report(
-    path: Annotated[
-        Path | None,
-        typer.Argument(
-            help="an experiment's Python file, named for the experiment, or a folder: every "
-            "experiment file in it, with an index; omit when --experiment names a stored experiment"
-        ),
-    ] = None,
-    experiment: Annotated[
-        str | None, typer.Option(help="override the file’s experiment name, or report by name")
-    ] = None,
+    file: Annotated[Path | None, typer.Argument(help="the experiment's Python file")] = None,
+    experiment: ExperimentOption = None,
     source: SourceOption = None,
-    out: Annotated[
-        Path | None,
-        typer.Option(
-            help="the folder to write to; default: SOURCE/reports, or ./reports for a bucket"
-        ),
-    ] = None,
+    out: Annotated[Path | None, typer.Option(help="the directory to write the report to")] = None,
     open_: Annotated[bool, typer.Option("--open", help="show it in the browser")] = False,
-    watch: Annotated[
-        float | None,
-        typer.Option(
-            min=0.1,
-            help="rewrite it every SECONDS, and reload the open page",
-        ),
-    ] = None,
 ) -> None:
-    """Draw an experiment's evals, perf and ML details as one HTML page, from its runs' files.
-
-    The page follows the file's report(), or the default report without one. Given a folder,
-    it draws every experiment file in it (a .py file defining eval_jobs(state) or report()) and an
-    index of them all: their runs, latest checkpoints and scores, and evaluation progress.
-    """
-    # The report reads runs and, once the experiment has eval runs or eval_jobs(), evaluations.
-    import time
+    """Export one HTML report from FILE, or the default report with --experiment NAME."""
+    # Entry points load only the command being run.
     import webbrowser
+    from tempfile import TemporaryDirectory
 
-    from etude.page import Page, Pages, index, render, render_index, target, write
+    from etude.page import build_page, render
     from etude.reconciler.source import open_source
+    from etude.storage import DirectoryStorage
 
-    if path is None and experiment is None:
-        raise typer.BadParameter("give PATH or --experiment NAME")
-    if experiment is not None and path is not None and path.is_dir():
-        raise ValueError("--experiment needs one Python file or no path")
+    if file is None and experiment is None:
+        raise typer.BadParameter("give FILE or --experiment NAME")
     storage = open_source(source)
-    shown: object = None
-    pages = Pages(storage)
-    try:
-        while True:
-            current: Page | dict[Path, Page | str] | None
-            if path is not None and path.is_dir():
-                current = pages.build_each(path)
-            else:
-                try:
-                    current = pages.build(path, experiment=experiment)
-                except ValueError:
-                    if watch is None:
-                        raise
-                    current = None  # Watching waits for the experiment's first run.
-            if current is not None and current != shown:
-                if isinstance(current, Page):
-                    written = write(
-                        render(current, refresh=watch), target(storage, current.experiment, out)
-                    )
-                else:
-                    if "index" in {file.stem for file in current}:
-                        raise EtudeError("experiment_named_index", 409)
-                    for file, built in current.items():
-                        if isinstance(built, Page):
-                            write(render(built, refresh=watch), target(storage, file.stem, out))
-                    found = index(storage, current)
-                    written = write(
-                        render_index(found, refresh=watch), target(storage, "index", out)
-                    )
-                if shown is None:
-                    print(written, flush=True)
-                    if open_:
-                        webbrowser.open(written.resolve().as_uri())
-                shown = current
-            if watch is None:
-                break
-            time.sleep(watch)
-    except KeyboardInterrupt:
-        pass
+    if file is not None:
+        # Only a file needs the authored declaration reader.
+        from etude.reconciler.experiment import read_experiment
+        from etude.reconciler.report import build_report_page
+
+        page = build_report_page(storage, read_experiment(file, experiment=experiment))
+    else:
+        assert experiment is not None
+        page = build_page(experiment, None, storage)
+    directory = out or (
+        storage.root / "reports" if isinstance(storage, DirectoryStorage) else Path("reports")
+    )
+    written = directory.absolute() / f"{page.experiment}.html"
+    html = render(page)
+    written.parent.mkdir(parents=True, exist_ok=True)
+    # Concurrent exports can replace the same report. Publish a complete file each time.
+    with TemporaryDirectory(dir=written.parent) as staging:
+        ready = Path(staging) / written.name
+        ready.write_text(html, encoding="utf-8")
+        ready.replace(written)
+    print(written, flush=True)
+    if open_:
+        webbrowser.open(written.resolve().as_uri())
 
 
 @app.command("eval")

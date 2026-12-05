@@ -17,12 +17,6 @@ from etude.run import sync
 from etude.storage import DirectoryStorage
 from tests.train.tracking import open_run
 
-# What reads, schedules or plays evaluations, beside the records a page carries.
-EVAL_READERS = tuple(
-    f"etude.eval.{name}"
-    for name in ("block", "convert", "match", "query", "schedule", "tournament")
-)
-
 
 @pytest.mark.parametrize(
     ("command", "count", "forbidden"),
@@ -30,20 +24,10 @@ EVAL_READERS = tuple(
         (["server", "--help"], 8, ("numpy", "pydantic", "psycopg", "alembic")),
         (["report", "--help"], 8, ("numpy", "pydantic")),
         (["run", "--help"], 8, ("numpy", "pydantic")),
-        # No eval run and no eval_jobs(state), so nothing that reads or plays evaluations
-        # loads: only `etude.eval.records`, whose `Gap` a page's points carry. The report
-        # recognises experiment files as `etude launch` does (`etude.experiment_file`).
         (
-            ["report", "{directory}/pilot.py", "--source", "{directory}"],
-            41,  # experiment reader, page assets and four shared bucket modules
-            (
-                "duckdb",
-                "psycopg",
-                *EVAL_READERS,
-                "etude.jobs",
-                "etude.server",
-                "etude.train.tracking",
-            ),
+            ["report", "--experiment", "pilot", "--source", "{directory}"],
+            37,
+            ("duckdb", "psycopg", "etude.experiment", "etude.jobs", "etude.reconciler.report"),
         ),
         (
             ["sync", "--directory", "{directory}"],
@@ -65,7 +49,9 @@ def test_tracking_command_import_counts(
 ) -> None:
     directory = tmp_path / "files"
     directory.mkdir()
-    (directory / "pilot.py").write_text("")
+    if "--experiment" in command:
+        with open_run(experiment="pilot", run="one", clocks=[], directory=directory):
+            pass
     args = [value.format(directory=directory) for value in command]
     done = subprocess.run(
         [
@@ -79,8 +65,7 @@ def test_tracking_command_import_counts(
         text=True,
         timeout=20,
     )
-    # The directory holds no runs, so the report says so and fails.
-    assert done.returncode == (1 if "--source" in command else 0), done.stderr
+    assert done.returncode == 0, done.stderr
     modules = json.loads(done.stdout.splitlines()[-1])
     loaded = [name for name in modules if name.startswith("etude")]
     # Pin help and execution separately: help builds no records, sync loads no

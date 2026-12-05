@@ -157,8 +157,13 @@ the metric values in `.y`. Each update must appear once, in order, across
 both metric writers.
 
 Capture `etude run` with stdout and stderr on one pipe. Check that the state
-line arrives before job output or a later error. Open the printed report path
-and compare its spelling with `etude report` from the same directory.
+line arrives before job output or a later error. Check that it closes with
+`report: etude report FILE … --open` or, with a configured server,
+`server: …/experiments/NAME/report`. Check that the run creates no HTML.
+Run the export command without `--open` and open the result. Check that the
+training curves and eval scores reflect the recorded steps and matches.
+For a plain `train(config)` experiment whose eval needs checkpoints, smoke a
+fresh home and check that eval and report both read `not smoked`.
 SIGINT prints `continue with etude run …`
 (with the file's own flags) and exits 75; the plain command resumes a stopped
 run. A failure (raise on an `os.environ` switch at update N) prints

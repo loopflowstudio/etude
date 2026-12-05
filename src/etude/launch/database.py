@@ -1228,7 +1228,7 @@ class Database:
         if row is None:
             raise LauncherError(
                 f"the launcher has no run {id!r}; a run started with etude train is read with "
-                "etude report FILE"
+                "etude checkpoints or etude report FILE"
             )
         return _run_from_row(row)
 

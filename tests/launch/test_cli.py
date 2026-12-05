@@ -183,7 +183,7 @@ def eval_jobs(state):
     (launched,) = run(capsys, "launch", str(tmp_path / "ppo.py"))
     identity = launched.split()[0]
     assert "done: succeeded" in run(capsys, "wait", identity)[0]
-    # What `etude eval ppo.py` and `etude report ppo.py` read: the runs of experiment ppo.
+    # What `etude eval ppo.py` reads: the runs of experiment ppo.
     assert [each.name for each in observe(default_root(), "ppo").runs] == [
         identity.rsplit("/", 1)[-1]
     ]

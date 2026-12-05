@@ -11,11 +11,11 @@
             ),
         )
 
-`etude report ppo.py` imports `report()` from the file (`etude.page`), and
-draws the page in two parts: Evals, over the experiment's eval runs, then Perf
-and ML details over what the training runs logged and Etude recorded. A job
-groups its runs across seeds; evaluated checkpoints no training run saved
-draw a curve per learner line, including on pages with no training runs.
+`etude report ppo.py` exports a self-contained HTML file. `etude server` draws
+the same panels from a captured `ExperimentDeclaration`. The report starts with
+Evals from the experiment's eval runs, followed by Perf and ML details from
+training. A job groups its runs across seeds. Evaluated checkpoints with no
+training record draw a curve per learner line, including on eval-only pages.
 
 Panels name data, never rendering, and draw; seatings say who plays whom
 (`etude.eval.records.Seating`). Eval panels name columns of the score's eval

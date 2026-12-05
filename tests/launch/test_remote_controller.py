@@ -262,6 +262,49 @@ def training_jobs() -> list[TrainingJob]:
     assert backend.scheduler.wait("rented/base@0")[0].rental_ended
 
 
+def test_attached_eval_only_run_links_delivered_results_with_one_server_url_read(
+    remote_launcher: RemoteLauncher,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("ETUDE_SERVER_URL", raising=False)
+    monkeypatch.delenv("ETUDE_SERVER_KEY", raising=False)
+    monkeypatch.setattr("etude.eval.pool.available_cpus", lambda: 1)
+    origin = "https://etude.example"
+    remote_launcher.environment["ETUDE_SERVER_URL"] = origin
+    file = tmp_path / "delivered_matches.py"
+    file.write_text("""
+from etude.eval.match import environment
+from etude.eval.records import Benchmark, Code, Seating
+from etude.jobs import EvalJob, ExperimentState
+from tests.eval.games import play
+
+def eval_jobs(state: ExperimentState) -> EvalJob:
+    panel = Benchmark(
+        name="duel",
+        environment=environment("duels"),
+        seatings=(Seating(
+            name="match",
+            players=(Code(name="a", config={"strength": 1}), Code(name="b", config={"strength": 0})),
+            games=1,
+        ),),
+    )
+    return EvalJob(tournament=panel, play=play, repo=None, max_hours=1)
+""")
+    args = [str(file), "--source", str(tmp_path / "tracking")]
+    assert main(["eval", *args]) == 0
+    assert "1 played" in capsys.readouterr().out
+
+    remote_launcher.operations.clear()
+    assert main(["run", *args, "--rent", "l4"]) == 0
+    output = capsys.readouterr().out
+    assert "eval duel: nothing to play" in output
+    assert output.splitlines()[-1] == f"server: {origin}/experiments/{file.stem}/report"
+    assert remote_launcher.operations.count("server_url") == 1
+    assert remote_launcher.operations[-1] == "server_url"
+
+
 def test_attached_run_batches_ssh_standings_and_incremental_console(
     remote_launcher: RemoteLauncher,
     tmp_path: Path,

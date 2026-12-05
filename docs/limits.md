@@ -57,8 +57,10 @@ failure recovery requires.
   `ETUDE_SERVER_DATABASE_URL` to use external Postgres, including on platforms
   without the bundled database.
   The UI has no login. Its default bind address is `127.0.0.1`. Put
-  authentication or a private network in front of it when exposing it further. `uv add etude-sdk` alone gives
-  terminal progress and static `etude report` HTML, not live browser curves.
+  authentication or a private network in front of it when exposing it further.
+  `uv add etude-sdk` gives terminal progress, local records and single-file
+  HTML exports with `etude report`. Live browser curves and reports use the
+  [Etude Server](tracking.md#etude-server) (`etude-sdk[server]`).
   When `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` are set, both local CLI runs
   (`etude run`, `etude train`, `etude eval`) and launched workers push
   best-effort HTTP observations authenticated by attempt-scoped tokens. The
@@ -80,8 +82,12 @@ failure recovery requires.
   Local CLI runs write their console to the terminal. Launched runs stream
   retained console tails. The scheduler posts each settled attempt's exit once
   with a one-second wait allowance. Server outages never block training or
-  bucket delivery. `etude push run` can recover missed pushes from a retained
-  run directory or bucket. Read that record offline with `etude report`.
+  bucket delivery. `etude push run` (or `etude push run --root PATH_OR_URI`)
+  can recover missed pushes from a retained run directory or bucket into a
+  running server. Files over 32 MiB stay in the retained records and are absent
+  from hosted reports. Use `etude report`, `etude.statsdb` or `etude.train.read`
+  to read directly from the retained records.
+
   `etude server run` never reads `launcher.sqlite`; local or SSH controller
   runs keep their rental management and spending totals in `launcher.sqlite`
   (`etude machines`, `etude limits`). Server-managed spending limits, queued
@@ -94,13 +100,13 @@ failure recovery requires.
   request) are staged in Postgres and uploaded to the target bucket by the
   provisioner before renting, so neither laptops nor `etude server run` need
   bucket write keys. If a run owner's issuer key is revoked between admission
-  and dispatch while `ETUDE_SERVER_URL` is configured, dispatch fails clearly
-  rather than starting a bucket-only rental. Browser **Cancel** and
-  **Terminate** buttons on `/experiments/NAME`, `/runs/UID` and `/machines`
-  check same-origin headers without a built-in UI login, so on a shared
-  deployment anyone who passes the authentication proxy can cancel runs and
-  terminate rentals from the UI while `/api/*` routes require an `operator`
-  issuer key. Live CPU, GPU and memory utilization samples are unavailable.
+  and dispatch while `ETUDE_SERVER_URL` is configured, dispatch fails before
+  creating a rental. Browser **Cancel** and **Terminate** buttons on
+  `/experiments/NAME`, `/runs/UID` and `/machines` check same-origin headers.
+  On a shared deployment, anyone who passes the authentication proxy can
+  cancel runs and terminate rentals from the UI. Control-plane API routes
+  require an `operator` issuer key. Live CPU, GPU and memory utilization
+  samples are unavailable.
   `/machines` shows static hardware detected by `etude machine join`, live
   heartbeat/run status and active cloud rentals (plus hosts seen only through
   active runs); joining does not dispatch work from the server yet, and a
