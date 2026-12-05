@@ -1,0 +1,135 @@
+<h1>Concept review: owned-machine dispatch and the thin client (plan, before code)</h1>
+
+<p><strong>Area:</strong> how work reaches a machine you own and how its result is recorded, once <code>etude</code> is an HTTP client of Etude Server. <strong>Setup it serves:</strong> one laptop and one always-on Mac Mini behind NAT, with a teammate opening results from a second laptop. No code exists yet (<code>HEAD</code> is the checkout base), so this reviews <code>.lf/scratch/plan.md</code> against the code it will change. <code>plan.md</code> had no <code>## Review targets</code>; this pass adds them.</p>
+
+<p><strong>Verdict.</strong> The thin client, the deletions and the two-process secret boundary line up with the domain. Owned-machine dispatch does not: the plan builds a second placement engine, a second wire vocabulary and two more ledger writers beside the ones the scheduler already has. The fix is smaller than the plan: a joined machine is one more <code>Execution</code> behind the one <code>Scheduler</code>. I applied that to <code>plan.md</code> and recorded the choice in <code>questions.md</code> for a person to confirm, because it departs from the route the Task brief names.</p>
+
+<h2>Do the person's concepts and the code's line up?</h2>
+
+<table>
+  <thead><tr><th>Domain concept</th><th>Code today</th><th>Plan as written</th><th>Aligned?</th></tr></thead>
+  <tbody>
+    <tr><td>One scheduler decides where a run goes; a free owned machine is used before anything is rented</td><td><code>Scheduler.tick</code>: pools, then on-demands, under per-supply locks</td><td>Pool placement moves into SQL inside Web's <code>claim</code> route; rentals stay in <code>Scheduler</code></td><td><strong>No.</strong> Two engines; a run launched with both <code>--pool</code> and <code>--rent</code> can be rented while an idle Mini is seconds from polling</td></tr>
+    <tr><td>What a machine is told: work, stop, no more work</td><td><code>Packet</code>, <code>Work</code>, <code>Inbox(stop, work, finish)</code></td><td>New <code>MachineDirectives(cancel_attempts, drain, …)</code>, <code>ClaimedAssignment</code>, <code>ClaimResponse</code></td><td><strong>No.</strong> Second vocabulary for the same three facts</td></tr>
+    <tr><td>What a machine reports: each attempt's start, progress and exit</td><td><code>Observation(alive, progress)</code>, read from the session folder the worker already writes</td><td><code>active_attempts</code> on the heartbeat, a <code>finish</code> route, and worker evidence mirrored onto <code>launcher_attempts</code></td><td><strong>No.</strong> Three channels; none is the journal</td></tr>
+    <tr><td>The allocation ledger has one writer</td><td><code>Scheduler._record</code> settles <code>launcher_attempts</code>; evidence (<code>attempts</code>) is a separate table that never writes it</td><td>Web settles joined attempts from evidence pushes, from heartbeat omission, and from a 120 s sweep</td><td><strong>No.</strong> Retry causes and limit outcomes are re-derived outside <code>_record</code></td></tr>
+    <tr><td>Web holds no cloud or bucket keys</td><td>Enforced by <code>tests/launch/test_layout.py</code></td><td>Kept; Web unwraps and relays an attempt-scoped grant</td><td>Yes, with one wording fix: Web relays attempt-scoped signed access; it holds no long-lived keys</td></tr>
+    <tr><td>Stop giving this thing new work</td><td><code>pool off</code> / <code>pool on</code>, <code>pools.off</code></td><td><code>drain</code> / <code>undrain</code> / UI "Resume", <code>machines.drain_requested_at</code>, no CLI command</td><td><strong>No.</strong> Two words for one concept, and the operator has no command for it</td></tr>
+    <tr><td>A machine's pool is decided by the server</td><td><code>join_tokens.pool</code></td><td>Token, plus <code>PUT /api/machines/{name}/pool</code>, plus auto-creating a missing pool at join</td><td>Mostly. Two ways to bind, and a typo makes a pool nobody targets</td></tr>
+    <tr><td>The CLI is a stateless client</td><td>Opens <code>launcher.sqlite</code>, imports the scheduler and providers</td><td><code>ServerClient</code> with <code>OperatorGrant</code></td><td>Yes. <code>fetch</code>, <code>availability</code> and <code>source</code> are listed as thin commands with no route or credential holder named</td></tr>
+  </tbody>
+</table>
+
+<h2>Biggest mismatch: a joined machine is an <code>Execution</code>, and the plan builds a second scheduler around it</h2>
+
+<p>The scheduler already separates <em>deciding</em> from <em>reaching a machine</em>. Reaching is the <code>Execution</code> seam: a <code>Machines</code> source plus a <code>Journal</code>, with an optional host-side <code>control</code> journal. An SSH host with a bucket is already "owned machine + bucket journal + host control".</p>
+
+<lf-file path="src/etude/launch/executor.py" lines="171-181"></lf-file>
+
+<p>What goes out and comes back is already typed. The plan's "cancel" is <code>Inbox.stop</code>; its "drain" is <code>Inbox.finish</code>; its <code>finish</code> route and <code>active_attempts</code> are <code>Observation.progress</code> and <code>Observation.alive</code>.</p>
+
+<lf-file path="src/etude/launch/schemas.py" lines="390-395"></lf-file>
+<lf-file path="src/etude/launch/schemas.py" lines="159-163"></lf-file>
+
+<p>The rule the plan breaks without saying so is in <code>tick</code>. It holds only while one loop visits both kinds of supply:</p>
+
+<lf-file path="src/etude/launch/scheduler/loop.py" lines="1841-1856"></lf-file>
+
+<p>And settlement is not a one-line write. Which outcome a dead or stopped attempt gets (and so whether the run retries) is decided here; the plan's Web-side sweep writes <code>lost/machine_lost</code> unconditionally, which turns a cancelled run into a retry and ignores limit kinds.</p>
+
+<lf-file path="src/etude/launch/scheduler/loop.py" lines="3231-3262"></lf-file>
+
+<lf-component name="before-after">
+  <slot name="before">
+    <h4>Plan as written (proposed, not in the tree)</h4>
+    <ul>
+      <li>Web's <code>POST /api/machines/{name}/claim</code> picks a run with new SQL (pool, labels, CUDA, slots) and builds the assignment.</li>
+      <li><code>Scheduler</code> is filtered to <code>kind='rented'</code>; nobody says what its pool branch does once <code>OwnedMachine</code> is deleted.</li>
+      <li>Cancel and drain travel as <code>MachineDirectives</code>; exits travel by evidence mirror, a <code>finish</code> route, heartbeat omission and a 120 s sweep.</li>
+      <li>New columns: <code>launcher_attempts.storage_grant</code>, <code>dispatched_at</code>, <code>launcher_runs.required_labels</code>, <code>machines.drain_requested_at</code>.</li>
+      <li>Worker finishes while the server is down: the publisher gives up after its allowance, the next heartbeat omits the attempt, the ledger says <code>lost</code>, and the finished job runs again.</li>
+      <li>Pools without storage need no provisioner.</li>
+    </ul>
+  </slot>
+  <slot name="after">
+    <h4>Recommended (now in <code>plan.md</code>)</h4>
+    <ul>
+      <li><code>Scheduler</code> keeps placing pools before on-demands. A joined machine is <code>OwnedMachine</code> plus a journal whose rows live in Postgres (<code>PostgresJournal</code>, beside <code>BucketJournal</code>).</li>
+      <li>The host's heartbeat carries its <code>Observation</code>, read from the session folder with the existing <code>read_progress</code>; the reply is its <code>Packet</code> or <code>Inbox</code>. One round-trip, no <code>claim</code> or <code>finish</code> route.</li>
+      <li><code>Scheduler._record</code> stays the only writer of <code>launcher_attempts</code> outcomes. Evidence never writes the ledger.</li>
+      <li>One wrapped outbox per session replaces <code>storage_grant</code> and <code>dispatched_at</code>. A storage-backed pool is the composition that exists today: bucket journal, host control.</li>
+      <li>Worker finishes while the server is down: <code>finished.json</code> is on the host's disk, so the next poll reports the real exit. No rerun.</li>
+      <li>Cost: the provisioner must run for pool work to move (one more line in the demo). The plan's own solo guidance already tells people to start it.</li>
+    </ul>
+  </slot>
+</lf-component>
+
+<p><strong>What this deletes from the plan:</strong> the claim SQL, <code>MachineDirectives</code>, <code>ClaimedAssignment</code>, <code>ClaimResponse</code>, <code>post_machine_claim</code>, <code>post_machine_finish</code>, the <code>finish</code> route, the evidence-to-ledger mirror, the stale sweep in Web, the <code>kind='rented'</code> filter, and three of five migration columns. <strong>What it keeps from "What Goes":</strong> everything except the <code>Executor</code>/<code>Journal</code> seam and the scheduler's pool branch, which now have a caller again.</p>
+
+<h2>Two teammates, two machines</h2>
+
+<table>
+  <thead><tr><th>Step</th><th>Who holds what</th><th>Where it is recorded</th></tr></thead>
+  <tbody>
+    <tr><td>Alice runs <code>etude launch … --pool mini</code></td><td>Laptop: <code>ETUDE_SERVER_URL</code>, her operator key</td><td>Postgres <code>launcher_runs</code>, <code>source_archives</code></td></tr>
+    <tr><td>The scheduler places the run on the Mini</td><td>Provisioner: database URL, encryption key (unwraps Alice's key to sign the <code>AttemptGrant</code>)</td><td><code>sessions</code>, <code>launcher_attempts</code>, wrapped outbox</td></tr>
+    <tr><td>The Mini polls, runs, streams</td><td>Mini: <code>machine.json</code> (machine key). Worker child: one <code>AttemptGrant</code>, no <code>ETUDE_SERVER_*</code></td><td>Evidence in <code>runs</code>/<code>attempts</code>/files; ledger from the reported journal</td></tr>
+    <tr><td>Bob opens <code>/experiments/demo</code> or runs <code>etude status</code></td><td>Browser behind the proxy, or his own operator key</td><td>Read from Postgres</td></tr>
+    <tr><td>Worker finishes while the server is down</td><td colspan="2">Storage-backed pool: record is in the bucket and the ledger settles through it. Storage-less pool: the journal is on the Mini's disk and is reported when the server returns. In both cases the final metrics tail reaches the server only if something replays it; the plan deletes <code>etude push run</code> without a replacement (finding 6).</td></tr>
+  </tbody>
+</table>
+
+<p><strong>Walked locally:</strong> the same path on one laptop needs no separate mode: server, provisioner and <code>machine join</code> on loopback. What does change is first contact. <code>etude queue FILE</code> used to run on this computer with nothing started; it now takes nine steps (encryption key, upgrade, operator key, export URL, <code>server run</code>, <code>server provisioner</code>, <code>pool add</code>, <code>token create</code>, <code>machine join</code>). The brief accepts "guide cleanly"; see finding 8.</p>
+
+<h2>Findings</h2>
+
+<lf-component name="decision" id="f1" title="1. One scheduler: joined machines plug into Execution (this work, applied to plan.md)" recommendation="Fix here">
+  <p>Target tests: a run launched with <code>--pool</code> and <code>--rent</code> while a joined machine is idle rents nothing; a cancelled run on a host that then disappears settles <code>cancelled</code>, not <code>lost</code>; no module under <code>etude.server</code> other than through <code>Scheduler</code> writes <code>launcher_attempts.outcome</code>. Departs from the brief's <code>POST /api/machines/{name}/claim</code>; recorded in <code>questions.md</code> #8.</p>
+</lf-component>
+
+<lf-component name="decision" id="f2" title="2. A job that finishes while the server is unreachable keeps its real outcome (this work)" recommendation="Fix here">
+  <p>Falls out of finding 1 if the host reports from its session folder. Target: stop the server before a job exits, start it after; the run reads <code>succeeded</code> with one attempt.</p>
+</lf-component>
+
+<lf-component name="decision" id="f3" title="3. One word for 'no new work': off / on (this work)" recommendation="Fix here">
+  <p><code>etude machine off NAME</code> and <code>etude machine on NAME</code>, <code>machines.off boolean</code>, UI buttons "Off" and "On", matching <code>pool off|on</code>. It is a standing state like <code>pools.off</code>, not an ask like <code>cancel_requested_at</code>. Prior art uses a separate word only where the semantics differ (Kubernetes cordon vs drain, Slurm drain/resume); here they do not. The plan had no CLI command for it at all.</p>
+</lf-component>
+
+<lf-component name="decision" id="f4" title="4. One way to bind a machine to a pool (this work)" recommendation="Fix here">
+  <p>Drop <code>PUT /api/machines/{name}/pool</code>: to move a machine, issue a token for the new pool and rejoin (<code>--token</code> already replaces <code>machine.json</code>). <code>etude server token create --pool NAME</code> fails when the pool does not exist; join never creates a pool. Recorded as reversible in <code>questions.md</code> #9.</p>
+</lf-component>
+
+<lf-component name="decision" id="f5" title="5. Every thin command names its route, its kind and who holds the credential (this work)" recommendation="Fix here">
+  <p><code>fetch</code>: Web cannot read a bucket. The server answers where the file is (unsigned locator, fingerprint); the laptop reads it with its own storage credentials through <code>etude.cache</code>. For a storage-less pool the reply names the machine and path, and the command says so. <code>availability</code>: becomes a read of the cached offer with <code>offer_observed_at</code>, because nothing the laptop can reach holds a provider key. Reads are one request each, pinned by a counting test. <code>standing()</code> returns <code>()</code> only when no server is configured; a URL without a key, or an unreachable server, raises. AGENTS.md's "a read must work with no network" is reworded in Pass 4: no provider or bucket call, one request to the server, says how fresh.</p>
+</lf-component>
+
+<lf-component name="decision" id="f6" title="6. Nothing replays evidence after a server outage (separate outcome, about one Task)" recommendation="File Task">
+  <p>The brief deletes <code>etude push run</code> and I am not reversing that. The gap it leaves: a rental's bucket holds the full record, but the server's curves stop at the last push before the outage. On a joined host the agent holds the grant file and the run folder and could re-run the publisher's final push; on a rental the provisioner could replay from the bucket. Flagged because it removes a recovery path with no successor.</p>
+  <button data-lf='{"kind":"task.create","title":"Replay retained run evidence to Etude Server after an outage"}'>File this Task</button>
+</lf-component>
+
+<lf-component name="decision" id="f7" title="7. Run folders cannot move between two storage-less machines (note)" recommendation="Drop">
+  <p>Not the named setup. With two machines in a pool that has no storage, a retry or an eval input placed on the other machine waits forever on a folder nobody can carry. <code>plan.md</code> now states the rule (place such work only on the holder; the wait reason names the machine) under Notes; no extra mechanism.</p>
+</lf-component>
+
+<lf-component name="decision" id="f8" title="8. Solo first contact went from zero steps to nine (separate outcome, about one Task)" recommendation="File Task">
+  <p>A single command that starts server, provisioner and a joined local machine on loopback would restore "queue on this computer". Out of scope here; the guidance in <code>fix=</code> is the agreed floor.</p>
+  <button data-lf='{"kind":"task.create","title":"One command to start a local Etude Server, provisioner and joined machine on loopback"}'>File this Task</button>
+</lf-component>
+
+<h2>Open questions</h2>
+
+<div data-choice="q1" data-label="1. Who places work on owned machines">
+  <p>1. The Task brief names <code>POST /api/machines/{name}/claim</code> with the host claiming eligible work. Headless, I took 1a and rewrote Pass 1; the migration columns freeze at merge, so this wants a yes before implementation lands.</p>
+  <button data-value="1a">1a. Scheduler places; heartbeat carries Observation out and Inbox back (applied)</button>
+  <button data-value="1b">1b. Scheduler places; Web also ticks storage-less pools on poll so they need no provisioner</button>
+  <button data-value="1c">1c. Keep the plan: claim SQL in Web, and state how owned-before-rented and retry causes are preserved</button>
+</div>
+
+<div data-choice="q2" data-label="2. Label selectors on runs">
+  <p>2. <code>launcher_runs.required_labels</code> is a second way to choose machines beside pools, and the column is permanent once merged. The brief says "pool/labels/hardware". I left it in the plan and recommend 2a: adding it later is additive, removing it is not.</p>
+  <button data-value="2a">2a. Leave it out now; pools select machines, hardware (CUDA) still filters</button>
+  <button data-value="2b">2b. Keep <code>required_labels</code> and a <code>--label</code> launch flag</button>
+</div>
+
+<div data-question="q3" data-label="3. Anything else to fold into Pass 1"><textarea></textarea></div>

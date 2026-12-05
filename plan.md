@@ -7,8 +7,8 @@ Slice 4 of the Server-as-Control-Plane architecture. Turns `etude` into a statel
 ## Outcome & Demo
 
 **User-visible outcome:**
-1. Owned hosts (such as a Mac Mini behind NAT) enroll via one-time token (`etude server token create --pool NAME` + `etude machine join --token ...`), poll outbound over HTTPS, claim queued work matching their pool, labels, and hardware, run jobs in an isolated child process with `ETUDE_SERVER_*` stripped, stream live console/metrics/inline eval Parquet to Etude Server, and obey server cancel and drain directives returned on heartbeats — zero SSH required.
-2. Remote and pool CLI commands (`launch`, `queue`, `run --pool/--rent/--gpu`, `status`, `runs`, `wait`, `cancel`, `logs`, `machines`, `terminate`, `limits`, `limit set|unset`, `pools`, `pool add|on|off|startup`, `ondemands`, `ondemand add|max|startup|image`, `providers`, `provider set`, `storages`, `storage add`, `default`, `rent`, `availability`, `usage`, `source`, `fetch`) are thin `OperatorGrant`-authenticated HTTP calls to `ETUDE_SERVER_URL`. When `ETUDE_SERVER_URL` is unset, remote commands guide cleanly to the local embedded-Postgres `etude server`. Standalone local `etude train`, `etude eval`, `etude smoke`, `etude check`, `etude report`, and `etude guide` work with zero server and zero database.
+1. Owned hosts (such as a Mac Mini behind NAT) enroll via one-time token (`etude server token create --pool NAME` + `etude machine join --token ...`), poll outbound over HTTPS, receive the work the scheduler placed on them (by pool, labels, and hardware), run jobs in an isolated child process with `ETUDE_SERVER_*` stripped, stream live console/metrics/inline eval Parquet to Etude Server, and obey the stop and finish notes of the `Inbox` returned on heartbeats — zero SSH required.
+2. Remote and pool CLI commands (`launch`, `queue`, `run --pool/--rent/--gpu`, `status`, `runs`, `wait`, `cancel`, `logs`, `machines`, `machine off|on`, `terminate`, `limits`, `limit set|unset`, `pools`, `pool add|on|off|startup`, `ondemands`, `ondemand add|max|startup|image`, `providers`, `provider set`, `storages`, `storage add`, `default`, `rent`, `availability`, `usage`, `source`, `fetch`) are thin `OperatorGrant`-authenticated HTTP calls to `ETUDE_SERVER_URL`. When `ETUDE_SERVER_URL` is unset, remote commands guide cleanly to the local embedded-Postgres `etude server`. Standalone local `etude train`, `etude eval`, `etude smoke`, `etude check`, `etude report`, and `etude guide` work with zero server and zero database.
 3. The dual-controller stack (`launcher.sqlite`, `etude controller`, `[controller]` extra, SSH host launching, `DirectoryJournal`, `etude.recovery`) is deleted whole. Only base `etude-sdk` and `etude-sdk[server]` remain.
 
 **Concrete headless acceptance check (end-to-end demo):**
@@ -19,6 +19,7 @@ uv run --extra server etude server upgrade
 export ETUDE_SERVER_KEY="$(uv run --extra server etude server key create --owner alice)"
 export ETUDE_SERVER_URL="http://127.0.0.1:8765"
 uv run --extra server etude server run &
+uv run --extra server etude server provisioner &   # the one scheduler; places pool work too
 
 # 2. Configure pool, spending limit, and enroll a joined host behind NAT (zero SSH)
 uv run etude pool add mini --slots 1
@@ -47,62 +48,59 @@ env -u ETUDE_SERVER_URL -u ETUDE_SERVER_KEY uv run etude smoke examples/prototyp
 ## Source of Truth & Affected Surfaces
 
 **Canonical store:** Postgres (managed by `etude server upgrade` via Alembic migrations under `src/etude/server/migrations/versions/`). New forward migration `owned_machine_dispatch.py` (`down_revision = "control_plane"` — `control_plane.py` is already merged and frozen):
-- `machines.drain_requested_at timestamptz` — per-machine drain flag (mirrors `cancel_requested_at` / `terminate_requested_at`).
+- `machines.off boolean NOT NULL DEFAULT false` — a joined machine takes no new work (the machine-level `pools.off`; a standing state, not an ask).
+- `machines.kind` CHECK narrows to `('joined','rented')`; the migration rewrites any `local`/`ssh` row first (none can exist outside development fixtures).
 - `pools.storage text REFERENCES storages(name)` — optional S3/R2 bucket for durable checkpoints/outputs on an owned pool.
 - `launcher_runs.required_labels text[] NOT NULL DEFAULT '{}'` — label selector for owned-pool placement.
-- `launcher_attempts.storage_grant bytea` and `launcher_attempts.dispatched_at timestamptz` — AES-256-GCM wrapped bucket `Grant` minted by the provisioner for storage-backed pools without exposing bucket keys to Web.
+- `sessions.outbox bytea` — the session's `Packet`/`Inbox` with its `AttemptGrant`s (and, for storage-backed pools, bootstrap links), AES-256-GCM wrapped under `ETUDE_SERVER_ENCRYPTION_KEY` with AAD `[session, machine]`; `sessions.observation jsonb` and `sessions.observed_at timestamptz` — the host's last reported `Observation`.
 
 **Process split (preserved strictly):**
-- **`etude server run` (Web):** Holds only `ETUDE_SERVER_DATABASE_URL` (or local `$ETUDE_HOME/postgres`) and `ETUDE_SERVER_ENCRYPTION_KEY`. Zero cloud or bucket credentials. Serves UI, evidence ingest, `OperatorGrant` control-plane API, and `MachineGrant` pull-dispatch.
-- **`etude server provisioner` (Provisioner):** No HTTP listener. Sole composition point for all 6 cloud drivers (`runpod`, `vast`, `lambda`, `lium`, `ec2`, `colab`) and bucket credentials (`etude.server.secrets` / `etude.aws`). Drives `Scheduler` against `PostgresLauncherStore` for `kind='rented'` sessions only, refreshes cached offers, settles `billing_hours`, and mints encrypted `storage_grant`s for claimed owned attempts in storage-backed pools.
-- **`etude machine join` (Owned host):** Holds only `$ETUDE_HOME/machine.json` (`0600`, `role=machine` key). Polls outbound over HTTPS: `PUT /api/machines/{name}`, `POST /api/machines/{name}/claim`, `GET /api/machines/{name}/sources/{sha256}`, `POST /api/machines/{name}/attempts/{attempt_id}/finish`. Spawns isolated `[sys.executable, "-m", "etude", "worker", str(session_dir)]` child processes with `ETUDE_SERVER_*` stripped; the child reads only its scoped `AttemptGrant` from `session/.server/<attempt>.json` and streams live evidence/inline eval Parquet via `AttemptPublisher`.
+- **`etude server run` (Web):** Holds only `ETUDE_SERVER_DATABASE_URL` (or local `$ETUDE_HOME/postgres`) and `ETUDE_SERVER_ENCRYPTION_KEY`. Zero cloud or bucket credentials. Serves UI, evidence ingest, the `OperatorGrant` control-plane API, and the `MachineGrant` heartbeat, which stores the host's `Observation` and returns its unwrapped outbox. Web places nothing and settles nothing: it relays. It holds no long-lived bucket key; what it relays is attempt-scoped signed access.
+- **`etude server provisioner` (Provisioner):** No HTTP listener. Sole composition point for all 6 cloud drivers (`runpod`, `vast`, `lambda`, `lium`, `ec2`, `colab`) and bucket credentials (`etude.server.secrets` / `etude.aws`). Drives the one `Scheduler` against `PostgresLauncherStore` for pools and on-demands alike (pools first, so a free owned machine is used before anything is rented), refreshes cached offers and settles `billing_hours`. A joined machine is an `Execution` like any other: `OwnedMachine` plus `PostgresJournal` (new, in `etude.server`, beside `BucketJournal`), whose `prepare`/`add`/`stop`/`finish` write the wrapped `sessions.outbox` and whose `observe` reads `sessions.observation` with `alive` false once the heartbeat is older than 120s. A storage-backed pool is the existing owned composition `Executor(OwnedMachine, …, BucketJournal, control=PostgresJournal)`.
+- **`etude machine join` (Owned host):** Holds only `$ETUDE_HOME/machine.json` (`0600`, `role=machine` key). Polls outbound over HTTPS: `PUT /api/machines/{name}` (heartbeat out with its `Observation`; `Packet`/`Inbox` back) and `GET /api/machines/{name}/sources/{sha256}`. It is the host half of the old `DirectoryJournal`: it places `packet.json`, `work/<attempt>.json`, `stop/<attempt>` and `finish` in the session folder and reads the journal back with `etude.launch.schemas.read_progress`. Spawns isolated `[sys.executable, "-m", "etude", "worker", str(session_dir)]` child processes with `ETUDE_SERVER_*` stripped; the child reads only its scoped `AttemptGrant` from `session/.server/<attempt>.json` and streams live evidence/inline eval Parquet via `AttemptPublisher`.
 - **CLI (`etude` / `etude.launch.client`):** Stateless `ServerClient` making `OperatorGrant`-signed requests (`GET`, `POST`, `PUT`, `DELETE`, signing full path + query string + body SHA256). Imports zero cloud providers, zero `Scheduler`, zero Postgres/SQLite, zero SSH.
 
 **New & extended HTTP routes on `etude server run`:**
 
 | Route | Auth | Purpose & key error/absent states |
 | --- | --- | --- |
-| `POST /api/machines/join` | `Bearer etudejoin_…` | Redeems token, mints `role=machine` key, binds `join_tokens.pool` onto `machines.pool` (auto-creating missing `Pool(name)` with `slots=1`; `409 machine_name_in_use` if rented). |
-| `PUT /api/machines/{name}` | `MachineGrant` | Accepts `MachineHeartbeat` (with optional `active_attempts: tuple[str, ...] \| None`), settles missing/ended attempts on `{name}` as `lost/machine_lost`, returns JSON `MachineDirectives(pool, slots, drain, cancel_attempts, work_waiting)`. |
-| `POST /api/machines/{name}/claim` | `MachineGrant` | Atomically locks `machines` + claims one queued `launcher_runs` row matching `pool`, `required_labels <@ labels`, CUDA hardware (`runtime.cuda` requires `accelerator == 'cuda'`), `not pool.off`, `drain_requested_at IS NULL`, `open_attempts < pool.slots` via `FOR UPDATE SKIP LOCKED`. Unwraps run owner's active `operator` key to mint `AttemptGrant` (records dispatch diagnostic and returns empty claim if missing). Returns `ClaimResponse(assignment, pending)`. |
+| `POST /api/machines/join` | `Bearer etudejoin_…` | Redeems token, mints `role=machine` key, binds `join_tokens.pool` onto `machines.pool` (`409 machine_name_in_use` if rented). Join never creates a pool: `etude server token create --pool NAME` fails when the pool is absent. |
+| `PUT /api/machines/{name}` | `MachineGrant` | Accepts `MachineHeartbeat` with an optional `observations: dict[session, Observation]` (the host's journal, as `DirectoryJournal.observe` read it), stores each on its `sessions` row, and returns the unwrapped outbox for the machine's open session: a `Packet` for a session not yet started, else its `Inbox(stop, work, finish)`. Idempotent: the host acknowledges by reporting the attempt in its next `Observation`. |
 | `GET /api/machines/{name}/sources/{sha256}` | `MachineGrant` | Streams `source_archives.body` only if `{name}` holds an open attempt referencing `sha256` (`403` otherwise, `404` if absent). |
-| `POST /api/machines/{name}/attempts/{id}/finish` | `MachineGrant` | Idempotently settles an owned attempt owned by `{name}` when a worker exits abnormally before `AttemptPublisher` flushes terminal `phase="done"` (`403` on machine mismatch, `404` if unknown). |
-| `POST /api/attempts` (extended) | `AttemptGrant` | For `kind='joined'` machines, mirrors `started_at`, `clocks`, `tally`, and terminal `phase="done"` (`outcome`, `cause`, `exit_code`, `finished_at`) onto `launcher_attempts`, closing `sessions.ended_at` when no open attempts remain on that machine. |
 | `GET /api/status` (extended) | `OperatorGrant` | Adds `default_target`, `pools` (with member machines & `off`), and `machines` (joined + active rentals) alongside existing `storages`, `providers`, `ondemands`, `spending`, `runs`, `rentals`, `diagnostics`. |
 | `PUT /api/pools/{name}` | `OperatorGrant` | Create/update `Pool` (`slots`, `off`, `storage`, timing allowances; `404 storage_not_found`, `409` on on-demand name clash). |
 | `PUT /api/default` | `OperatorGrant` | Set `default_pool` / `default_rent` (`Target`). |
 | `DELETE /api/limits/{experiment}` | `OperatorGrant` | Remove spending ceiling (`404 limit_not_found`). |
-| `POST /api/machines/{name}/drain` & `/undrain` | `OperatorGrant` (+ UI `POST /machines/{name}/drain\|undrain`) | Set/clear `machines.drain_requested_at` (`404 machine_not_found`, `409 machine_not_joined`). Browser form checks same-origin + `Sec-Fetch-Site`. |
-| `PUT /api/machines/{name}/pool` | `OperatorGrant` | Server-authoritative pool assignment for a joined machine (`404` if machine or pool absent, `409` if rented). |
+| `POST /api/machines/{name}/off` & `/on` | `OperatorGrant` (+ UI `POST /machines/{name}/off\|on`) | Set/clear `machines.off` (`404 machine_not_found`, `409 machine_not_joined`). Browser form checks same-origin + `Sec-Fetch-Site`. CLI: `etude machine off NAME`, `etude machine on NAME`. |
 | `POST /api/ondemands/{name}/rent` | `OperatorGrant` | Record manual kept rental (`hours`, optional `max_usd`) using cached offer for provisioner acquisition. |
 | `POST /api/quote` & `POST /api/launch` (extended) | `OperatorGrant` | Accept `pool`, `rent`, or both (resolving `default_target` when omitted), `queued`, `labels`, `declaration`, and `resume=True` runs. Enforce `max_hours` for pools and `max_usd` + spending limit for rentals. |
 | `GET /api/runs` | `OperatorGrant` | Filtered `RunStandings` (`experiment`, `job`, `done`, `ids`) returning `Standing` (`RunRecord` + `Status`) and `finishing` run IDs. |
 | `GET /api/logs` | `OperatorGrant` | Filtered `LogSnapshot` (`run`, `machine`, `experiment`, `job`) merging `log_streams`, `attempts.observation->console`, and `diagnostics`. |
+| `GET /api/runs/{uid}/files/{name}` | `OperatorGrant` | Read behind `etude fetch`: the file's unsigned locator, SHA256 and length. The laptop reads the bytes with its own storage credentials through `etude.cache`; Web never touches the bucket. For a storage-less pool the reply names the machine and path instead (`409 file_on_machine`). |
 | `GET /api/usage` | `OperatorGrant` | Filtered `Usage` (`run`, `machine`) from Postgres `transfers`. |
 | `GET /api/machines` | `OperatorGrant` | Full machine status list (`all=0\|1`) covering joined hosts and active/ended rentals. |
 
 **Key consumers & behavior when server is absent:**
-- `etude.launch.client`: Thin `ServerClient` + module functions (`queue`, `launch`, `quote`, `status`, `wait`, `cancel`, `logs`, `fetch`, `usage`, `standing`, `limit`, `limits`, `default`). `standing()` returns `()` when `ETUDE_SERVER_URL`/`ETUDE_SERVER_KEY` are unset so `etude.experiment.observe()` works offline. All other remote client calls raise a `LauncherError` with a tailored `fix=` pointing to local embedded Postgres (`etude server upgrade` / `run` / `provisioner`, inspecting whether `$ETUDE_HOME/postgres` exists) or a hosted `ETUDE_SERVER_URL`.
+- `etude.launch.client`: Thin `ServerClient` + module functions (`queue`, `launch`, `quote`, `status`, `wait`, `cancel`, `logs`, `fetch`, `usage`, `standing`, `limit`, `limits`, `default`). `standing()` returns `()` only when no server is configured (`ETUDE_SERVER_URL` unset); a URL without a key, or an unreachable server, raises. That keeps `etude.experiment.observe()` working offline without disguising a failure as an empty result. Every read command is exactly one request and prints the server's `observed_at`. `etude availability` is a read of the on-demand's cached offer with `offer_observed_at`: nothing the laptop reaches holds a provider key. All other remote client calls raise a `LauncherError` with a tailored `fix=` pointing to local embedded Postgres (`etude server upgrade` / `run` / `provisioner`, inspecting whether `$ETUDE_HOME/postgres` exists) or a hosted `ETUDE_SERVER_URL`.
 - `etude.launch.rental`: `AutomaticRental` (`etude run --gpu MODEL`) matches against the server's configured `ondemands` and cached offers via `GET /api/status` (using `canonical_gpu`/`gpu_for`), auto-registering an on-demand via `PUT /api/ondemands/{name}` when a matching provider exists, with zero direct cloud API calls from the laptop.
 - `etude.launch.smoke`: `smoke_train()` runs `etude.launch.worker.attempts.run()` directly in a temporary session directory inside `smoke_home`, with zero database and zero server.
 - `etude.reconciler.*` (`advance.py`, `complete.py`, `declarations.py`, `source.py`): Submit declarations via `POST /api/experiments` (or inline in `/api/launch`), poll `GET /api/runs` + `GET /api/logs` during `etude run`, resolve bare `--source NAME` via server only when `ETUDE_SERVER_URL` is configured.
-- `etude.server.pages` & `etude.server.machines`: `/machines` renders joined machine state (`online`, `draining`, `busy`, `stale`, `offline`), pool, and Drain/Resume controls. `/experiments/NAME` Status tab displays spending limit and current commitment including queued/admitted runs before worker evidence arrives.
+- `etude.server.pages` & `etude.server.machines`: `/machines` renders joined machine state (`online`, `off`, `busy`, `stale`, `offline`), pool, and Off/On controls. `/experiments/NAME` Status tab displays spending limit and current commitment including queued/admitted runs before worker evidence arrives.
 
 ---
 
 ## Boundaries & Security
 
-- **Security review required:** Run `lf security-review` before publishing. This change adds `role=machine` pull-dispatch routes, unwraps owner `operator` keys in Web to sign `AttemptGrant`s, hands off encrypted bucket `Grant`s from Provisioner through Postgres to Web, extends `OperatorGrant` with `DELETE` + signed query strings, adds browser Drain/Undrain forms, and isolates job subprocess environments.
+- **Security review required:** Run `lf security-review` before publishing. This change adds `role=machine` pull-dispatch routes, has Web unwrap and relay session outboxes that carry `AttemptGrant`s signed by the provisioner, hands off the wrapped session outbox (attempt grants, bootstrap links) from Provisioner through Postgres to Web, extends `OperatorGrant` with `DELETE` + signed query strings, adds browser Off/On forms, and isolates job subprocess environments.
 - **Least-privilege machine isolation:**
-  - `role=machine` keys authorize only `PUT /api/machines/{name}`, `POST /api/machines/{name}/claim`, `GET /api/machines/{name}/sources/{sha256}`, and `POST /api/machines/{name}/attempts/{id}/finish` for their pinned `machine_name`, checking revocation in Postgres on every request.
-  - Pool membership is strictly server-authoritative (`join_tokens.pool` or `OperatorGrant` `PUT /api/machines/{name}/pool`); a joined host cannot self-assign its pool.
+  - `role=machine` keys authorize only `PUT /api/machines/{name}` and `GET /api/machines/{name}/sources/{sha256}` for their pinned `machine_name`, checking revocation in Postgres on every request.
+  - Pool membership has one owner, `join_tokens.pool`; a joined host cannot self-assign its pool, and moving a machine means rejoining with a token for the new pool.
   - Source archive downloads verify the requesting machine currently holds an open attempt for that exact `sha256`.
   - Joined hosts strip all `ETUDE_SERVER_*` variables before spawning `etude worker` (in addition to `attempts._lay_out()` allowlisting job env vars). Child workers receive only the per-attempt `AttemptGrant` at `session/.server/<attempt>.json` (`0600`).
-- **Two-process secret boundary:** `test_layout.py` continues enforcing that Web modules (`http.py`, `store.py`, `pages.py`, `machines.py`, `control.py`) never transitively import `secrets.py`, `provisioner.py`, `etude.launch.provisioner.providers.*`, or `websockets`. For storage-backed pools (`pools.storage IS NOT NULL`), the provisioner mints the scoped S3/R2 `Grant`, wraps it with `EncryptionKeyring` (AAD `[attempt_id, machine, storage]`), and stores ciphertext in `launcher_attempts.storage_grant`; Web unwraps and delivers it on claim without ever holding bucket credentials. Pools without `storage` dispatch in 1 round-trip with no provisioner needed.
+- **Two-process secret boundary:** `test_layout.py` continues enforcing that Web modules (`http.py`, `store.py`, `pages.py`, `machines.py`, `control.py`) never transitively import `secrets.py`, `provisioner.py`, `etude.launch.provisioner.providers.*`, or `websockets`. The provisioner writes every joined session's outbox wrapped with `EncryptionKeyring` (AAD `[session, machine]`); Web unwraps and delivers it on the heartbeat reply. For storage-backed pools (`pools.storage IS NOT NULL`) the outbox carries the bucket bootstrap links and the worker then speaks the bucket journal exactly as a rental does. Web holds no long-lived bucket key; it relays attempt-scoped signed access.
 - **Recovery & liveness bounds:**
-  - Heartbeat interval: 5s while running attempts or actively polling a pool (bounded cancel latency <= 5s), 30s when idle without a pool.
-  - Stale joined-machine sweep: open `launcher_attempts` on joined hosts whose `seen_at < now - 120s` (or `ended_at IS NOT NULL`, or omitted from `heartbeat.active_attempts` after a 15s claim grace window) settle as `outcome='lost', cause='machine_lost'` so retryable runs re-queue automatically even when `etude server provisioner` is not running.
-  - `PostgresLauncherStore.unsettled_sessions()` filters `m.kind = 'rented'` so `Scheduler.tick()` never invokes cloud drivers on joined machines.
+  - Heartbeat interval: 5s while running attempts or in a pool, 30s when idle without a pool. Cancel latency is one provisioner pass plus one heartbeat (<= 10s).
+  - Settlement has one writer. `Scheduler._record` settles joined attempts from the reported `Observation` exactly as it settles a rental's: a heartbeat older than 120s reads as `alive=False`, and the existing rules choose `cancelled`, the limit kind, or `lost` with its cause. Worker evidence (`POST /api/attempts`) never writes `launcher_attempts`. Because the journal is the host's session folder, a job that finishes while Etude Server is unreachable reports its real exit on the next heartbeat.
 - **Payload & startup pins:**
   - `POST /api/launch` stays capped at 32 MiB; `POST /api/quote` at 1 MiB; machine/config requests at 64 KiB; `source_archives` at 32 MiB.
   - Worker startup import pin (`etude worker <dir>`) stays <= 41 `etude.*` modules (zero `etude.server`, `scheduler`, `client`, `numpy`, `duckdb`, `websockets`, `cryptography`). Thin CLI (`etude pools`) drops from 77 modules to ~20 modules; new layout test enforces `etude.launch.client` never transitively imports `scheduler`, `providers`, `etude.server`, `psycopg`, `websockets`, or `sqlite3`.
@@ -132,7 +130,7 @@ env -u ETUDE_SERVER_URL -u ETUDE_SERVER_KEY uv run etude smoke examples/prototyp
 - `.lf/config.yaml` `release_migrations.py` hook; SQLite branch in `scripts/check_migrations.py` (keep Alembic server migration freeze check)
 - `LAUNCHER_DATABASE` and `CONTROLLER_FILE` in `src/etude/home.py`
 - `push_run` in `src/etude/__init__.py` and `tests/test_public.py`; `etude.launch.database` and `etude.recovery` in `tests/test_public.py`
-- `OwnedMachine` and `Machines.owned` in `src/etude/launch/provisioner/machines.py`; `local()`, `Starter`, `DirectoryJournal`, and owned branches in `src/etude/launch/executor.py`; `add_machine()` and `local`/`ssh` branches in `src/etude/launch/scheduler/loop.py`; SQLite migration bundling in `src/etude/launch/provisioner/providers/package.py`
+- `local()`, `ProcessStart` and the controller-side `DirectoryJournal` in `src/etude/launch/executor.py` (the `Executor`/`Journal` seam, `OwnedMachine` and the scheduler's pool branch stay: joined machines use them); `add_machine()` and the `local`/`ssh` kinds in `src/etude/launch/scheduler/loop.py` and `Machine.kind` (machines enter a pool only by joining); SQLite migration bundling in `src/etude/launch/provisioner/providers/package.py`
 
 **Deleted tests:**
 - `tests/launch/test_migrations.py`
@@ -149,16 +147,16 @@ env -u ETUDE_SERVER_URL -u ETUDE_SERVER_KEY uv run etude smoke examples/prototyp
 
 ## Passes
 
-### Pass 1: Outbound Machine Pull-Dispatch & Owned-Pool Control Plane (Highest Risk)
-Proves the riskiest new protocol end-to-end: Postgres migration, `role=machine` pull-dispatch, attempt grant minting, isolated child execution, cancel/drain directives, storage-backed pool grant handoff, and crash recovery.
+### Pass 1: Joined Machines as an `Execution` Behind the One Scheduler (Highest Risk)
+Proves the riskiest part end-to-end: Postgres migration, `PostgresJournal`, the heartbeat carrying `Observation` out and `Packet`/`Inbox` back, isolated child execution, stop/finish, storage-backed pools and crash recovery — with no second placement engine, wire vocabulary or ledger writer.
 - Add `src/etude/server/migrations/versions/owned_machine_dispatch.py`.
-- Wire `join_tokens.pool` redemption in `keys.py`/`store.py`.
-- Extend `MachineHeartbeat` (`active_attempts`) and add `MachineDirectives`, `ClaimedAssignment`, `ClaimResponse`, `post_machine_claim`, `get_machine_source`, `post_machine_finish` in `etude.push`.
-- Implement `PUT /api/machines/{name}` directives + orphan settlement, `POST /api/machines/{name}/claim`, `GET /api/machines/{name}/sources/{sha256}`, `POST /api/machines/{name}/attempts/{id}/finish`, `PUT /api/pools/{name}`, `POST /api/machines/{name}/drain|undrain`, `PUT /api/machines/{name}/pool`, UI Drain/Resume on `/machines`, and `accept_observation` -> `launcher_attempts` sync + stale-heartbeat sweep.
+- Wire `join_tokens.pool` redemption in `keys.py`/`store.py`; `token create --pool` requires an existing pool.
+- Add `PostgresJournal` (the `Journal` protocol over `sessions.outbox`/`sessions.observation`) and compose it in `etude.server.provisioner` for `kind='joined'` machines; `_free_owned` skips machines that are `off`, stale, or whose hardware cannot run the job (`runtime.cuda` needs `accelerator == 'cuda'`; `required_labels <@ labels`).
+- Extend `MachineHeartbeat` with `observations`; the reply is the session's `Packet` or `Inbox`. Add `get_machine_source` in `etude.push`. No `MachineDirectives`, `ClaimedAssignment`, `ClaimResponse`, `post_machine_claim` or `post_machine_finish`.
+- Implement the heartbeat exchange, `GET /api/machines/{name}/sources/{sha256}`, `PUT /api/pools/{name}`, `POST /api/machines/{name}/off|on`, and UI Off/On on `/machines`.
 - Extend `POST /api/launch` and `POST /api/quote` for `pool`, `rent`, `resume`, `labels`, and `declaration`.
-- Add provisioner pass to mint AES-GCM-wrapped bucket `Grant`s for claimed attempts in storage-backed pools; filter `unsettled_sessions()` to `m.kind = 'rented'`.
-- Upgrade `src/etude/join.py` to pull claims, cache source tarballs by SHA256, spawn `etude worker` with `ETUDE_SERVER_*` stripped, honor cancel/drain directives, and report abnormal exits.
-- Verify with focused tests in `tests/test_machines.py` and `tests/test_control_plane.py` (happy path training + inline eval Parquet, pool/label/CUDA filtering, concurrency, cancel, drain, storage-backed pool, crash recovery, auth/scope refusal, and HTTP counting).
+- Upgrade `src/etude/join.py`: place the packet and inbox in the session folder, cache source tarballs by SHA256, spawn `etude worker` with `ETUDE_SERVER_*` stripped, and report `read_progress` for each attempt plus whether the worker process is alive.
+- Verify with focused tests in `tests/test_machines.py` and `tests/test_control_plane.py` (happy path training + inline eval Parquet, pool/label/CUDA filtering, concurrency, cancel, off, storage-backed pool, crash recovery, auth/scope refusal, HTTP counting) and the Review targets below.
 
 ### Pass 2: Complete Operator API & Stateless Thin HTTP Client CLI
 Replaces all local controller calls in the CLI, Python client, and reconciler with authenticated HTTP calls to `ETUDE_SERVER_URL`, while keeping standalone local commands server-free.
@@ -187,3 +185,45 @@ Deletes all replaced SQLite, SSH, `DirectoryJournal`, `[controller]`, and `recov
   - `uv run ruff format --check .`
   - `uv run python scripts/check_migrations.py`
   - Wheel build & base-install smoke check (`uv build` + isolated venv `etude --help`, `etude worker --help`, `import etude.train.tracking, etude.launch.client`).
+
+---
+
+## Review targets
+
+From the plan-stage concept review (`.lf/scratch/concept-review.html`). Each is a checkable behavior.
+
+1. **One placement owner.** A run launched with both `--pool` and `--rent` while a joined machine in that pool is idle rents nothing (provider call count 0) and runs on the joined machine. No SQL outside `Scheduler`/`LauncherStore` selects a run for a machine.
+2. **One wire vocabulary.** Joined-machine dispatch uses `Packet`, `Work`, `Inbox` and `Observation` from `etude.launch.schemas`. `etude.push` gains no directive, assignment or claim record.
+3. **One ledger writer.** Only `Scheduler` (through `LauncherStore.start/record_progress/finish`) writes `launcher_attempts` outcomes; `ServerStore.accept_observation` does not touch the table. A cancelled run whose host then goes silent settles `cancelled`, never `lost`.
+4. **Outage at exit.** Stop Etude Server before a joined job exits and start it afterwards: the run reads `succeeded` with exactly one attempt.
+5. **One word.** `etude machine off|on NAME`, `machines.off`, UI "Off"/"On". The words drain, undrain and resume do not appear in commands, routes, columns or docs for this state.
+6. **One pool binding.** No `PUT /api/machines/{name}/pool`; `token create --pool missing` fails; join creates no pool.
+7. **Every thin command is specified.** `fetch`, `availability` and `source` each have a route (or are local), a kind (read/ask/wait) and a named credential holder; each read is one HTTP request, pinned by a counting test; `standing()` raises on a configured but unusable server.
+8. **AGENTS.md read rule.** Pass 4 rewords "a read must work with no provider key and no network" to: one request to Etude Server, no provider or bucket call behind it, and the answer says how fresh it is.
+
+## Notes
+
+- **Run folders in a storage-less pool.** Nothing can carry a run's folder between two joined machines without storage. Place a retry, or work whose `Input.run` folder lives on a machine, only on that machine; the placement wait names it. Not reachable in the one-machine setup; no further mechanism in this slice.
+- **Evidence replay after an outage** (the successor to `etude push run`) and **a one-command local server** are separate outcomes; see the review page, findings 6 and 8.
+- **`required_labels`** stays in this plan pending `questions.md` #10; the column is permanent once merged.
+
+---
+
+## Docs (written ahead of implementation)
+
+**Edited files:**
+- `README.md`
+- `docs/getting-started.md`
+- `docs/launcher.md`
+- `docs/tracking.md`
+- `docs/limits.md`
+- `docs/evaluation.md`
+- `src/etude/guide.md`
+- `docs/dev/server.md`
+- `docs/dev/launcher.md`
+- `docs/dev/providers.md`
+- `release/UNRELEASED.md`
+
+**Open design questions exposed while writing docs:**
+1. **`etude run FILE --gpu NAME --quote` when a matching `Provider` exists on Etude Server without an `OnDemand` for `NAME` yet:** Previously, the laptop probed the provider API directly and wrote nothing on `--quote`. With the thin HTTP client, Web holds no provider keys and quotes read cached offers from `GET /api/status`. Should `--gpu NAME --quote` stay strictly read-only (reporting that no on-demand is configured for `NAME` on that provider and printing the `etude ondemand add` command), or should `etude run --gpu NAME` (without `--quote`) auto-register the on-demand via `PUT /api/ondemands/{name}` and wait for one `etude server provisioner` pass to populate its cached offer before launching?
+2. **`--label` selector syntax on `etude launch` / `etude queue` / `etude run`:** Pending `questions.md` #10 (whether `launcher_runs.required_labels` stays in `owned_machine_dispatch.py` or is deferred as a later additive migration). User-facing docs currently document `--label` on `etude machine join` and note `required_labels` in the architecture schema reference; if `required_labels` is kept, decide whether the CLI flag is repeatable `--label TAG` on `launch`/`queue`/`run` or Python-only.
