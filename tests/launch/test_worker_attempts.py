@@ -21,9 +21,7 @@ from etude.carriage import put_back, restore_set
 from etude.errors import LauncherError
 from etude.jobs import checkpoint_inputs_for, continue_from
 from etude.launch import client
-from etude.launch.executor import local as local_service
 from etude.launch.records import Pool, Status
-from etude.launch.scheduler.loop import Scheduler
 from etude.launch.worker.attempts import remove_tree
 from etude.records import Clock
 from etude.run import runs
@@ -33,7 +31,6 @@ from etude.train.read import read
 from etude.train.report import training
 from tests.experiments import authored
 from tests.launch.counting import job_text
-from tests.launch.fake import join, open_store
 from tests.launch.test_source import git
 from tests.launch.test_source import repository as repository
 from tests.postgres import fresh_database
@@ -48,18 +45,6 @@ echo "trained to $ETUDE_UNTIL_VALUE" > "$ETUDE_OUTPUT_DIR/weights.pt"
 printf '{"clocks": {"%s": %s, "wall_time_ms": 1500}}' \\
   "$ETUDE_UNTIL_CLOCK" "$ETUDE_UNTIL_VALUE" > "$ETUDE_OUTPUT_DIR/etude-result.json"
 """
-
-
-def local(tmp_path: Path, url: str | None = None) -> Scheduler:
-    """A scheduler running a joined machine's worker here; `url` may name one already set up."""
-    service = local_service(tmp_path / "sessions")
-    store = open_store(url)
-    scheduler = Scheduler(store, {"joined": lambda held: service})
-    if not store.pools():
-        scheduler.add_pool(Pool(name="local"))
-        join(store, "local", "local")
-        scheduler.set_default("local")
-    return scheduler
 
 
 def until(job: str, phase: str) -> Status:

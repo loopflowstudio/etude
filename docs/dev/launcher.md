@@ -719,10 +719,10 @@ For owned pools, the scheduler places work onto eligible joined machines before
 renting from any on-demand supply. `_free_owned` skips machines that are `off`,
 stale (heartbeat older than 120 seconds), or incompatible with the job's
 hardware (`runtime.cuda` requires `accelerator == 'cuda'`) or required labels.
-`PostgresJournal` writes the session's `Packet` or `Inbox(stop, work, finish)`
-wrapped under `ETUDE_SERVER_ENCRYPTION_KEY` into `sessions.outbox`. Web unwraps
-and delivers it on the host's next `PUT /api/machines/{name}` heartbeat and
-stores the host's reported `Observation` in `sessions.observation`. Because
+`PostgresJournal` wraps the session's `Outbox` (packet, added work and control
+notes) under `ETUDE_SERVER_ENCRYPTION_KEY` in `sessions.outbox`. Web unwraps it
+for the host's next `PUT /api/machines/{name}` heartbeat and stores the host's
+`SessionReport`, including its `Observation`, in `sessions.report`. Because
 `etude machine join` keeps the real session folder on disk and reads progress
 with `etude.launch.schemas.read_progress`, a job that exits during a server
 outage reports its real exit on the next heartbeat. Only `Scheduler._record`
@@ -730,6 +730,10 @@ writes `launcher_attempts` outcomes: a heartbeat older than 120 seconds reads as
 `alive=False`, and the existing settlement rules choose `cancelled`, the limit
 kind, or `lost` with its cause. Attempts ending as `capacity_refused` remain in
 the history with their original numbers but do not count toward `max_attempts`.
+
+A joined host retries a failed local stop write on the next heartbeat. On a
+bucket-backed pool, the host reports the session as alive while its courier
+finishes delivery, even after the worker has written its end note.
 
 Disk cleanup on hosts has two owners. Just before writing `finished.json` on
 every host, `attempts.py` deletes the attempt's working trees (`src/`,

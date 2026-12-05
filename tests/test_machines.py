@@ -47,7 +47,16 @@ from etude.launch.executor import Executor, ProviderService
 from etude.launch.logging import log_to
 from etude.launch.logs import LogCursor
 from etude.launch.provisioner.machines import OwnedMachine, Safeguards
-from etude.launch.records import LogStream, Offer, OnDemand, Pool, Provider, Storage, Target
+from etude.launch.records import (
+    BootstrapLinks,
+    LogStream,
+    Offer,
+    OnDemand,
+    Pool,
+    Provider,
+    Storage,
+    Target,
+)
 from etude.launch.rental import AutomaticRental
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import (
@@ -57,6 +66,8 @@ from etude.launch.schemas import (
     LaunchOrder,
     MachineHeartbeat,
     MachineReply,
+    Outbox,
+    Packet,
     QuoteRequest,
 )
 from etude.launch.worker import courier
@@ -972,7 +983,10 @@ def _joined_pool(
         )
         scheduler.add_pool(Pool(name="mini", slots=1))
         joined = join_host(postgres, url, "mini", tmp_path / "machine")
-        yield _JoinedPool(scheduler, joined, rentals, db, url)
+        try:
+            yield _JoinedPool(scheduler, joined, rentals, db, url)
+        finally:
+            joined.close()
 
 
 def _until(step: Callable[[], None], done: Callable[[], bool]) -> None:
@@ -1085,6 +1099,71 @@ def test_cancelling_a_joined_run_stops_its_worker(
         scheduler.cancel(run)
         _until(step, lambda: scheduler.read(run).done)
         assert scheduler.read(run).outcome == "cancelled"
+
+
+def test_joined_host_retries_a_stop_note_on_the_next_heartbeat(
+    postgres: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        scheduler = pool.scheduler
+        (run,) = scheduler.queue(Job(command="sleep 30", max_hours=1, experiment="demo"), "mini")
+        _until(pool.step, lambda: scheduler.read(run).phase == "running")
+        (attempt,) = scheduler.attempts(run)
+        stop = tmp_path / "machine" / "sessions" / attempt.session / "stop" / attempt.id
+        scheduler.cancel(run)
+        scheduler.tick()
+        touch = Path.touch
+
+        def refused(path: Path, mode: int = 0o666, exist_ok: bool = True) -> None:
+            if path == stop:
+                raise PermissionError("stop file temporarily unavailable")
+            touch(path, mode, exist_ok)
+
+        with monkeypatch.context() as disk:
+            disk.setattr(Path, "touch", refused)
+            pool.joined.heartbeat()
+            assert not stop.exists()
+            assert "stop file temporarily unavailable" in capsys.readouterr().err
+
+        # No new command or scheduler pass is needed to receive the same stop.
+        pool.joined.heartbeat()
+        assert stop.exists()
+        _until(pool.step, lambda: scheduler.read(run).done)
+        assert scheduler.read(run).outcome == "cancelled"
+        assert len(scheduler.attempts(run)) == 1
+
+
+def test_joined_host_does_not_end_a_session_while_its_courier_delivers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = join._Host(ServerSigner("http://127.0.0.1:8765", KEY), "mini", tmp_path)
+    session = tmp_path / "sessions" / "held"
+    outbox = Outbox(
+        packet=Packet(session="held", slots=1, deadline=None, work=()),
+        bootstrap=BootstrapLinks(
+            url="https://bucket.example/bootstrap",
+            log_url="https://bucket.example/boot-log",
+            worker_log_url="https://bucket.example/worker-log",
+        ),
+    )
+    # Hold the courier at its final delivery boundary without reaching a bucket.
+    with subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as courier:
+        assert courier.stdin is not None
+        with courier.stdin:
+            monkeypatch.setattr(join, "Popen", lambda *args, **kwargs: courier)
+            host.apply(MachineReply(sessions=(outbox,)))
+            (session / "ended").write_text(datetime.now(UTC).isoformat())
+            end = MachineReply(sessions=(outbox.model_copy(update={"end": True}),))
+            host.apply(end)
+            report = host.reports()["held"]
+            assert report.observation.alive and report.ended_at is None
+        assert courier.wait(timeout=5) == 0
+        host.apply(end)
+        report = host.reports()["held"]
+        assert not report.observation.alive and report.ended_at is not None
 
 
 def test_a_machine_turned_off_or_gone_quiet_takes_no_work(

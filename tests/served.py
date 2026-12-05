@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -95,7 +96,9 @@ def operating(postgres: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
         yield url
 
 
-def pool_scheduler(db: psycopg.Connection, url: str) -> Scheduler:
+def pool_scheduler(
+    db: psycopg.Connection, url: str, *, sleep: Callable[[float], None] = time.sleep
+) -> Scheduler:
     """The provisioner's scheduler for joined machines, without any rental provider."""
     keyring = configured_encryption_keyring(None)
     journal = PostgresJournal(db, lambda: keyring)
@@ -106,6 +109,7 @@ def pool_scheduler(db: psycopg.Connection, url: str) -> Scheduler:
                 lambda machine: Executor(OwnedMachine(), journal, journal), startup_seconds=0
             )
         },
+        sleep=sleep,
         sign_run=lambda run: ServerSigner(url, run_issuer(db, keyring, str(run.uid))),
     )
 
@@ -125,7 +129,7 @@ class JoinedHost:
 
     def close(self) -> None:
         """Test workers must stop even when an assertion fails or a session stays open."""
-        children = [*self.host._start._children, *self.host._couriers]
+        children = list(self.host._children.values())
         for child in children:
             child.terminate()
         for child in children:
@@ -145,6 +149,25 @@ def join_host(postgres: str, url: str, pool: str, root: Path) -> JoinedHost:
     joined = JoinedHost(join._Host(signer, member.name, root), member.name, signer)
     joined.heartbeat()
     return joined
+
+
+@contextmanager
+def joined_scheduler(postgres: str, url: str, root: Path) -> Iterator[tuple[Scheduler, JoinedHost]]:
+    """Drive a host on the caller's server, one heartbeat per scheduler wait pass."""
+    with psycopg.connect(postgres, autocommit=True) as db:
+
+        def pulse(seconds: float) -> None:
+            time.sleep(seconds)
+            host.heartbeat()
+
+        scheduler = pool_scheduler(db, url, sleep=pulse)
+        scheduler.add_pool(Pool(name="local"))
+        scheduler.set_default("local")
+        host = join_host(postgres, url, "local", root)
+        try:
+            yield scheduler, host
+        finally:
+            host.close()
 
 
 @dataclass

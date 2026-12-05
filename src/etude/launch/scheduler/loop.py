@@ -2673,17 +2673,6 @@ class Scheduler:
             return None
         return self._store.session(max(prior, key=lambda a: a.number).session)
 
-    def held(self, run: str) -> dict[str, bytes] | None:
-        """The run's folder as the machine that last ran it holds it (`Execution.held`).
-
-        None where storage holds the run, or it never started. A wait: it
-        reaches that machine, and raises while the machine cannot be reached.
-        """
-        holder = self._holder(run)
-        if holder is None or self._store.session_storage(holder) is not None:
-            return None
-        return self._service(holder).held(run)
-
     def _work(
         self, run: RunRecord, attempt: RunAttempt, session: Session
     ) -> tuple[Work, ServerGrantTarget | None] | None:

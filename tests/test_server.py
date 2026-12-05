@@ -45,7 +45,7 @@ from etude.block_file import parse, tail_key
 from etude.cache import Cache
 from etude.checkpoints import CheckpointRecord
 from etude.cli import main
-from etude.errors import EtudeError, LauncherError, sanitize
+from etude.errors import EtudeError, sanitize
 from etude.eval.block import Block, file_key
 from etude.eval.query import _CHECKPOINT_PRODUCERS, _open_statsdb, statsdb
 from etude.eval.records import (
@@ -126,9 +126,8 @@ from tests.launch.counting import job_text
 from tests.launch.fake import L4, bench
 from tests.launch.test_runpod_machines import Storage as BucketTransport
 from tests.launch.test_runpod_machines import cloud, released, tracked_repository
-from tests.launch.test_worker_attempts import local
 from tests.run.storage import MemoryBucket
-from tests.served import KEY, live_server, served
+from tests.served import KEY, joined_scheduler, live_server, served
 from tests.test_eval_groups import tournament
 from tests.train.tracking import open_run
 
@@ -3184,8 +3183,6 @@ while not Path({str(finish)!r}).exists():
     time.sleep(0.05)
 """)
     host = tmp_path / "host"
-    host.mkdir()
-    scheduler = local(host)
     job = Job(
         command=shlex.join([command_python, str(recipe)]),
         experiment="lab",
@@ -3195,13 +3192,11 @@ while not Path({str(finish)!r}).exists():
         max_attempts=3,
     )
     request = RunRequest(id="coin@0", job=job, seed=0)
-    with pytest.raises(LauncherError, match="together"):
-        scheduler.queue(request)
-    assert not scheduler.runs()
     source = DirectoryStorage(host / "track")
     sql_log = tmp_path / "sql.log"
-    with ExitStack() as live:
+    with ExitStack() as workers, ExitStack() as live:
         origin = live.enter_context(_server(probe))
+        scheduler, joined = workers.enter_context(joined_scheduler(postgres, origin, host))
         port = urlsplit(origin).port
         assert port
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
@@ -3216,6 +3211,7 @@ while not Path({str(finish)!r}).exists():
             assert "No evidence received yet" in waiting and 'aria-label="Breadcrumb"' in waiting
         assert "waiting" in _get(origin + route + "&observe=1")
         assert scheduler.launch(request) == (address,)
+        joined.heartbeat()
         try:
             (attempt,) = scheduler.attempts(address)
             session = host / "sessions" / attempt.session
@@ -3254,6 +3250,9 @@ while not Path({str(finish)!r}).exists():
                 time.sleep(0.1)
             else:
                 pytest.fail("first sealed point and console did not reach the view")
+            joined.heartbeat()
+            scheduler.tick()
+            overview = _get(origin + "/runs/" + grant.run_uid)
             assert "running" in overview and "batch=2" in overview and "dummy-" not in overview
             assert page.training.series["steps"]["loss"][0].mean == [7.0]
             cards = _get(origin + "/")
@@ -3304,14 +3303,13 @@ while not Path({str(finish)!r}).exists():
         finally:
             barrier.touch(exist_ok=True)
             finish.touch()
-            (status,) = scheduler.wait(address, every=0.05, timeout=30)
+        (status,) = scheduler.wait(address, every=0.05, timeout=30)
         assert status.outcome == "succeeded"
-        assert (
-            scheduler.fetch(address, "weights.bin", tmp_path / "download").read_bytes()
-            == b"canonical checkpoint"
+        assert (session / "attempts" / attempt.id / "outputs" / "weights.bin").read_bytes() == (
+            b"canonical checkpoint"
         )
         overview = _get(origin + "/runs/" + grant.run_uid)
-        assert '<span class="pill">finished</span>' in overview and "Final output" in overview
+        assert '<span class="pill">succeeded</span>' in overview and "Final output" in overview
         assert (
             "steps-2.bin" in overview
             and "token=[redacted]" in overview
@@ -3331,93 +3329,94 @@ while not Path({str(finish)!r}).exists():
             assert db.execute(
                 "SELECT count(*) FROM run_files WHERE writer IS NOT NULL"
             ).fetchone() == (1,)
-        with monkeypatch.context() as controller:
-            controller.setenv("ETUDE_HOME", str(host))
-            # The local pool's folder is the controller's own, so the ledger names it.
-            assert main(["push", "run", address]) == 0
-            assert main(["push", "run", address, "--root", str(source.root / address)]) == 0
-            assert main(["push", "run", address, "--root", str(tmp_path)]) == 1
-    expected = run_chart_data(source, read(source, "lab", "coin@0"), DEFAULT_REPORT, "steps")
-    canonical = Page.model_validate_json(expected.payload, extra="ignore").training
-    assert canonical.series["steps"]["loss"][0].mean == [7.0, 3.0]
-    with _server(probe, port) as origin:
-        assert _training(_get(origin + route)).training == canonical
-        mark = sql_log.stat().st_size
-        started = time.monotonic()
-        html = _get(origin + route)
-        elapsed = time.monotonic() - started
-        assert _training(html).training.model_dump() == canonical.model_dump()
-        print(f"Charts: {len(html.encode())} bytes, 2 points, {elapsed:.3f} s")
-        sql = sql_log.read_bytes()[mark:].decode()
-        assert sql.count("LEFT JOIN run_charts") == 1
-        assert "run_files" not in sql
-        status_url = origin + "/experiments/lab/status?tab=curves"
-        curves = _get(status_url).split('<div class="run-curves" data-generation="')[1]
-        generation = curves.split('"', 1)[0]
-        assert '<script type="application/json">' in curves
-        mounted = _get(status_url + f"&curves={generation}")
-        assert f'<div class="run-curves" data-generation="{generation}"></div>' in mounted
-        mark = sql_log.stat().st_size
-        assert "Last push" in _get(origin + route + "&observe=1")
-        sql = sql_log.read_bytes()[mark:].decode()
-        # One run observation and one open-experiment rail in the same snapshot.
-        assert sql.count("FROM runs") == 2
-        assert "run_charts" not in sql and "run_files" not in sql
-        mark = sql_log.stat().st_size
-        for page_path in (
-            "/",
-            "/reports",
-            "/experiments/lab?tab=curves",
-            "/experiments/lab/report",
-            "/runs/" + grant.run_uid + "?tab=files",
-        ):
-            join = "&" if "?" in page_path else "?"
-            assert 'id="experiment-rail"' in _get(origin + page_path + join + "observe=1")
-        polls = sql_log.read_bytes()[mark:].decode()
-        assert "run_charts" not in polls and "run_files" not in polls
-        mark = sql_log.stat().st_size
-        files = _get(origin + "/runs/" + grant.run_uid + "?tab=files")
-        sql = sql_log.read_bytes()[mark:].decode()
-        # The selected detail and rail share one Postgres snapshot time.
-        assert sql.count(": SELECT") == 3 and sql.count("FROM run_files") == 1
-        assert "run_charts" not in sql
-        assert tail_key not in files and "run.json" in files and "canonical storage" in files
-        with psycopg.connect(postgres) as db:
-            old = db.execute("SELECT observation FROM attempts WHERE number=1").fetchone()
-            assert old
-            prior = old[0]
-            prior_body = json.dumps(prior).encode()
-            assert _post(origin, token, None, prior_body) == 200
-            assert (
-                _post(origin, token, None, json.dumps({**prior, "producer_seq": 1}).encode()) == 409
+        live.close()
+        expected = run_chart_data(source, read(source, "lab", "coin@0"), DEFAULT_REPORT, "steps")
+        canonical = Page.model_validate_json(expected.payload, extra="ignore").training
+        assert canonical.series["steps"]["loss"][0].mean == [7.0, 3.0]
+        with _server(probe, port) as origin:
+            assert _training(_get(origin + route)).training == canonical
+            mark = sql_log.stat().st_size
+            started = time.monotonic()
+            html = _get(origin + route)
+            elapsed = time.monotonic() - started
+            assert _training(html).training.model_dump() == canonical.model_dump()
+            print(f"Charts: {len(html.encode())} bytes, 2 points, {elapsed:.3f} s")
+            sql = sql_log.read_bytes()[mark:].decode()
+            assert sql.count("LEFT JOIN run_charts") == 1
+            assert "run_files" not in sql
+            status_url = origin + "/experiments/lab/status?tab=curves"
+            curves = _get(status_url).split('<div class="run-curves" data-generation="')[1]
+            generation = curves.split('"', 1)[0]
+            assert '<script type="application/json">' in curves
+            mounted = _get(status_url + f"&curves={generation}")
+            assert f'<div class="run-curves" data-generation="{generation}"></div>' in mounted
+            mark = sql_log.stat().st_size
+            assert "Last push" in _get(origin + route + "&observe=1")
+            sql = sql_log.read_bytes()[mark:].decode()
+            # One run observation and one open-experiment rail in the same snapshot.
+            assert sql.count("FROM runs") == 2
+            assert "run_charts" not in sql and "run_files" not in sql
+            mark = sql_log.stat().st_size
+            for page_path in (
+                "/",
+                "/reports",
+                "/experiments/lab?tab=curves",
+                "/experiments/lab/report",
+                "/runs/" + grant.run_uid + "?tab=files",
+            ):
+                join = "&" if "?" in page_path else "?"
+                assert 'id="experiment-rail"' in _get(origin + page_path + join + "observe=1")
+            polls = sql_log.read_bytes()[mark:].decode()
+            assert "run_charts" not in polls and "run_files" not in polls
+            mark = sql_log.stat().st_size
+            files = _get(origin + "/runs/" + grant.run_uid + "?tab=files")
+            sql = sql_log.read_bytes()[mark:].decode()
+            # The selected detail and rail share one Postgres snapshot time.
+            assert sql.count(": SELECT") == 3 and sql.count("FROM run_files") == 1
+            assert "run_charts" not in sql
+            assert tail_key not in files and "run.json" in files and "canonical storage" in files
+            with psycopg.connect(postgres) as db:
+                old = db.execute("SELECT observation FROM attempts WHERE number=1").fetchone()
+                assert old
+                prior = old[0]
+                prior_body = json.dumps(prior).encode()
+                assert _post(origin, token, None, prior_body) == 200
+                assert (
+                    _post(origin, token, None, json.dumps({**prior, "producer_seq": 1}).encode())
+                    == 409
+                )
+                regressed = {**prior, "producer_seq": prior["producer_seq"] + 1, "console": None}
+                assert _post(origin, token, None, json.dumps(regressed).encode()) == 409
+                assert (
+                    db.execute("SELECT observation FROM attempts WHERE number=1").fetchone() == old
+                )
+            # A resumed job can publish a complete console without importing tracking.
+            declaration = source.root / address / "run.json"
+            original_record = declaration.read_bytes()
+            replacement = request.model_copy(
+                update={
+                    "id": address,
+                    "resume": True,
+                    "job": job.model_copy(
+                        update={
+                            "command": "echo replacement-console",
+                            "until": Until.parse("steps=3"),
+                        }
+                    ),
+                }
             )
-            regressed = {**prior, "producer_seq": prior["producer_seq"] + 1, "console": None}
-            assert _post(origin, token, None, json.dumps(regressed).encode()) == 409
-            assert db.execute("SELECT observation FROM attempts WHERE number=1").fetchone() == old
-        # A resumed job can publish a complete console without importing tracking.
-        declaration = source.root / address / "run.json"
-        original_record = declaration.read_bytes()
-        replacement = request.model_copy(
-            update={
-                "id": address,
-                "resume": True,
-                "job": job.model_copy(
-                    update={"command": "echo replacement-console", "until": Until.parse("steps=3")}
-                ),
-            }
-        )
-        assert scheduler.launch(replacement) == (address,)
-        assert scheduler.wait(address, every=0.05, timeout=30)[0].outcome == "succeeded"
-        assert not (declaration.parent / "outcome.json").exists()
-        assert _post(origin, token, None, prior_body) == 409
-        assert _post(origin, token, "run.json", original_record) == 409
-        with psycopg.connect(postgres) as db:
-            assert db.execute("SELECT body FROM run_files WHERE key='run.json'").fetchone() == (
-                declaration.read_bytes(),
-            )
-        overview = _get(origin + "/runs/" + grant.run_uid)
-        assert "replacement-console" in overview and "Attempt 2" in overview
-        assert "trainer ready" not in overview
+            assert scheduler.launch(replacement) == (address,)
+            assert scheduler.wait(address, every=0.05, timeout=30)[0].outcome == "succeeded"
+            assert not (declaration.parent / "outcome.json").exists()
+            assert _post(origin, token, None, prior_body) == 409
+            assert _post(origin, token, "run.json", original_record) == 409
+            with psycopg.connect(postgres) as db:
+                assert db.execute("SELECT body FROM run_files WHERE key='run.json'").fetchone() == (
+                    declaration.read_bytes(),
+                )
+            overview = _get(origin + "/runs/" + grant.run_uid)
+            assert "replacement-console" in overview and "Attempt 2" in overview
+            assert "trainer ready" not in overview
     assert reads.read_text().splitlines() == ["view started"] * 3
     assert (view_home / "view").read_text() == "local view"
     assert not list(view_home.rglob("*.sqlite"))
@@ -3617,8 +3616,6 @@ if __name__ == "__main__":
     hold_group(group(job("duel")))
 """)
     host = tmp_path / "host"
-    host.mkdir()
-    scheduler = local(host)
     job = Job(
         command=shlex.join([command_python, str(recipe)]),
         experiment="grouped",
@@ -3627,7 +3624,7 @@ if __name__ == "__main__":
     )
     request = RunRequest(id="games@0", job=job, seed=0)
     report = "/experiments/grouped/report"
-    with _server(probe) as origin:
+    with _server(probe) as origin, joined_scheduler(postgres, origin, host) as (scheduler, _):
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
         (address,) = scheduler.launch(request, declaration=captured)
         (status,) = scheduler.wait(address, every=0.05, timeout=45)
@@ -3986,8 +3983,6 @@ def train(config: Config) -> None:
         assert _printed_run_link(capsys.readouterr().out) == f"{origin}/runs/{reborn.uid}"
 
         host = tmp_path / "launched"
-        host.mkdir()
-        scheduler = local(host)
         command = (
             f"import runpy; recipe = runpy.run_path({str(recipe)!r}); "
             "recipe['train'](recipe['Config']())"
@@ -3997,17 +3992,16 @@ def train(config: Config) -> None:
             experiment=address,
             max_hours=0.05,
         )
-        assert scheduler.queue(RunRequest(id=address, job=job, seed=0)) == (address,)
-        monkeypatch.setenv("ETUDE_HOME", str(host))
-        assert scheduler.wait(address, every=0.05, timeout=30)[0].outcome == "succeeded"
-        launched = RunRecord.model_validate_json(
-            (host / "track" / address / "run.json").read_bytes()
-        )
-        assert launched.uid == scheduler.record(address).uid and launched.uid != first.uid
-        # A configured server answers `etude status`; this run is in the local launcher.
+        with joined_scheduler(postgres, origin, host) as (scheduler, _):
+            assert scheduler.queue(RunRequest(id=address, job=job, seed=0)) == (address,)
+            assert scheduler.wait(address, every=0.05, timeout=30)[0].outcome == "succeeded"
+            launched = RunRecord.model_validate_json(
+                (host / "track" / address / "run.json").read_bytes()
+            )
+            assert launched.uid == scheduler.record(address).uid and launched.uid != first.uid
         launched_link = f"{origin}/runs/{launched.uid}"
         capsys.readouterr()
-        assert '<span class="pill">finished</span>' in _get(launched_link)
+        assert '<span class="pill">succeeded</span>' in _get(launched_link)
         assert len({first.uid, second.uid, reborn.uid, launched.uid}) == 4
         continued = train_at(host, recipe, "--resume", "--until", "steps=2")
         assert continued.uid == launched.uid

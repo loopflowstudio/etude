@@ -46,7 +46,6 @@ from etude.launch.schemas import (
     log_piece,
 )
 from etude.launch.storage.bucket import BucketJournal
-from etude.launch.storage.disk import DirectoryJournal
 from etude.launch.storage.files import write
 from etude.launch.worker import courier as courier_module
 from etude.launch.worker.courier import Courier
@@ -202,15 +201,10 @@ def test_all_attempts_retained_after_cleanup_and_storage_failure(
     assert b.service.creates == 2
 
 
-def test_missing_silent_and_unavailable_are_distinct(tmp_path: Path) -> None:
-    home = tmp_path / "s" / "attempts" / "a"
-    home.mkdir(parents=True)
-    journal = DirectoryJournal(tmp_path)
-    missing = journal.logs("s", "a")
-    (home / "log").touch()
-    silent = journal.logs("s", "a")
-    (home / "finished.json").write_text("{}")
-    final = journal.logs("s", "a")
+def test_missing_and_silent_streams_render_distinct_states() -> None:
+    missing = snapshot_stream("s", "a", "job", None, False)
+    silent = snapshot_stream("s", "a", "job", b"", False)
+    final = snapshot_stream("s", "a", "job", b"", True)
     assert not missing.received and not missing.complete
     assert silent.received and not silent.complete and silent.text == ""
     assert final.received and final.complete and final.text == ""
@@ -225,30 +219,6 @@ def test_missing_silent_and_unavailable_are_distinct(tmp_path: Path) -> None:
             assert state in text and "session=s" in text
             assert f"collected={stream.observed_at}" in text
         assert cursor.render(snapshot) == ""
-
-
-def test_disk_completion_during_log_read_keeps_partial_output_refreshable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    home = tmp_path / "s" / "attempts" / "a"
-    home.mkdir(parents=True)
-    log = home / "log"
-    log.write_bytes(b"early output\n")
-    read_bytes = Path.read_bytes
-
-    def read(path: Path) -> bytes:
-        body = read_bytes(path)
-        if path == log:
-            log.write_bytes(b"early output\nfinal output\n")
-            (home / "finished.json").write_text("{}")
-        return body
-
-    monkeypatch.setattr(Path, "read_bytes", read)
-    journal = DirectoryJournal(tmp_path)
-    early = journal.logs("s", "a")
-    assert early.text == "early output\n" and not early.complete
-    final = journal.logs("s", "a")
-    assert final.complete and final.text == "early output\nfinal output\n"
 
 
 def test_bucket_completion_during_log_read_keeps_cached_output_refreshable(
