@@ -51,3 +51,6 @@ Assumed: one and ten active simulated rentals are enough to pin fixed and per-ru
 
 ## 34. Keep laptop fetches outside retained usage (3f)
 Assumed: keep the existing one-request location lookup (#25) and measure the laptop's verified fetches separately. `etude usage` reports only the provisioner's retained evidence. Replaced the old large-payload baseline with small byte fixtures and explicit request counts. Revisit scope or pagination if scoped usage needs to work against long transfer histories.
+
+## 35. Verify resume on the host that owns the save (3g)
+Use a storage-less joined pool so the revision-change test reads the saved state and tracking history on the worker, without involving bucket delivery. Postgres attempt and address probes replace the SQLite timing fixture. Experiment scope already has a Postgres plan check in `test_experiment_limits.py`.
