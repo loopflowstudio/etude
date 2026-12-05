@@ -1,17 +1,7 @@
-"""Build and render an experiment report or a folder's printable index.
+"""Project stored training and evaluation evidence into a report.
 
-    storage = storage_from_uri("r2://bucket/runs")
-    page = build(storage, Path("experiments/ppo.py"))
-    write(render(page), target(storage, "ppo"))  # ./reports/ppo.html
-    pages = Pages(storage).build_each(Path("experiments"))  # every experiment file there
-    write(render_index(index(storage, pages)), target(storage, "index"))
-
-The file defaults the experiment to its stem; an explicit name overrides it. It may define `report()`
-(`etude.report.Report`) and `eval_jobs(state)` (`etude.experiment`). Without
-`report()` the page is `Report(other_metrics=True)`, drawing every metric its
-runs logged, and says so at its top. The experiment's
-training runs are drawn by `etude.train.report.training`; an experiment with
-eval runs alone is drawn as evaluation only.
+`build_page` uses the supplied run listing and captured experiment declaration.
+`render` embeds its data and chart assets for the server.
 
 Evals come from the experiment's eval database (`etude.eval.query.statsdb`).
 A model is placed where its seats say it stood (`players.seated_at`, from
@@ -56,14 +46,6 @@ match no eval run delivered is not yet played; one whose relative seat has
 no checkpoint says so, not yet or never; failed matches are counted and
 listed.
 
-The index (`index.html`) is a row per experiment file under a folder
-(`experiment_files`), drawn from each one's `Page` with its line data left
-out, so every fact on it, such as each job's latest score, is the report's
-own, computed by the same code (`charts.js`).
-
-Each page is one HTML file with its data and the vendored uPlot inlined: no
-network, no server. This module composes training and evaluation, which
-never import each other.
 """
 
 from __future__ import annotations
@@ -73,23 +55,19 @@ import itertools
 import json
 import re
 import sys
-import tempfile
-import threading
 import time
 from collections import Counter, defaultdict
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
-from functools import cache, cached_property
+from functools import cache
 from html import escape
-from importlib.util import cache_from_source
 from pathlib import Path
 from statistics import fmean
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import JsonValue, ValidationError
+from pydantic import JsonValue
 
-from etude.errors import EtudeError, explain
+from etude.errors import EtudeError
 from etude.eval.records import (
     Benchmark,
     Environment,
@@ -98,12 +76,7 @@ from etude.eval.records import (
     Scenarios,
     Scheduled,
     Tournament,
-    find_line_experiments,
 )
-from etude.experiment_file import experiment_named
-from etude.home import home
-from etude.identity import SAFE_NAME
-from etude.reconciler.experiment import ExperimentFile, declared_report, read_experiment
 from etude.records import BUILT_IN_NAMES, Record, TableValue
 from etude.report import (
     Counters,
@@ -117,13 +90,11 @@ from etude.report import (
     Scorecard,
     Series,
 )
-from etude.run import DeclarationCache, LocatedRun, RunListing, as_storage, under
+from etude.run import LocatedRun, RunListing, under
 from etude.storage import (
     DirectoryStorage,
     S3Storage,
     Storage,
-    default_root,
-    store_identity,
 )
 from etude.train.read import RunData, read_all, read_located
 from etude.train.report import BUCKETS, Trace, Training, shift_clocks, training
@@ -136,13 +107,9 @@ if TYPE_CHECKING:
     from etude.eval.tournament import Played
     from etude.experiment_declaration import ExperimentDeclaration
     from etude.jobs import ExperimentState
-    from etude.launch.records import Standing
 
 
-# An authored file and its sibling imports share sys.modules across request threads.
-_author_imports = threading.RLock()
 DEFAULT_REPORT = Report(other_metrics=True)
-type SourceVersions = tuple[tuple[str, int, int], ...]
 
 
 class Placement(Record):
@@ -392,10 +359,9 @@ class ReportPreview:
 
 
 class Page(Record):
-    """Everything the page draws. Equal pages draw the same, so a watch rewrites only on change."""
+    """Everything the experiment report draws."""
 
     experiment: str
-    file: str
     source: str
     report: Report
     # "FILE:report" when the file defines it; None for the default.
@@ -446,14 +412,6 @@ class Page(Record):
             )
         return HeadlinePanel(score=score, selection=selection, subjects=subjects)
 
-    def _headline_panels(self) -> Iterator[HeadlinePanel]:
-        if self.scores:
-            for kind in (Curve, Scorecard):
-                if (number := self._primary_panel(kind)) is not None:
-                    panel = self.report.evals[number]
-                    assert isinstance(panel, Curve | Scorecard)
-                    yield self._headline_panel(number, panel)
-
     def preview(self) -> ReportPreview:
         """The first drawable curve for cards and the primary curve or scorecard headline."""
         if not self.scores:
@@ -481,7 +439,7 @@ class Page(Record):
         return ReportPreview(headline or self._training_headline(), chart)
 
     def headline(self) -> str | None:
-        """Latest primary evaluation score or training metric for the report index."""
+        """Latest primary evaluation score or training metric for experiment cards."""
         return self.preview().headline
 
     def _training_headline(self) -> str | None:
@@ -701,208 +659,6 @@ def _scored_marks(
     return values
 
 
-class Entry(Record):
-    """One experiment file on the index: its page without line data, or why it has none."""
-
-    file: str
-    experiment: str
-    href: str
-    page: Page | None
-    error: str | None
-    headlines: tuple[HeadlinePanel, ...] = ()
-
-
-class Index(Record):
-    source: str
-    entries: tuple[Entry, ...]
-
-
-def experiment_files(directory: Path, *, known: Collection[Path] = ()) -> list[Path]:
-    """The experiment files at any depth below `directory`, outside hidden folders.
-
-    A file is recognised by its text, without running it (`experiment_named`);
-    Previously recognised files stay experiments until removed, even while being edited.
-    Etude's home is skipped: the sources it retains for launched runs are copies.
-    Raises `EtudeError("experiment_named_twice")` for two files with one stem.
-    """
-    retained = home().resolve()
-    candidates: list[Path] = []
-    for folder, subdirs, names in directory.walk():
-        if folder.resolve().is_relative_to(retained):
-            subdirs.clear()
-            continue
-        subdirs[:] = [d for d in subdirs if not d.startswith(".") and d != "__pycache__"]
-        candidates.extend(folder / n for n in names if n.endswith(".py") and not n.startswith("."))
-    found: dict[str, Path] = {}
-    for path in sorted(candidates):
-        if path.is_symlink() and (not path.is_file() or path.resolve().is_relative_to(retained)):
-            continue
-        if path not in known and experiment_named(path) is None:
-            continue
-        if path.stem in found:
-            first, second = (p.relative_to(directory) for p in (found[path.stem], path))
-            raise EtudeError("experiment_named_twice", 409, detail=f"{first} and {second}")
-        found[path.stem] = path
-    return list(found.values())
-
-
-@dataclass(frozen=True)
-class _ReportRuns:
-    """One build's source listing. Only evaluation can also depend on locally played matches."""
-
-    source: RunListing
-    local_storage: DirectoryStorage | None = None
-    local_declarations: DeclarationCache | None = None
-    include_standing: bool = False
-
-    @cached_property
-    def local(self) -> RunListing | None:
-        if self.local_storage is None:
-            return None
-        return RunListing.read(self.local_storage, known=self.local_declarations)
-
-    def local_versions(self, experiment: str) -> dict[str, str] | None:
-        return self.local.versions_for({experiment}) if self.local else None
-
-
-class Pages:
-    """Experiments' pages from one source, each built again only when its inputs change.
-
-    A page's inputs are its file, by modification time and size, and the
-    experiment's runs, by the version of each visible object they own
-    (`Storage.versions`): under the source, and under this computer's runs
-    directory when evaluation needs local results (`etude.eval.tournament.played`).
-    Checking them takes one listing per source used, plus a run's declaration the first
-    time its version is seen. Changed reports in the same build reuse that
-    listing for run discovery.
-    """
-
-    def __init__(self, source: Storage | Path | str) -> None:
-        self.storage = as_storage(source)
-        here = DirectoryStorage(default_root())
-        self._local = here if store_identity(here) != store_identity(self.storage) else None
-        self._source_declarations: DeclarationCache = {}
-        self._local_declarations: DeclarationCache = {}
-        self._built: dict[tuple[Path | None, str], _BuiltPage] = {}
-        self._known: set[Path] = set()
-
-    def build(
-        self,
-        file: Path | ExperimentFile | None,
-        *,
-        experiment: str | None = None,
-        retained: tuple[Standing, ...] | None = None,
-        allow_empty: bool = False,
-    ) -> Page:
-        """`build`'s page, kept from the last call while its inputs are the same."""
-        runs = self._listings()
-        if isinstance(file, ExperimentFile):
-            # A controller pass has already executed this file.
-            sources = _source_versions(file.file, ())
-            if retained is not None:
-                runs = replace(runs, include_standing=False)
-            return _build_page(
-                file.name,
-                _ReportFile(file.file, sources, file),
-                runs,
-                retained=retained,
-                allow_empty=allow_empty,
-            ).page
-        return self._build(file, runs, experiment)
-
-    def build_each(self, directory: Path) -> dict[Path, Page | str]:
-        """Each experiment file's page, or why it could not be built, so one never hides the rest."""
-        listings = self._listings()
-        built: dict[Path, Page | str] = {}
-        files = experiment_files(directory, known=self._known)
-        self._known.update(files)
-        for file in files:
-            try:
-                built[file] = self._build(file, listings)
-            except Exception as error:
-                # An author's file may fail in any way; its row says how and the others go on.
-                built[file] = explain(error)
-        return built
-
-    def _listings(self) -> _ReportRuns:
-        return _ReportRuns(
-            RunListing.read(self.storage, known=self._source_declarations),
-            self._local,
-            self._local_declarations,
-            include_standing=True,
-        )
-
-    def _build(self, file: Path | None, runs: _ReportRuns, experiment: str | None = None) -> Page:
-        name = _experiment_name(file, experiment)
-        key = (file, name)
-        kept = self._built.get(key)
-        sources = _source_versions(file, kept.sources if kept else ())
-        if (
-            kept is not None
-            and kept.sources == sources
-            and kept.versions == runs.source.versions_for(kept.experiments)
-            and (kept.local_versions is None or kept.local_versions == runs.local_versions(name))
-        ):
-            return kept.page
-        built = _build_page(name, _ReportFile(file, sources), runs)
-        self._built[key] = built
-        return built.page
-
-
-@dataclass(frozen=True)
-class _BuiltPage:
-    """One successful report and the inputs a watched build compares on refresh."""
-
-    page: Page
-    sources: SourceVersions
-    experiments: set[str]
-    versions: dict[str, str]
-    local_versions: dict[str, str] | None
-
-
-def index(source: Storage | Path | str, pages: dict[Path, Page | str]) -> Index:
-    """The index of built pages. Each page keeps all but its line data, which the index never draws."""
-    storage = as_storage(source)
-    entries = []
-    for file, built in pages.items():
-        page = None
-        headlines: tuple[HeadlinePanel, ...] = ()
-        if isinstance(built, Page):
-            # The index only needs unsplit comparisons for its headline panels.
-            headlines = tuple(built._headline_panels())
-            scores = {panel.score for panel in headlines} or {0}
-            kept = tuple(
-                c
-                for c in built.cells
-                if c.score in scores and not c.split and not c.fixed and c.commit is None
-            )
-            points = tuple(
-                p
-                for p in built.points
-                if p.value is None or (p.score in scores and not p.split and p.commit is None)
-            )
-            lean = built.training.model_copy(update={"series": {}, "bands": {}, "timers": ()})
-            page = built.model_copy(
-                update={
-                    "cells": kept,
-                    "points": points,
-                    "scorecards": Scorecards(),
-                    "training": lean,
-                }
-            )
-        entries.append(
-            Entry(
-                file=str(file),
-                experiment=file.stem,
-                href=f"{file.stem}.html",
-                page=page,
-                error=None if isinstance(built, Page) else built,
-                headlines=headlines,
-            )
-        )
-    return Index(source=_source_name(storage), entries=tuple(entries))
-
-
 def _source_name(storage: Storage) -> str:
     """The source as a person names it: a directory's path or a bucket's URI, else its name."""
     if isinstance(storage, DirectoryStorage):
@@ -910,96 +666,6 @@ def _source_name(storage: Storage) -> str:
     if isinstance(storage, S3Storage):
         return storage.uri("").rstrip("/")
     return storage.name
-
-
-def _experiment_name(file: Path | None, experiment: str | None) -> str:
-    if experiment is not None:
-        return experiment
-    if file is None:
-        raise ValueError("a default report needs an experiment name")
-    return file.stem
-
-
-def build(
-    source: Storage | Path | str,
-    file: Path | ExperimentFile | None,
-    *,
-    experiment: str | None = None,
-) -> Page:
-    """The page of the experiment `file` names, from the runs under `source`.
-
-    A path is run each time, so an edited `report()` shows on the next
-    build. Raises `ValueError` naming the experiments `source` holds when it
-    holds no run of this one, and `EtudeError` for a file that is not an
-    experiment's.
-    """
-    return Pages(source).build(file, experiment=experiment)
-
-
-# Bump whenever derived Page fields change without changing inputs.
-_PAGE_CACHE_VERSION = 19
-
-
-def _page_cache_path(experiment: str, storage: Storage) -> Path:
-    source = store_identity(storage)
-    store = hashlib.sha256(source.encode()).hexdigest()[:16]
-    stem = (
-        f"{experiment}.{store}"
-        if SAFE_NAME.match(experiment)
-        else hashlib.sha256(f"{experiment}\0{source}".encode()).hexdigest()[:24]
-    )
-    return home() / "pages" / f"{stem}.json"
-
-
-def _page_cache_key(
-    *,
-    experiment: str,
-    file: Path | None,
-    source: str,
-    report: Report,
-    origin: str | None,
-    notes: Sequence[str],
-    versions: Mapping[str, str],
-    state: ExperimentState | None,
-    wanted: Sequence[Tournament],
-    local_versions: Mapping[str, str],
-) -> str:
-    """Digest of every evaluated input that determines `Page`, including external files read by code."""
-    inputs = {
-        "v": _PAGE_CACHE_VERSION,
-        "experiment": experiment,
-        "file": str(file),
-        "source": source,
-        "report": report.model_dump_json(),
-        "ml_set": "ml" in report.model_fields_set,
-        "origin": origin,
-        "notes": notes,
-        "versions": versions,
-        "local": local_versions,
-        "wanted": [t.model_dump_json() for t in wanted],
-        # RunData on a summary is lazy. Fingerprint its stored source via versions above.
-        "state": None
-        if state is None
-        else {
-            "committed_usd": str(state.committed_usd),
-            "runs": [
-                (
-                    r.name,
-                    r.state,
-                    r.job,
-                    r.launch,
-                    r.line,
-                    r.seed,
-                    [c.model_dump(mode="json") for c in r.checkpoints],
-                )
-                for r in state.runs
-            ],
-            "eval_runs": [(e.name, e.state, e.matches) for e in state.eval_runs],
-        },
-    }
-    return hashlib.sha256(
-        json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
 
 
 def _included_training(
@@ -1069,116 +735,44 @@ def _start_offsets(source: RunListing, trained: Sequence[RunData]) -> dict[str, 
     return offsets
 
 
-def _load_cached_page(path: Path, expected_key: str) -> Page | None:
-    try:
-        with path.open("rb") as stream:
-            if stream.readline(128).decode("ascii", "replace").strip() != expected_key:
-                return None
-            return Page.model_validate_json(stream.read())
-    except (OSError, ValidationError):
-        return None
+def build_page(
+    experiment: str, declaration: ExperimentDeclaration | None, source: RunListing | Storage
+) -> Page:
+    """Build a report from captured declarations and stored evidence.
 
-
-def _save_cached_page(path: Path, key: str, page: Page) -> None:
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=path.parent) as staging:
-            pending = Path(staging) / path.name
-            with pending.open("wb") as stream:
-                stream.write(key.encode())
-                stream.write(b"\n")
-                stream.write(page.model_dump_json().encode())
-            pending.replace(path)
-    except OSError:
-        pass
-
-
-def _build_page(
-    experiment: str,
-    loaded: _ReportFile | ExperimentDeclaration | None,
-    runs: _ReportRuns,
-    *,
-    retained: tuple[Standing, ...] | None = None,
-    allow_empty: bool = False,
-) -> _BuiltPage:
-    source = runs.source
-    storage = source.storage
-    report = (loaded.report if loaded else None) or DEFAULT_REPORT
-    origin = loaded.origin if loaded else None
-    local = None
-    wanted: Sequence[Tournament] = ()
-    if isinstance(loaded, _ReportFile):
-        local = loaded
-    elif loaded is not None:
-        wanted = loaded.tournaments
-    file = local.path if local else None
-    notes = local.notes if local else ()
-    cache_path = _page_cache_path(experiment, storage) if local else None
+    Raises ValueError when the source has no runs for the experiment.
+    """
+    listing = source if isinstance(source, RunListing) else RunListing.read(source)
+    storage = listing.storage
+    report = (declaration.report if declaration else None) or DEFAULT_REPORT
+    origin = declaration.origin if declaration else None
+    wanted = declaration.tournaments if declaration else ()
     metrics_filter = None if report.other_metrics else frozenset(report.keys())
     flames = _flames(report)
-    data = read_all(
-        source,
-        experiment,
-        metrics=metrics_filter,
-        prefixes=flames,
-    )
-    if not data and not allow_empty:
-        held = sorted({run.file.experiment for run in source.declarations})
+    data = read_all(listing, experiment, metrics=metrics_filter, prefixes=flames)
+    if not data:
+        held = sorted({run.file.experiment for run in listing.declarations})
         raise ValueError(
             f"no runs of {experiment!r} in {_source_name(storage)}"
             + (f"; it holds {', '.join(held)}" if held else "; it holds no runs")
         )
     trained = [run for run in data if run.file is None or run.file.kind != "evaluation"]
-    included_trained = _included_training(
-        source, report.include, metrics=metrics_filter, prefixes=flames
+    has_evals = (
+        len(trained) < len(data) or bool(wanted) or any(inc.tournaments for inc in report.include)
     )
-    if included_trained:
-        existing_keys = {run.key for run in trained}
-        trained = [*trained, *(run for run in included_trained if run.key not in existing_keys)]
-    offsets = _start_offsets(source, trained) if report.displace_starts else {}
-    state = None
-    has_included_evals = any(inc.tournaments for inc in report.include)
-    if (
-        (local is not None and local.eval_jobs is not None)
-        or wanted
-        or len(trained) < len(data) + len(included_trained)
-        or has_included_evals
-    ):
-        # Load the evaluation query code only for reports with evaluations.
+    included = _included_training(listing, report.include, metrics=metrics_filter, prefixes=flames)
+    existing = {run.key for run in trained}
+    trained.extend(run for run in included if run.key not in existing)
+    offsets = _start_offsets(listing, trained) if report.displace_starts else {}
+    if has_evals:
+        # Only reports with evaluations need to construct experiment state.
         from etude.experiment import state_of  # noqa: PLC0415
 
-        state = state_of(data, experiment, retained=retained, scoped=source.scoped)
-        if local:
-            wanted = local.tournaments(state)
-    sources = local.sources if local else ()
-    local_versions = runs.local_versions(experiment) if state is not None else None
-    referenced: set[str] = set()
-    versions: dict[str, str] = {}
-    if cache_path is not None:
-        # Postgres tracks hosted report freshness by run revision. Only watched
-        # files need a version for each storage object.
-        referenced = {experiment, *(inc.experiment for inc in report.include)}
-        referenced.update(find_line_experiments(wanted))
-        versions = source.versions_for(referenced)
-        cache_key = _page_cache_key(
-            experiment=experiment,
-            file=file,
-            source=_source_name(storage),
-            report=report,
-            origin=origin,
-            notes=notes,
-            versions=versions,
-            state=state,
-            wanted=wanted,
-            local_versions=local_versions or {},
-        )
-        if (cached := _load_cached_page(cache_path, cache_key)) is not None:
-            return _BuiltPage(cached, sources, referenced, versions, local_versions)
-    if state is None:
+        state = state_of(data, experiment, retained=(), scoped=listing.scoped)
+        evals = _read_evals(listing, state, report, wanted, offsets=offsets)
+    else:
         _, eval_notes = _selections((), report, outside=False)
         evals = _Evals(notes=eval_notes)
-    else:
-        evals = _read_evals(runs, state, report, wanted, offsets=offsets)
     # Blocks arrive as they are sealed, so a run with no recorded end shows what it played so far.
     unended = [
         run.name
@@ -1190,24 +784,19 @@ def _build_page(
     )
     page = _assemble(
         experiment,
-        file,
         storage,
         report,
         origin,
-        (*notes, *partial),
+        partial,
         trained,
         evals,
         offsets=offsets,
-        scoped=source.scoped,
+        scoped=listing.scoped,
     )
     if not report.other_metrics and any(run.rows for run in trained) and page.headline() is None:
-        # Named reports discard ungrouped columns. Inspect the same listing on a
-        # cold build and retain only the first drawable metric's summary.
-        metric = _ungrouped_metric(source, page)
-        page = page.model_copy(update={"ungrouped_metric": metric})
-    if cache_path is not None:
-        _save_cached_page(cache_path, cache_key, page)
-    return _BuiltPage(page, sources, referenced, versions, local_versions)
+        # Named reports discard ungrouped columns. Retain only the first drawable summary.
+        return page.model_copy(update={"ungrouped_metric": _ungrouped_metric(listing, page)})
+    return page
 
 
 def _ungrouped_metric(source: RunListing, page: Page) -> str | None:
@@ -1256,46 +845,6 @@ def _ungrouped_metric(source: RunListing, page: Page) -> str | None:
 
 def _flames(report: Report) -> tuple[str, ...]:
     return tuple(panel.prefix for panel in (*report.perf, *report.ml) if isinstance(panel, Flame))
-
-
-class _ReportFile:
-    """The authored declarations for this build and the sources they used."""
-
-    def __init__(
-        self, path: Path | None, before: SourceVersions, definition: ExperimentFile | None = None
-    ) -> None:
-        self.path = path
-        self._before = before
-        self.sources: SourceVersions = ()
-        with self._imports():
-            if definition is None and path is not None:
-                definition = _run_file(path)
-            report = declared_report(definition) if definition else None
-            self.report = DEFAULT_REPORT if report is None else report
-            self.origin = f"{path.name}:report" if path and report is not None else None
-            self.notes = (
-                (f"{path.name} defines no report(), so this is the default report.",)
-                if path and report is None
-                else ()
-            )
-            self.eval_jobs = definition.eval if definition else None
-
-    @contextmanager
-    def _imports(self) -> Iterator[None]:
-        # Capture imports when each authored call returns. Another experiment
-        # can replace them while this page reads runs or builds its tables.
-        with _author_imports:
-            yield
-            if self.path:
-                paths = {self.path.resolve(), *_neighbours(self.path).values()}
-                paths.update(Path(p) for p, _, _ in self.sources)
-                self.sources = _versions(paths, observed=(*self._before, *self.sources))
-
-    def tournaments(self, state: ExperimentState) -> list[Tournament]:
-        if self.eval_jobs is None:
-            return []
-        with self._imports():
-            return _wanted(self.eval_jobs, state)
 
 
 class CardTrace(Trace):
@@ -1417,11 +966,11 @@ def run_chart_data(storage: Storage, data: RunData, report: Report, clock: str) 
     # A run page draws every recorded metric, as charts.js does for run charts,
     # so its overview and headline also fall back to metrics no panel names.
     report = report.model_copy(update={"other_metrics": True})
-    page = _assemble(data.experiment, None, storage, report, None, (), [data], _Evals())
+    page = _assemble(data.experiment, storage, report, None, (), [data], _Evals())
     job = (data.file.job_name or data.file.job) if data.file else None
     return RunCharts(
-        _payload(page.model_dump(mode="json") | {"run_charts": True}, None),
-        _payload(_overview(page).model_dump(mode="json") | {"run_charts": True}, None),
+        _payload(page.model_dump(mode="json") | {"run_charts": True}),
+        _payload(_overview(page).model_dump(mode="json") | {"run_charts": True}),
         _headline(report, page.training, clock, job=job),
     )
 
@@ -1446,7 +995,6 @@ def render_run(address: str, charts: str, heading: str, beside: str) -> str:
 
 def _assemble(
     experiment: str,
-    file: Path | None,
     storage: Storage,
     report: Report,
     origin: str | None,
@@ -1473,7 +1021,6 @@ def _assemble(
         )
     return Page(
         experiment=experiment,
-        file=str(file) if file else experiment,
         source=_source_name(storage),
         report=report,
         origin=origin,
@@ -1526,76 +1073,6 @@ def _without_hours(trained: Sequence[RunData]) -> tuple[str, ...]:
     )
 
 
-def _run_file(file: Path) -> ExperimentFile:
-    """Refresh imported source before reading the experiment for a page."""
-    # A neighbour edited since the last build is imported afresh, as the file itself is run.
-    for name, source in _neighbours(file).items():
-        # Bytecode timestamps have only second precision; same-size edits within
-        # that second still need to load the source the page's inputs detected.
-        if source.suffix == ".py":
-            Path(cache_from_source(str(source))).unlink(missing_ok=True)
-        sys.modules.pop(name, None)
-    return read_experiment(file)
-
-
-def _neighbours(file: Path) -> dict[str, Path]:
-    """Imported modules defined in the file's repository, outside hidden folders and Python installs.
-
-    A repository's shared report modules sit beside its experiments' folder, not
-    below it, so an edited one is reread too. Etude's own modules are never
-    included: their records must keep their identity. The process entry point
-    also stays loaded when its file lies inside an Etude checkout.
-    """
-    folder = str(_repository(file)) + "/"
-    installed = tuple(
-        str(Path(p).resolve()) + "/" for p in {sys.prefix, sys.base_prefix, sys.exec_prefix}
-    )
-    found: dict[str, Path] = {}
-    for name, module in list(sys.modules.items()):
-        source = getattr(module, "__file__", None)
-        if not isinstance(source, str) or source.startswith(installed):
-            continue
-        # An editable install's modules may be imported through a symlinked path.
-        resolved = str(Path(source).resolve())
-        if not resolved.startswith(folder) or resolved.startswith(installed):
-            continue
-        if name in ("__main__", "etude") or name.startswith("etude."):
-            continue
-        parts = Path(resolved[len(folder) :]).parts[:-1]
-        if not any(p.startswith(".") or p in ("site-packages", "__pycache__") for p in parts):
-            found[name] = Path(resolved)
-    return found
-
-
-def _repository(file: Path) -> Path:
-    """The nearest folder above the file holding `pyproject.toml` or `.git`, else its own folder."""
-    folder = file.resolve().parent
-    for candidate in (folder, *folder.parents):
-        if (candidate / "pyproject.toml").exists() or (candidate / ".git").exists():
-            return candidate
-    return folder
-
-
-def _source_versions(file: Path | None, known: SourceVersions) -> SourceVersions:
-    paths = {file.resolve(), *(Path(p) for p, _, _ in known)} if file else set()
-    return _versions(paths)
-
-
-def _versions(paths: set[Path], *, observed: SourceVersions = ()) -> SourceVersions:
-    kept = {Path(entry[0]): entry for entry in observed}
-    found = []
-    for path in sorted(paths):
-        if path in kept:
-            found.append(kept[path])
-            continue
-        try:
-            stat = path.stat()
-        except FileNotFoundError:
-            continue
-        found.append((str(path), stat.st_mtime_ns, stat.st_size))
-    return tuple(found)
-
-
 @dataclass(frozen=True)
 class _Evals:
     """The evals half of a page, empty for an experiment with no eval run and no eval()."""
@@ -1617,7 +1094,7 @@ class _Evals:
 
 
 def _read_evals(
-    runs: _ReportRuns,
+    source: RunListing,
     state: ExperimentState,
     report: Report,
     wanted: Sequence[Tournament],
@@ -1627,12 +1104,12 @@ def _read_evals(
     # Only reports with evaluations load the evaluation query code.
     from etude.eval.query import _open_statsdb  # noqa: PLC0415
 
-    held, refused = _held_tournaments(wanted, state, runs, includes=report.include)
+    held, refused = _held_tournaments(wanted, state, source, includes=report.include)
     # Blocks may come from workers: run only rollup SQL the report's declaration states.
     approved = frozenset(rollup.digest for each in wanted for rollup in each.definition.rollups)
     if any(inc.tournaments or inc.jobs for inc in report.include):
         scoped_listing, extra_exps, cache_suffix = _included_statsdb_listing(
-            runs.source, state.experiment, report.include
+            source, state.experiment, report.include
         )
         db = _open_statsdb(
             state.experiment,
@@ -1642,7 +1119,7 @@ def _read_evals(
             cache_suffix=cache_suffix,
         )
     else:
-        db = _open_statsdb(state.experiment, runs.source, approved=approved)
+        db = _open_statsdb(state.experiment, source, approved=approved)
     try:
         saved = _saved_checkpoints(db, offsets=offsets)
         players, placement, unplaced_checkpoints = _players(
@@ -1779,7 +1256,7 @@ class _HeldTournament:
 def _held_tournaments(
     asked: Sequence[Tournament],
     state: ExperimentState,
-    listings: _ReportRuns,
+    source: RunListing,
     *,
     includes: Sequence[Include] = (),
 ) -> tuple[list[_HeldTournament], tuple[str, ...]]:
@@ -1803,8 +1280,7 @@ def _held_tournaments(
     refused: list[str] = []
     # Read once for every tournament drawn: a page plays nothing, so nothing changes meanwhile.
     experiment = state.experiment
-    places = (listings.local, listings.source) if listings.local is not None else (listings.source,)
-    runs = StoredRuns.read(experiment, *places)
+    runs = StoredRuns.read(experiment, source)
     for name, held in runs.tournaments.items():
         try:
             recorded = assemble(held)
@@ -1828,9 +1304,7 @@ def _held_tournaments(
     held_tournaments: dict[str, _HeldTournament] = {}
 
     def add_tournaments(definitions: dict[str, Tournament], stored: StoredRuns) -> None:
-        lines = read_tournament_lines(
-            listings.source, state, definitions.values(), include_standing=listings.include_standing
-        )
+        lines = read_tournament_lines(source, state, definitions.values(), include_standing=False)
         for name, given in sorted(definitions.items()):
             if name in held_tournaments:
                 continue
@@ -1857,7 +1331,6 @@ def _held_tournaments(
             )
 
     add_tournaments(wanted, runs)
-    source = listings.source
     for inc in includes:
         if not inc.tournaments:
             continue
@@ -1880,16 +1353,6 @@ def _held_tournaments(
                 )
         add_tournaments(inc_wanted, inc_runs)
     return list(held_tournaments.values()), tuple(refused)
-
-
-def _wanted(want: Callable[..., object], state: ExperimentState) -> list[Tournament]:
-    """The tournaments `eval_jobs(state)` returns, each with the checkpoints or entrants it holds."""
-    # Only reports with authored evaluations need the evaluation stack.
-    from etude.reconciler.declarations import asked  # noqa: PLC0415
-
-    return [
-        job.recorded(state.experiment).as_tournament() for job in asked(want, state, local=True)
-    ]
 
 
 def _players(
@@ -3171,20 +2634,13 @@ def _failures(
     return tuple(failed)
 
 
-def render(page: Page, *, refresh: float | None = None, heading: str = "") -> str:
-    """The report as one HTML file; a watched file reloads every `refresh` seconds."""
-    return _inline(
-        "page.html", page.experiment, _payload(page.model_dump(mode="json"), refresh), heading
-    )
+def render(page: Page, *, heading: str = "") -> str:
+    """Render the report with its charts and data embedded."""
+    return _inline("page.html", page.experiment, _payload(page.model_dump(mode="json")), heading)
 
 
-def render_index(found: Index, *, refresh: float | None = None) -> str:
-    """The index as one HTML file, like a page."""
-    return _inline("index.html", "Experiments", _payload(found.model_dump(mode="json"), refresh))
-
-
-def _payload(data: dict[str, object], refresh: float | None) -> str:
-    stamp = {"generated_ms": time.time_ns() // 1_000_000, "refresh": refresh}
+def _payload(data: dict[str, object]) -> str:
+    stamp = {"generated_ms": time.time_ns() // 1_000_000}
     return json.dumps(data | stamp, allow_nan=False).replace("<", "\\u003c")
 
 
@@ -3224,20 +2680,3 @@ def _inline(
         "<!--metric-sections-->": (render_overview(metrics, beside) if beside else metrics),
     }
     return re.sub("|".join(map(re.escape, fields)), lambda m: fields[m[0]], read_asset(template))
-
-
-def target(storage: Storage, experiment: str, out: Path | None = None) -> Path:
-    """The absolute report path, keeping the directory spelling the caller used."""
-    directory = out or (
-        storage.root / "reports" if isinstance(storage, DirectoryStorage) else Path("reports")
-    )
-    return directory.absolute() / f"{experiment}.html"
-
-
-def write(html: str, path: Path) -> Path:
-    """Replace the file in one step, so a reloading page never reads half of it."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    partial = path.with_name(path.name + ".partial")
-    partial.write_text(html)
-    partial.replace(path)
-    return path

@@ -17,12 +17,6 @@ from etude.run import sync
 from etude.storage import DirectoryStorage
 from tests.train.tracking import open_run
 
-# What reads, schedules or plays evaluations, beside the records a page carries.
-EVAL_READERS = tuple(
-    f"etude.eval.{name}"
-    for name in ("block", "convert", "match", "query", "schedule", "tournament")
-)
-
 
 @pytest.mark.parametrize(
     ("command", "count", "forbidden"),
@@ -30,22 +24,6 @@ EVAL_READERS = tuple(
         (["server", "--help"], 8, ("numpy", "pydantic", "psycopg", "alembic")),
         (["report", "--help"], 8, ("numpy", "pydantic")),
         (["run", "--help"], 8, ("numpy", "pydantic")),
-        # No eval run and no eval_jobs(state), so nothing that reads or plays evaluations
-        # loads: only `etude.eval.records`, whose `Gap` a page's points carry. The report
-        # recognises experiment files as `etude launch` does (`etude.experiment_file`).
-        (
-            ["report", "{directory}/pilot.py", "--source", "{directory}"],
-            37,  # shared experiment reader and page assets outside the server package
-            (
-                "boto3",
-                "duckdb",
-                "psycopg",
-                *EVAL_READERS,
-                "etude.jobs",
-                "etude.server",
-                "etude.train.tracking",
-            ),
-        ),
         (
             ["sync", "--directory", "{directory}"],
             20,  # run and job specification, out membership and Etude's home

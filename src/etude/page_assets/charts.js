@@ -669,24 +669,6 @@ function scorecardRows(D, M, score, view, clock, visible) {
   return {ranked, columns};
 }
 
-function headline(D, M, panels) {
-  for (const {score, selection: sel, subjects} of panels) {
-    if (sel == null || subjects?.length === 0) continue;
-    const info = D.scores[score], seated = M.seated(sel);
-    const allowed = subjects == null ? null : new Set(subjects);
-    const opp = seated ? "" : (M.opponents(score, sel, allowed)[0] || [""])[0];
-    const clock = M.alignClock || "hours_since_start";
-    const value = M.evalValue(score, sel, {}, opp, allowed);
-    const heads = M.JOBS.map(j => {
-      const pts = M.jobPoints(j, clock, value);
-      const latest = M.evaluated(pts).at(-1) ?? null;
-      return {job: j, points: pts, latest, info, against: subjects != null ? null : seated ? "as seated" : opp === "" ? "all opponents" : D.players[+opp].name};
-    });
-    if (heads.some(h => h.latest)) return heads;
-  }
-  return M.JOBS.map(job => ({job, points: [], latest: null}));
-}
-
 // How far an experiment's evaluation has got, by checkpoint, and its failed matches. Without
 // training runs, the checkpoints are those placed by their seats, each evaluated once played.
 function progress(D, M) {
@@ -699,17 +681,6 @@ function progress(D, M) {
   return {checkpoints: D.training.checkpoints.length, evaluated: played.size, pending: pending.size, failed: D.failures.length};
 }
 const progressText = p => [`${p.evaluated} of ${p.checkpoints} evaluated`, ...(p.pending ? [`${p.pending} not yet played`] : []), ...(p.failed ? [`${p.failed} failed match${p.failed > 1 ? "es" : ""}`] : [])].join(", ");
-// Seconds the runs' attempts were active, from each start to its last row.
-const trained = D => D.training.runs.reduce((t, r) => t + r.writers.reduce((a, s) => a + Math.max(0, (s.last_row ?? s.started) - s.started), 0), 0);
-// The latest moment anything of the experiment was recorded, in epoch milliseconds.
-function latestActivity(D) {
-  const times = [D.latest_result_ms ?? 0];
-  for (const r of D.training.runs) for (const s of r.writers) times.push((r.started + (s.last_row ?? s.started)) * 1000);
-  const started = new Map(D.training.runs.map(r => [r.key ?? r.name, r.started]));
-  for (const m of D.training.checkpoints) times.push(((started.get(m.run) ?? 0) + m.elapsed) * 1000);
-  return Math.max(...times) || null;
-}
-
 const metricPanel = p => p.kind === "series" || p.kind === "counters";
 function metricLayout(D) {
   const panels = [...D.report.ml, ...D.report.perf];

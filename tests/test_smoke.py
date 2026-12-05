@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -240,8 +241,9 @@ def _trained(source: Path, tmp_path: Path) -> None:
 
 
 def test_eval_and_report_alone_read_a_source_and_deliver_nothing_to_it(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     source = tmp_path / "bucket"
     _trained(source, tmp_path)
     before = sorted(source.rglob("*"))
@@ -252,10 +254,12 @@ def test_eval_and_report_alone_read_a_source_and_deliver_nothing_to_it(
         f"with Path({str(reads)!r}).open('a') as log: log.write('loaded\\n')\n" + file.read_text()
     )
     steps = ["--step", "eval", "--step", "report"]
-    assert main(["smoke", str(file), *steps, "--source", str(source)]) == 0
+    assert main(["smoke", str(file), *steps, "--source", str(source), "--keep"]) == 0
     err = capsys.readouterr().err
     assert "smoke eval ladder: passed" in err and "smoke report: passed" in err
     assert "smoke train" not in err
+    (kept,) = tmp_path.glob("etude-smoke-*")
+    assert not list(kept.rglob("*.html"))
     assert sorted(source.rglob("*")) == before
     assert reads.read_text() == "loaded\n"
     assert main(["smoke", str(file), "--step", "eval"]) == 1

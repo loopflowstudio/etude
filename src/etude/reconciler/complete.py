@@ -1,4 +1,4 @@
-"""Drive one experiment from its declarations to delivered results and a report.
+"""Drive one experiment from its declarations to delivered results.
 
 The attached loop observes before admitting work. It uses the scheduler's
 retained evidence and owns cancellation only for runs it submitted.
@@ -13,13 +13,13 @@ import signal
 import subprocess
 import sys
 import time
-import webbrowser
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from types import FrameType
+from urllib.parse import quote as url_quote
 
 from typer import BadParameter
 
@@ -36,7 +36,7 @@ from etude.launch.remote_controller import selected
 from etude.launch.rental import AutomaticRental
 from etude.launch.scheduler.loop import Pacer, pace_state
 from etude.launch.target import ConfiguredTarget
-from etude.page import Page, Pages, render, target, write
+from etude.push import configured_origin
 from etude.reconciler.advance import FailedTraining, Pass, advance
 from etude.reconciler.declarations import require_training_options
 from etude.reconciler.experiment import (
@@ -80,7 +80,6 @@ def complete(
     source: str | None,
     detach: bool,
     timeout: float | None,
-    open_: bool,
     retry_failed: bool,
     gpu: str | None,
     provider: ProviderKind | None,
@@ -126,7 +125,6 @@ def complete(
         experiment=experiment,
         spot=spot,
         retry_failed=retry_failed,
-        open=open_,
         quote=quote,
     )
     reattach = run_command()
@@ -152,7 +150,6 @@ def complete(
                     given,
                     source,
                     experiment,
-                    open_,
                     retry_failed,
                     selection=selection,
                     reattach=reattach,
@@ -200,7 +197,6 @@ def complete(
                 reattach=reattach,
                 selected_reattach=selected_reattach,
                 detach=detach,
-                open_=open_,
             )
     except (TimeoutError, subprocess.TimeoutExpired) as error:
         if timeout is None:
@@ -236,7 +232,6 @@ def _complete_here(
     given: Sequence[str],
     source: str | None,
     experiment: str | None,
-    open_: bool,
     retry_failed: bool,
     *,
     selection: _TrainingSelection,
@@ -245,7 +240,6 @@ def _complete_here(
     trains = definition.training is not None or definition.train is not None
     storage = training_source(source) if trains else open_source(source)
     directory = storage.root if isinstance(storage, DirectoryStorage) else None
-    report = _Report(definition, storage, open_=open_)
     training = 0
     if trains:
         assert directory is not None
@@ -261,7 +255,6 @@ def _complete_here(
             directory=directory,
         )
         if training == _UNFINISHED:
-            report.show((), final=True)
             remaining()
             return training
     if definition.eval is not None:
@@ -278,7 +271,6 @@ def _complete_here(
         except Stopped:
             remaining()
             print(f"continue with {reattach}", flush=True)
-            report.show((), final=True)
             return _UNFINISHED
         except RetryRequested:
             remaining()  # A local eval can report a retry when the caller's deadline stops it.
@@ -288,7 +280,7 @@ def _complete_here(
     else:
         failed = False
     remaining()
-    report.show((), final=True)
+    _show_report_location(definition.name, configured_origin())
     return int(bool(training or failed))
 
 
@@ -306,9 +298,7 @@ def _follow(
     reattach: str,
     selected_reattach: str,
     detach: bool,
-    open_: bool,
 ) -> int:
-    report = _Report(definition, source, open_=open_)
     observed = client.observe_runs(definition.name)
     pacer = Pacer()
     stream = _RunStream()
@@ -358,9 +348,7 @@ def _follow(
             )
         if not unfinished and not finishing:
             assert result is not None
-            return _finish(definition.name, result, observed.runs, stream, report, reattach)
-        if result is not None and result.has_results:
-            report.show(observed.runs, final=False)
+            return _finish(definition.name, result, observed.runs, stream, reattach)
         observed = _refresh(definition.name, pacer, active, stream.positions())
         next_active = observed.active
         active_ids = {item.record.id for item in active}
@@ -384,7 +372,6 @@ def _follow(
                     ),
                     file=sys.stderr,
                 )
-            report.show(observed.runs, final=True)
             return 1
         if active_ids - next_ids:
             pass_at = time.monotonic()
@@ -415,7 +402,6 @@ def _finish(
     result: Pass,
     seen: tuple[Standing, ...],
     stream: _RunStream,
-    report: _Report,
     reattach: str,
 ) -> int:
     ids = tuple(item.record.id for item in seen)
@@ -424,7 +410,6 @@ def _finish(
         stream.show(client.observe_runs(experiment, positions), final=True)
     if result.failed_training:
         _show_training_retries(result.failed_training, reattach)
-    report.show(seen, final=True)
     summary = []
     if limit := client.limit(experiment):
         summary.append(limit.format_committed(show_limit=True))
@@ -433,6 +418,7 @@ def _finish(
     if summary:
         print(f"{experiment}: {', '.join(summary)}", flush=True)
     result.require_eval_delivery()
+    _show_report_location(experiment, result.server_origin)
     return int(
         bool(
             result.refused
@@ -529,25 +515,11 @@ def _interrupt(label: str, submitted: Sequence[str], reattach: str, *, launched:
         return _UNFINISHED
 
 
-class _Report:
-    def __init__(self, definition: ExperimentFile, source: Storage, *, open_: bool) -> None:
-        self.definition = definition
-        self.pages = Pages(source)
-        self.path = target(source, definition.name)
-        self.open = open_
-        self.page: Page | None = None
-
-    def show(self, seen: tuple[Standing, ...], *, final: bool) -> None:
-        page = self.pages.build(self.definition, retained=seen, allow_empty=True)
-        if page == self.page and not final:
-            return
-        write(render(page, refresh=None if final else _PASS_SECONDS), self.path)
-        # A path first shown mid-run is repeated at the end, where a reader looks.
-        if self.page is None or final:
-            print(f"report: {self.path}", flush=True)
-        if self.page is None and self.open:
-            webbrowser.open(self.path.resolve().as_uri())
-        self.page = page
+def _show_report_location(experiment: str, origin: str | None) -> None:
+    if origin:
+        print(f"server: {origin}/experiments/{url_quote(experiment, safe='')}/report", flush=True)
+    else:
+        print("View reports on a configured Etude Server. See etude server run --help.", flush=True)
 
 
 class _RunStream:

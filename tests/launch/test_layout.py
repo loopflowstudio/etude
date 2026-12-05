@@ -62,6 +62,17 @@ def test_folder_rules() -> None:
             assert not any(
                 name == "etude.server" or name.startswith("etude.server.") for name in imports
             ), path
+        if module == "etude.page":
+            assert not any(
+                name == package or name.startswith(package + ".")
+                for name in imports
+                for package in (
+                    "etude.reconciler",
+                    "etude.launch",
+                    "etude.experiment_file",
+                    "etude.home",
+                )
+            ), path
         edges[module] = imports
         if path.name == "__init__.py":
             if module == "etude":

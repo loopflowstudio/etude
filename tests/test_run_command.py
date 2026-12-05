@@ -130,15 +130,12 @@ def test_run_trains_and_evaluates_without_a_launcher(
     out = capsys.readouterr().out
     assert "prototype\n" in out
     assert "8 played" in out
-    assert f"report: {home / 'track/reports/prototype.html'}" in out
-    assert (home / "track/reports/prototype.html").is_file()
+    assert out.splitlines()[-1].startswith("View reports on a configured Etude Server.")
+    assert "report: " not in out
+    assert not (home / "track/reports/prototype.html").exists()
     assert not (home / "launcher.sqlite").exists()
     assert main(["run", str(file)]) == 0
     assert "eval prototype: nothing to play" in capsys.readouterr().out
-    assert main(["report", str(file)]) == 0
-    assert capsys.readouterr().out.strip() == str(home / "track/reports/prototype.html")
-    assert main(["report", "--experiment", "prototype"]) == 0
-    assert capsys.readouterr().out.strip() == str(home / "track/reports/prototype.html")
 
 
 def test_a_piped_state_line_precedes_an_eval_diagnostic(tmp_path: Path) -> None:
@@ -166,7 +163,7 @@ def test_run_plays_an_eval_only_file(
     assert main(["run", str(file)]) == 0
     output = capsys.readouterr().out
     assert "1 played" in output
-    assert (Path(output.split("report: ")[-1].strip())).is_file()
+    assert "report: " not in output
 
 
 @pytest.mark.parametrize("fail_seed", [False, True])
@@ -221,7 +218,7 @@ def training_jobs(state: ExperimentState, *, fail_seed: bool = False) -> list[Tr
         assert "local_stages/player@1 failed: RuntimeError: player failed" in out.err
         (retry,) = [line for line in out.out.splitlines() if line.startswith("etude run ")]
         assert shlex.split(retry) == ["etude", *args, "--resume", "--job", "player", "--seed", "1"]
-    assert (records / "reports/local_stages.html").is_file()
+    assert not (records / "reports/local_stages.html").exists()
 
 
 def test_local_run_does_not_repeat_a_recipe_without_tracking(tmp_path: Path) -> None:
@@ -249,7 +246,7 @@ def training_jobs() -> list[TrainingJob[Config]]:
     assert file.with_suffix(".done").is_file()
 
 
-def test_local_source_keeps_training_eval_and_report_with_the_other_seeds(
+def test_local_source_keeps_training_and_eval_with_the_other_seeds(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = tmp_path / "fresh"
@@ -276,7 +273,7 @@ def test_local_source_keeps_training_eval_and_report_with_the_other_seeds(
     assert "4 played" in output.out
     assert (records / "local_seeds/coin@0/run.json").is_file()
     assert (records / "local_seeds/coin@1/run.json").is_file()
-    assert (records / "reports/local_seeds.html").is_file()
+    assert not (records / "reports/local_seeds.html").exists()
     assert not (home / "track").exists()
     assert not launcher_file(home).exists()
     assert main(args) == 1
@@ -338,8 +335,8 @@ def test_local_interrupt_resumes_at_its_saved_step(
     if declared:
         assert "step 1:1" in out and "8 played" in out
     report = records.resolve() / "reports/local_stop.html"
-    assert f"report: {report}" in out
-    assert report.is_file()
+    assert "report: " not in out
+    assert not report.exists()
 
 
 def test_local_failed_seed_hint_resumes_from_its_records_directory(
@@ -412,7 +409,7 @@ def test_plain_recipe_resume_hint_retries_a_failure_before_tracking(
     assert "run_not_found" in capsys.readouterr().err
     assert main(resume_args) == 0
     assert record.is_file()
-    assert (records / "reports/before_tracking.html").is_file()
+    assert not (records / "reports/before_tracking.html").exists()
 
 
 def test_run_resumes_one_seed_to_an_absolute_target_then_evaluates(
@@ -701,11 +698,10 @@ def test_run_streams_and_waits_for_a_second_rental_after_delayed_cleanup(
         return
     assert output.count("attached/base@0 | log of ") == 1
     assert "eval duel: 1 new, 0 running, 0 failed, running attached/evals-" in output
-    # Shown when evals start, and again as the closing word before cleanup.
-    assert output.count("report: ") == 2
-    assert output.splitlines()[-2].startswith("report: ")
+    assert "report: " not in output
+    assert output.splitlines()[-1].startswith("View reports on a configured Etude Server.")
     assert "rented machines deleted" in output
-    assert (root / "reports/attached.html").is_file()
+    assert not (root / "reports/attached.html").exists()
     if mode == "refused-seed":
         assert "attached/extra@0  new, not queued: limit" in output
         assert all(item.record.id != "attached/extra@0" for item in b.scheduler.standing())
@@ -1192,7 +1188,7 @@ def test_source_rejects_a_name_shared_by_local_path_and_stored_bucket(
     assert f"local path {tmp_path / 'saved'}" in error
 
 
-def test_eval_and_report_open_a_named_bucket_using_its_region(
+def test_eval_and_run_open_a_named_bucket_using_its_region(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.chdir(tmp_path)
@@ -1209,11 +1205,9 @@ def test_eval_and_report_open_a_named_bucket_using_its_region(
 
     assert main(["eval", str(file), "--source", "saved"]) == 0
     assert "1 played" in capsys.readouterr().out
-    assert main(["report", str(file), "--source", "saved"]) == 0
-    assert (tmp_path / "delivery/reports/named_source.html").is_file()
     assert main(["run", str(file), "--source", "saved", "--experiment", "eval_only"]) == 0
     assert "1 played" in capsys.readouterr().out
-    assert (tmp_path / "delivery/reports/eval_only.html").is_file()
+    assert not (tmp_path / "delivery/reports/eval_only.html").exists()
     assert main(["smoke", str(file), "--step", "eval", "--source", "saved"]) == 0
     assert "smoke eval duel: passed" in capsys.readouterr().err
 
@@ -1297,8 +1291,8 @@ def training_jobs() -> list[TrainingJob[Config]]:
     assert status == 0
     if command in ("train", "run"):
         assert (records / "offline_source/base@0/run.json").is_file()
-    if command in ("report", "run"):
-        assert (records / "reports/offline_source.html").is_file()
+    if command == "run":
+        assert not (records / "reports/offline_source.html").exists()
     assert not launcher_file(home).exists()
 
 
@@ -1432,7 +1426,7 @@ def test_gpu_run_persists_only_the_winner_and_reopens_without_probing(
     assert automatic.offers == [("NVIDIA L4", False), ("L4", False)]
     assert "renting from ec2 at $0.39/hour; records in s3://bucket/prefix" in output
     assert "automatic/base@0 | log of " in output
-    assert "report: " in output
+    assert "report: " not in output
     assert automatic.service.creates == 1
     scheduler = client.default()
     (storage,) = scheduler.storages()
@@ -1726,9 +1720,8 @@ def test_gpu_resume_retries_two_failed_seeds_with_one_streaming_command(
     ]
     automatic.service.outcome = lambda work: "succeeded"
     report = automatic.home.parent / "delivery/reports/automatic.html"
-    report.unlink()
     assert main(resume) == 0
-    assert report.is_file()
+    assert not report.exists()
     rows = client.standing("automatic")
     assert [row.status.outcome for row in rows] == ["succeeded", "succeeded"]
     assert all(row.status.rental_ended for row in rows)

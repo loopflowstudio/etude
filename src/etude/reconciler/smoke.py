@@ -40,8 +40,13 @@ from etude.jobs import (
     hold_group,
 )
 from etude.launch.smoke import Smoked, show, smoke_home, smoke_train
-from etude.page import build, render, write
-from etude.reconciler.declarations import asked, read_training_jobs, require_training_options
+from etude.page import render
+from etude.reconciler.declarations import (
+    asked,
+    build_report_page,
+    read_training_jobs,
+    require_training_options,
+)
 from etude.reconciler.diagnostics import causes, declaration
 from etude.reconciler.experiment import ExperimentFile, read_experiment
 from etude.run import RunListing
@@ -105,7 +110,7 @@ def smoke_file(
                 done.append(step)
                 stored = stored or step.outcome == "passed"
         if "report" in steps:
-            step = _report(definition, store if stored else source, store)
+            step = _report(definition, store if stored else source)
             show(step)
             done.append(step)
     return Smoked(train=train, rest=tuple(done))
@@ -227,10 +232,8 @@ def _tiny_tournament(tournament: TournamentDefinition) -> TournamentDefinition:
     return tournament.model_copy(update={"seatings": seatings})
 
 
-def _report(
-    definition: ExperimentFile, source: Storage | None, store: DirectoryStorage
-) -> SmokeStep:
-    """`report()` drawn from `source`, written beside the temporary store."""
+def _report(definition: ExperimentFile, source: Storage | None) -> SmokeStep:
+    """Validate and render the report in memory."""
     if all(each is None for each in (definition.training, definition.eval, definition.report)):
         return SmokeStep(
             step="report", name="report", outcome="skipped", detail="not an experiment file"
@@ -238,8 +241,7 @@ def _report(
     if source is None:
         return SmokeStep(step="report", name="report", outcome="not_smoked", detail="no runs")
     started = time.monotonic()
-    page = _try_step("report", "report", lambda: build(source, definition))
-    write(render(page), store.root.parent / "reports" / f"{definition.name}.html")
+    _try_step("report", "report", lambda: render(build_report_page(source, definition)))
     return SmokeStep(
         step="report", name="report", outcome="passed", seconds=time.monotonic() - started
     )

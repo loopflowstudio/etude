@@ -778,7 +778,6 @@ class RunListing:
         *,
         run: str | None = None,
         experiments: Collection[str] | None = None,
-        known: DeclarationCache | None = None,
     ) -> RunListing:
         """List the whole source, or only these experiments' runs.
 
@@ -791,17 +790,7 @@ class RunListing:
             versions = {}
             for name in sorted(set(experiments)):
                 versions |= storage.versions(f"{name}/") | storage.versions(f"{name}@")
-        return cls(with_versions(storage, versions), versions, run=run, known=known)
-
-    def versions_for(self, experiments: Collection[str]) -> dict[str, str]:
-        """Versions of the files owned by these experiments in this listing."""
-        return {
-            key: version
-            for run in self.declarations
-            if run.file.experiment in experiments
-            for key in self.keys_in(run.folders)
-            if (version := self.objects[key]) is not None
-        }
+        return cls(with_versions(storage, versions), versions, run=run)
 
     def subset(self, objects: Mapping[str, str | None]) -> RunListing:
         """Keep the selected objects and the catalogued folders they declare."""

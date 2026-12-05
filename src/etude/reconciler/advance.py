@@ -90,7 +90,7 @@ class Pass:
     submitted: tuple[str, ...]
     refused: tuple[str, ...]
     failed_training: tuple[FailedTraining, ...]
-    has_results: bool
+    server_origin: str | None
 
     def require_eval_delivery(self) -> None:
         stopped = {run for each in self.tournaments for run in each.stopped}
@@ -434,8 +434,7 @@ def advance(
         submitted,
         tuple(refused),
         tuple(failed_training),
-        any(done.recorded for done in decisions)
-        or any(run.file.experiment == experiment.name for run in listing.declarations),
+        origin,
     )
 
 

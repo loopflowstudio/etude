@@ -102,7 +102,7 @@ def test_continue_explains_how_to_read_or_change_a_local_run(
     assert main(["continue", "--run", *reference, "--until", "updates=30"]) == 1
     error = capsys.readouterr().err
     assert f"the launcher has no run {identity!r}" in error
-    assert "etude report FILE" in error
+    assert "Etude Server" in error
     assert "new --experiment" in error
 
 
@@ -183,7 +183,7 @@ def eval_jobs(state):
     (launched,) = run(capsys, "launch", str(tmp_path / "ppo.py"))
     identity = launched.split()[0]
     assert "done: succeeded" in run(capsys, "wait", identity)[0]
-    # What `etude eval ppo.py` and `etude report ppo.py` read: the runs of experiment ppo.
+    # What `etude eval ppo.py` reads: the runs of experiment ppo.
     assert [each.name for each in observe(default_root(), "ppo").runs] == [
         identity.rsplit("/", 1)[-1]
     ]
@@ -592,7 +592,7 @@ def test_missing_launcher_runs_offer_a_reading_remedy(
     assert main([command, *arguments[command]]) == 1
     error = capsys.readouterr().err
     assert "the launcher has no run 'coin-seed-0'" in error
-    assert "etude report FILE" in error
+    assert "Etude Server" in error
     assert "new --experiment" not in error
 
 

@@ -78,7 +78,7 @@ from etude.launch.storage.transport import HTTPReply
 from etude.launch.worker.attempts import _attempt, publish_attempt
 from etude.launch.worker.courier import Courier
 from etude.launch.worker.courier import run as run_in_pod
-from etude.page import DEFAULT_REPORT, CardChart, Page, RunCharts, run_chart_data
+from etude.page import DEFAULT_REPORT, CardChart, Page, RunCharts, build_page, run_chart_data
 from etude.push import (
     CLOCK_SKEW_SECONDS,
     MAX_FILE_BYTES,
@@ -3000,12 +3000,8 @@ def test_training_results_follow_writer_time(
                     "SELECT body FROM run_files WHERE run_uid=%s AND key='checkpoints/steps-3.json'",
                     (uid,),
                 ).fetchone() == (before,)
-    output = tmp_path / "report"
-    assert (
-        main(["report", "--experiment", "lab", "--source", str(source), "--out", str(output)]) == 0
-    )
-    offline_report = _training((output / "lab.html").read_text())
-    for page in (run_page, report_page, offline_report):
+    stored_page = build_page("lab", None, DirectoryStorage(source))
+    for page in (run_page, report_page, stored_page):
         (trace,) = page.training.series["steps"]["loss"]
         assert (trace.x, trace.mean) == ([1, 2, 3], [10, 20, 30])
 
@@ -5001,7 +4997,8 @@ def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
         monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
         assert main(["run", str(recipe)]) == 0
-        capsys.readouterr()
+        out = capsys.readouterr().out
+        assert out.splitlines()[-1] == f"server: {origin}/experiments/{recipe.stem}/report"
         # The declaration pushed before training wanted no checkpoints yet.
         page = _training(_get(f"{origin}/experiments/{recipe.stem}/report"))
         assert [(each.played, each.unplayed) for each in page.coverage] == [(2, 0)]

@@ -42,9 +42,10 @@ from etude.jobs import EvalGroup, EvalJob, ExperimentState, evaluation_group, ho
 from etude.launch import client
 from etude.launch.records import Pool, Standing, Status
 from etude.launch.target import ConfiguredTarget
-from etude.page import build as build_page
+from etude.page import build_page
 from etude.push import IssuerKey, ServerSigner
 from etude.reconciler.advance import Pass, advance
+from etude.reconciler.declarations import build_report_page
 from etude.reconciler.experiment import ExperimentFile, read_experiment
 from etude.records import RunCounters, RunOutcome, RunProgress, RunRecord, RunSubmission
 from etude.run import RunFiles, StorageDestination, sync
@@ -436,7 +437,7 @@ def _assert_shared_archive(
         if not failed:
             (score,) = scores(db, shared, table="scores", value="score")
             assert [point.value for point in score.points] == [7]
-    archived = build_page(source.root, None, experiment="grouped")
+    archived = build_page("grouped", None, source)
     assert any(shared in selection.tournaments for selection in archived.drawn)
     assert [failure.tournament for failure in archived.failures] == (
         ["first", "second"] if failed else []
@@ -606,7 +607,7 @@ def report() -> Report:
     return Report(include=(Include(experiment="grouped", tournaments=("second",)),),
                   score=Score(table="scores", value="score"))
 """)
-    included = build_page(source.root, report)
+    included = build_report_page(source.root, report)
     assert {name for selection in included.drawn for name in selection.tournaments} == {"second"}
     assert not any("Partial results" in note for note in included.notes)
 
@@ -1473,7 +1474,7 @@ def test_launched_group_recovers_both_tournaments_with_their_scores(
     assert all(key.startswith(address + "/") for key in copied.keys(""))
     (recovered,) = observe(tmp_path / "archive", "grouped").eval_runs
     assert (recovered.address, recovered.state, recovered.status) == (address, "finished", None)
-    report = build_page(tmp_path / "archive", None, experiment="grouped")
+    report = build_page("grouped", None, DirectoryStorage(tmp_path / "archive"))
     assert {name for selection in report.drawn for name in selection.tournaments} == {
         "ladder",
         "gauntlet",
