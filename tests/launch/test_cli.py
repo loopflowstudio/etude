@@ -131,15 +131,15 @@ def test_a_job_file_launches_runs_and_each_verb_reads_it_back(
     # Reproduce the race: a quick first run can finish before the next command.
 
     default().wait(ids[0], every=0.01, timeout=10)
-    assert [line.split()[0] for line in run(capsys, "runs")] == ids
-    done = run(capsys, "wait", *ids)
+    assert [line.split()[0] for line in run(capsys, "runs")[:-1]] == ids
+    done = run(capsys, "wait", *ids)[:-1]
     assert all("done: succeeded, steps 26000" in line for line in done)
     assert "arm = large seed 2 from 0 to 26000" in run(
         capsys, "logs", "--run", ids[3], "--job-only", "--follow"
     )
 
     assert run(capsys, "status") == ["last loop: never"]
-    assert len(run(capsys, "runs")) == 4
+    assert len(run(capsys, "runs")) == 5  # and the last loop's time
     assert [
         line.split()[0] for line in run(capsys, "status", "--experiment", "capacity")[:-1]
     ] == ids

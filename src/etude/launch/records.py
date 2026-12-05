@@ -1009,6 +1009,22 @@ class RunStandings(Record):
     runs: tuple[Standing, ...]
 
 
+class RunFiles(Record):
+    """Where a run's latest attempt left its files, for a reader with the bucket's keys.
+
+    `storage` is None when the attempt ran in a pool without storage: its files
+    stay on that machine.
+    """
+
+    observed_at: datetime
+    run: str
+    session: str
+    attempt: str
+    machine: str
+    finished: bool
+    storage: Storage | None
+
+
 class RunObservation(Record):
     """Standings and requested console updates from one database snapshot."""
 

@@ -118,8 +118,8 @@ failure recovery requires.
   to its pinned name; re-joining mints a new key without automatically revoking
   earlier keys for the same name, and local `etude run` still reads
   `ETUDE_MACHINE` or the hostname rather than `machine.json`. On a storage-less
-  owned pool, outputs stay on the joined machine's disk: `etude fetch` reports
-  that machine and local path rather than transferring bytes, and retries or
+  owned pool, outputs stay on the joined machine's disk: `etude fetch` names
+  that machine rather than transferring bytes, and retries or
   continuations needing that run folder wait for that machine.
   After the first tracking progress report or initial match tally, 10 minutes
   with unchanged clocks or tally while heartbeats continue reads **stalled**

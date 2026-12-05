@@ -71,6 +71,7 @@ _READS = {
     "/api/status": ("status", frozenset()),
     "/api/runs": ("runs", frozenset({"experiment", "job", "run", "done"})),
     "/api/logs": ("logs", frozenset({"run", "machine"})),
+    "/api/outputs": ("outputs", frozenset({"run"})),
     "/api/usage": ("usage", frozenset({"run", "machine"})),
     "/api/limits": ("measured_limits", frozenset({"experiment"})),
     "/api/machines": ("machines", frozenset({"all"})),
@@ -560,6 +561,11 @@ class _ServerHandler(BaseHTTPRequestHandler):
                 )
             case "logs":
                 return control.run_logs(now, run=_one(query, "run"), machine=_one(query, "machine"))
+            case "outputs":
+                run = _one(query, "run")
+                if run is None:
+                    raise ValueError("name run once")
+                return control.run_files(now, run)
             case "usage":
                 return control.usage(run=_one(query, "run"), machine=_one(query, "machine"))
             case "measured_limits":

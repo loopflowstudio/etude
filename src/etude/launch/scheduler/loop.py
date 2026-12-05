@@ -87,6 +87,7 @@ from etude.launch.records import (
     RentalTerms,
     RunAttempt,
     RunConsole,
+    RunFiles,
     RunObservation,
     Session,
     Spend,
@@ -1719,6 +1720,20 @@ class Scheduler:
             attribute(session=session.id, machine=session.machine, run=run, attempt=attempt.id),
         ):
             return self._service(session).fetch(session.id, attempt.id, name, destination)
+
+    def files(self, run: str) -> RunFiles:
+        """Where the run's latest attempt keeps its files, read from the records alone."""
+        attempt, session = self._latest(run)
+        storage = self._store.session_storage(session)
+        return RunFiles(
+            observed_at=self._clock(),
+            run=run,
+            session=session.id,
+            attempt=attempt.id,
+            machine=session.machine,
+            finished=attempt.outcome is not None,
+            storage=None if storage is None else self._store.storage(storage),
+        )
 
     def usage(self, *, run: str | None = None, machine: str | None = None) -> Usage:
         """Read retained observations offline; shared session traffic stays shared."""

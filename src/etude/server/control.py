@@ -49,6 +49,7 @@ from etude.launch.records import (
     RentalSupply,
     RentalTerms,
     RunAttempt,
+    RunFiles,
     RunObservation,
     RunStandings,
     Session,
@@ -997,6 +998,15 @@ class PostgresLauncherStore(LauncherStore):
                 if done or not standing.status.done
             )
         return RunStandings(observed_at=at, runs=found)
+
+    def run_files(self, at: datetime, run: str) -> RunFiles:
+        """Where the run's files are; the reader fetches them with its own bucket keys."""
+        if self._record(RunRecord, f"{_RUNS} WHERE r.id=%s", run) is None:
+            raise EtudeError("run_not_found", 404, detail=f"no run named {run!r}")
+        try:
+            return Scheduler(self, {}, clock=lambda: at).files(run)
+        except LauncherError as error:
+            raise EtudeError("run_not_started", 409, detail=str(error)) from error
 
     def run_logs(self, at: datetime, *, run: str | None, machine: str | None) -> LogSnapshot:
         """Retained evidence only: Web reaches no machine or bucket to refresh it."""

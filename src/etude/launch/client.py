@@ -61,6 +61,7 @@ from etude.launch.records import (
     Pool,
     Provider,
     Quote,
+    RunFiles,
     RunObservation,
     RunStandings,
     Standing,
@@ -402,6 +403,23 @@ class ServerClient:
     def usage(self, *, run: str | None = None, machine: str | None = None) -> Usage:
         return Usage.model_validate(self._read("usage", run=run, machine=machine))
 
+    def fetch(self, run: str, name: str, destination: Path) -> Path:
+        """Ask where the run's files are, then copy one with this computer's bucket keys.
+
+        Etude Server holds no bucket key, so the bytes never pass through it.
+        """
+        files = RunFiles.model_validate(self._read("outputs", run=run))
+        if files.storage is None:
+            raise LauncherError(
+                f"run {run} ran on {files.machine}, whose pool keeps no storage; "
+                "its files stay on that machine",
+                fix="give the pool a storage with etude pool add NAME --storage STORAGE",
+            )
+        storage = files.storage
+        bucket = open_bucket(storage.bucket, storage.provider, region=storage.region)
+        journal = BucketJournal(storage, bucket)
+        return journal.fetch(files.session, files.attempt, name, destination)
+
     def quote(
         self, runs: Sequence[RunRequest], pool: str | None = None, *, rent: str | None = None
     ) -> ControlQuote:
@@ -668,6 +686,9 @@ def logs(
 
 
 def fetch(run: str, name: str, destination: Path) -> Path:
+    """Copy one of a run's output files, verified against its recorded digest."""
+    if server := ServerClient.configured():
+        return server.fetch(run, name, destination)
     return _client().fetch(run, name, destination)
 
 

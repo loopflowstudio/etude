@@ -592,6 +592,9 @@ def pool_add(
     delivery_seconds: DeliverySeconds = 0,
     log_seconds: LogSeconds = 0,
     slots: Slots = 1,
+    storage: Annotated[
+        str | None, typer.Option(help="the storage its runs keep checkpoints and outputs in")
+    ] = None,
 ) -> None:
     """Add a pool: a named set of machines you own that runs are sent to."""
     from etude.launch.records import Pool
@@ -599,6 +602,7 @@ def pool_add(
     _launcher(write=True).add_pool(
         Pool(
             name=name,
+            storage=storage,
             startup_seconds=startup_seconds or None,
             delivery_seconds=delivery_seconds or None,
             log_seconds=log_seconds or None,

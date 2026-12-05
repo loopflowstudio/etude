@@ -1182,7 +1182,7 @@ def test_a_pool_with_storage_runs_its_work_through_a_courier(
             **Pool(name="mini", storage="bucket").model_dump(mode="json")
         }
         job = Job(
-            command='test -f "$ETUDE_SOURCE_DIR/train.txt"',
+            command='test -f "$ETUDE_SOURCE_DIR/train.txt" && echo kept > "$ETUDE_OUTPUT_DIR/r.txt"',
             max_hours=1,
             max_attempts=1,
             experiment="demo",
@@ -1231,6 +1231,21 @@ def test_a_pool_with_storage_runs_its_work_through_a_courier(
         _until(step, lambda: scheduler.read(run).done)
         assert scheduler.read(run).outcome == "succeeded"
         assert [a.machine for a in scheduler.attempts(run)] == ["mini-host"]
+
+        # Etude Server names where the files are; this computer's own keys read them.
+        monkeypatch.setattr(client, "open_bucket", lambda *args, **kwargs: bucket)
+        requests: list[str] = []
+        exchange = push._response
+
+        def counted(
+            method: OperatorMethod, origin: str, token: str, route: str, *rest: Any
+        ) -> AbstractContextManager[HTTPResponse]:
+            requests.append(f"{method} {route}")
+            return exchange(method, origin, token, route, *rest)
+
+        monkeypatch.setattr(push, "_response", counted)
+        assert client.fetch(run, "r.txt", tmp_path / "fetched").read_text() == "kept\n"
+        assert requests == [f"GET /api/outputs?run={quote(run, safe='')}"]
 
 
 def test_operators_quote_launch_and_resume_pool_runs_over_http(
@@ -1514,7 +1529,9 @@ def test_thin_cli_reads_and_asks_about_runs_through_etude_server(
         assert main(["availability", "l4"]) == 0
         assert main(["cancel", waiting]) == 0
         assert main(["wait", "--experiment", "demo"]) == 0
-        out = capsys.readouterr().out
+        assert main(["fetch", run, "anything"]) == 1
+        out, err = capsys.readouterr()
+        assert "whose pool keeps no storage; its files stay on that machine" in err
         lines = out.splitlines()
         assert lines[0].startswith(f"{waiting}  idle@0  queued")
         assert f"{run}  greet@0  done: succeeded" in lines[2]
@@ -1536,4 +1553,5 @@ def test_thin_cli_reads_and_asks_about_runs_through_etude_server(
             "GET /api/runs?experiment=demo&done=1",
             f"GET /api/runs?run={named}&run={quote(waiting, safe='')}",
             f"GET /api/runs?run={named}&run={quote(waiting, safe='')}",
+            f"GET /api/outputs?run={named}",
         ]
