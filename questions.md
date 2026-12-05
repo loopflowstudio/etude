@@ -16,3 +16,5 @@
 14. **`required_labels` left out of the migration** per #10's recommendation; `_free_owned` filters by pool, off and liveness only. Adding the column later is additive.
 15. **`machines.kind` CHECK narrowing deferred to Pass 3** (same unmerged migration file), since `local`/`ssh` code paths still exist until then.
 16. **Liveness uses the database clock:** `Machine.online` and `PostgresJournal` compare `seen_at`/`reported_at` against `statement_timestamp()` with a 120 s window, so the scheduler's injected clock does not decide staleness.
+17. **`PUT /api/pools/{name}` is an upsert** that may change `slots`, `off` and timing on a pool with live sessions (unlike `Scheduler.add_pool`, which refuses changed settings). Placement reads the pool fresh each pass, so new slots apply to new sessions only.
+18. **Off/On control shows only for pool members on `/machines`**, and is offered on a busy machine too: Off never touches what the machine holds.

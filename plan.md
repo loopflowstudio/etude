@@ -151,12 +151,12 @@ env -u ETUDE_SERVER_URL -u ETUDE_SERVER_KEY uv run etude smoke examples/prototyp
 **1a built (46f913e0):** migration `owned_machine_dispatch` (`machines.off`, `sessions.outbox/report/reported_at` — `observation` collided with `attempts.observation` in page joins), join token binds `machines.pool` and `token create --pool` needs the pool, `PostgresJournal` (Journal + Starter) in `etude/server/journal.py` composed as service `"joined"` in the provisioner, heartbeat carries `sessions: dict[str, SessionReport]` out and `MachineReply(sessions: tuple[Outbox, ...])` back (records in `etude.launch.schemas`; `MachineHeartbeat` moved there), `GET /api/machines/{name}/sources/{sha256}` + `push.get_machine_source`, `join._Host` reusing `DirectoryJournal`/`ProcessStart` host-side, `_free_owned` skips `off`/offline. Tests in `tests/test_machines.py` (`_joined_pool` fixture): run with stripped env, cancel, off/quiet, token pool.
 Finding: `Inbox.work` needs bucket `Grant`s, so storage-less dispatch uses a cumulative `Outbox` (questions #13). Pass 3 must move the host half of `DirectoryJournal`/`ProcessStart` into `join.py` before deleting them.
 
-**1b remaining (next pass):**
-- `POST /api/machines/{name}/off|on` (+ UI form on `/machines`, `etude machine off|on NAME`), `PUT /api/pools/{name}`.
-- Extend `POST /api/launch` / `/api/quote` for `pool`, `rent`, `resume`, `declaration` (labels left out per questions #10).
-- Storage-backed pool: `pools.storage` column in the same unmerged migration, `Executor(OwnedMachine, PostgresJournal-as-starter, BucketJournal, control=PostgresJournal)` with bootstrap links in the outbox.
-- CUDA filter in `_free_owned` (joined `machines.hardware.accelerator`).
-- Review-target tests: #1 (`--pool` + `--rent` rents nothing while a joined machine is free), #3 (cancelled then silent settles `cancelled`), #4 (outage at exit → `succeeded`, one attempt).
+**1b part built (1da5960b, 59457dd4):** review targets #1, #3, #4 pinned in `tests/test_machines.py` (`_JoinedPool` fixture exposes host, counting `FakeService` rentals, url); `POST /api/machines/{name}/off|on` + browser form + `etude machine off|on` (`client.turn_machine`, first thin-HTTP call; `client._server()` is the seed of Pass 2's `ServerClient`); `PUT /api/pools/{name}` (`set_pool` upsert, 409 `ondemand_name_in_use`).
+
+**1c remaining (next pass):**
+- Extend `POST /api/launch` / `/api/quote` for `pool`, `rent`, `resume`, `declaration`.
+- Storage-backed pool: `pools.storage` column in the unmerged `owned_machine_dispatch` migration, `Pool.storage`, `Executor(OwnedMachine, PostgresJournal, BucketJournal, control=PostgresJournal)` with bootstrap links in the outbox; then `PUT /api/pools/x {"storage": "nowhere"}` turns from 422 to 404 `storage_not_found` (test in `test_operators_create_and_change_pools_over_http`).
+- CUDA filter: per run, not per machine — a run whose `Job.runtime.cuda` is set goes only to a joined machine whose heartbeat `hardware.accelerator == "cuda"`; filter the waiting runs in `_plan_owned` (loop.py ~2135) and `place_owned` by the machine `_free_owned` picks.
 
 ### Pass 2: Complete Operator API & Stateless Thin HTTP Client CLI
 Replaces all local controller calls in the CLI, Python client, and reconciler with authenticated HTTP calls to `ETUDE_SERVER_URL`, while keeping standalone local commands server-free.
