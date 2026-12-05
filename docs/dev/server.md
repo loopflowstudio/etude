@@ -388,8 +388,7 @@ rental and settles its open allocations. It preserves final success and failure
 receipts and settles the remaining allocations as cancelled. The cancellation
 request prevents retries. The session's end time comes from dated provider
 confirmation.
-The laptop command `etude terminate` still requires an idle rental. The
-HTTPS CLI cutover is planned for Slice 4.
+The laptop command `etude terminate` requires an idle rental.
 
 ## Provisioner and secrets
 

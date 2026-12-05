@@ -706,8 +706,7 @@ Queued work needs a scheduling loop: an attached `etude run`, `etude wait`, a
 later scheduling command, or the optional controller loop (`etude controller run`).
 An unattended queue does not run itself without one.
 `rent NAME --hours H --max-usd D` explicitly rents capacity. Laptop
-`etude terminate MACHINE` requires an idle rental until the HTTPS CLI cutover
-in Slice 4. Both affect billing.
+`etude terminate MACHINE` requires an idle rental. Both affect billing.
 An idle rental can be terminated while it is still `starting`, even if Etude
 could not read its provider details. The hosted Machines page's **Terminate**
 button also cancels the rental's unfinished managed runs.
