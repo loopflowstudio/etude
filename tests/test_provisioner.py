@@ -338,10 +338,9 @@ def test_provisioner_delivers_source_retries_and_settles_browser_requests(
             run_provisioner(postgres_database, clock=clock)
         run_provisioner(postgres_database, once=True, clock=clock)
         assert db.execute(
-            """SELECT run,sum(usd),bool_or(estimated),bool_and(source='provider_bill')
-               FROM billing_hours GROUP BY run"""
-        ).fetchall() == [(store.run("demo/train@0").uid, Decimal("0.20"), False, True)]
-        (limit,) = store.experiment_limits("demo")
+            "SELECT run,sum(usd),bool_or(estimated) FROM billing_hours GROUP BY run"
+        ).fetchall() == [(store.run("demo/train@0").uid, Decimal("0.20"), False)]
+        (limit,) = store.experiment_spending("demo")
         assert limit.committed_usd == Decimal("0.20") and limit.reserved_usd == 0
         assert "$0.20 of $15.00 committed" in _get(origin + "/experiments/demo")
         assert "Termination requested" not in _get(origin + "/machines")

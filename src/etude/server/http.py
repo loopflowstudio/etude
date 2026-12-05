@@ -19,10 +19,11 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from psycopg import OperationalError
 from psycopg.errors import CheckViolation, DataError, QueryCanceled
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
+from etude.call import validation_message
 from etude.deadline import limit_time, remaining
-from etude.errors import EtudeError, LauncherError, explain
+from etude.errors import EtudeError, LauncherError, explain, sanitize
 from etude.identity import SAFE_NAME
 from etude.launch.records import ExperimentCeiling, OnDemand, Provider, Storage
 from etude.push import (
@@ -400,7 +401,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
         except EtudeError as error:
             return self._reply(error.status, error.code)
         except (ValueError, LauncherError, DataError, CheckViolation):
-            return self._reply(422, "invalid_server_config")
+            return self._reply(422, "invalid_request")
         except (TimeoutError, QueryCanceled):
             return self._reply(408, "server_request_timeout")
         except _DISCONNECTED:
@@ -446,8 +447,15 @@ class _ServerHandler(BaseHTTPRequestHandler):
             )
         except EtudeError as error:
             return self._reply(error.status, json.dumps({"code": error.code}), "application/json")
-        except (ValueError, LauncherError, DataError, CheckViolation):
-            return self._reply(422, '{"code":"invalid_server_config"}', "application/json")
+        except (DataError, CheckViolation):
+            return self._reply(422, '{"code":"invalid_request"}', "application/json")
+        except (ValueError, LauncherError) as error:
+            detail = validation_message(error) if isinstance(error, ValidationError) else str(error)
+            # Bound the sanitized line to fit the client's 4 KiB error read, including escapes.
+            message = " ".join(sanitize(detail).split())[:300]
+            return self._reply(
+                422, json.dumps({"code": "invalid_request", "message": message}), "application/json"
+            )
         except (TimeoutError, QueryCanceled):
             return self._reply(408, '{"code":"server_request_timeout"}', "application/json")
         except _DISCONNECTED:

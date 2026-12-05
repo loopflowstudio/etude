@@ -790,10 +790,10 @@ def require_spending_limit(experiment: str, limit: ExperimentCeiling | None) -> 
         )
 
 
-class ExperimentLimit(ExperimentCeiling):
-    """A spending ceiling with the commitments measured at read time."""
+class ExperimentSpend(Record):
+    """An experiment's commitments measured at read time."""
 
-    # The total compared against `max_usd`: attributed spend plus `reserved_usd`.
+    # Attributed spend plus `reserved_usd`.
     committed_usd: Decimal
     # Committed dollars beyond the spend already attributed, including pending launches.
     reserved_usd: Decimal
@@ -801,17 +801,26 @@ class ExperimentLimit(ExperimentCeiling):
 
     format_usd = staticmethod(_format_usd)
 
-    def format_committed(
-        self, committed: Decimal | None = None, *, show_limit: bool = False
+    def format_commitment(
+        self, max_usd: Decimal | None, *, committed: Decimal | None = None
     ) -> str:
         amount = self.committed_usd if committed is None else committed
         total = self.format_usd(amount, estimated=self.estimated)
-        if show_limit:
-            total += f" of {self.format_usd(self.max_usd)}"
+        if max_usd is not None:
+            total += f" of {self.format_usd(max_usd)}"
         total += " committed"
         if self.reserved_usd:
             total += f" ({self.format_usd(self.reserved_usd)} in flight)"
         return total
+
+
+class ExperimentLimit(ExperimentCeiling, ExperimentSpend):
+    """A spending ceiling with the commitments measured at read time."""
+
+    def format_committed(
+        self, committed: Decimal | None = None, *, show_limit: bool = False
+    ) -> str:
+        return self.format_commitment(self.max_usd if show_limit else None, committed=committed)
 
 
 class LaunchRequest(Record):

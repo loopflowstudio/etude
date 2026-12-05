@@ -328,13 +328,12 @@ def test_postgres_admission_stages_source_and_termination_retains_the_rental(
             assert not worker.record_source_upload(digest, storage, "source.tar", now)
             assert worker.pending_source_archive(digest, storage.name, "source.tar") == archive
             db.execute(
-                """INSERT INTO billing_hours(rental_machine,hour_start,ondemand_name,provider_kind,
-                       run,experiment,usd,unit,estimated,source,updated_at)
-                   SELECT %s,hour,'l4','runpod',%s,'demo',1,'usd',true,'rate',%s
+                """INSERT INTO billing_hours(rental_machine,hour_start,run,experiment,usd,estimated)
+                   SELECT %s,hour,%s,'demo',1,true
                    FROM unnest(%s::timestamptz[]) AS hour""",
-                (machine.name, run.uid, now, [now, now + timedelta(hours=1)]),
+                (machine.name, run.uid, [now, now + timedelta(hours=1)]),
             )
-            (limit,) = web.experiment_limits("demo")
+            (limit,) = web.experiment_spending("demo")
             assert limit.committed_usd == 3 and limit.reserved_usd == 1 and not limit.estimated
             assert "$3.00 of $5.00 committed ($1.00 in flight)" in _get(
                 origin + "/experiments/demo"
@@ -361,10 +360,14 @@ def test_postgres_admission_stages_source_and_termination_retains_the_rental(
                     },
                 )
             operator_request(signer, "POST", f"/api/runs/{run.uid}/cancel")
-            (settled,) = web.experiment_limits("demo")
+            (settled,) = web.experiment_spending("demo")
             assert settled.committed_usd == 2 and settled.reserved_usd == 0 and settled.estimated
             db.execute("DELETE FROM runs WHERE uid=%s", (run.uid,))
-            assert web.experiment_limits("demo") == (settled,)
+            assert web.experiment_spending("demo") == (settled,)
+            web.unset_limit("demo")
+            assert web.experiment_spending() == (
+                settled.model_copy(update={"max_usd": None, "set_at": None}),
+            )
 
 
 def test_credential_construction_reads_rotated_files(
@@ -522,7 +525,7 @@ def test_operator_grants_bind_each_request_and_require_an_active_operator(
 
 
 def test_operator_quotes_and_admits_under_the_shared_ceiling(
-    postgres_database: str, tmp_path: Path
+    postgres_database: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert main(["server", "upgrade"]) == 0
     key = IssuerKey.generate()
@@ -534,18 +537,21 @@ def test_operator_quotes_and_admits_under_the_shared_ceiling(
         signer = ServerSigner(origin, key)
         storage = {"provider": "s3", "bucket": "example", "prefix": "runs", "region": "us-east-1"}
         secret = "fixture-provider-credential"
+        monkeypatch.setenv("ETUDE_FIXTURE_KEY", secret)
         with pytest.raises(EtudeError, match="storage_not_found"):
             operator_request(
                 signer, "PUT", "/api/providers/cloud", body={"kind": "runpod", "storage": "primary"}
             )
-        with pytest.raises(EtudeError, match="invalid_server_config"):
+        with pytest.raises(EtudeError, match="invalid_request.*Storage.secret_key") as extra:
             operator_request(
                 signer, "PUT", "/api/storages/primary", body={**storage, "secret_key": secret}
             )
+        assert extra.value.status == 422 and secret not in str(extra.value)
         operator_request(signer, "PUT", "/api/storages/primary", body=storage)
         template = L4.model_copy(update={"provider": "cloud"})
+        template_body = template.model_dump(mode="json")
         demand = {
-            "template": template.model_dump(mode="json"),
+            "template": template_body,
             "max_machines": 2,
             "startup_seconds": 1,
         }
@@ -557,17 +563,33 @@ def test_operator_quotes_and_admits_under_the_shared_ceiling(
         operator_request(
             signer, "PUT", "/api/providers/notebooks", body={"kind": "colab", "storage": "primary"}
         )
-        with pytest.raises(EtudeError, match="invalid_server_config"):
+        with pytest.raises(EtudeError, match="invalid_request.*no spot machines from Colab"):
             operator_request(
                 signer,
                 "PUT",
                 "/api/ondemands/notebooks",
                 body={"template": {"provider": "notebooks", "gpu": "L4", "spot": True}},
             )
+        with pytest.raises(
+            EtudeError, match=r"invalid_request.*OnDemand\.template\.extra"
+        ) as error:
+            operator_request(
+                signer,
+                "PUT",
+                "/api/ondemands/gpu",
+                body={**demand, "template": {**template_body, "extra": secret}},
+            )
+        assert error.value.status == 422 and secret not in str(error.value)
         operator_request(signer, "PUT", "/api/ondemands/gpu", body=demand)
         with pytest.raises(EtudeError) as pool_route:
             operator_request(signer, "PUT", "/api/pools/owned", body={"slots": 1})
         assert pool_route.value.status == 404
+        for invalid_storage in ({"region": ""}, {"prefix": "\x00"}):
+            with pytest.raises(EtudeError, match="^invalid_request$") as db_error:
+                operator_request(
+                    signer, "PUT", "/api/storages/invalid", body={**storage, **invalid_storage}
+                )
+            assert db_error.value.status == 422
         operator_request(signer, "PUT", "/api/limits/demo", body={"max_usd": "5"})
 
         job = Job(
@@ -585,8 +607,57 @@ def test_operator_quotes_and_admits_under_the_shared_ceiling(
             "runs": [request.model_dump(mode="json")],
         }
         for route in ("/api/quote", "/api/launch"):
-            with pytest.raises(EtudeError, match="invalid_server_config"):
+            with pytest.raises(EtudeError, match=r"invalid_request.*pool: Extra"):
                 operator_request(signer, "POST", route, body={**quote_body, "pool": "owned"})
+            with pytest.raises(EtudeError, match=r"invalid_request.*rent: Field required"):
+                operator_request(
+                    signer, "POST", route, body={"experiment": "demo", "runs": quote_body["runs"]}
+                )
+        encoded_archive = b64encode(b"fixture private archive").decode()
+        run_body = request.model_dump(mode="json")
+        for changed, reason in (
+            ({"job": {**job.model_dump(mode="json"), "max_usd": None}}, "job needs max_usd"),
+            ({"resume": True}, "hosted admission requires new runs"),
+            ({"seed": encoded_archive}, r"runs\.0\.seed: Input should be a valid integer"),
+            (
+                {
+                    "job": {
+                        **job.model_dump(mode="json"),
+                        "prepare": {"command": "setup", "paths": [f"/{encoded_archive}"]},
+                    }
+                },
+                "prepare paths must be within the source",
+            ),
+        ):
+            with pytest.raises(EtudeError, match=f"invalid_request.*{reason}") as error:
+                operator_request(
+                    signer,
+                    "POST",
+                    "/api/launch",
+                    body={
+                        **quote_body,
+                        "runs": [{**run_body, **changed}],
+                        "source_archive": encoded_archive,
+                    },
+                )
+            assert error.value.status == 422 and encoded_archive not in str(error.value)
+        with pytest.raises(EtudeError, match=r"invalid source commit.*\[redacted\]") as error:
+            operator_request(
+                signer,
+                "POST",
+                "/api/launch",
+                body={
+                    **quote_body,
+                    "runs": [
+                        {
+                            **run_body,
+                            "job": {**job.model_dump(mode="json"), "revision": f"/{secret}"},
+                        }
+                    ],
+                    "source_archive": encoded_archive,
+                },
+            )
+        assert secret not in str(error.value) and encoded_archive not in str(error.value)
         log = tmp_path / "sql.log"
         mark = log.stat().st_size
         with pytest.raises(EtudeError, match="ondemand_offer_unavailable"):
@@ -650,9 +721,11 @@ def test_operator_quotes_and_admits_under_the_shared_ceiling(
         mark = log.stat().st_size
         status = operator_request(signer, "GET", "/api/status")
         queries = log.read_bytes()[mark:].decode()
-        assert queries.count(": SELECT") == 11
+        assert queries.count(": SELECT") == 10
         assert all(table not in queries for table in ("source_archives", "run_files", "run_charts"))
         assert status["runs"] == admitted["runs"]
+        assert isinstance(admitted["runs"], list)
+        assert "pools" not in status and "pool" not in admitted["runs"][0]
         assert status["warning"] == "work is waiting and no pass has completed in 30 seconds"
         assert status["rentals"] == []
         assert status["diagnostics"] == []
@@ -717,3 +790,29 @@ def test_operator_quotes_and_admits_under_the_shared_ceiling(
         assert f'action="{cancel}"' not in page
         assert "no pass has completed" not in _get(origin + "/machines")
         assert secret.encode() not in _dump_postgres(postgres_database)
+
+        uncapped = RunRequest(job=Job(command="train", max_usd=Decimal(3), experiment="uncapped"))
+        operator_request(
+            signer,
+            "POST",
+            "/api/launch",
+            body={
+                "experiment": "uncapped",
+                "rent": "gpu",
+                "runs": [uncapped.model_dump(mode="json")],
+            },
+        )
+        mark = log.stat().st_size
+        page = _get(origin + "/experiments/uncapped/status")
+        assert "$3.00 committed ($3.00 in flight), no limit" in page
+        assert log.read_bytes()[mark:].count(b"FROM billing_hours") == 1
+        status = operator_request(signer, "GET", "/api/status")
+        assert isinstance(status["limits"], list)
+        assert status["limits"][1] == {
+            "experiment": "uncapped",
+            "max_usd": None,
+            "set_at": None,
+            "committed_usd": "3",
+            "reserved_usd": "3",
+            "estimated": False,
+        }

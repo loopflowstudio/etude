@@ -31,6 +31,7 @@ from etude.launch.records import (
     Diagnostic,
     ExperimentCeiling,
     ExperimentLimit,
+    ExperimentSpend,
     Hardware,
     Launch,
     LaunchRequest,
@@ -91,6 +92,21 @@ _TRIES = """(SELECT count(*) FROM launcher_attempts a WHERE a.run = r.id
     AND (a.cause IS NULL OR a.cause <> ALL(%s)))"""
 _QUEUED = f"({_WAITING} AND {_TRIES} < (r.spec ->> 'max_attempts')::bigint)"
 _UNFINISHED = f"({_OPEN_ATTEMPT} OR {_QUEUED})"
+# Reserve only the unspent portion of an unfinished run's cap. Keep bills after run deletion.
+_SPEND = f"""CROSS JOIN LATERAL (
+    SELECT coalesce(sum(greatest(held.cap-coalesce(billed.usd,0),0)),0) AS reserved_usd,
+           coalesce(sum(greatest(held.cap,coalesce(billed.usd,0))),0) AS committed_usd,
+           coalesce(bool_or(billed.estimated AND (held.cap IS NULL OR billed.usd>=held.cap)),false)
+               AS estimated
+    FROM (
+        SELECT r.run_uid AS run,(r.spec ->> 'max_usd')::numeric AS cap
+        FROM runs e JOIN launcher_runs r ON r.run_uid=e.uid
+        WHERE e.experiment=scope.experiment AND r.rent IS NOT NULL AND {_UNFINISHED}
+    ) held FULL JOIN (
+        SELECT run,sum(usd) AS usd,bool_or(estimated) AS estimated
+        FROM billing_hours WHERE experiment=scope.experiment GROUP BY run
+    ) billed USING (run)
+) spend"""
 _ACTIVE_STATE = """CASE WHEN a.id IS NULL THEN 'queued'
     WHEN r.cancel_requested_at IS NOT NULL THEN 'stopping'
     WHEN s.provider_id IS NULL AND EXISTS (SELECT FROM rentals WHERE machine=a.machine)
@@ -129,7 +145,7 @@ class QuoteRequest(Record):
     model_config = ConfigDict(extra="forbid")
 
     experiment: _Name
-    rent: _Name | None = None
+    rent: _Name
     runs: tuple[RunRequest, ...] = Field(min_length=1)
 
     @model_validator(mode="after")
@@ -175,7 +191,6 @@ class ControlRun(Record):
     uid: str
     address: str
     experiment: str
-    pool: str | None
     rent: str | None
     state: Literal["queued", "renting", "setting_up", "running", "stopping"]
     attempt: str | None = None
@@ -199,15 +214,24 @@ class ControlOnDemand(OnDemand):
     offer_observed_at: datetime | None
 
 
+class ControlSpend(ExperimentSpend):
+    experiment: str
+    max_usd: Decimal | None
+    set_at: datetime | None
+
+    def format_committed(self) -> str:
+        total = self.format_commitment(self.max_usd)
+        return total + ", no limit" if self.max_usd is None else total
+
+
 class ControlStatus(Record):
     observed_at: datetime
     provisioner_last_pass_at: datetime | None
     warning: str | None
     storages: tuple[Storage, ...]
     providers: tuple[Provider, ...]
-    pools: tuple[Pool, ...]
     ondemands: tuple[ControlOnDemand, ...]
-    limits: tuple[ExperimentLimit, ...]
+    limits: tuple[ControlSpend, ...]
     runs: tuple[ControlRun, ...]
     rentals: tuple[ControlRental, ...]
     diagnostics: tuple[Diagnostic, ...]
@@ -517,8 +541,8 @@ class PostgresLauncherStore(LauncherStore):
             )
             if account is None:
                 raise EtudeError("provider_not_found", 404)
-            if ondemand.template.refusal(account.kind):
-                raise EtudeError("invalid_server_config", 422)
+            if refusal := ondemand.template.refusal(account.kind):
+                raise LauncherError(refusal)
             previous = self._body(
                 OnDemand, "SELECT body FROM ondemands WHERE name=%s FOR UPDATE", ondemand.name
             )
@@ -682,46 +706,40 @@ class PostgresLauncherStore(LauncherStore):
                 "SELECT pg_advisory_xact_lock(hashtext('etude:limit:' || %s))", (experiment,)
             )
 
-    def experiment_limits(self, experiment: str | None = None) -> tuple[ExperimentLimit, ...]:
-        # Only the unspent portion of an unfinished run's cap is still reserved.
-        # Keep charging bills whose run no longer has a launcher row.
+    def experiment_spending(self, experiment: str | None = None) -> tuple[ControlSpend, ...]:
+        args: tuple[str, ...] = ()
+        if experiment is None:
+            labels = """SELECT experiment FROM limits
+                UNION SELECT experiment FROM billing_hours
+                UNION SELECT e.experiment FROM runs e
+                      JOIN launcher_runs r ON r.run_uid=e.uid WHERE r.rent IS NOT NULL"""
+        else:
+            labels = "VALUES (%s::text)"
+            args = (experiment,)
         return self._records(
-            ExperimentLimit,
-            f"""SELECT l.experiment,l.max_usd,l.set_at,spend.reserved_usd,
-                       spend.committed_usd,spend.estimated
-                FROM limits l
-                CROSS JOIN LATERAL (
-                    SELECT coalesce(sum(greatest(held.cap-coalesce(billed.usd,0),0)),0) AS reserved_usd,
-                           coalesce(sum(greatest(held.cap,coalesce(billed.usd,0))),0) AS committed_usd,
-                           coalesce(bool_or(billed.estimated AND (held.cap IS NULL OR billed.usd>=held.cap)),false)
-                               AS estimated
-                    FROM (
-                        SELECT r.run_uid AS run,(r.spec ->> 'max_usd')::numeric AS cap
-                        FROM runs e JOIN launcher_runs r ON r.run_uid=e.uid
-                        WHERE e.experiment=l.experiment AND r.rent IS NOT NULL AND {_UNFINISHED}
-                    ) held FULL JOIN (
-                        SELECT run,sum(usd) AS usd,bool_or(estimated) AS estimated
-                        FROM billing_hours WHERE experiment=l.experiment GROUP BY run
-                    ) billed USING (run)
-                ) spend
-                WHERE (%s::text IS NULL OR l.experiment=%s) ORDER BY l.experiment""",
+            ControlSpend,
+            f"""SELECT scope.experiment,l.max_usd,l.set_at,spend.*
+                FROM ({labels}) scope(experiment) LEFT JOIN limits l USING (experiment)
+                {_SPEND} ORDER BY scope.experiment""",
+            *args,
             *RETRY_CAUSES,
-            experiment,
-            experiment,
         )
 
     def _check_spending(self, experiment: str, ask: Decimal) -> None:
-        for limit in self.experiment_limits(experiment):
-            if not limit.allows(limit.committed_usd, ask):
-                raise SpendingRefused(limit, ask)
+        limit = self._record(
+            ExperimentLimit,
+            f"""SELECT scope.experiment,scope.max_usd,scope.set_at,spend.*
+                FROM limits scope {_SPEND} WHERE scope.experiment=%s""",
+            *RETRY_CAUSES,
+            experiment,
+        )
+        if limit is not None and not limit.allows(limit.committed_usd, ask):
+            raise SpendingRefused(limit, ask)
 
     def _prepare_order(
         self, order: QuoteRequest
     ) -> tuple[tuple[RunRequest, ...], OnDemand, Provider]:
-        rent = order.rent or self.default_target().rent
-        if rent is None:
-            raise ValueError("choose an on-demand")
-        demand = self.ondemand(rent)
+        demand = self.ondemand(order.rent)
         account = self.find_provider(demand.template.provider)
         if account is None:
             raise RuntimeError("on-demand has no provider")
@@ -802,7 +820,6 @@ class PostgresLauncherStore(LauncherStore):
                     uid=run.uid,
                     address=run.id,
                     experiment=run.experiment,
-                    pool=None,
                     rent=target.rent,
                     state="queued",
                 )
@@ -827,7 +844,7 @@ class PostgresLauncherStore(LauncherStore):
     def control_status(self, at: datetime) -> ControlStatus:
         runs = self._records(
             ControlRun,
-            f"""SELECT e.uid,r.id AS address,e.experiment,r.pool,r.rent,r.cancel_requested_at,
+            f"""SELECT e.uid,r.id AS address,e.experiment,r.rent,r.cancel_requested_at,
                        a.id AS attempt,a.machine,
                        {_ACTIVE_STATE} AS state
                 FROM launcher_runs r JOIN runs e ON e.uid=r.run_uid
@@ -862,9 +879,8 @@ class PostgresLauncherStore(LauncherStore):
             warning=provisioner.warning,
             storages=self.storages(),
             providers=self.providers(),
-            pools=self.pools(),
             ondemands=demands,
-            limits=self.experiment_limits(),
+            limits=self.experiment_spending(),
             runs=runs,
             rentals=rentals,
             diagnostics=self.diagnostics(recent=20),
@@ -1440,9 +1456,8 @@ class PostgresLauncherStore(LauncherStore):
             return
         machine = self.machine(session.machine)
         rental = self.rental_for(session)
-        if rental is None or machine.provider is None:
+        if rental is None:
             return
-        provider = self._require(self.find_provider(machine.provider), "provider", machine.provider)
         end = machine.deleted_at or min(at, rental.deadline)
         runs: dict[str, tuple[str, str]] = {
             run: (uid, experiment)
@@ -1475,27 +1490,18 @@ class PostgresLauncherStore(LauncherStore):
         with self._db.cursor() as cursor:
             cursor.executemany(
                 """INSERT INTO billing_hours AS b
-                       (rental_machine,hour_start,ondemand_name,provider_kind,run,experiment,
-                        usd,unit,units,estimated,source,updated_at)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                       (rental_machine,hour_start,run,experiment,usd,estimated)
+                   VALUES (%s,%s,%s,%s,%s,%s)
                    ON CONFLICT (rental_machine,hour_start,run) DO UPDATE
-                   SET usd=excluded.usd,units=excluded.units,estimated=excluded.estimated,
-                       source=excluded.source,updated_at=excluded.updated_at
-                   WHERE (b.usd,b.units,b.estimated) IS DISTINCT FROM
-                       (excluded.usd,excluded.units,excluded.estimated)""",
+                   SET usd=excluded.usd,estimated=excluded.estimated
+                   WHERE (b.usd,b.estimated) IS DISTINCT FROM (excluded.usd,excluded.estimated)""",
                 [
                     (
                         session.machine,
                         hour.hour_start,
-                        session.supply,
-                        provider.kind,
                         *runs[hour.run],
                         hour.usd,
-                        rental.unit,
-                        hour.units,
                         hour.estimated,
-                        "rate" if hour.estimated else "provider_bill",
-                        at,
                     )
                     for hour in hours
                 ],

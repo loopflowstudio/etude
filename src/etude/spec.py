@@ -126,7 +126,7 @@ class Input(Record):
     @classmethod
     def _plain(cls, name: str) -> str:
         if not within(name):
-            raise ValueError(f"input name {name!r} must be a portable relative path")
+            raise ValueError("input name must be a portable relative path")
         return name
 
     @model_validator(mode="after")
@@ -134,9 +134,7 @@ class Input(Record):
         if self.out is not None and not within(self.out):
             raise ValueError("an input destination must be within the run's out")
         if self.run is not None and not within(self.key):
-            raise ValueError(
-                f"input key {self.key!r} must be a path within run {self.run}'s folder"
-            )
+            raise ValueError("input key must be a path within its run's folder")
         return self
 
 
@@ -164,7 +162,7 @@ class Preparation(Record):
     def _within_source(cls, paths: tuple[str, ...]) -> tuple[str, ...]:
         for path in paths:
             if path.startswith("/") or {"", ".", ".."} & set(path.rstrip("/").split("/")):
-                raise ValueError(f"prepare path {path!r} must be a path within the source")
+                raise ValueError("prepare paths must be within the source")
         return paths
 
     @field_validator("python")
@@ -173,7 +171,7 @@ class Preparation(Record):
         if python is not None and (
             python.startswith("/") or {"", ".", ".."} & set(python.split("/"))
         ):
-            raise ValueError(f"prepared python {python!r} must be a path within the directory")
+            raise ValueError("prepared python must be a path within the directory")
         return python
 
 
@@ -321,7 +319,7 @@ class Job(Record):
         if self.prepare is not None:
             unknown = set(self.prepare.inputs) - {given.name for given in self.inputs}
             if unknown:
-                raise ValueError(f"prepare reads inputs the job is not given: {sorted(unknown)}")
+                raise ValueError("prepare reads inputs the job is not given")
         prepared = self.prepare is not None and self.prepare.python is not None
         if self.runtime is not None and (self.runtime.python is None) != prepared:
             raise ValueError(

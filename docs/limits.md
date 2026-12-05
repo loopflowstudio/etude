@@ -84,7 +84,9 @@ failure recovery requires.
   with a one-second wait allowance. Server outages never block training or
   bucket delivery. `etude push run` (or `etude push run --root PATH_OR_URI`)
   can recover missed pushes from a retained run directory or bucket into a
-  running server. Files over 32 MiB stay in the retained records and are absent
+  running server. Hosted workers' pushes missed while Web is unreachable are
+  not replayed yet, though the provisioner still settles their run state.
+  Files over 32 MiB stay in the retained records and are absent
   from hosted reports. Use `etude report`, `etude.statsdb` or `etude.train.read`
   to read directly from the retained records.
 

@@ -204,16 +204,10 @@ def upgrade() -> None:
         CREATE TABLE billing_hours (
             rental_machine text REFERENCES rentals(machine) ON DELETE CASCADE,
             hour_start timestamptz,
-            ondemand_name text NOT NULL REFERENCES ondemands(name),
-            provider_kind text NOT NULL,
             experiment text NOT NULL,
             run text NOT NULL,
             usd numeric NOT NULL,
-            unit text NOT NULL,
-            units numeric,
             estimated boolean NOT NULL,
-            source text NOT NULL CHECK (source IN ('rate', 'provider_bill')),
-            updated_at timestamptz NOT NULL,
             PRIMARY KEY (rental_machine, hour_start, run)
         );
         CREATE INDEX billing_hours_experiment ON billing_hours(experiment, run);

@@ -415,7 +415,7 @@ attempts stop pushing.
 | Path | What you see |
 | --- | --- |
 | `/` | Experiment cards, Open before Completed, with one chart per experiment, run states and freshness |
-| `/experiments/NAME` | Run table (including queued runs), spending limit banner, Cancel controls and selected run detail on Status, with a separate Report tab |
+| `/experiments/NAME` | Run table (including queued runs), spending, Cancel controls and selected run detail on Status, with a separate Report tab |
 | `/experiments/NAME/report` | The same report pane, opened on its own |
 | `/runs/UID` | Training Overview (with Cancel control for managed runs), or an evaluation's status and link to its report |
 | `/runs/UID?tab=charts` | All training charts. The URL also selects Console, Config, Checkpoints or Files. |
@@ -602,8 +602,9 @@ issued to the same owner.
 
 What appears in the browser:
 
-- **`/experiments/NAME` (Status tab)** shows the experiment's spending limit
-  banner (`$3.00 of $5.00 committed ($3.00 in flight)`), lists queued runs
+- **`/experiments/NAME` (Status tab)** shows committed and in-flight spending
+  (`$3.00 of $5.00 committed ($3.00 in flight)` with a limit, or
+  `$3.00 committed ($3.00 in flight), no limit`), lists queued runs
   before any worker pushes evidence, and provides **Cancel** while a managed
   run is queued or active.
 - **`/runs/UID`** shows the scheduler's state for a managed run, including

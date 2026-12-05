@@ -202,15 +202,11 @@ class Pages:
             return None
         now = self.snapshot.now
         selected = run or rows[0].uid
-        limit = next(iter(self.snapshot.control.experiment_limits(experiment)), None)
+        (spend,) = self.snapshot.control.experiment_spending(experiment)
         provisioner = self.snapshot.control.provisioner_status(
             now, work_waiting=any(row.unfinished for row in rows)
         )
-        spending = (
-            f'<p class="context">{escape(limit.format_committed(show_limit=True))}</p>'
-            if limit
-            else ""
-        )
+        spending = f'<p class="context">{escape(spend.format_committed())}</p>'
         addresses = Counter(row.address for row in rows)
         labels = Counter(
             (row.address, row.first_push_at.replace(microsecond=0), row.machine) for row in rows

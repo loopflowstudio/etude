@@ -271,7 +271,10 @@ Missing or malformed headers return `401 missing_server_grant` or
 origin or expiry mismatches return `403 server_grant_refused`.
 
 Control-plane requests query Postgres and return JSON. Error responses carry a
-`code`. The request limits are 32 MiB for `/api/launch`, 1 MiB for `/api/quote`
+`code`. Validation refusals return `422 invalid_request` with a sanitized
+`message` when the server can name the problem without exposing database
+details. Quote and launch requests both require `rent` to name the on-demand.
+The request limits are 32 MiB for `/api/launch`, 1 MiB for `/api/quote`
 and 64 KiB for configuration writes. Cancel and terminate take an empty body.
 The launch cap covers the entire JSON request, including the base64 encoding
 of the source archive. Larger requests return `413 payload_too_large`.
@@ -358,9 +361,9 @@ admitted = operator_request(
 | `PUT /api/providers/{name}` | `OperatorGrant` (ask) | Register or update a cloud provider account (`kind`, `storage`, optional `registry` or `usd_per_unit`). Missing storage returns `404 storage_not_found`. On-demands that use the account prevent a change of kind (`409 provider_in_use`). |
 | `PUT /api/ondemands/{name}` | `OperatorGrant` (ask) | Register or update a cloud on-demand (`template`, `max_machines`, `max_usd_per_hour`, `slots`, timing allowances, optional `storage`). The template names a registered provider. Changed settings clear the cached offer. Active rentals prevent moving the on-demand to another provider or storage (`409 ondemand_in_use`). |
 | `PUT /api/limits/{experiment}` | `OperatorGrant` (ask) | Store or update the shared spending ceiling (`max_usd`) for `experiment`. |
-| `POST /api/quote` | `OperatorGrant` (read) | Dry-run rental placement using the last cached offer, returning `offer_observed_at`. A missing offer returns `409 ondemand_offer_unavailable`. If the cached offer and current capacity cannot place work, the route returns `409 quote_unavailable`. |
-| `POST /api/launch` | `OperatorGrant` (ask) | Admit structured runs on an on-demand with an optional source archive (staged in `source_archives`). Requests over 32 MiB return `413 payload_too_large`. Admission checks the ceiling under a per-experiment lock and returns `409 experiment_limit_exceeded` with `experiment`, `max_usd`, `committed_usd`, `reserved_usd` and `ask_usd` if it would exceed the limit. |
-| `GET /api/status` | `OperatorGrant` (read) | Return configuration, limits, queued and active runs, active rentals, `observed_at`, the last completed pass, and up to 20 sanitized diagnostics ordered by `last_seen_at`. |
+| `POST /api/quote` | `OperatorGrant` (read) | Dry-run placement on `rent` using its last cached offer, returning `offer_observed_at`. A missing offer returns `409 ondemand_offer_unavailable`. If the cached offer and current capacity cannot place work, the route returns `409 quote_unavailable`. |
+| `POST /api/launch` | `OperatorGrant` (ask) | Admit structured runs on `rent` with an optional source archive (staged in `source_archives`). Requests over 32 MiB return `413 payload_too_large`. Admission checks any ceiling under a per-experiment lock and returns `409 experiment_limit_exceeded` with `experiment`, `max_usd`, `committed_usd`, `reserved_usd` and `ask_usd` if it would exceed the limit. |
+| `GET /api/status` | `OperatorGrant` (read) | Return configuration, spending in `limits` (`max_usd` and `set_at` are null without a ceiling), queued and active runs, active rentals, `observed_at`, the last completed pass, and up to 20 sanitized diagnostics ordered by `last_seen_at`. |
 | `POST /api/runs/{uid}/cancel` | `OperatorGrant` (ask) | Record `launcher_runs.cancel_requested_at` for a managed run with zero provider calls (`404 run_not_found`, `409 run_not_managed`, `200` idempotently when already done). |
 | `POST /api/machines/{name}/terminate` | `OperatorGrant` (ask) | Record `sessions.terminate_requested_at` for an active rental by machine name with zero provider calls (`404 machine_not_found`, `409 machine_not_rented`, `200` idempotently when already ended). |
 

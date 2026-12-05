@@ -16,7 +16,6 @@ class BillingHour(Record):
     hour_start: datetime
     run: str
     usd: Decimal
-    units: Decimal | None
     estimated: bool
 
 
@@ -50,7 +49,6 @@ def billing_hours(
     if start is None or end <= start or machine.refused_at is not None or not places:
         return ()
     totals: dict[tuple[datetime, str], BillingHour] = {}
-    rate = rental.units_per_hour if rental.unit != "usd" else None
     for left, right, owners in _charged_intervals(start, end, places):
         shares = sum(owners.values())
         cursor = left
@@ -58,20 +56,13 @@ def billing_hours(
             hour = cursor.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
             until = min(right, hour + HOUR)
             usd = cost_between(rental, machine, cursor, until)
-            seconds = Decimal(str((until - cursor).total_seconds()))
             estimated = rental.billed_through is None or until > rental.billed_through
             for run, count in owners.items():
                 prior = totals.get((hour, run))
-                units = None
-                if rate is not None:
-                    units = rate * seconds * count / (3600 * shares)
-                    if prior is not None and prior.units is not None:
-                        units += prior.units
                 totals[hour, run] = BillingHour(
                     hour_start=hour,
                     run=run,
                     usd=usd * count / shares + (prior.usd if prior is not None else Decimal(0)),
-                    units=units,
                     estimated=estimated or (prior is not None and prior.estimated),
                 )
             cursor = until

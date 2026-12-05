@@ -30,7 +30,7 @@ from pydantic import AfterValidator, AwareDatetime, ConfigDict, Field, model_val
 
 from etude.block_file import NAME
 from etude.deadline import call, limit_time, remaining
-from etude.errors import EtudeError, LauncherError
+from etude.errors import EtudeError, LauncherError, sanitize
 from etude.identity import SAFE_NAME
 from etude.records import Cause, Digest, Outcome, RunUid, Tally
 from etude.spec import Record, Until
@@ -648,7 +648,9 @@ def operator_request(
                 code = error.get("code") if isinstance(error, dict) else None
                 if not isinstance(code, str) or not re.fullmatch(r"[a-z][a-z0-9_]*", code):
                     code = "server_request_refused"
-                raise EtudeError(code, response.status)
+                message = error.get("message") if isinstance(error, dict) else None
+                detail = " ".join(sanitize(message).split()) if isinstance(message, str) else None
+                raise EtudeError(code, response.status, detail=detail or None)
             try:
                 result = json.loads(response.read())
                 if isinstance(result, dict):
