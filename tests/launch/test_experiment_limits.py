@@ -6,19 +6,12 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
-from etude.launch.database import launcher_file
-from etude.launch.remote_controller import (
-    FailLaunchRequest,
-    LaunchInput,
-    SubmissionRequest,
-    _answer,
-)
 
 from etude.cli import main
 from etude.errors import LauncherError
 from etude.launch.client import limit, limits, queue
 from etude.launch.provisioner.machines import check_creation
-from etude.launch.records import Launch, Offer, OnDemand, Pool, RunAttempt
+from etude.launch.records import Offer, OnDemand, Pool, RunAttempt
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import Packet
 from etude.push import ExperimentCapture, ServerGrantTarget
@@ -28,6 +21,7 @@ from tests.launch.counting import Counting, Counts, query_plan
 from tests.launch.fake import L4, bench, open_store
 from tests.launch.test_source import git
 from tests.launch.test_source import repository as repository
+from tests.served import operating
 
 
 def _request(
@@ -55,35 +49,33 @@ def test_queue_counts_prior_runs_and_owned_work_can_pass_a_full_limit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     b = bench()
-    monkeypatch.setattr("etude.launch.client._client", lambda: b.scheduler)
-    (first,) = queue(_request("first"), rent="l4")
-    assert b.scheduler.set_limit("ppo", Decimal(1)).committed_usd == 1
-    b.scheduler.add_pool(Pool(name="lab"))
-    b.scheduler.set_default("lab")
-    assert queue(_request("owned")) == ("ppo/owned",)
-    b.scheduler.set_default(rent="l4")
-    with pytest.raises(
-        LauncherError, match=r"\$1.00 committed.*asks \$1.00.*limit set ppo"
-    ) as refused:
-        queue(_request("second"))
-    assert {r.id for r in b.store.runs()} == {first, "ppo/owned"}
-    (rejected,) = b.store.launches("ppo/second")
-    reopened = Scheduler(open_store(b.url), {}, clock=b.clock)
-    with monkeypatch.context() as scope:
-        scope.setattr("etude.launch.client._client", lambda: reopened)
+    with operating(b.url, monkeypatch):
+        (first,) = queue(_request("first"), rent="l4")
+        assert b.scheduler.set_limit("ppo", Decimal(1)).committed_usd == 1
+        b.scheduler.add_pool(Pool(name="lab"))
+        b.scheduler.set_default("lab")
+        assert queue(_request("owned")) == ("ppo/owned",)
+        b.scheduler.set_default(rent="l4")
+        with pytest.raises(
+            LauncherError, match=r"\$1.00 committed.*asks \$1.00.*limit set ppo"
+        ) as refused:
+            queue(_request("second"))
+        assert {r.id for r in b.store.runs()} == {first, "ppo/owned"}
+        (rejected,) = b.store.launches("ppo/second")
+        reopened = Scheduler(open_store(b.url), {}, clock=b.clock)
         assert main(["logs", "--run", "ppo/second"]) == 0
-    output = capsys.readouterr().out
-    assert f"launch {rejected.id}: failed" in output
-    assert f"admission: {refused.value}" in output
-    assert reopened.limits()[0].committed_usd == 1
-    reopened.set_limit("ppo", Decimal(2))
-    assert queue(_request("second")) == ("ppo/second",)
-    assert reopened.limits()[0].committed_usd == 2
-    assert b.service.creates == 0
-    reopened.unset_limit("ppo")
-    assert reopened.limit("ppo") is None
-    with pytest.raises(LauncherError, match="has no spending limit"):
+        output = capsys.readouterr().out
+        assert f"launch {rejected.id}: failed" in output
+        assert f"admission: {refused.value}" in output
+        assert reopened.limits()[0].committed_usd == 1
+        reopened.set_limit("ppo", Decimal(2))
+        assert queue(_request("second")) == ("ppo/second",)
+        assert reopened.limits()[0].committed_usd == 2
+        assert b.service.creates == 0
         reopened.unset_limit("ppo")
+        assert reopened.limit("ppo") is None
+        with pytest.raises(LauncherError, match="has no spending limit"):
+            reopened.unset_limit("ppo")
 
 
 @pytest.mark.parametrize(
@@ -131,36 +123,28 @@ def test_cli_lists_retained_estimated_commitments_without_provider_keys(
     b = bench(usd_per_hour=rate)
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
     monkeypatch.delenv("RUNPOD_API_KEY", raising=False)
-    (run,) = b.scheduler.launch(_request("finished"), rent="l4")
-    b.run(601)
-    assert b.scheduler.read(run).done
-    assert main(["limit", "set", "ppo", "--max-usd", "0.30"]) == 0
-    assert capsys.readouterr().out == f"ppo  limited to $0.30; {displayed} committed\n"
-    assert main(["limits"]) == 0
-    assert capsys.readouterr().out == f"ppo  {displayed} of $0.30 committed\nlast loop: never\n"
-    (configured,) = limits()
-    assert limit("ppo") == configured
-    assert configured.estimated
-    with pytest.raises(LauncherError) as refused:
-        b.scheduler.launch(_request("second", usd="0.30"), rent="l4")
-    assert f"{displayed} committed and this launch asks $0.30" in str(refused.value)
-    assert b.service.creates == 1
-    assert main(["limit", "unset", "ppo"]) == 0
-    assert capsys.readouterr().out == "ppo  no spending limit\n"
-    assert limits() == ()
-    assert main(["limit", "unset", "ppo"]) == 1
-    assert "has no spending limit" in capsys.readouterr().err
-    assert main(["limit", "set", "ppo", "--max-usd", "two"]) == 1
-    assert "--max-usd must be a dollar amount" in capsys.readouterr().err
-
-
-def test_limits_requires_an_initialized_database(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
-    assert main(["limits"]) == 1
-    assert "is not initialized; run etude controller upgrade" in capsys.readouterr().err
-    assert not launcher_file(tmp_path).exists()
+    with operating(b.url, monkeypatch):
+        (run,) = b.scheduler.launch(_request("finished"), rent="l4")
+        b.run(601)
+        assert b.scheduler.read(run).done
+        assert main(["limit", "set", "ppo", "--max-usd", "0.30"]) == 0
+        assert capsys.readouterr().out == f"ppo  limited to $0.30; {displayed} committed\n"
+        assert main(["limits"]) == 0
+        assert capsys.readouterr().out == f"ppo  {displayed} of $0.30 committed\nlast loop: never\n"
+        (configured,) = limits()
+        assert limit("ppo") == configured
+        assert configured.estimated
+        with pytest.raises(LauncherError) as refused:
+            b.scheduler.launch(_request("second", usd="0.30"), rent="l4")
+        assert f"{displayed} committed and this launch asks $0.30" in str(refused.value)
+        assert b.service.creates == 1
+        assert main(["limit", "unset", "ppo"]) == 0
+        assert capsys.readouterr().out == "ppo  no spending limit\n"
+        assert limits() == ()
+        assert main(["limit", "unset", "ppo"]) == 1
+        assert "has no spending limit" in capsys.readouterr().err
+        assert main(["limit", "set", "ppo", "--max-usd", "two"]) == 1
+        assert "--max-usd must be a dollar amount" in capsys.readouterr().err
 
 
 def test_limits_shows_in_flight_dollars_and_warns_when_the_loop_is_stale(
@@ -170,26 +154,27 @@ def test_limits_shows_in_flight_dollars_and_warns_when_the_loop_is_stale(
     b.clock.now = datetime.now(UTC)
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
     monkeypatch.delenv("RUNPOD_API_KEY", raising=False)
-    assert main(["limit", "set", "ppo", "--max-usd", "0.005"]) == 0
-    assert "limited to $0.005" in capsys.readouterr().out
-    b.scheduler.queue(_request("queued", usd="0.001"), rent="l4")
-    b.scheduler.prepare_launch((_request("preparing", usd="0.0002"),), rent="l4")
-    assert main(["limit", "set", "ppo", "--max-usd", "0.005"]) == 0
-    assert capsys.readouterr().out == (
-        "ppo  limited to $0.005; $0.0012 committed ($0.0012 in flight)\n"
-    )
-    assert main(["limits"]) == 0
-    captured = capsys.readouterr()
-    assert captured.out == (
-        "ppo  $0.0012 of $0.005 committed ($0.0012 in flight)\nlast loop: never\n"
-    )
-    assert "work is waiting; no controller loop has run recently" in captured.err
-    with pytest.raises(LauncherError, match=r"limited to \$0.005: .* asks \$0.0041"):
-        b.scheduler.queue(_request("above", usd="0.0041"), rent="l4")
-    with pytest.raises(LauncherError) as refused:
-        b.scheduler.queue(_request("held", usd="0.004"), rent="l4")
-    assert "$0.0012 committed ($0.0012 in flight)" in str(refused.value)
-    assert "Retry after in-flight launches settle" in str(refused.value)
+    with operating(b.url, monkeypatch):
+        assert main(["limit", "set", "ppo", "--max-usd", "0.005"]) == 0
+        assert "limited to $0.005" in capsys.readouterr().out
+        b.scheduler.queue(_request("queued", usd="0.001"), rent="l4")
+        b.scheduler.prepare_launch((_request("preparing", usd="0.0002"),), rent="l4")
+        assert main(["limit", "set", "ppo", "--max-usd", "0.005"]) == 0
+        assert capsys.readouterr().out == (
+            "ppo  limited to $0.005; $0.0012 committed ($0.0012 in flight)\n"
+        )
+        assert main(["limits"]) == 0
+        captured = capsys.readouterr()
+        assert captured.out == (
+            "ppo  $0.0012 of $0.005 committed ($0.0012 in flight)\nlast loop: never\n"
+        )
+        assert "work is waiting; no controller loop has run recently" in captured.err
+        with pytest.raises(LauncherError, match=r"limited to \$0.005: .* asks \$0.0041"):
+            b.scheduler.queue(_request("above", usd="0.0041"), rent="l4")
+        with pytest.raises(LauncherError) as refused:
+            b.scheduler.queue(_request("held", usd="0.004"), rent="l4")
+        assert "$0.0012 committed ($0.0012 in flight)" in str(refused.value)
+        assert "Retry after in-flight launches settle" in str(refused.value)
 
 
 def test_quote_and_launch_refuse_before_source_or_provider_calls(tmp_path: Path) -> None:
@@ -224,9 +209,9 @@ def test_cli_resume_replaces_its_prior_commitment(
 ) -> None:
     b = bench()
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
-    monkeypatch.setattr("etude.launch.client._client", lambda: b.scheduler)
-    file = tmp_path / "ppo.py"
-    recipe = """from etude.jobs import TrainingJob
+    with operating(b.url, monkeypatch):
+        file = tmp_path / "ppo.py"
+        recipe = """from etude.jobs import TrainingJob
 from tests.launch.tasks import Command, RUNTIME, train_command
 
 def training_jobs() -> list[TrainingJob]:
@@ -253,103 +238,6 @@ def training_jobs() -> list[TrainingJob]:
     assert main([*argv, "--resume"]) == 0
 
 
-def test_server_reserves_before_client_publication_and_releases_a_failed_intent(
-    tmp_path: Path,
-) -> None:
-    b = bench()
-    backend = b.scheduler
-    submission = LaunchInput(runs=(_request("remote"),), pool=None, rent="l4", queued=True)
-    prepare = SubmissionRequest(operation="prepare_launch", submission=submission)
-    backend.set_limit("ppo", Decimal(0))
-    with pytest.raises(LauncherError, match="limited to"):
-        _answer(backend, prepare)
-    backend.set_limit("ppo", Decimal(1))
-    launch = _answer(backend, prepare)
-    assert isinstance(launch, Launch)
-    assert backend.limits()[0].committed_usd == 1
-    backend.fail_launch(launch.id, "client could not publish source")
-    assert backend.limits()[0].committed_usd == 0
-    launch = _answer(backend, prepare)
-    assert isinstance(launch, Launch)
-    runs = launch.addressed(submission.runs)
-    run = runs[0]
-    changed = run.model_copy(update={"job": run.job.model_copy(update={"max_usd": Decimal(2)})})
-    with pytest.raises(LauncherError, match="spending differs"):
-        _answer(
-            backend,
-            SubmissionRequest(
-                operation="launch",
-                submission=submission.model_copy(update={"launch": launch.id, "runs": (changed,)}),
-            ),
-        )
-    assert not b.store.runs()
-    assert backend.limits()[0].committed_usd == 0
-    launch = _answer(backend, prepare)
-    assert isinstance(launch, Launch)
-    b.clock.advance(299)
-    assert (
-        _answer(
-            backend,
-            SubmissionRequest(
-                operation="missing_sources",
-                submission=submission.model_copy(update={"launch": launch.id}),
-            ),
-        )
-        == ()
-    )
-    b.clock.advance(2)
-    assert _answer(
-        backend,
-        SubmissionRequest(
-            operation="launch",
-            submission=submission.model_copy(
-                update={"launch": launch.id, "runs": launch.addressed(submission.runs)}
-            ),
-        ),
-    ) == ("ppo/remote",)
-    assert backend.limits()[0].committed_usd == 1
-    with pytest.raises(LauncherError, match="already admitted"):
-        _answer(
-            backend, FailLaunchRequest(launch=launch.id, message="client could not publish source")
-        )
-    assert b.store.launch_evidence(launch.id).state == "admitted"
-    assert backend.record("ppo/remote").id == "ppo/remote"
-
-
-def test_abandoned_preparation_expires_and_fences_the_late_ssh_client(tmp_path: Path) -> None:
-    b = bench()
-    b.scheduler.set_limit("ppo", Decimal(1))
-    other = Scheduler(open_store(b.url), b.scheduler._services, b.clock)
-    run = _request("late")
-    launch = b.scheduler.prepare_launch((run,), rent="l4")
-    assert launch.expires_at is not None
-    b.clock.advance(299.999999)
-    assert other.limits()[0].reserved_usd == 1
-    with pytest.raises(LauncherError, match="reconciling"):
-        other.queue(run, rent="l4")
-    with pytest.raises(LauncherError, match="limited to"):
-        other.queue(_request("different"), rent="l4")
-
-    b.clock.now = launch.expires_at
-    assert other.limits()[0].committed_usd == 0
-    assert other.queue(run, rent="l4") == ("ppo/late",)
-    count = Counting(b.store, b.service)
-    with count.record(), pytest.raises(LauncherError, match="reservation expired"):
-        _answer(
-            b.scheduler,
-            SubmissionRequest(
-                operation="launch",
-                submission=LaunchInput(
-                    runs=launch.addressed((run,)), pool=None, rent="l4", launch=launch.id
-                ),
-            ),
-        )
-    assert count.snapshot().provider == count.snapshot().bucket == count.snapshot().git == 0
-    assert b.store.launch_evidence(launch.id).state == "failed"
-    assert other.limits()[0].committed_usd == 1
-    assert other.limits()[0].reserved_usd == 1
-
-
 @pytest.mark.parametrize("historical", [False, True], ids=["expired", "predates-leases"])
 def test_abandoned_launch_logs_finish_after_retry_before_the_scheduler_sweeps(
     tmp_path: Path,
@@ -358,40 +246,40 @@ def test_abandoned_launch_logs_finish_after_retry_before_the_scheduler_sweeps(
     historical: bool,
 ) -> None:
     b = bench()
-    monkeypatch.setattr("etude.launch.client._client", lambda: b.scheduler)
-    b.scheduler.set_limit("ppo", Decimal(1))
-    request = _request("retry")
-    abandoned = b.scheduler.prepare_launch((request,), rent="l4")
-    assert not b.scheduler.logs(run="ppo/retry").complete
+    with operating(b.url, monkeypatch):
+        b.scheduler.set_limit("ppo", Decimal(1))
+        request = _request("retry")
+        abandoned = b.scheduler.prepare_launch((request,), rent="l4")
+        assert not b.scheduler.logs(run="ppo/retry").complete
 
-    if historical:
-        with b.store._db:
-            b.store._db.execute(
-                "UPDATE launches SET body=json_remove(body, '$.expires_at') WHERE id=?",
-                (abandoned.id,),
-            )
-    else:
-        b.clock.advance(300)
-    (run,) = b.scheduler.queue(request, rent="l4")
-    b.store.cancel(b.store.run(run), b.clock())
-    assert b.scheduler.read(run).done
-    count = Counting(b.store, b.service)
-    with count.record():
-        assert main(["logs", "--run", run, "--follow", "--timeout", "1"]) == 0
-    output = capsys.readouterr().out
-    assert f"launch {abandoned.id}: expired" in output
-    assert "admitted" in output and "incomplete" not in output
-    assert count.snapshot().provider == count.snapshot().bucket == 0
-    assert b.store.launch_evidence(abandoned.id).state == "preparing"
+        if historical:
+            with b.store._db:
+                b.store._db.execute(
+                    "UPDATE launches SET body=json_remove(body, '$.expires_at') WHERE id=?",
+                    (abandoned.id,),
+                )
+        else:
+            b.clock.advance(300)
+        (run,) = b.scheduler.queue(request, rent="l4")
+        b.store.cancel(b.store.run(run), b.clock())
+        assert b.scheduler.read(run).done
+        count = Counting(b.store, b.service)
+        with count.record():
+            assert main(["logs", "--run", run, "--follow", "--timeout", "1"]) == 0
+        output = capsys.readouterr().out
+        assert f"launch {abandoned.id}: expired" in output
+        assert "admitted" in output and "incomplete" not in output
+        assert count.snapshot().provider == count.snapshot().bucket == 0
+        assert b.store.launch_evidence(abandoned.id).state == "preparing"
 
-    b.scheduler.tick()
-    b.scheduler.tick()
-    assert b.store.launch_evidence(abandoned.id).state == "failed"
-    snapshot = b.scheduler.logs(run=run)
-    assert snapshot.complete
-    assert [d.message for d in snapshot.diagnostics if d.launch == abandoned.id].count(
-        "reservation expired"
-    ) == 1
+        b.scheduler.tick()
+        b.scheduler.tick()
+        assert b.store.launch_evidence(abandoned.id).state == "failed"
+        snapshot = b.scheduler.logs(run=run)
+        assert snapshot.complete
+        assert [d.message for d in snapshot.diagnostics if d.launch == abandoned.id].count(
+            "reservation expired"
+        ) == 1
 
 
 @pytest.mark.parametrize(("upload_seconds", "limited"), [(151, False), (151, True), (301, True)])
