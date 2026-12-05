@@ -12,7 +12,7 @@ etude ondemand add l4 --provider runpod --gpu "NVIDIA L4" \
 etude launch job.py --rent l4
 ```
 
-For Vast.ai, inject `VAST_API_KEY` in the launcher's environment (RunPod uses
+For Vast.ai, supply `VAST_API_KEY` to `etude server provisioner` (RunPod uses
 `RUNPOD_API_KEY`). Etude connects to Vast over TLS 1.3 at
 `https://cloud.vast.ai/` (`console.vast.ai` accepts only TLS 1.2). Register an
 SSH public key in the Vast account before renting. Use the same experiment file
@@ -22,26 +22,26 @@ and storage, with an explicit provider:
 etude provider set vast --kind vast --storage west
 etude ondemand add rtx4090 --provider vast --gpu "RTX 4090" \
     --vcpus 4 --memory-gb 16 --disk-gb 40 --max 1 --max-usd-per-hour 0.80
-etude availability rtx4090 --timeout 30
+etude availability rtx4090
 etude launch job.py --rent rtx4090 --quote
 etude launch job.py --rent rtx4090
 etude wait
 etude fetch RUN checkpoint.pt out
 ```
 
-The equivalent Python path uses the same scheduler and ordinary runs:
+The equivalent Python path uses the thin HTTP client against Etude Server:
 
 <!-- implementation-reference -->
 ```python
 from decimal import Decimal
 
 from etude.launch.client import default, launch, wait
-from etude.spec import Job
 from etude.launch.records import MachineTemplate, OnDemand, Provider
+from etude.spec import Job
 
-launcher = default()
-launcher.set_provider(Provider(name="vast", kind="vast", registry="", storage="west"))
-launcher.add_ondemand(
+client = default()
+client.set_provider(Provider(name="vast", kind="vast", registry="", storage="west"))
+client.add_ondemand(
     OnDemand(
         name="rtx4090",
         template=MachineTemplate(provider="vast", gpu="RTX 4090", disk_gb=40),
@@ -91,7 +91,7 @@ $ etude provider set lium --kind lium --storage west
 $ etude ondemand add lium-4090 --provider lium --gpu "RTX 4090" --gpu-count 1 \
     --vcpus 6 --memory-gb 48 --disk-gb 60 --max 1 --max-usd-per-hour 0.80 \
     --data-center US
-$ etude availability lium-4090 --timeout 30
+$ etude availability lium-4090
 lium-4090  RTX 4090 with at least 23 vCPUs, 111 GB at $0.46/hour (ceiling $0.80)  available  0 of 1 in use  rentable now  asked 2026-12-03 01:35:39 UTC
 $ etude launch job.py --rent lium-4090 --quote
 $ etude launch job.py --rent lium-4090
@@ -100,19 +100,19 @@ $ etude fetch RUN checkpoint.pt out
 ```
 
 Use a funded Lium account with `read` and `rent` permissions.
-Set `LIUM_SSH_PUBLIC_KEY` to an Ed25519 or ECDSA public key. Etude refuses
-`ssh-rsa` before writing session intent or renting. Keep the private SSH
-key in the launcher's OpenSSH agent or configuration. Because Lium exposes no SSH
-host key for ephemeral pods, Etude always bootstraps Lium pods trust-on-first-use
-(`StrictHostKeyChecking=accept-new`) with a private per-session `known_hosts` file
-under the launcher's session directory. Bootstrap opens a fresh SSH connection
-with agent forwarding disabled. The first connection trusts the pod's key, so
-signed bootstrap links go to whoever answers at the address Lium returned.
-Owned SSH hosts and `etude controller` keep their normal host-key checking. If SSH bootstrap
-fails, Etude retries until the startup or rental deadline and retains a sanitized
-stderr excerpt from `ssh` in the diagnostic (`Lium SSH bootstrap failed: ...`).
-Configuration and retained status reads work without keys or network; availability
-and rental operations need the launcher's credentials.
+Set `LIUM_SSH_PUBLIC_KEY` on `etude server provisioner` to an Ed25519 or ECDSA
+public key. Etude refuses `ssh-rsa` before writing session intent or renting.
+Keep the private SSH key in the provisioner's OpenSSH agent or configuration.
+Because Lium exposes no SSH host key for ephemeral pods, Etude bootstraps Lium
+pods trust-on-first-use (`StrictHostKeyChecking=accept-new`) with a private
+per-session `known_hosts` file under the session directory. Bootstrap opens a
+fresh SSH connection with agent forwarding disabled. The first connection trusts
+the pod's key, so signed bootstrap links go to whoever answers at the address
+Lium returned. If SSH bootstrap fails, Etude retries until the startup or rental
+deadline and retains a sanitized stderr excerpt from `ssh` in the diagnostic
+(`Lium SSH bootstrap failed: ...`). Configuration, availability and retained
+status reads need no provider keys; rental creation and offer refresh use
+`etude server provisioner`'s credentials.
 
 <!-- implementation-reference -->
 ```python
@@ -262,7 +262,7 @@ name before then is recorded and deleted like any other.
 $ etude storage add west --bucket BUCKET --prefix etude/launch --provider s3 --region us-west-2
 $ etude provider set aws --kind ec2 --storage west
 $ etude ondemand add l4 --provider aws --gpu L4 --max 1 --max-usd-per-hour 0.90
-$ etude availability l4 --timeout 60
+$ etude availability l4
 l4  g6.xlarge: L4 with at least 4 vCPUs, 16 GB at $0.8226/hour (ceiling $0.90)  available  0 of 1 in use  rentable now  asked 2026-11-17 19:02:11 UTC
 $ etude limit set job --max-usd 2
 $ etude launch job.py --rent l4
@@ -349,7 +349,7 @@ aws ec2 describe-instances --filters Name=tag-key,Values=etude-session \
 ```text
 $ etude provider set lambda --kind lambda --storage west
 $ etude ondemand add a10 --provider lambda --gpu "A10 (24 GB PCIe)" --max 1 --max-usd-per-hour 1.50
-$ etude availability a10 --timeout 60
+$ etude availability a10
 a10  gpu_1x_a10: A10 (24 GB PCIe) with at least 30 vCPUs, 200 GB at $1.29/hour (ceiling $1.50)  available  0 of 1 in use  rentable now  asked 2026-11-17 19:10:52 UTC
 $ etude limit set job --max-usd 2
 $ etude launch job.py --rent a10
@@ -443,13 +443,14 @@ gcloud auth application-default login \
 
 etude provider set colab --kind colab --storage r2 --usd-per-unit 0.10
 etude ondemand add colab-l4 --provider colab --gpu L4 --max 1 --max-usd-per-hour 0.30
-etude availability colab-l4 --timeout 30
+etude availability colab-l4
 etude launch job.py --rent colab-l4 --quote
 etude launch job.py --rent colab-l4
 etude wait
 ```
 
-The launcher looks for Google OAuth2 credentials in this order:
+The provisioner (`etude-sdk[server]`, which includes `websockets` for Colab)
+looks for Google OAuth2 credentials in this order:
 
 1. A bearer token in `COLAB_ACCESS_TOKEN`.
 2. Authorized-user JSON in `COLAB_OAUTH_TOKEN`, then the file named by `COLAB_OAUTH_TOKEN_FILE`.
@@ -592,17 +593,19 @@ etude launch job.py --rent cpu --quote
 etude launch job.py --rent cpu     # rents up to the on-demand's 2 machines
 ```
 
-`availability` asks the provider, so it is a wait: it prints what would be
-rented, the price and ceiling, how many of the on-demand's machines are in use
-and when the provider answered; `--timeout` bounds it. When the provider has nothing to rent, the line
+`availability` is a read of the on-demand's cached offer stored on Etude Server
+(refreshed by `etude server provisioner`): it makes one HTTP request with no
+provider call behind it, prints what would be rented, the price and ceiling, how
+many of the on-demand's machines are in use and when the provider answered
+(`offer_observed_at`). When the provider had nothing to rent, the line
 reads `none available: REASON` in the provider's terms (stock, quota, no spot
-machines, or a GPU name it does not use) and names no price. `rentable now` is the
-provider's stock signal, not a reservation: the create can still be refused,
-and is then
-[a refusal](launcher.md#ownership-and-failure-behavior) carrying the provider's reason. `--quote` places the
-first wave as launch would, asking the provider for prices, and prints one line
-per run: an owned or already rented machine it would use, or the hardware it
-would rent and that window's planned rental cost. It then prints the planned
+machines, or a GPU name it does not use) and names no price. `rentable now` is
+the provider's cached stock signal, not a reservation: the create can still be
+refused, and is then [a refusal](launcher.md#ownership-and-failure-behavior)
+carrying the provider's reason. `--quote` dry-runs first-wave placement against
+the cached offer and prints one line per run: an owned or already rented machine
+it would use, or the hardware it would rent and that window's planned rental
+cost. It then prints the planned
 first-wave rental cost and the jobs' rental budget for the whole launch.
 These amounts assume timely deletion at the quoted rate, not a guaranteed
 total bill; provider delays can exceed the budget and external storage is excluded. It

@@ -20,16 +20,15 @@ uv run etude report experiment.py --open
   Server it pushes live curves and report declarations. With no target flags
   it runs in process on this computer (with no database, keys,
   git or network). Pass `--source DIR` to choose where those records go.
-  With `--gpu NAME` it uses `ETUDE_STORAGE` unless you pass `--source`, probes
-  providers whose keys are set,
-  rents the cheapest available, streams job output, queues eval as checkpoints
-  land and waits for rented machines to be deleted. Add `--quote` to check
-  prices without writing or renting, `--spot` for spot instances, `--provider
-  KIND` to pin a provider, `--detach` to submit the first pass and exit, or
-  `--timeout SECONDS` to bound the wait. Set the experiment spending ceiling
-  with `etude limit set` before renting with `--gpu`. Follow the printed
-  `etude run --resume` command to recover failed or interrupted training
-  and finish the experiment.
+  With `--gpu NAME` it matches configured providers and cached offers on Etude
+  Server, picks the cheapest available, streams job output, queues eval as
+  checkpoints land and waits for rented machines to be deleted. Add `--quote`
+  to check cached prices without submitting or renting, `--spot` for spot
+  instances, `--provider KIND` to pin a provider, `--detach` to submit the
+  first pass and exit, or `--timeout SECONDS` to bound the wait. Set the
+  experiment spending ceiling with `etude limit set` before renting with
+  `--gpu`. Follow the printed `etude run --resume` command to recover failed
+  or interrupted training and finish the experiment.
 - `etude train` and `etude eval` run those local steps individually.
 - `etude report` exports one self-contained HTML file. Use the experiment
   file for authored panels or `--experiment NAME` for the default report.
@@ -37,34 +36,37 @@ uv run etude report experiment.py --open
 - `etude launch` starts what fits and queues the rest (`--quote` prices the
   pass without submitting or renting); `etude queue` records intent without
   waiting for a provider. Running either again submits only missing work.
-- Etude's three roles are controller, server and worker. Workers run jobs on
-  local or rented compute with the base install.
-- `etude server upgrade` and `etude server run` run the
-  Postgres-backed Etude Server (`etude-sdk[server]`) for live curves, consoles,
-  reports and `/machines`. With Python 3.12 on macOS or Linux x86_64, omit
-  `ETUDE_SERVER_DATABASE_URL` to have `etude server upgrade` create local Postgres
-  at `$ETUDE_HOME/postgres`. Set `ETUDE_SERVER_DATABASE_URL` for external
-  Postgres. Set `ETUDE_SERVER_ENCRYPTION_KEY` on the server (comma-separated
-  `NEW,OLD` plus `etude server encryption-key rewrap` for zero-downtime
-  rotation) and run `etude server key create --owner OWNER` there to create an
-  `operator` issuer key (or `--role machine --machine NAME` for a
-  heartbeat-only key). Set `ETUDE_SERVER_URL` and that `ETUDE_SERVER_KEY` where
-  you train or launch. Jobs push experiment declarations and run evidence. The
-  server shows run and report owners. Use `etude push experiment FILE` to
-  update a declaration and `etude push run RUN` to replay a run after an outage.
-- On a machine you own, create a one-time join token on the server with
-  `etude server token create --owner OWNER [--machine NAME] [--hours 1]`, then
-  exchange it once with `ETUDE_SERVER_URL=... etude machine join --token TOKEN`.
-  That writes `$ETUDE_HOME/machine.json` (mode `0600`) with a narrow
-  machine-scoped key so later `etude machine join` runs need no token or server
-  environment. If the joined name differs from the hostname and you also run
-  local jobs there, set `ETUDE_MACHINE` for those runs so they share one row on
-  `/machines`. Rented machines appear through their active runs.
-- `etude controller` manages this computer or a remote SSH controller
-  (`controller set`, `unset`, `run`, `upgrade`).
-- Every command is one of three kinds: **read** (answers locally, never waits
-  on another machine), **ask** (records intent and returns ids) or **wait**
-  (contacts another machine and accepts an optional time limit).
+- Base `etude-sdk` runs local experiments, executes jobs as workers on owned or
+  rented compute, and acts as a stateless HTTP CLI against Etude Server.
+- `etude server upgrade`, `etude server run` and `etude server provisioner` run
+  the Postgres-backed Etude Server (`etude-sdk[server]`) for live curves,
+  consoles, reports, `/machines`, owned-pool dispatch and cloud rentals. With
+  Python 3.12 on macOS or Linux x86_64, omit `ETUDE_SERVER_DATABASE_URL` to
+  have `etude server upgrade` create local Postgres at `$ETUDE_HOME/postgres`.
+  Set `ETUDE_SERVER_DATABASE_URL` for external Postgres. Set
+  `ETUDE_SERVER_ENCRYPTION_KEY` on the server (comma-separated `NEW,OLD` plus
+  `etude server encryption-key rewrap` for zero-downtime rotation) and run
+  `etude server key create --owner OWNER` there to create an `operator` issuer
+  key. Set `ETUDE_SERVER_URL` and that `ETUDE_SERVER_KEY` where you train or
+  launch. Remote and pool CLI commands talk to `ETUDE_SERVER_URL` over HTTP;
+  cloud and bucket write secrets stay on `etude server provisioner`. Use
+  `etude push experiment FILE` to update a hosted report declaration.
+- To run on a machine you own behind NAT (zero SSH), add a pool with
+  `etude pool add NAME [--slots N] [--storage STORAGE]`, create a one-time join
+  token on the server with
+  `etude server token create --owner OWNER --pool NAME [--machine HOST] [--hours 1]`,
+  then exchange it once on the host with
+  `ETUDE_SERVER_URL=... etude machine join --token TOKEN [--label TAG]`. That
+  writes `$ETUDE_HOME/machine.json` (mode `0600`) with a narrow machine-scoped
+  key so later `etude machine join` runs need no token or server environment.
+  Turn scheduling off or on for a joined host with `etude machine off NAME` and
+  `etude machine on NAME`. If the joined name differs from the hostname and you
+  also run local jobs there, set `ETUDE_MACHINE` for those runs so they share
+  one row on `/machines`.
+- Every command is one of three kinds: **read** (one HTTP request to Etude
+  Server with no provider or bucket call behind it, saying how fresh its answer
+  is), **ask** (records intent on Etude Server and returns ids) or **wait**
+  (waits on work, buckets or another machine, accepting an optional time limit).
 
 ## Conventions
 
@@ -82,8 +84,7 @@ uv run etude report experiment.py --open
   (from `etude.eval.tournament`) under `if __name__ == "__main__":`, call
   `run.play(play)` or `run.play_batch(play_batch)`, query with
   `etude.statsdb(NAME)`, and export the default report with
-  `etude report --experiment NAME`. Use `etude.push_run(root=run.root)` or
-  `etude push run --root PATH` to add the results to a running server.
+  `etude report --experiment NAME`.
 - **Addresses and seeds.** Every declared run's address is
   `EXPERIMENT/JOB@SEED` (`EXPERIMENT` defaults to the file stem; `--experiment`
   overrides it). Training `seeds` must be nonempty and distinct; each makes an
@@ -222,19 +223,19 @@ def training_jobs() -> etude.TrainingJob[Config]:
     )
 ```
 
-The base `etude-sdk` install includes S3/R2 bucket access and launching (add
-`etude-sdk[controller]` for Colab). Set your bucket URI and inject bucket
-credentials and a provider key through your secret store. Quote first and set
-the experiment ceiling before renting.
+Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` to point at your Etude Server
+(with `etude server run` and `etude server provisioner` running, and your
+provider and bucket credentials configured on the provisioner). Quote first and
+set the experiment ceiling before renting.
 
 ```sh
-export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo
 uv run etude run experiment.py --gpu L4 --quote
 uv run etude limit set --max-usd 5 experiment
 uv run etude run experiment.py --gpu L4
 ```
 
-For a configured on-demand use `etude run experiment.py --rent NAME`.
+For a configured on-demand use `etude run experiment.py --rent NAME`; for a
+joined owned pool use `etude run experiment.py --pool NAME`.
 To drive passes individually, use `etude launch experiment.py --rent NAME`
 and `etude wait`. Repeat launch and wait to evaluate new checkpoints.
 
