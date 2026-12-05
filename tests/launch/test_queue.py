@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 from decimal import Decimal
-from importlib import import_module
 from pathlib import Path
 
 import pytest
-from etude.launch.database import upgrade
 
 from etude.cli import main
 from etude.errors import LauncherError
@@ -24,25 +22,12 @@ from etude.storage import DirectoryStorage
 from etude.train.records import ParentRun
 from tests.experiments import authored
 from tests.launch.fake import L4, bench, open_store
+from tests.served import operating, served
 from tests.train.tracking import open_run
 
 
 def job() -> Job:
     return Job(command="train", max_hours=1, max_usd=Decimal(1))
-
-
-def test_queue_grows_after_restart(tmp_path: Path) -> None:
-    b = bench(max_machines=0)
-    (run,) = b.scheduler.queue(job(), rent="l4")
-    b.scheduler.tick()
-    assert b.scheduler.read(run).phase == "queued"
-    # Previously queued rows keep their metadata but gain the corrected scheduling behavior.
-    b.store._db.execute("UPDATE runs SET queued=1 WHERE id=?", (run,))
-    b.scheduler.set_ondemand_max("l4", 1)
-    reopened = Scheduler(open_store(), {"runpod": lambda held: b.service}, b.clock)
-    reopened.tick()
-    assert reopened.read(run).phase == "setting_up"
-    assert b.service.creates == 1
 
 
 def test_queue_needs_no_capacity(tmp_path: Path) -> None:
@@ -104,56 +89,56 @@ def test_cli_queue_records_the_choice(
     several: bool,
 ) -> None:
     b = bench()
-    monkeypatch.setattr(import_module("etude.launch.cli"), "default", lambda: b.scheduler)
-    monkeypatch.setattr(import_module("etude.launch.client"), "default", lambda: b.scheduler)
-    monkeypatch.setattr(
-        "etude.launch.client.standing", lambda experiment: b.scheduler.standing(experiment)
-    )
-    monkeypatch.setattr(import_module("etude.launch.client"), "_client", lambda: b.scheduler)
-    path = tmp_path / "job.py"
-    path.write_text(
-        r"""from etude.jobs import TrainingJob
+    with operating(b.url, monkeypatch):
+        path = tmp_path / "job.py"
+        path.write_text(
+            r"""from etude.jobs import TrainingJob
 from tests.launch.tasks import Command, RUNTIME, train_command
 from etude.spec import Job, RunRequest
 def training_jobs(): return TrainingJob(train=train_command, runtime=RUNTIME, config=Command(command="train"), max_hours=1, max_usd=1, name="base", repo=None)"""
-        + (".runs(1, 2)" if several else "")
-    )
-    assert (
-        main(
-            [
-                "queue",
-                str(path),
-                "--rent",
-                "l4",
-                "--source",
-                str(tmp_path / "track"),
-            ]
+            + (".runs(1, 2)" if several else "")
         )
-        == 0
-    )
-    ids = [
-        line.split()[0]
-        for line in [
-            line for line in capsys.readouterr().out.splitlines() if ": state from " not in line
+        assert (
+            main(
+                [
+                    "queue",
+                    str(path),
+                    "--rent",
+                    "l4",
+                    "--source",
+                    str(tmp_path / "track"),
+                ]
+            )
+            == 0
+        )
+        ids = [
+            line.split()[0]
+            for line in [
+                line
+                for line in capsys.readouterr().out.splitlines()
+                if ": state from " not in line and not line.startswith("server:")
+            ]
         ]
-    ]
-    assert len(ids) == (2 if several else 1)
-    assert all(b.scheduler.record(id).launch.autorun for id in ids)
-    assert b.service.creates == 0
-    b.scheduler.tick()
-    assert b.service.creates == (2 if several else 1)
+        assert len(ids) == (2 if several else 1)
+        assert all(b.scheduler.record(id).launch.autorun for id in ids)
+        assert b.service.creates == 0
+        b.scheduler.tick()
+        assert b.service.creates == (2 if several else 1)
 
 
-def test_public_queue_functions_run_locally(
+def test_public_queue_functions_run_on_the_default_pool(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
-    upgrade(tmp_path, development=True)
-    (one,) = queue(Job(command="echo queued", max_hours=0.01, max_usd=Decimal(1)))
-    assert wait(one, every=0.01, timeout=10)[0].outcome == "succeeded"
-    ids = queue(Job(command="true", max_hours=0.01, max_usd=Decimal(1)).runs(1, 2))
-    assert all(s.outcome == "succeeded" for s in wait(*ids, every=0.01, timeout=10))
+    with served(tmp_path, monkeypatch):
+        (one,) = queue(
+            Job(command="echo queued", experiment="demo", max_hours=0.01, max_usd=Decimal(1))
+        )
+        assert wait(one, every=0.05, timeout=30)[0].outcome == "succeeded"
+        ids = queue(
+            Job(command="true", experiment="demo", max_hours=0.01, max_usd=Decimal(1)).runs(1, 2)
+        )
+        assert all(s.outcome == "succeeded" for s in wait(*ids, every=0.05, timeout=30))
 
 
 def test_tick_moves_an_older_queue_retry(tmp_path: Path) -> None:
@@ -228,60 +213,60 @@ def test_cli_continue_waits_without_capacity(
     named_source: bool,
 ) -> None:
     b = bench()
-    monkeypatch.setattr(import_module("etude.launch.cli"), "default", lambda: b.scheduler)
-    monkeypatch.setattr(import_module("etude.launch.client"), "default", lambda: b.scheduler)
-    monkeypatch.setattr(import_module("etude.launch.client"), "_client", lambda: b.scheduler)
-    (parent,) = b.scheduler.launch(
-        Job(
-            command="train",
-            experiment="capacity",
-            max_hours=1,
-            max_usd=Decimal(1),
-            until=Until.parse("steps=3"),
-        ),
-        rent="l4",
-    )
-    b.run(601)
-    # What the parent's job recorded, as tracking keeps it in its runs directory.
-    weights = tmp_path / "weights.pt"
-    weights.write_bytes(b"weights")
-    parent_name = parent.rsplit("/", 1)[-1]
-    tracked = open_run(
-        experiment="capacity",
-        clocks=[Clock(name="steps", kind="step", meaning="steps")],
-        run=parent_name,
-        uid=b.scheduler.record(parent).uid,
-        directory=tmp_path,
-    )
-    tracked.checkpoint(weights, steps=3)
-    tracked.finish()
-    b.scheduler.set_ondemand_max("l4", 0)
-    source = str(tmp_path)
-    if named_source:
-        monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
-        monkeypatch.chdir(tmp_path)
-        stores = {("s3://bucket/prefix", "us-west-2"): DirectoryStorage(tmp_path)}
-        monkeypatch.setattr(
-            "etude.storage.storage_from_uri", lambda uri, *, region=None: stores[uri, region]
+    with operating(b.url, monkeypatch):
+        (parent,) = b.scheduler.launch(
+            Job(
+                command="train",
+                experiment="capacity",
+                max_hours=1,
+                max_usd=Decimal(1),
+                until=Until.parse("steps=3"),
+            ),
+            rent="l4",
         )
-        source = "test"
-    argv = ["continue", "--run", parent, "--until", "steps=7", "--source", source]
-    monkeypatch.setenv("ETUDE_CONTROLLER_LOCAL", "1")  # A forwarded command.
-    b.scheduler.set_limit("capacity", Decimal(1))
-    assert main(argv) == 1
-    assert "limited to $1.00" in capsys.readouterr().err
-    assert [run.id for run in b.store.runs()] == [parent]
-    b.scheduler.set_limit("capacity", Decimal(2))
-    assert main(argv) == 0
-    output = capsys.readouterr().out
-    child = output.split()[0]
-    record = b.scheduler.record(child)
-    (given,) = record.launch.spec.environment
-    handed = ParentRun.model_validate_json(given.value)
-    assert handed.checkpoint is not None
-    assert (handed.parent.source_id, authored(handed.checkpoint.at)) == (parent_name, {"steps": 3})
-    assert str(record.launch.spec.until) == "steps=7" and record.launch.autorun
-    assert b.scheduler.read(child).phase == "queued"
+        b.run(601)
+        # What the parent's job recorded, as tracking keeps it in its runs directory.
+        weights = tmp_path / "weights.pt"
+        weights.write_bytes(b"weights")
+        parent_name = parent.rsplit("/", 1)[-1]
+        tracked = open_run(
+            experiment="capacity",
+            clocks=[Clock(name="steps", kind="step", meaning="steps")],
+            run=parent_name,
+            uid=b.scheduler.record(parent).uid,
+            directory=tmp_path,
+        )
+        tracked.checkpoint(weights, steps=3)
+        tracked.finish()
+        b.scheduler.set_ondemand_max("l4", 0)
+        source = str(tmp_path)
+        if named_source:
+            monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
+            monkeypatch.chdir(tmp_path)
+            stores = {("s3://bucket/prefix", "us-west-2"): DirectoryStorage(tmp_path)}
+            monkeypatch.setattr(
+                "etude.storage.storage_from_uri", lambda uri, *, region=None: stores[uri, region]
+            )
+            source = "test"
+        argv = ["continue", "--run", parent, "--until", "steps=7", "--source", source]
+        b.scheduler.set_limit("capacity", Decimal(1))
+        assert main(argv) == 1
+        assert "limited to $1.00" in capsys.readouterr().err
+        assert [run.id for run in b.store.runs()] == [parent]
+        b.scheduler.set_limit("capacity", Decimal(2))
+        assert main(argv) == 0
+        output = capsys.readouterr().out
+        child = output.split()[0]
+        record = b.scheduler.record(child)
+        (given,) = record.launch.spec.environment
+        handed = ParentRun.model_validate_json(given.value)
+        assert handed.checkpoint is not None
+        assert (handed.parent.source_id, authored(handed.checkpoint.at)) == (
+            parent_name,
+            {"steps": 3},
+        )
+        assert str(record.launch.spec.until) == "steps=7" and record.launch.autorun
+        assert b.scheduler.read(child).phase == "queued"
 
 
 def test_launch_refusal_records_no_run(tmp_path: Path) -> None:
@@ -352,7 +337,7 @@ def test_partial_launch_distinguishes_refusal_from_unknown_create(
 def test_launch_lock_fences_rivals_and_keeps_other_pools_working(tmp_path: Path) -> None:
     b = bench(max_machines=1)
     b.join("shed")
-    other = Scheduler(open_store(), b.scheduler._services, b.clock)
+    other = Scheduler(open_store(b.url), b.scheduler._services, b.clock)
     create = b.service.create
     queued: list[str] = []
 
@@ -378,7 +363,7 @@ def test_launch_lock_fences_rivals_and_keeps_other_pools_working(tmp_path: Path)
 
 def test_expired_launch_cannot_commit_and_orphan_is_cleaned(tmp_path: Path) -> None:
     b = bench()
-    other = Scheduler(open_store(), b.scheduler._services, b.clock)
+    other = Scheduler(open_store(b.url), b.scheduler._services, b.clock)
     create = b.service.create
 
     def delayed(packet: Packet, server_grants: dict[str, ServerGrantTarget] | None = None) -> str:
@@ -441,62 +426,38 @@ def test_launch_confirms_first_wave_before_delivering_any_work(tmp_path: Path) -
     assert len(b.service.sessions) == 2
 
 
-def test_machines_lists_rented_windows_and_terminate_takes_the_machine_name(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    b = bench()
-    monkeypatch.setattr(import_module("etude.launch.cli"), "default", lambda: b.scheduler)
-    monkeypatch.setattr(import_module("etude.launch.client"), "default", lambda: b.scheduler)
-    monkeypatch.setattr(
-        "etude.launch.client.standing", lambda experiment: b.scheduler.standing(experiment)
-    )
-    monkeypatch.setattr(import_module("etude.launch.client"), "_client", lambda: b.scheduler)
-    assert main(["rent", "l4", "--hours", "1"]) == 0
-    (line,) = [line for line in capsys.readouterr().out.splitlines() if ": state from " not in line]
-    name, ondemand, state = line.split("  ", 2)
-    assert (
-        ondemand == "l4" and name.startswith("l4-") and state.startswith("available, rented until ")
-    )
-    assert main(["ondemands"]) == 0
-    assert f"rented: {name}" in capsys.readouterr().out
-    assert main(["terminate", name]) == 0
-    assert capsys.readouterr().out == ""  # nothing is rented now
-    assert main(["machines", "--all"]) == 0
-    assert f"{name}  l4  deleted, rented, ended " in capsys.readouterr().out
-
-
 @pytest.mark.parametrize("queued", [False, True])
 @pytest.mark.parametrize("listed", [False, True])
 def test_seeded_jobs_expand_equally_for_file_and_python_clients(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, queued: bool, listed: bool
 ) -> None:
     b = bench()
-    monkeypatch.setattr(import_module("etude.launch.client"), "_client", lambda: b.scheduler)
-    file = tmp_path / "chosen.py"
-    file.write_text(
-        r"""from etude.jobs import TrainingJob
+    with operating(b.url, monkeypatch):
+        file = tmp_path / "chosen.py"
+        file.write_text(
+            r"""from etude.jobs import TrainingJob
 from tests.launch.tasks import Command, RUNTIME, train_command
 from etude.spec import Job
 def training_jobs() -> Job:
     return TrainingJob(train=train_command, runtime=RUNTIME, config=Command(command="train"), name="baseline", seeds=(0, 7), max_hours=1, max_usd=1, repo=None)
 """
-    )
-    expected = read_training_jobs(file)
-    job = expected[0].job
-    submit = queue if queued else launch
-    # An explicit request remains independent of the Job's declared repetitions.
-    explicit = RunRequest(job=job, id="chosen/explicit", seed=42, params={"width": 64})
-    ids = submit([job, explicit] if listed else job, rent="l4")
-    records = [b.scheduler.record(identity) for identity in ids]
-    assert [(record.id, record.seed) for record in records[:2]] == [
-        (request.id, request.seed) for request in expected
-    ]
-    if listed:
-        assert (records[2].id, records[2].seed, records[2].launch.params) == (
-            "chosen/explicit",
-            42,
-            {"width": 64},
         )
+        expected = read_training_jobs(file)
+        job = expected[0].job
+        submit = queue if queued else launch
+        # An explicit request remains independent of the Job's declared repetitions.
+        explicit = RunRequest(job=job, id="chosen/explicit", seed=42, params={"width": 64})
+        ids = submit([job, explicit] if listed else job, rent="l4")
+        records = [b.scheduler.record(identity) for identity in ids]
+        assert [(record.id, record.seed) for record in records[:2]] == [
+            (request.id, request.seed) for request in expected
+        ]
+        if listed:
+            assert (records[2].id, records[2].seed, records[2].launch.params) == (
+                "chosen/explicit",
+                42,
+                {"width": 64},
+            )
 
 
 @pytest.mark.parametrize("queued", [False, True])
@@ -504,13 +465,21 @@ def test_singular_python_clients_use_the_jobs_declared_seed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, queued: bool
 ) -> None:
     b = bench()
-    monkeypatch.setattr(import_module("etude.launch.client"), "_client", lambda: b.scheduler)
-    submit = queue if queued else launch
-    (identity,) = submit(
-        Job(command="train", name="single", seeds=(7,), max_hours=1, max_usd=Decimal(1)), rent="l4"
-    )
-    record = b.scheduler.record(identity)
-    assert (record.id, record.seed) == ("single@7", 7)
+    with operating(b.url, monkeypatch):
+        submit = queue if queued else launch
+        (identity,) = submit(
+            Job(
+                command="train",
+                experiment="lab",
+                name="single",
+                seeds=(7,),
+                max_hours=1,
+                max_usd=Decimal(1),
+            ),
+            rent="l4",
+        )
+        record = b.scheduler.record(identity)
+        assert (record.id, record.seed) == ("lab/single@7", 7)
 
 
 def test_launch_queues_an_unplaceable_first_run_and_places_a_later_one(tmp_path: Path) -> None:

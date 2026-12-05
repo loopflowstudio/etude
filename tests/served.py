@@ -9,6 +9,7 @@ time, as `etude server provisioner` and `etude machine join` would.
 
 from __future__ import annotations
 
+import os
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -81,6 +82,18 @@ def live_server(
             worker.join()
 
 
+@contextmanager
+def operating(postgres: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+    """Serve an existing migrated database, such as a bench's, to the CLI as `KEY`'s owner."""
+    if not os.environ.get("ETUDE_SERVER_ENCRYPTION_KEY"):
+        monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", generate_encryption_key())
+    create_key(postgres, KEY, owner="fixture")
+    with live_server(postgres) as url:
+        monkeypatch.setenv("ETUDE_SERVER_URL", url)
+        monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
+        yield url
+
+
 def pool_scheduler(db: psycopg.Connection, url: str) -> Scheduler:
     """The provisioner's scheduler for joined machines, without any rental provider."""
     keyring = configured_encryption_keyring(None)
@@ -145,11 +158,12 @@ def served(
     the server gets a fresh one.
     """
     if postgres is None:
-        monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", generate_encryption_key())
         postgres = fresh_database()
-        create_key(postgres, KEY, owner="fixture")
+        server = operating(postgres, monkeypatch)
+    else:
+        server = live_server(postgres)
     with (
-        live_server(postgres) as url,
+        server as url,
         psycopg.connect(postgres, autocommit=True) as db,
         psycopg.connect(postgres, autocommit=True) as loop_db,
     ):

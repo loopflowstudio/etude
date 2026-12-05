@@ -68,7 +68,7 @@ def test_queue_counts_prior_runs_and_owned_work_can_pass_a_full_limit(
         queue(_request("second"))
     assert {r.id for r in b.store.runs()} == {first, "ppo/owned"}
     (rejected,) = b.store.launches("ppo/second")
-    reopened = Scheduler(open_store(), {}, clock=b.clock)
+    reopened = Scheduler(open_store(b.url), {}, clock=b.clock)
     with monkeypatch.context() as scope:
         scope.setattr("etude.launch.client._client", lambda: reopened)
         assert main(["logs", "--run", "ppo/second"]) == 0
@@ -319,7 +319,7 @@ def test_server_reserves_before_client_publication_and_releases_a_failed_intent(
 def test_abandoned_preparation_expires_and_fences_the_late_ssh_client(tmp_path: Path) -> None:
     b = bench()
     b.scheduler.set_limit("ppo", Decimal(1))
-    other = Scheduler(open_store(), b.scheduler._services, b.clock)
+    other = Scheduler(open_store(b.url), b.scheduler._services, b.clock)
     run = _request("late")
     launch = b.scheduler.prepare_launch((run,), rent="l4")
     assert launch.expires_at is not None
@@ -413,7 +413,7 @@ def test_staging_renews_admission_between_archives(
     )
     if limited:
         b.scheduler.set_limit("ppo", Decimal(2))
-    other = Scheduler(open_store(), b.scheduler._services, b.clock)
+    other = Scheduler(open_store(b.url), b.scheduler._services, b.clock)
     stage = b.service.stage
     expires = upload_seconds > 300
 
@@ -450,7 +450,7 @@ def test_slow_staging_renews_the_reservation_before_placement(
     b = bench()
     repo, _ = repository
     b.scheduler.set_limit("ppo", Decimal(1))
-    other = Scheduler(open_store(), b.scheduler._services, b.clock)
+    other = Scheduler(open_store(b.url), b.scheduler._services, b.clock)
     offer = b.service.offer
 
     def slow_offer() -> Offer:
@@ -474,7 +474,7 @@ def test_reusing_idle_machines_renews_admission_between_placements(
     b = bench(max_machines=2)
     machines = {b.scheduler.rent("l4", 3) for _ in range(2)}
     b.scheduler.set_limit("ppo", Decimal(2))
-    other = Scheduler(open_store(), {}, clock=b.clock)
+    other = Scheduler(open_store(b.url), {}, clock=b.clock)
     link = b.store.link_launch
 
     def link_after_delay(launch: str, session: str, *, acquired: bool = False) -> None:
@@ -495,7 +495,7 @@ def test_unsettled_acquisition_keeps_admission_live_after_lease_expiry(
 ) -> None:
     b = bench()
     b.scheduler.set_limit("ppo", Decimal(1))
-    other = Scheduler(open_store(), {}, clock=b.clock)
+    other = Scheduler(open_store(b.url), {}, clock=b.clock)
     create = b.service.create
 
     def slow_create(
@@ -527,7 +527,7 @@ def test_expired_admission_cannot_record_runs(
 ) -> None:
     b = bench()
     b.scheduler.set_limit("ppo", Decimal(1))
-    other = Scheduler(open_store(), b.scheduler._services, b.clock)
+    other = Scheduler(open_store(b.url), b.scheduler._services, b.clock)
     commit = b.store.launch
 
     def late_commit(
@@ -557,7 +557,7 @@ def test_unknown_create_holds_reservation_until_the_rental_is_reconciled(
     b = bench()
     ceiling = Decimal(first_wave + 1)
     b.scheduler.set_limit("ppo", ceiling)
-    other = Scheduler(open_store(), b.scheduler._services, b.clock)
+    other = Scheduler(open_store(b.url), b.scheduler._services, b.clock)
     create = b.service.create
 
     def lose_last_reply(
