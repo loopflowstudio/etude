@@ -212,7 +212,7 @@ def eval_jobs(state):
         other = tmp_path / "league.py"
         named = (tmp_path / "ppo.py").read_text().replace(")\n", ", experiment='ppo')\n", 1)
         other.write_text(named)
-        assert main(["queue", str(other), "--experiment", "league"]) == 0
+        assert main(["launch", str(other), "--experiment", "league"]) == 0
         (stored,) = standing("league")
         assert stored.record.id == "league/base@0"
         wait(stored.record.id, every=0.05, timeout=30)
@@ -480,7 +480,7 @@ def training_jobs(hidden: int = 256, seeds: int = 1, lr: float = 0.1, fast: bool
 
     with operating(fresh_database(), monkeypatch):
         _add_default_pool()
-        sent = run(capsys, "queue", str(path), "--hidden", "512", "--seeds", "2", "--fast")
+        sent = run(capsys, "launch", str(path), "--hidden", "512", "--seeds", "2", "--fast")
         assert [line.split()[0] for line in sent if "new, queued" in line] == [
             "job/h512@0",
             "job/h512@1",
@@ -489,11 +489,11 @@ def training_jobs(hidden: int = 256, seeds: int = 1, lr: float = 0.1, fast: bool
         expected = {"hidden": 512, "seeds": 2, "lr": 0.1, "fast": True, "tag": "x"}
         assert [record.launch.params for record in records] == [expected, expected]
         # Identity comes from what runs, not from the arguments that led there.
-        run(capsys, "queue", str(path), "--hidden", "512", "--fast", "--tag", "x")
+        run(capsys, "launch", str(path), "--hidden", "512", "--fast", "--tag", "x")
         assert [item.record for item in standing("job")] == records
 
         for wrong in (("--width", "3"), ("hidden=512",), ("--hidden", "big")):
-            assert main(["queue", str(path), *wrong]) != 0
+            assert main(["launch", str(path), *wrong]) != 0
             assert capsys.readouterr().err
 
 
@@ -522,15 +522,15 @@ def training_jobs(width: int, fast: bool = False):
     assert not (tmp_path / "home").exists()
     with operating(fresh_database(), monkeypatch):
         _add_default_pool()
-        assert main(["queue", str(path), "--width", "32", "--pool", "local", "--fast"]) == 0
+        assert main(["launch", str(path), "--width", "32", "--pool", "local", "--fast"]) == 0
         (stored,) = standing("job")
         assert stored.record.launch.params == {"width": 32, "fast": True}
-        assert main(["queue", str(path), "--width", "64", "--experiment", "wider"]) == 0
+        assert main(["launch", str(path), "--width", "64", "--experiment", "wider"]) == 0
         (wider,) = standing("wider")
         assert wider.record.id == "wider/width-64@0"
     path.write_text(r"""def training_jobs(pool: str): return None
 """)
-    assert main(["queue", str(path), "--help"]) == 1
+    assert main(["launch", str(path), "--help"]) == 1
     assert "clashes" in capsys.readouterr().err
 
 
@@ -553,12 +553,10 @@ def test_missing_launcher_runs_offer_a_reading_remedy(
     assert "new --experiment" not in error
 
 
-@pytest.mark.parametrize("command", ["launch", "queue"])
 def test_several_seed_launch_needs_no_extra_flag(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    command: str,
 ) -> None:
     file = tmp_path / "job.py"
     file.write_text(
@@ -571,13 +569,13 @@ def training_jobs() -> Job:
     )
     with operating(fresh_database(), monkeypatch):
         _add_default_pool()
-        lines = run(capsys, command, str(file))
+        lines = run(capsys, "launch", str(file))
         assert [line.split()[0] for line in lines if "new, queued" in line] == [
             f"job/base@{seed}" for seed in (0, 1, 2)
         ]
 
 
-@pytest.mark.parametrize("command", ["launch", "queue", "train", "smoke"])
+@pytest.mark.parametrize("command", ["launch", "train", "smoke"])
 @pytest.mark.parametrize("recipe", [False, True])
 def test_legacy_declarations_refuse_before_training_or_submission(
     tmp_path: Path,
@@ -651,7 +649,7 @@ def training_jobs(width: int = 32) -> list[Job]:
     assert all(request.params == {"width": 64} for request in requests)
     with operating(fresh_database(), monkeypatch):
         _add_default_pool()
-        assert main(["queue", str(path), "--width", "64", "--job", "wide", "--seed", "7"]) == 0
+        assert main(["launch", str(path), "--width", "64", "--job", "wide", "--seed", "7"]) == 0
         assert "sweep/wide@7  new, queued" in capsys.readouterr().out
         (stored,) = standing("sweep")
         assert (stored.record.id, stored.record.launch.params) == ("sweep/wide@7", {"width": 64})

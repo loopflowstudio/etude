@@ -9,7 +9,7 @@ import pytest
 
 from etude.cli import main
 from etude.errors import EtudeError, LauncherError
-from etude.launch.client import limit, limits, queue, server
+from etude.launch.client import launch, limit, limits, server
 from etude.launch.provisioner.machines import check_creation
 from etude.launch.records import Offer, OnDemand, Pool, RunAttempt
 from etude.launch.scheduler.loop import Scheduler
@@ -50,16 +50,16 @@ def test_queue_counts_prior_runs_and_owned_work_can_pass_a_full_limit(
 ) -> None:
     b = bench()
     with operating(b.url, monkeypatch):
-        (first,) = queue(_request("first"), rent="l4")
+        (first,) = launch(_request("first"), rent="l4")
         assert b.scheduler.set_limit("ppo", Decimal(1)).committed_usd == 1
         b.scheduler.add_pool(Pool(name="lab"))
         b.scheduler.set_default("lab")
-        assert queue(_request("owned")) == ("ppo/owned",)
+        assert launch(_request("owned")) == ("ppo/owned",)
         b.scheduler.set_default(rent="l4")
         with pytest.raises(
             EtudeError, match=r"\$1.00 committed.*asks \$1.00.*limit set ppo"
         ) as refused:
-            queue(_request("second"))
+            launch(_request("second"))
         assert {r.id for r in b.store.runs()} == {first, "ppo/owned"}
         (rejected,) = b.store.launches(("ppo/second",))
         reopened = Scheduler(open_store(b.url), {}, clock=b.clock)
@@ -69,7 +69,7 @@ def test_queue_counts_prior_runs_and_owned_work_can_pass_a_full_limit(
         assert f"admission: {refused.value}" in output
         assert reopened.limits()[0].committed_usd == 1
         reopened.set_limit("ppo", Decimal(2))
-        assert queue(_request("second")) == ("ppo/second",)
+        assert launch(_request("second")) == ("ppo/second",)
         assert reopened.limits()[0].committed_usd == 2
         assert b.service.creates == 0
         reopened.unset_limit("ppo")
@@ -95,7 +95,7 @@ def test_limit_validation(tmp_path: Path, experiment: str, usd: str, message: st
     assert b.scheduler.limits() == ()
 
 
-@pytest.mark.parametrize("command", ["run", "launch", "queue"])
+@pytest.mark.parametrize("command", ["run", "launch"])
 @pytest.mark.parametrize("switch", [("--max-usd", "1"), ("--max-usd=1",)])
 @pytest.mark.parametrize("before_file", [False, True])
 def test_removed_limit_flag_is_refused_on_an_eval_only_file(
@@ -137,7 +137,7 @@ def test_cli_lists_retained_estimated_commitments_without_provider_keys(
         assert limit("ppo") == configured
         assert configured.estimated
         with pytest.raises(EtudeError) as refused:
-            queue(_request("second", usd="0.30"), rent="l4")
+            launch(_request("second", usd="0.30"), rent="l4")
         assert f"{displayed} committed and this launch asks $0.30" in str(refused.value)
         assert b.service.creates == 1
         assert main(["limit", "unset", "ppo"]) == 0
@@ -170,9 +170,9 @@ def test_limits_and_admission_count_in_flight_dollars(
             "ppo  $0.0012 of $0.005 committed ($0.0012 in flight)"
         )
         with pytest.raises(EtudeError, match=r"limited to \$0.005: .* asks \$0.0041"):
-            queue(_request("above", usd="0.0041"), rent="l4")
+            launch(_request("above", usd="0.0041"), rent="l4")
         with pytest.raises(EtudeError) as refused:
-            queue(_request("held", usd="0.004"), rent="l4")
+            launch(_request("held", usd="0.004"), rent="l4")
         assert "$0.0012 committed ($0.0012 in flight)" in str(refused.value)
         assert "Retry after in-flight launches settle" in str(refused.value)
 
@@ -220,7 +220,7 @@ def training_jobs() -> list[TrainingJob]:
                         repo=None, max_hours=1, max_usd=1)]
 """
         file.write_text(recipe)
-        argv = ["queue", str(file), "--rent", "l4", "--source", str(tmp_path / "tracking")]
+        argv = ["launch", str(file), "--rent", "l4", "--source", str(tmp_path / "tracking")]
         assert main(argv) == 0
         (prior,) = b.store.runs()
         file.write_text(recipe.replace("max_usd=1", "max_usd=2"))

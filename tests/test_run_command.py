@@ -896,7 +896,7 @@ def test_run_waits_for_a_rental_occupied_by_another_experiment(
     (other,) = b.scheduler.queue(
         Job(command="true", experiment="other", max_hours=1, max_usd=Decimal(1)), rent="l4"
     )
-    assert main(["queue", *args]) == 0
+    assert main(["launch", *args]) == 0
     capsys.readouterr()
     assert main(["run", *args, "--timeout", "90"]) == 0
     assert b.scheduler.read(other).outcome == "succeeded"
@@ -918,7 +918,7 @@ def test_run_waits_for_a_busy_pool_when_the_rental_fallback_is_disabled(
     b.scheduler.queue(Job(command="true", experiment="other", max_hours=1), pool="shared")
     b.run(0)
     args.extend(("--pool", "shared"))
-    assert main(["queue", *args]) == 0
+    assert main(["launch", *args]) == 0
     capsys.readouterr()
     assert main(["run", *args, "--timeout", "1300"]) == 0
     (row,) = b.scheduler.standing("attached")
@@ -937,9 +937,12 @@ def test_run_waits_through_a_spot_capacity_backoff(
     Path(args[0]).write_text(TRAINING)
     b.scheduler.add_ondemand(OnDemand(name="spot", template=L4.model_copy(update={"spot": True})))
     args[2] = "spot"
-    assert main(["queue", *args]) == 0
+    assert main(["launch", *args]) == 0
     b.service.refuse = 1
     b.scheduler.tick()
+    capsys.readouterr()
+    assert main(["status", "attached/base@0"]) == 0
+    assert "queued (provider refused: no capacity)" in capsys.readouterr().out
     assert main(["run", *args, "--timeout", "120"]) == 0
     (row,) = b.scheduler.standing("attached")
     assert row.status.outcome == "succeeded" and row.status.rental_ended
@@ -958,7 +961,7 @@ def test_run_checks_a_fresh_provisioner_pass_before_reporting_a_block(
 ) -> None:
     b, args = rental
     Path(args[0]).write_text(TRAINING)
-    assert main(["queue", *args]) == 0
+    assert main(["launch", *args]) == 0
     b.scheduler.set_ondemand_max("l4", 0)
     b.run(0)
     b.store.record_provisioner_pass(b.clock(), b.scheduler.placement_waits())
@@ -1211,7 +1214,6 @@ def _save_bucket() -> None:
         ("run", "--gpu", "L4"),
         ("run", "--pool", "local"),
         ("launch",),
-        ("queue",),
         ("report",),
         ("eval",),
     ],
@@ -1344,7 +1346,7 @@ def test_launched_commands_refuse_an_unknown_source_before_provider_or_storage_c
     b, args = rental
     counting = Counting(b.store, b.service)
     args[-1] = "tset"
-    for command in (("run", "--detach"), ("launch",), ("queue",)):
+    for command in (("run", "--detach"), ("launch",)):
         with counting.record():
             assert main([*command, *args]) == 1
         counts = counting.snapshot()
@@ -1354,7 +1356,7 @@ def test_launched_commands_refuse_an_unknown_source_before_provider_or_storage_c
         assert "fix: use a name from etude storages" in error
     assert b.scheduler.standing() == ()
     Path("tset").mkdir()
-    assert main(["queue", *args]) == 0
+    assert main(["launch", *args]) == 0
     assert b.scheduler.read("attached/base@0").phase == "queued"
 
 

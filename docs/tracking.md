@@ -152,7 +152,7 @@ without a Python file to draw the default report for stored runs.
 
 `report()` declares the panels the [Etude Server](#etude-server) draws at
 `/experiments/NAME/report` and summarizes on `/` and `/reports`. `etude run`,
-`etude train`, `etude eval`, `etude launch` and `etude queue` capture and push
+`etude train`, `etude eval` and `etude launch` capture and push
 the declaration automatically when `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` are
 set. After editing `report()`, run `etude push experiment FILE` to update the
 hosted report without re-running training or evaluation. Experiments without a
@@ -395,7 +395,7 @@ and prints a `server:` link:
   Local evaluations push their scores directly from the run directory to a
   loopback or remote server, with or without a bucket.
 - Launched `etude run` (`--gpu`, `--rent`, `--pool`), `etude launch`,
-  `etude queue`, `etude continue` and `etude status RUN` talk to
+  `etude continue` and `etude status RUN` talk to
   `ETUDE_SERVER_URL` and print the link.
 
 `train --json` prints the link on stderr. `quote` prints no link. A declared
@@ -505,8 +505,8 @@ experiment = push_experiment("prototype.py", timeout=30)
 
 Local `etude run`, `etude train` and `etude eval` try once from the parent before
 starting work, and again before playing new matches so the report wants the
-checkpoints they evaluate. Work continues if delivery fails. `etude launch` and
-`etude queue` include the report settings with their submission to Etude Server.
+checkpoints they evaluate. Work continues if delivery fails. `etude launch` includes the report settings
+with its submission to Etude Server.
 A continuation uses the experiment's current settings.
 
 Everyone pushing to the same experiment name shares a report. The settings

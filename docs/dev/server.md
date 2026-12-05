@@ -252,10 +252,9 @@ files, and retries within five seconds of the remaining delivery allowance.
 The submitting CLI captures the experiment's Python declarations. Local commands
 post once from the parent before starting work, and again before an
 evaluation pass plays matches: the wanted tournaments name the checkpoints
-`eval_jobs(state)` saw at capture. `etude launch` and `etude queue` include the
-declaration with `POST /api/launch` (or send it directly via
-`POST /api/experiments`). `etude push experiment FILE` is a thin HTTP call to
-`POST /api/experiments` that waits for acknowledgement. The server records the
+`eval_jobs(state)` saw at capture. `etude launch` includes the declaration
+with `POST /api/launch`. To post the declaration alone and wait for
+acknowledgement, use `etude push experiment FILE`. The server records the
 issuer key's owner. Experiment names are shared across issuers. A declaration
 replaces the previous one only when its capture time is later. The server
 rejects capture times more than 300 seconds ahead of its clock, using the same

@@ -405,7 +405,7 @@ def test_report_refusals_describe_the_authored_value(
         assert f"{diagnostic}\n  fix: {fix}" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("command", ["check", "launch", "queue", "smoke"])
+@pytest.mark.parametrize("command", ["check", "launch", "smoke"])
 def test_experiment_commands_refuse_unused_file_options(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -425,7 +425,7 @@ def test_experiment_commands_refuse_unused_file_options(
     assert captured.out == ""
 
 
-@pytest.mark.parametrize("command", ["check", "launch", "queue", "smoke", "train", "eval"])
+@pytest.mark.parametrize("command", ["check", "launch", "smoke", "train", "eval"])
 def test_experiment_commands_refuse_unusable_files(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str
 ) -> None:
@@ -923,9 +923,8 @@ def test_eval_runs_without_max_hours_and_launch_commands_require_it(
     fix = "\n  fix: max_hours=1\n"
     assert main(["check", str(file), "--source", str(source)]) == 1
     assert f"{file}:6: error: {message}{fix}" in capsys.readouterr().out
-    for command in ("launch", "queue"):
-        assert main([command, str(file), "--source", str(source)]) == 1
-        assert f"{file}:6: {message}{fix}" in capsys.readouterr().err
+    assert main(["launch", str(file), "--source", str(source)]) == 1
+    assert f"{file}:6: {message}{fix}" in capsys.readouterr().err
     assert main(["smoke", str(file), "--step", "eval", "--source", str(source)]) == 1
     assert f"{file}:6: {message}{fix}" in capsys.readouterr().err
 
@@ -939,7 +938,7 @@ def test_check_help_shows_declaration_flags_without_running_them(
     )
     assert main(["check", "--help"]) == 0
     assert "--source" in capsys.readouterr().out
-    for command in ("check", "launch", "queue", "smoke", "train"):
+    for command in ("check", "launch", "smoke", "train"):
         assert main([command, str(file), "--help"]) == 0
         captured = capsys.readouterr()
         assert "--width" in captured.out

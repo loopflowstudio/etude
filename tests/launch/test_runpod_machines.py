@@ -891,7 +891,7 @@ def test_no_stock_is_a_refusal_and_cancel_reaches_a_running_pod(tmp_path: Path) 
     c = cloud(tmp_path)
     c.provider.available = "NONE"
 
-    with pytest.raises(LauncherError, match="no available machines.*etude queue"):
+    with pytest.raises(LauncherError, match="no available machines"):
         c.scheduler.launch(
             Job(experiment="capacity", command="true", max_hours=0.05, max_usd=Decimal(1)),
             rent="l4",

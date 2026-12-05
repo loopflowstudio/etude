@@ -25,7 +25,7 @@ uv run etude wait --experiment demo
 uv run etude machine off mac-mini
 ```
 
-Remote and pool CLI commands (`launch`, `queue`, `run --pool/--rent/--gpu`,
+Remote and pool CLI commands (`launch`, `run --pool/--rent/--gpu`,
 `status`, `runs`, `wait`, `cancel`, `logs`, `machines`, `machine off|on`,
 `terminate`, `limits`, `limit set|unset`, `pools`, `pool add|on|off|startup`,
 `ondemands`, `ondemand add|max|startup|image`, `providers`, `provider set`,
@@ -66,6 +66,10 @@ to `ETUDE_SERVER_URL`. Standalone local commands (`check`, `smoke`, `train`,
   --follow` streams the console Etude Server retained and exits after receiving
   the job's final output and settlement. Startup and worker logs stay on the
   host in pools without storage.
+- **One submission command.** `etude launch FILE` queues work and returns
+  without waiting for placement. The provisioner records its settlement in
+  Postgres, so the run page and `etude status` stay current even if Web was
+  down when that attempt ended.
 - **Wait for rental cleanup over HTTP.** `etude wait --timeout SECONDS`
   bounds the wait for runs and pending shutdowns without cancelling work.
   Attached `etude run` reports why the provisioner left work queued.
@@ -87,6 +91,7 @@ to `ETUDE_SERVER_URL`. Standalone local commands (`check`, `smoke`, `train`,
 | `etude machine add NAME user@host --pool POOL` | `etude pool add POOL`, `etude server token create --pool POOL`, and `etude machine join --token TOKEN` |
 | `etude availability NAME --timeout 30` | `etude availability NAME` (one cached read from Etude Server) |
 | `etude.launch.database` (`Database`, `inspect`, `upgrade`) | removed; Postgres migrations run via `etude server upgrade` |
+| `etude queue FILE`, `etude.launch.client.queue` | `etude launch FILE`, `etude.launch.client.launch` |
 | `etude push run`, `etude.push_run` | removed (`etude push experiment` remains for report declarations) |
 
 See [Running on machines](../docs/launcher.md) and
@@ -271,7 +276,7 @@ reads (`status`, `availability`, `cancel`) use retained server state. A
 background HTTP 429 pauses offers and billing for that provider account for one
 minute, doubling on repeated refusals up to 30 minutes.
 
-See [Queue, launch and wait](../docs/launcher.md#queue-launch-and-wait) and
+See [Launch and wait](../docs/launcher.md#launch-and-wait) and
 [Limits](../docs/limits.md).
 
 ## Overlapping tournaments and report pooling
@@ -367,8 +372,7 @@ work or finish remaining matches.
 - **Training options.** `etude run FILE --help` shows the file's own flags,
   including authored `config`, `seconds` or `json` options.
 - **Watching an experiment.** Use `etude run` to stream progress and submit
-  eval passes as checkpoints land. The `--watch` flag was removed from
-  `etude launch` and `etude queue`.
+  eval passes as checkpoints land. The `--watch` flag was removed.
 - **Spend.** Positive sub-cent costs stay visible in run, machine and limit
   output when a late finish revises the running estimate.
 The prototype includes the update count in checkpoint filenames so an extended
@@ -454,9 +458,9 @@ def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
 ```
 
 `etude train FILE` and `etude eval FILE` do the work on this computer.
-`etude launch FILE` and `etude queue FILE` read both declarations and get
-machines for what has not been run, printing a decision for every declared
-run and tournament; typing the command again launches only what is new.
+`etude launch FILE` reads both declarations and queues missing work,
+printing a decision for every declared run and tournament. Running it again
+submits only what is new.
 
 Eval-only files can seat checkpoints from any experiment, in benchmark
 `checkpoints=` or round-robin `enter=`. Local evals fetch and verify their
@@ -488,11 +492,11 @@ cohorts, which sat between, are removed.
 | `evaluation(benchmark, play=play, ...)` | `EvalJob(play=play, tournament=benchmark, ...)` |
 | `evaluation(arena, config=c, play=play, ...)` | `EvalJob(play=play, tournament=arena(c), ...)` |
 | a standalone `evaluation(...)` returned beside training jobs | an `EvalJob` returned from `eval_jobs(state)` |
-| `Job(command=...)` returned from the file | `launch` or `queue` from `etude.launch.client`, or a typed job |
-| `etude eval FILE --pool P`, `--rent R`, `--queue` | `etude launch FILE --pool P --rent R`, `etude queue FILE` |
+| `Job(command=...)` returned from the file | `launch` from `etude.launch.client`, or a typed job |
+| `etude eval FILE --pool P`, `--rent R`, `--queue` | `etude launch FILE --pool P --rent R` |
 | `etude eval FILE --rent R --smoke` | `etude launch FILE --rent R --smoke` |
 | `--cohort NAME`, `--parallel N` | removed; room is the pool's machines, the on-demand's `--max` and `--slots` |
-| `launch_cohort(name, runs, ...)`, `queue_cohort(name, runs, ...)` | `launch(runs, ...)`, `queue(runs, ...)`; both return a tuple of run ids |
+| `launch_cohort(name, runs, ...)`, `queue_cohort(name, runs, ...)` | `launch(runs, ...)` returns a tuple of run addresses |
 | `etude status COHORT`, `wait`, `cancel`, `logs --cohort` | `--experiment E`, `--job J`, or run addresses |
 | `etude continue --run COHORT --cohort NEXT` | `etude continue --run RUN`, one run at a time |
 | `ETUDE_COHORT`, `track(cohort=...)` | removed |
@@ -519,26 +523,25 @@ cohorts, which sat between, are removed.
   again. A plain `train(config)` file trained with `etude train` is still
   addressed `EXPERIMENT`.
 - **`etude eval` only plays here.** Renting and queueing evals moved to
-  `etude launch` and `etude queue`, which take `--source` and
+  `etude launch`, which takes `--source` and
   `--retry-failed`. Without `--source` they read state where the target's
   machines deliver.
 - **`training_jobs` may take `state`**, and `ExperimentState.eval_runs` lists
   the experiment's eval runs beside `runs`. A parameter named `state` is no
   longer a launch flag.
-- **Cohorts are gone.** A launch places what its pool and on-demand have
-  room for and queues the rest, which start by themselves as room appears;
-  one launch may rent up to the on-demand's `--max` machines. Select several
+- **Cohorts are gone.** A launch queues its runs. The provisioner places them
+  as room appears, up to the on-demand's `--max` machines. Select several
   runs with `--experiment` and `--job`.
 - **Experiment spending limits live in Postgres on Etude Server.** Set a
   label's ceiling once with `etude limit set EXPERIMENT --max-usd D`, list
   limits with `etude limits`, and remove one with `etude limit unset
   EXPERIMENT`. The limit holds across every launch under that label on the same
-  server (`launch`, `queue`, `continue`, `--resume`, `--quote`, and Python
-  `launch`/`queue`/`quote`), including runs recorded before the limit was set.
+  server (`launch`, `continue`, `--resume`, `--quote`, and Python
+  `launch`/`quote`), including runs recorded before the limit was set.
   Unfinished runs with a rental target commit `max(spent, max_usd)`. Finished
   runs and runs on owned pools count any attributed rental spend. Owned-pool
   launches ask for `$0`, and `--max-usd 0` freezes new paid commitments.
-  `--max-usd` is removed from `etude launch FILE` and `etude queue FILE` and is
+  `--max-usd` is removed from `etude launch FILE` and is
   refused with a hint to run `etude limit set`.
 - **`~/.etude/experiments/launched.json` is gone.** In-flight eval matches
   are read from the server's run records; delete the file.
@@ -713,7 +716,7 @@ may supply `line=`; policy references derive it. Released records stay readable.
 
 ```python
 import etude
-from etude.launch.client import launch, queue
+from etude.launch.client import launch, wait
 ```
 
 Use `etude.TrainingJob`, `etude.EvalJob` and `etude.Tables` for common
@@ -861,8 +864,7 @@ set `ETUDE_SERVER_URL` so it can sign worker grants for the run's owner. See
   after editing `report()`, including after every run has finished. The issuer
   signs the declaration's exact bytes with a short-lived experiment grant and
   posts directly to `POST /api/experiments`. Local commands send a capture
-  before starting work; `etude launch` and `etude queue` include it with their
-  submission. Use `--timeout SECONDS` to bound the wait, or call
+  before starting work. `etude launch` includes it with its submission. Use `--timeout SECONDS` to bound the wait, or call
   `etude.push_experiment(file, timeout=seconds)`. The newest capture wins
   across issuers and redraws changed training charts. **Report from** shows who
   captured the declaration and when. The server builds from Postgres with the
@@ -970,7 +972,7 @@ runs and matches against local results, or `--format json` for machine-readable
 output. JSON issue paths are relative inside the working directory, as in text
 output. Exit `2` means nothing was checked.
 
-`etude launch`, `queue`, `eval` and `smoke` print the same `FILE:LINE` and
+`etude launch`, `etude eval` and `etude smoke` print the same `FILE:LINE` and
 `fix:` lines on declaration refusals. Job-intrinsic limits (`max_hours > 0`,
 `max_usd > 0`, `max_attempts >= 1`) are now enforced on `Job` at declaration
 time when supplied. Both `TrainingJob` and `EvalJob` can omit `max_hours` for

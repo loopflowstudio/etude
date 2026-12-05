@@ -53,7 +53,7 @@ SURFACE: dict[str, tuple[str, ...]] = {
         "Job RunRequest Until Input Variable Runtime Preparation SmokeForm".split()
     ),
     "etude.launch.client": tuple(
-        "queue launch quote status wait cancel logs fetch usage standing limit limits".split()
+        "launch quote status wait cancel logs fetch usage standing limit limits".split()
     ),
     "etude.launch.records": tuple(
         "MachineTemplate OnDemand Provider Pool Storage Image GPU CPU Availability Offer Status "

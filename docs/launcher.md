@@ -129,7 +129,7 @@ returns everything that should exist by now. Launch submits only missing work.
 Later passes see new checkpoints and submit their eval matches. Supply a
 positive, finite `max_hours` on every job that can use an owned pool and
 `max_usd` on every job that can rent. Any rental provider accepts
-[dollar-only jobs](#dollar-only-jobs). `check`, `launch`, `queue`, `smoke` and
+[dollar-only jobs](#dollar-only-jobs). `check`, `launch`, `smoke` and
 launched `run` require at least one of the two limits. Training seeds make
 independent runs. Eval seeds are indices in the match generator's panel.
 
@@ -220,9 +220,9 @@ file for `etude report FILE`.
   omitted `max_hours` or `max_usd` values serialize as `null`.
   Exit status is `0` when there are no errors, `1` when the file has errors,
   and `2` when nothing was checked (unusable file, source or command-line option).
-  `launch`, `queue`, `smoke`, `train` and `eval` also exit `2` for unusable
-  experiment files. `launch`, `queue` and `smoke` exit `2` for unused file flags.
-- **Same fixes at runtime.** `launch`, `queue`, `eval` and `smoke` print the
+  `launch`, `smoke`, `train` and `eval` also exit `2` for unusable
+  experiment files. `launch` and `smoke` exit `2` for unused file flags.
+- **Same fixes at runtime.** `launch`, `eval` and `smoke` print the
   same `FILE:LINE` location and `fix:` line when they refuse a declaration.
 
 Run `uv run etude guide` for an offline summary of Etude's conventions, the
@@ -416,17 +416,16 @@ provider does not use, followed by the names it does. When the provider then
 declines to make the machine, the refusal keeps the provider's own words:
 
 ```text
-$ uv run etude launch experiment.py --rent gpu
-etude: launch 215b6457f928 for experiment/base@0: cannot launch on 'gpu': provider refused: There are no longer any instances available with the requested specifications. Please refresh and try again.; etude queue would wait
+$ uv run etude status experiment/base@0
+experiment/base@0  queued (provider refused: no capacity)
 ```
 
 Nothing was rented and nothing needs cleaning up: `etude machines --all` lists the
 refused machine as `unavailable, nothing rented DATE TIME UTC`. Default listings and
 `etude ondemands` omit it;
-it does not count toward `--max`, and the same run can be launched again at once,
-on this on-demand or another. A queued run
-keeps the reason in `etude status` and its on-demand is asked again no sooner
-than a minute later. Capacity refusals do not count toward the job's `max_attempts`.
+it does not count toward `--max`. The run stays queued with the retained
+refusal, and the provisioner tries the on-demand again no sooner than a
+minute later. Capacity refusals do not count toward the job's `max_attempts`.
 While its hours and dollars remain, the run stays queued until capacity is
 admitted or the run is cancelled. A reply that does not settle whether a machine
 was made (a timeout, a dropped connection, a provider error) is not a refusal:
@@ -503,8 +502,8 @@ keeps paying its share while the others run, so its status can show its whole
 cap spent; the total is always the machine's real bill.
 
 A new rental needs funding for at least one second at the quoted rate or a
-full reservation increment where required. Insufficient funding blocks `queue`
-before source staging. Launch and `--quote` show the same reason, for example
+full reservation increment where required. Insufficient funding blocks
+placement. `etude status` and `etude launch --quote` can show why, for example
 `max_usd 1.00 does not cover one hour at $1.52/hour (rental reserves whole hours)`.
 
 At the attempt limit, Etude checks the remaining dollars. If work stopped for
@@ -625,14 +624,14 @@ totals all published hours and clears `~` from `etude machines --all` and
 
 The scheduler reserves dollars before source preparation. Admitted runs take
 over the reservation. An abandoned preparation expires after five minutes.
-If a paid create reply is lost, the launch fails even if an earlier machine
-confirmed capacity. The reservation holds until the scheduler confirms
+If a paid create reply is lost, the provisioner checks whether the machine
+exists before asking for another. The reservation holds until it confirms
 refusal or deletion.
 
-- `etude launch FILE` and `etude queue FILE` consider declarations in order
-  and skip each run that would exceed the limit. `etude launch FILE --quote`
+- `etude launch FILE` considers declarations in order
+  and skips each run that would exceed the limit. `etude launch FILE --quote`
   previews the same selection.
-- `--resume`, `etude continue` and Python `launch`, `queue` and `quote`
+- `--resume`, `etude continue`, and the Python functions `launch` and `quote`
   refuse the whole request. The refusal gives the limit, committed amount
   and command to raise it. It suggests retrying if settling in-flight launches
   could leave enough room. For a refused submission, `etude logs --run RUN`
@@ -649,19 +648,19 @@ admission.
 environment without one cannot raise the ceiling. See
 [Etude Server control plane](tracking.md#control-plane).
 
-## Queue, launch and wait
+## Launch and wait
 
 ```text
-$ uv run etude queue experiment.py --resume --job base --seed 0 --until updates=4000 --rent gpu
+$ uv run etude launch experiment.py --resume --job base --seed 0 --until updates=4000 --rent gpu
 experiment: state from s3://YOUR_BUCKET/etude/launch: 1 training run, 0 eval runs
 experiment/base@0  new, queued
 $ uv run etude run experiment.py --rent gpu
 ```
 
-`launch` and `queue` accept the same experiment options (`--job`, `--seed`,
-`--resume`, `--until`, `--source`, `--retry-failed`).
-They differ only in whether capacity is required right away (`launch`, plus
-`--quote`) or may wait in the queue (`queue`).
+`etude launch` records what to run and returns its addresses. The provisioner
+starts those runs when capacity is available. Use `--quote` to preview the
+first wave without submitting, or `etude wait` to wait for runs already
+submitted.
 
 `--resume` gives one selected run another attempt on the current source; select
 `--job` and `--seed` when the file declares several. `--until` requires
@@ -673,11 +672,11 @@ storage name or a path to a runs directory. Names use the selected launcher's
 storage records and keep their configured region. Paths are read where the
 command runs. If the same argument names a stored bucket and an existing
 path, give the bucket URI or an explicit path such as `./results`.
-On `launch`, `queue` and configured `run` targets, a bare name must identify a
+On `launch` and configured `run` targets, a bare name must identify a
 stored bucket or an existing directory. Local training and offline `check` read
 `--source` as a local directory, including bare names such as `runs`.
 
-When `--source` is omitted on `launch` or `queue`, Etude derives
+When `--source` is omitted on `launch`, Etude derives
 the target's delivery storage and lists only this experiment's prefixes (plus
 any other experiment named by a cross-experiment relative slot), avoiding a
 full scan of historical experiments in a shared bucket. Passing `--source`
@@ -692,8 +691,7 @@ explicitly lists that whole prefix so experiment-folder sources
 | `limit set EXPERIMENT --max-usd D` | Stores or changes an experiment label's spending limit on Etude Server (`0` freezes paid spend). |
 | `limit unset EXPERIMENT` | Removes a stored spending limit for an experiment label. |
 | `limits` | Reads every stored limit and its committed total in one request to Etude Server. |
-| `queue FILE.py` | Records intent on Etude Server and returns ids. |
-| `launch FILE.py` | Submits runs to Etude Server, staging source archives for `etude server provisioner` to place. |
+| `launch FILE.py` | Queues runs and their source archives on Etude Server for the provisioner and returns their addresses. |
 | `launch FILE.py --quote` | Previews placement against cached offers without submitting or renting. |
 | `status`, `runs`, `machines`, `pools`, `ondemands`, `providers`, `storages`, `limits` | Reads one Etude Server snapshot and prints its read time. |
 | `logs --run RUN`, `--machine MACHINE`, `--experiment EXPERIMENT` or `--job JOB` | Reads retained logs in one request, including finished runs. Prints the snapshot time and when each stream was collected. |
@@ -792,7 +790,7 @@ hosted server URL.
 The server splits its responsibilities across two processes: `etude server run`
 serves HTTP, UI and Postgres reads/writes with zero cloud or bucket credentials;
 `etude server provisioner` holds cloud/bucket secrets and runs the scheduler for
-both owned pools and rentals. `run`, `launch`, `queue`, `continue` and
+both owned pools and rentals. `run`, `launch`, `continue` and
 `status RUN` print the `server:` link to `/runs/UID`.
 
 ## Upgrading Etude
@@ -811,7 +809,7 @@ upgrade. See [Etude Server](dev/server.md) for deployment and migration details.
 
 ## Launching from Python
 
-Import `launch`, `queue`, `status`, `wait`, `logs`, `cancel`, `quote`, `fetch`,
+Import `launch`, `status`, `wait`, `logs`, `cancel`, `quote`, `fetch`,
 `usage`, `standing`, `limit`, `limits` and `default` from `etude.launch.client`.
 They make the same `OperatorGrant`-signed HTTP calls to `ETUDE_SERVER_URL` as
 the CLI; `limit` and `limits` are read-only, while setting or unsetting limits

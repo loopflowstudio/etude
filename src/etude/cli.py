@@ -193,65 +193,6 @@ def _reject_max_usd(file: Path | None, args: Sequence[str]) -> None:
         )
 
 
-def _submit(
-    ctx: typer.Context,
-    file: Path | None,
-    pool: str | None,
-    rent: str | None,
-    help: bool,
-    *,
-    queued: bool,
-    smoke: bool,
-    quote: bool = False,
-    experiment: str | None = None,
-    resume: bool = False,
-    job: str | None = None,
-    seed: int | None = None,
-    until: str | None = None,
-    source: str | None = None,
-    retry_failed: bool = False,
-) -> None:
-    _reject_max_usd(file, ctx.args)
-    file = _training_file(ctx, file, help)
-    # Entry points load only the command being run.
-    from etude.launch.target import ConfiguredTarget
-    from etude.reconciler.advance import advance
-    from etude.reconciler.declarations import require_training_options
-    from etude.reconciler.experiment import read_experiment, require_jobs
-    from etude.reconciler.source import open_source
-    from etude.spec import Until
-
-    definition = read_experiment(file, experiment=experiment)
-    require_training_options(ctx.args, definition)
-    require_jobs(definition)
-    if until is not None and not resume:
-        raise LauncherError("--until needs --resume")
-    if resume and quote:
-        raise LauncherError("--resume cannot be combined with --quote")
-    target = ConfiguredTarget(pool=pool, rent=rent)
-    storage = open_source(source, target=target)
-    try:
-        result = advance(
-            definition,
-            source=storage,
-            target=target,
-            queued=queued,
-            quote=quote,
-            smoke_file_first=smoke,
-            given=ctx.args,
-            job=job,
-            seed=seed,
-            resume=resume,
-            until=None if until is None else Until.parse(until),
-            retry_failed=retry_failed,
-            scoped=source is None,
-        )
-        if not quote:
-            result.require_eval_delivery()
-    except KeyboardInterrupt:
-        return
-
-
 FileArgument = Annotated[
     Path | None,
     typer.Argument(help="a Python experiment file defining training_jobs() or eval_jobs(state)"),
@@ -270,7 +211,6 @@ SmokeOption = Annotated[
         help="smoke the file here first, as etude smoke does, and submit nothing if it fails"
     ),
 ]
-# `launch` and `queue` take the same experiment options.
 JobOption = Annotated[str | None, typer.Option(help="select a declared job")]
 SeedOption = Annotated[int | None, typer.Option(help="select a declared seed")]
 ResumeOption = Annotated[bool, typer.Option(help="resume the selected run on current source")]
@@ -342,7 +282,7 @@ def run_experiment(
     context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
     add_help_option=False,
 )
-@kind(Kind.wait)
+@kind(Kind.ask)
 def launch(
     ctx: typer.Context,
     file: FileArgument = None,
@@ -361,63 +301,45 @@ def launch(
     source: SourceOption = None,
     retry_failed: RetryFailedOption = False,
 ) -> None:
-    """Queue a file's runs and get the machines to start them now, or fail and queue nothing."""
-    _submit(
-        ctx,
-        file,
-        pool,
-        rent,
-        help,
-        queued=False,
-        smoke=smoke,
-        quote=quote,
-        experiment=experiment,
-        job=job,
-        seed=seed,
-        resume=resume,
-        until=until,
-        source=source,
-        retry_failed=retry_failed,
-    )
+    """Queue a file's runs for the provisioner and return without waiting for capacity."""
+    _reject_max_usd(file, ctx.args)
+    file = _training_file(ctx, file, help)
+    # Entry points load only the command being run.
+    from etude.launch.target import ConfiguredTarget
+    from etude.reconciler.advance import advance
+    from etude.reconciler.declarations import require_training_options
+    from etude.reconciler.experiment import read_experiment, require_jobs
+    from etude.reconciler.source import open_source
+    from etude.spec import Until
 
-
-@app.command(
-    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
-    add_help_option=False,
-)
-@kind(Kind.ask)
-def queue(
-    ctx: typer.Context,
-    file: FileArgument = None,
-    pool: PoolOption = None,
-    rent: RentOption = None,
-    smoke: SmokeOption = False,
-    help: FileHelp = False,
-    experiment: ExperimentOption = None,
-    job: JobOption = None,
-    seed: SeedOption = None,
-    resume: ResumeOption = False,
-    until: UntilOption = None,
-    source: SourceOption = None,
-    retry_failed: RetryFailedOption = False,
-) -> None:
-    """Add a file's runs to the queue. They start when a machine has room or can be rented."""
-    _submit(
-        ctx,
-        file,
-        pool,
-        rent,
-        help,
-        queued=True,
-        smoke=smoke,
-        experiment=experiment,
-        job=job,
-        seed=seed,
-        resume=resume,
-        until=until,
-        source=source,
-        retry_failed=retry_failed,
-    )
+    definition = read_experiment(file, experiment=experiment)
+    require_training_options(ctx.args, definition)
+    require_jobs(definition)
+    if until is not None and not resume:
+        raise LauncherError("--until needs --resume")
+    if resume and quote:
+        raise LauncherError("--resume cannot be combined with --quote")
+    target = ConfiguredTarget(pool=pool, rent=rent)
+    storage = open_source(source, target=target)
+    try:
+        result = advance(
+            definition,
+            source=storage,
+            target=target,
+            quote=quote,
+            smoke_file_first=smoke,
+            given=ctx.args,
+            job=job,
+            seed=seed,
+            resume=resume,
+            until=None if until is None else Until.parse(until),
+            retry_failed=retry_failed,
+            scoped=source is None,
+        )
+        if not quote:
+            result.require_eval_delivery()
+    except KeyboardInterrupt:
+        return
 
 
 @app.command(
@@ -855,7 +777,7 @@ def continue_run(
     # Continuation joins the launcher's runs with tracking's checkpoints.
     from etude.identity import run_address
     from etude.jobs import continue_from, continued_config
-    from etude.launch.client import queue, server
+    from etude.launch.client import server
     from etude.launch.listing import show_runs
     from etude.push import configured_origin
     from etude.reconciler.source import open_source
@@ -877,7 +799,7 @@ def continue_run(
         ordinal=ordinal,
         config=None if config is None else continued_config(parent, config),
     )
-    children = queue(request, parent.launch.pool, rent=parent.launch.rent)
+    children = launcher.launch(request, parent.launch.pool, rent=parent.launch.rent)
     show_runs(launcher.standing(runs=children), origin=configured_origin())
 
 
@@ -886,7 +808,7 @@ app.command()(kind(Kind.wait)(checkpoints))
 app.command()(kind(Kind.wait)(sync))
 
 
-_EXPERIMENT_COMMANDS = ("check", "launch", "queue", "run", "smoke", "train", "eval")
+_EXPERIMENT_COMMANDS = ("check", "launch", "run", "smoke", "train", "eval")
 
 
 def main(argv: Sequence[str] | None = None) -> int:

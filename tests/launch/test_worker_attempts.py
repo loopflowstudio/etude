@@ -82,7 +82,7 @@ def test_a_run_from_a_commit_reports_progress_and_keeps_its_outputs(
         max_hours=0.1,
         max_usd=Decimal(1),
     )
-    (first,) = client.queue(RunRequest(job=spec, seed=3))
+    (first,) = client.launch(RunRequest(job=spec, seed=3))
     (status,) = client.wait(first, every=0.05, timeout=30)
     assert (status.outcome, status.rental_ended) == ("succeeded", None)
     assert status.clocks == {"agent_steps": 26_000, "wall_time_ms": 1500}
@@ -127,7 +127,7 @@ def test_a_continuation_starts_from_its_parents_recorded_checkpoint(
         max_hours=0.1,
         max_usd=Decimal(1),
     )
-    (first,) = client.queue(RunRequest(job=spec, seed=3))
+    (first,) = client.launch(RunRequest(job=spec, seed=3))
     assert client.wait(first, every=0.05, timeout=30)[0].outcome == "succeeded"
     tracked = tmp_path / "machine" / "track"
     with pytest.raises(LauncherError, match="not beyond the checkpoint's steps=2"):
@@ -162,7 +162,7 @@ def test_a_continuation_starts_from_its_parents_recorded_checkpoint(
     assert job_id(continued.job) == identity
     assert {key for key in measured.got if key.endswith("run.json")} == {f"{first}/run.json"}
 
-    (second,) = client.queue(continued)
+    (second,) = client.launch(continued)
     (status,) = client.wait(second, every=0.05, timeout=30)
     assert (status.outcome, authored(status.clocks)) == ("succeeded", {"steps": 5})
     data = read(tracked, "capacity", second)
@@ -181,10 +181,10 @@ def test_a_continuation_starts_from_its_parents_recorded_checkpoint(
 def test_runs_queue_through_one_machine_and_cancel_stops_the_running_one(
     joined_pool: Served,
 ) -> None:
-    (running,) = client.queue(
+    (running,) = client.launch(
         Job(experiment="capacity", command="sleep 30", max_hours=0.1, max_usd=Decimal(1))
     )
-    (queued,) = client.queue(
+    (queued,) = client.launch(
         Job(experiment="capacity", command="echo next", max_hours=0.1, max_usd=Decimal(1))
     )
     until(running, "running")
@@ -237,7 +237,7 @@ def test_a_run_past_its_hours_is_ended_on_the_machine_with_nobody_watching(
 
 
 def test_a_killed_session_retries_its_run(tmp_path: Path, joined_pool: Served) -> None:
-    (one,) = client.queue(
+    (one,) = client.launch(
         Job(experiment="capacity", command="sleep 5", max_hours=0.1, max_usd=Decimal(1))
     )
     until(one, "running")
@@ -261,7 +261,7 @@ def test_a_killed_session_retries_its_run(tmp_path: Path, joined_pool: Served) -
 def test_added_work_has_a_session_but_no_rental_or_session_deadline(
     tmp_path: Path, joined_pool: Served
 ) -> None:
-    (first,) = client.queue(
+    (first,) = client.launch(
         Job(experiment="capacity", command="sleep 2; echo one", max_hours=0.01, max_usd=Decimal(1))
     )
     until(first, "running")
@@ -307,7 +307,7 @@ def test_a_launched_job_tracks_as_its_run_without_naming_itself(
         max_hours=0.1,
         max_usd=Decimal(1),
     )
-    ids = client.queue(job.runs(0, 1), "local")
+    ids = client.launch(job.runs(0, 1), "local")
     assert [status.outcome for status in client.wait(*ids, every=0.05, timeout=30)] == [
         "succeeded"
     ] * 2
@@ -371,7 +371,7 @@ def test_an_attempt_links_its_held_inputs_read_only_without_copying(
 ) -> None:
     weights = _Weights(b"weights " * 1000)
     held = Cache().hold(weights.artifact, weights, holder="session", staging=tmp_path / "x")
-    (one,) = client.queue(
+    (one,) = client.launch(
         Job(
             experiment="capacity",
             command=(
@@ -403,7 +403,7 @@ def test_a_corrupted_held_input_is_refused_before_the_job_starts(
     held = Cache().hold(weights.artifact, weights, holder="session", staging=tmp_path / "x")
     held.chmod(0o644)
     held.write_bytes(b"W" + weights.body[1:])
-    (one,) = client.queue(
+    (one,) = client.launch(
         Job(
             experiment="capacity",
             command="touch started",
@@ -440,7 +440,7 @@ def test_a_folder_checkpoint_reaches_a_job_as_verified_nested_inputs(
     inputs = checkpoint_inputs_for(checkpoint, "start")
     # Put the parent where a machine holds tracked folders; no provider or bucket needed.
     put_back(tmp_path / "machine/track/tiny/r", restore_set(run.files.root))
-    (one,) = client.queue(
+    (one,) = client.launch(
         Job(
             experiment="capacity",
             command='cat "$ETUDE_INPUTS_DIR/start/nested/policy" "$ETUDE_INPUTS_DIR/start/value"',
@@ -473,7 +473,7 @@ def test_finished_attempt_deletes_working_trees_and_keeps_outputs_and_logs(
         size_bytes=7,
         uri=data.as_uri(),
     )
-    (one,) = client.queue(
+    (one,) = client.launch(
         Job(
             experiment="clean",
             repo=str(repo),

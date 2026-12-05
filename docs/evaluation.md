@@ -75,7 +75,7 @@ worker pool size. Local `etude eval` and rental targets (`--gpu` or `--rent`,
 with `max_usd` set) can run with `max_hours` omitted. Set a positive, finite
 `max_hours` for owned pools (`--pool`, including combined `--pool` and
 `--rent`) because owned machines have no rental deadline. Supply `max_hours`
-or `max_usd` for `etude check`, `etude launch`, `etude queue` and `etude smoke`.
+or `max_usd` for `etude check`, `etude launch` and `etude smoke`.
 See [Dollar-only jobs](launcher.md#dollar-only-jobs). Compatible jobs share
 compute automatically. See [Grouping and shared matches](#grouping-and-shared-matches).
 

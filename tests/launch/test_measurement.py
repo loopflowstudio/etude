@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from etude.aws import Keys
-from etude.cli import main, server_app
+from etude.cli import launch, main, server_app
 from etude.launch import cli
 from etude.launch.client import server
 from etude.launch.commands import Kind
@@ -84,6 +84,7 @@ def test_live_session_costs(count: int, monkeypatch: pytest.MonkeyPatch) -> None
 
 
 def test_command_kinds() -> None:
+    assert getattr(launch, "command_kind", None) is Kind.ask
     for commands in (*_APPS, server_app):
         for command in commands.registered_commands:
             assert command.callback is not None

@@ -643,7 +643,6 @@ def test_queued_passes_retain_every_job_while_capacity_is_unavailable(
         source=bucket,
         target=ConfiguredTarget(pool="occupied"),
         directory=local,
-        queued=True,
     ).tournaments
     assert len(first) == 2 and all(p.launched is not None for p in first)
     (allocation,) = client.standing("ppo")
@@ -653,7 +652,6 @@ def test_queued_passes_retain_every_job_while_capacity_is_unavailable(
         source=bucket,
         target=ConfiguredTarget(pool="occupied"),
         directory=local,
-        queued=True,
     ).tournaments
     assert all((p.running, p.launched) == (len(DEALS), None) for p in again)
     assert len(client.standing("ppo")) == 1
@@ -986,7 +984,7 @@ def test_stopped_eval_undelivered_matches_are_new_on_the_next_pass(
         (stopped,) = observe(bucket, "ppo", retained=standings).eval_runs
         assert stopped.state == "stopped"
         (decision,) = advance(
-            experiment, source=bucket, target=ConfiguredTarget(), queued=True, retained=standings
+            experiment, source=bucket, target=ConfiguredTarget(), retained=standings
         ).tournaments
         assert decision.new == len(spec.matches or ()) > 0
         assert decision.running == decision.failed == 0

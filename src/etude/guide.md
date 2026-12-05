@@ -33,9 +33,9 @@ uv run etude report experiment.py --open
 - `etude report` exports one self-contained HTML file. Use the experiment
   file for authored panels or `--experiment NAME` for the default report.
   `--source` reads from a directory or bucket and `--open` opens the export.
-- `etude launch` starts what fits and queues the rest (`--quote` prices the
-  pass without submitting or renting); `etude queue` records intent without
-  waiting for a provider. Running either again submits only missing work.
+- `etude launch` queues missing runs for the provisioner and returns without
+  waiting for capacity. Use `--quote` to preview placement and cost without
+  submitting, or `etude wait` to wait for submitted runs.
 - Base `etude-sdk` runs local experiments, executes jobs as workers on owned or
   rented compute, and acts as a stateless HTTP CLI against Etude Server.
 - `etude server upgrade`, `etude server run` and `etude server provisioner` run

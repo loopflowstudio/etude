@@ -19,6 +19,10 @@ uv run etude limit set experiment --max-usd 2          # set the experiment spen
 uv run etude run experiment.py --gpu L4                # same file on a rented GPU via Etude Server
 ```
 
+Use `etude launch experiment.py --rent NAME` to queue work on a configured
+on-demand without waiting for capacity. Use `etude wait` to wait for submitted
+runs.
+
 An experiment evaluates with synchronous `play(match)` or
 `play_batch(matches, emit)`.
 

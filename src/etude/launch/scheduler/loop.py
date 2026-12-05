@@ -993,9 +993,7 @@ class Scheduler:
         with ExitStack() as locks:
             for name in names:  # pools before on-demands, as tick takes them
                 if not locks.enter_context(self._store.lock(name, self._clock)):
-                    raise LauncherError(
-                        f"cannot launch on {name!r}: it is busy; etude queue would wait"
-                    )
+                    raise LauncherError(f"cannot launch on {name!r}: it is busy")
             for name in names:
                 self._confirm_ends(self._store.supply(name))
             remaining_records = list(records)
@@ -1066,16 +1064,13 @@ class Scheduler:
                                     else "create reply unknown"
                                 )
                                 raise LauncherError(
-                                    f"cannot launch on {placement.supply!r}: {reason};"
-                                    " etude queue would wait"
+                                    f"cannot launch on {placement.supply!r}: {reason}"
                                 ) from None
                     else:
                         self._store.renew_launch(launch, self._clock, state="admitting")
                         session = self._store.session(existing.id)
                         if not self._live(session, now):
-                            raise LauncherError(
-                                "rented machine expired during launch; etude queue would wait"
-                            )
+                            raise LauncherError("rented machine expired during launch")
                     self._store.link_launch(launch, session.id)
                     excluded_sessions.add(session.id)
                     held = len(self._store.attempts(session=session.id))
@@ -1102,7 +1097,7 @@ class Scheduler:
                 if any(
                     not self._live(self._store.session(a.session), self._clock()) for a in attempts
                 ):
-                    raise LauncherError("capacity expired during launch; etude queue would wait")
+                    raise LauncherError("capacity expired during launch")
                 # Runs and claims become visible together, under the same locks.
                 self._store.launch(
                     records, attempts, launch=launch, clock=self._clock, declaration=declaration
@@ -1305,7 +1300,7 @@ class Scheduler:
             place_owned(pool, allow_refused=True)
         if not placements:
             raise LauncherError(
-                f"cannot launch on {label}: {funding_reason or folder_reason or reason}; etude queue would wait"
+                f"cannot launch on {label}: {funding_reason or folder_reason or reason}"
             )
         return placements
 

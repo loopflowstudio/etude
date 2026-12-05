@@ -85,7 +85,7 @@ def training_jobs(state: ExperimentState) -> list[TrainingJob]:
 """)
     definition = read_experiment(file)
     source = DirectoryStorage(tmp_path / "source")
-    advance(definition, source=source, target=ConfiguredTarget(rent="l4"), queued=True)
+    advance(definition, source=source, target=ConfiguredTarget(rent="l4"))
     assert [r.id for r in b.scheduler.runs()] == ["packs/player@0"]
     queued = MeasuredStorage(source)
     assert observe(queued, "packs").run("player@0").out == ()
@@ -109,7 +109,7 @@ def training_jobs(state: ExperimentState) -> list[TrainingJob]:
     measured = MeasuredStorage(source)
     counts = Counting(b.store, b.service)
     with counts.record():
-        advance(definition, source=measured, target=ConfiguredTarget(rent="l4"), queued=True)
+        advance(definition, source=measured, target=ConfiguredTarget(rent="l4"))
     assert counts.snapshot().provider == 0
     assert counts.snapshot().ssh == 0
     assert [r.id for r in b.scheduler.runs(done=True)] == ["packs/player@0", "packs/belief@0"]
@@ -152,7 +152,7 @@ def training_jobs(state: ExperimentState) -> list[TrainingJob]:
     )
     source.put("packs/player@0/" + MEMBERSHIP, membership.model_dump_json().encode())
     capsys.readouterr()
-    advance(definition, source=source, target=ConfiguredTarget(rent="l4"), queued=True)
+    advance(definition, source=source, target=ConfiguredTarget(rent="l4"))
     assert "packs/belief@0  failed; --job belief --seed 0 --resume" in capsys.readouterr().out
     assert b.scheduler.record(consumer.id) == consumer
     measured = MeasuredStorage(source)
@@ -161,7 +161,6 @@ def training_jobs(state: ExperimentState) -> list[TrainingJob]:
             definition,
             source=measured,
             target=ConfiguredTarget(rent="l4"),
-            queued=True,
             job="belief",
             seed=0,
             resume=True,
@@ -193,12 +192,12 @@ def test_a_pass_leaves_known_runs_alone_and_queues_only_a_new_stage(
     file.write_text(FILE)
     definition = read_experiment(file)
     source = DirectoryStorage(tmp_path / "source")
-    advance(definition, source=source, target=ConfiguredTarget(pool="waiting"), queued=True)
+    advance(definition, source=source, target=ConfiguredTarget(pool="waiting"))
     assert [r.id for r in b.scheduler.runs()] == ["two/base@0", "two/base@1"]
     counts = Counting(b.store, b.service)
     measured = MeasuredStorage(source)
     with counts.record():
-        advance(definition, source=measured, target=ConfiguredTarget(pool="waiting"), queued=True)
+        advance(definition, source=measured, target=ConfiguredTarget(pool="waiting"))
     assert counts.snapshot() == Counts(database=7, http=1)
     assert (measured.listings, measured.requests) == (1, 0)
     assert len(b.scheduler.runs()) == 2
@@ -210,7 +209,7 @@ def test_a_pass_leaves_known_runs_alone_and_queues_only_a_new_stage(
         pass
     measured = MeasuredStorage(source)
     with counts.record():
-        advance(definition, source=measured, target=ConfiguredTarget(pool="waiting"), queued=True)
+        advance(definition, source=measured, target=ConfiguredTarget(pool="waiting"))
     assert counts.snapshot() == Counts(database=32, http=3)
     assert measured.listings == 1
     assert [r.id for r in b.scheduler.runs()] == ["two/base@0", "two/base@1", "two/fine@0"]
@@ -242,7 +241,6 @@ def test_declared_queue_and_resume_leave_an_independent_same_seed_request_alone(
                 experiment,
                 source=source,
                 target=ConfiguredTarget(pool="waiting"),
-                queued=True,
                 job="base",
                 seed=0,
                 resume=resume,
@@ -293,7 +291,6 @@ def test_a_pass_prints_one_line_per_run_in_declared_order(
         read_experiment(file),
         source=DirectoryStorage(tmp_path / "source"),
         target=ConfiguredTarget(),
-        queued=True,
     )
     assert [line for line in capsys.readouterr().out.splitlines() if line.startswith("two/")] == [
         "two/base@0  new, queued",
@@ -306,7 +303,6 @@ def test_a_pass_prints_one_line_per_run_in_declared_order(
         read_experiment(file),
         source=DirectoryStorage(tmp_path / "source"),
         target=ConfiguredTarget(),
-        queued=True,
     )
     assert "two/base@1  new, queued" in capsys.readouterr().out
     assert b.scheduler.limits()[0].committed_usd == 1
@@ -346,7 +342,6 @@ def test_wrong_eval_kind_refuses_before_training_is_submitted(tmp_path: Path) ->
             read_experiment(file),
             source=DirectoryStorage(tmp_path / "source"),
             target=ConfiguredTarget(),
-            queued=True,
         )
 
 
@@ -552,7 +547,7 @@ def eval_jobs(state: ExperimentState) -> list[EvalJob]:
     monkeypatch.setattr("etude.storage.storage_from_uri", lambda uri: measured)
     monkeypatch.setattr("etude.run.storage_from_uri", lambda uri: measured)
     args = [
-        "queue",
+        "launch",
         str(file),
         "--pool",
         "waiting",
@@ -593,7 +588,7 @@ def eval_jobs(state: ExperimentState) -> list[EvalJob]:
     assert "launched_pass_failed" not in quoted.err
 
 
-@pytest.mark.parametrize("command", ["eval", "queue", "launch"])
+@pytest.mark.parametrize("command", ["eval", "launch"])
 @pytest.mark.parametrize("format", ["benchmark", "round_robin"])
 def test_cli_eval_only_file_plays_a_checkpoint_from_another_experiment(
     tmp_path: Path,
@@ -715,7 +710,7 @@ def eval_jobs(state: ExperimentState) -> list[EvalJob]:
     assert code in error and "producer/base@0/out/weights.pt" in error
 
 
-@pytest.mark.parametrize("command", ["eval", "queue", "launch"])
+@pytest.mark.parametrize("command", ["eval", "launch"])
 @pytest.mark.parametrize("format", ["benchmark", "round_robin"])
 def test_eval_refuses_different_artifacts_with_one_checkpoint_key(
     tmp_path: Path, backend: Bench, command: str, format: str, capsys: pytest.CaptureFixture[str]
@@ -757,7 +752,7 @@ def eval_jobs(state):
     assert backend.scheduler.runs(done=True) == ()
 
 
-@pytest.mark.parametrize("command", ["eval", "queue", "launch"])
+@pytest.mark.parametrize("command", ["eval", "launch"])
 def test_a_delivered_match_cannot_hide_another_artifact_under_its_key(
     tmp_path: Path, backend: Bench, command: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -794,7 +789,7 @@ def eval_jobs(state):
     assert backend.scheduler.runs(done=True) == ()
 
 
-@pytest.mark.parametrize("command", ["train", "queue", "launch"])
+@pytest.mark.parametrize("command", ["train", "launch"])
 def test_wrong_training_kind_names_the_file_and_author_type(
     tmp_path: Path, backend: Bench, command: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -806,7 +801,7 @@ def test_wrong_training_kind_names_the_file_and_author_type(
 
 
 @pytest.mark.parametrize("wrapped", [False, True])
-@pytest.mark.parametrize("command", ["eval", "queue", "launch"])
+@pytest.mark.parametrize("command", ["eval", "launch"])
 def test_wrong_eval_kind_names_the_file_and_author_type(
     tmp_path: Path, backend: Bench, command: str, wrapped: bool, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -821,13 +816,11 @@ def test_wrong_eval_kind_names_the_file_and_author_type(
     assert backend.scheduler.runs(done=True) == ()
 
 
-@pytest.mark.parametrize("command", ["queue", "launch"])
 def test_known_run_address_survives_a_changed_job_name(
     tmp_path: Path,
     backend: Bench,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    command: str,
 ) -> None:
     b = backend
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
@@ -850,7 +843,7 @@ def test_known_run_address_survives_a_changed_job_name(
         "config=Command(command='true'), repo=None, max_hours=1)\n"
         "    return RunRequest(id='two/base@0', job=job, seed=0)\n"
     )
-    assert main([command, str(file)]) == 0
+    assert main(["launch", str(file)]) == 0
     assert "two/base@0  queued" in capsys.readouterr().out
     assert [run.id for run in b.scheduler.runs(done=True)] == ["two/base@0"]
 
@@ -886,7 +879,7 @@ def training_jobs() -> list[TrainingJob]:
         )
         / "cancelled.py"
     )
-    assert main(["queue", str(file), "--pool", "waiting"]) == 0
+    assert main(["launch", str(file), "--pool", "waiting"]) == 0
     (queued,) = b.scheduler.runs()
     b.scheduler.cancel(queued.id)
     capsys.readouterr()
@@ -987,16 +980,15 @@ def training_jobs() -> list[TrainingJob]:
     return [TrainingJob(name="base", train=train, config=Config(), max_hours=1)]
 """
     file = checkout(tmp_path / "repo", {"busy.py": recipe}) / "busy.py"
-    assert main(["queue", str(file), "--pool", "busy"]) == 0
+    assert main(["launch", str(file), "--pool", "busy"]) == 0
     assert "busy/base@0  new, queued" in capsys.readouterr().out
     (queued,) = b.scheduler.runs()
     b.scheduler.cancel(queued.id)
     assert b.scheduler.read(queued.id).outcome == "cancelled"
     resume = ["--pool", "busy", "--job", "base", "--seed", "0", "--resume"]
-    for command in ("queue", "launch"):
-        assert main([command, "--help"]) == 0
-        assert "--watch" not in capsys.readouterr().out
-    assert main(["queue", str(file), *resume]) == 0
+    assert main(["launch", "--help"]) == 0
+    assert "--watch" not in capsys.readouterr().out
+    assert main(["launch", str(file), *resume]) == 0
     assert b.scheduler.read(queued.id).phase == "queued"
 
 
@@ -1030,15 +1022,11 @@ def eval_jobs(state: ExperimentState) -> list[EvalJob]:
     return [EvalJob(tournament=tournament, checkpoints=mine, play=play, repo=None, max_hours=1)]
 """)
     definition = read_experiment(file)
-    first = advance(
-        definition, source=source, target=ConfiguredTarget(pool="waiting"), queued=True
-    ).tournaments
+    first = advance(definition, source=source, target=ConfiguredTarget(pool="waiting")).tournaments
     assert [(decision.new, decision.running) for decision in first] == [(0, 0)]
     assert [run.id for run in b.scheduler.runs()] == ["fresh_policy/small@0"]
     # A queued run exists before its first checkpoint; another pass stays safe.
-    queued = advance(
-        definition, source=source, target=ConfiguredTarget(pool="waiting"), queued=True
-    ).tournaments
+    queued = advance(definition, source=source, target=ConfiguredTarget(pool="waiting")).tournaments
     assert [(decision.new, decision.running) for decision in queued] == [(0, 0)]
     assert len(b.scheduler.runs()) == 1
     with open_run(
@@ -1086,7 +1074,6 @@ def training_jobs(state: ExperimentState) -> list[TrainingJob]:
             read_experiment(file),
             source=source,
             target=ConfiguredTarget(pool="waiting"),
-            queued=True,
         ).tournaments
         == ()
     )
@@ -1103,7 +1090,7 @@ def eval_jobs(state: ExperimentState) -> list[EvalJob]:
 """
     )
     decisions = advance(
-        read_experiment(file), source=source, target=ConfiguredTarget(pool="waiting"), queued=True
+        read_experiment(file), source=source, target=ConfiguredTarget(pool="waiting")
     ).tournaments
     assert [(decision.new, decision.running) for decision in decisions] == [(0, 0)]
     assert sorted(run.id for run in b.scheduler.runs()) == [
@@ -1148,7 +1135,6 @@ def eval_jobs(state: ExperimentState) -> list[EvalJob]:
             read_experiment(file),
             source=source,
             target=ConfiguredTarget(rent="l4"),
-            queued=True,
         )
     assert "over_budget/large@0  new, not queued: limit $1.50" in capsys.readouterr().out
     assert b.scheduler.runs() == ()

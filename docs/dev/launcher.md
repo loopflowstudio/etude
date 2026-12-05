@@ -162,7 +162,7 @@ All launcher state lives in Postgres and is accessed through Etude Server
   `/experiments/NAME`, `/machines`, `GET /api/status` and `etude status` warn
   when work is waiting and no pass has completed in 30 seconds.
 
-The functions in `etude.launch.client` (`queue`, `launch`, `quote`, `status`,
+The functions in `etude.launch.client` (`launch`, `quote`, `status`,
 `wait`, `cancel`, `logs`, `fetch`, `usage`, `standing`, `limit`, `limits` and
 `default`) talk to `ETUDE_SERVER_URL` over HTTP. `standing()` returns `()` only
 when `ETUDE_SERVER_URL` is unset so `etude.experiment.observe()` works offline;
@@ -323,7 +323,7 @@ target or branches from a completed run, making a new run with a parent.
 
 A run that ended unfinished, because it failed, was cancelled, or used up its
 hours, dollars or attempts, is given another attempt with `etude run
-job.py --resume`. Use `etude queue job.py --resume` to record one retry and
+job.py --resume`. Use `etude launch job.py --resume` to record one retry and
 return while it waits for capacity. The attempt runs the file's current
 commit, which is what a fixed bug needs; the attempt records that commit. The
 run keeps its id, seed, config, out and checkpoint ordinals, and the job's
@@ -338,7 +338,7 @@ nothing recorded about the run.
 Run addresses print as `EXPERIMENT/JOB@SEED`, in full; a run stored under a shorter spelling keeps it. Commands accept that address;
 `etude status RUN --experiment EXPERIMENT` and `etude continue --run RUN --experiment
 EXPERIMENT --until clock=value` also accept the run id alone.
-`etude launch FILE --resume` and `etude queue FILE --resume` resume the selection from their `--experiment`,
+`etude launch FILE --resume` resumes the selection from its `--experiment`,
 `--job` and `--seed` flags. `--job` and `--seed` select declarations from the
 file; neither names a new job or seed. Use `--experiment` for a new variant.
 
@@ -663,7 +663,7 @@ provisioning and execution, while provisioners and workers remain independent.
 
 - **Reconciler.** `reconciler/advance.py` reads declarations, observes state
   through `client.standing(experiment)` and storage, checks any stored limit
-  through `client.limit(experiment)`, and calls `launch` or `queue` for new
+  through `client.limit(experiment)`, and calls `launch` for new
   work. It holds nothing between passes. Declaration reading, smoke (running
   `etude.launch.worker.attempts.run()` directly in a temporary directory with
   zero database and zero server) and local composition live beside it.
@@ -859,14 +859,14 @@ transfer observation, depending on the command.
 | Kind | Commands | Allowed dependency | Expected result |
 | --- | --- | --- | --- |
 | Read | `status`, `runs`, `logs`, `pools`, `ondemands`, `machines`, `providers`, `storages`, `availability`, `usage`, `limits` | one HTTP request to Etude Server (zero provider/bucket calls) | immediate answer with freshness |
-| Ask | `queue`, `launch`, `cancel`, `terminate`, `rent`, `pool` and `ondemand` mutations, `machine off`, `machine on`, `limit set`, `limit unset`, `default`, `provider set`, `storage add` | Etude Server HTTP API | recorded intent and an id where applicable |
-| Wait | `run`, `wait`, `launch --quote`, `fetch`, `logs --follow`, `source`, `continue`, `report`, `push experiment`, `machine join`, `worker`, `server run`, `server provisioner` | server polling, buckets, git or long-lived loops (with an optional time limit) | completion or the limit |
+| Ask | `launch`, `cancel`, `terminate`, `rent`, `pool` and `ondemand` mutations, `machine off`, `machine on`, `limit set`, `limit unset`, `default`, `provider set`, `storage add` | Etude Server HTTP API | recorded intent and an id where applicable |
+| Wait | `run`, `wait`, `fetch`, `logs --follow`, `source`, `continue`, `report`, `push experiment`, `machine join`, `worker`, `server run`, `server provisioner` | server polling, buckets, git or long-lived loops (with an optional time limit) | completion or the limit |
 
 An experiment file's `training_jobs()` and `eval_jobs(state)` are input
-functions, not launcher commands. `queue` and `launch` stay asks for a file that
-takes no state; for one whose declarations take `state` they read the source
-once before recording. `fetch` reads the latest attempt's location from
-`GET /api/outputs?run=RUN`, then resolves and verifies the file using the
+functions, not launcher commands. `launch` reads the source before recording
+the next pass. It does not wait for placement. `launch --quote` only previews
+placement and never records an ask. `fetch` reads the latest attempt's
+location from `GET /api/outputs?run=RUN`, then resolves and verifies the file using the
 laptop's own bucket credentials. The provisioner also uses the session's
 stored location when collecting logs or restoring a run, even if its pool
 or machine now points elsewhere. An input's unsigned locator can select an

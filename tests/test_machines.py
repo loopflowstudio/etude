@@ -1595,7 +1595,7 @@ def test_thin_client_launches_cancels_waits_and_reads_limits(
         (placed,) = client.quote([RunRequest(job=greet)], "mini").machines
         assert placed.machine == "mini-host"
         (run,) = client.launch(greet, "mini")
-        (waiting,) = client.queue(idle, "mini")
+        (waiting,) = client.launch(idle, "mini")
         assert client.cancel(waiting).outcome == "cancelled"
         (limit,) = client.limits()
         assert limit.experiment == "demo" and limit.max_usd == 2
@@ -1703,7 +1703,7 @@ def test_thin_cli_reads_and_asks_about_runs_through_etude_server(
         greet = Job(command="echo hello", max_hours=1, experiment="demo", name="greet")
         (run,) = client.launch(greet, "mini")
         _until(pool.step, lambda: client.logs(run=run).settled)
-        (waiting,) = client.queue(greet.model_copy(update={"name": "idle"}), "mini")
+        (waiting,) = client.launch(greet.model_copy(update={"name": "idle"}), "mini")
         pool.scheduler.add_storage(
             Storage(name="bucket", provider="s3", bucket="b", prefix="p", region="us-west-2")
         )
@@ -1947,7 +1947,7 @@ def test_thin_gpu_launches_through_a_stored_ondemand_from_one_status_read(
         capsys.readouterr()
         rental = AutomaticRental("l4", provider=None, spot=False, source=None)
         assert rental.preview(runs).max_usd is not None
-        (run,) = rental.submit(runs, "demo", queued=True)
+        (run,) = rental.submit(runs)
         assert "runpod  NVIDIA L4  $0.5/hour  rentable now" in capsys.readouterr().out
         # The launch names the stored on-demand; the provisioner rents, never this computer.
         assert pool.scheduler.record(run).launch.rent == "l4"

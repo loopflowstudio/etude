@@ -153,12 +153,12 @@ def training_jobs():
     return [TrainingJob(train=train_command, runtime=RUNTIME, config=Command(command='true'), name=name, seeds=(0, 7), max_hours=1, repo=None) for name in ('small', 'wide')]
 """
         )
-        assert main(["queue", str(file), "--job", "wide", "--seed", "7"]) == 0
+        assert main(["launch", str(file), "--job", "wide", "--seed", "7"]) == 0
         assert "sweep/wide@7  new, queued" in capsys.readouterr().out
         assert main(["status", "sweep/wide@7"]) == 0
         assert "queued" in capsys.readouterr().out
         assert main(["logs", "--run", "sweep/wide@7"]) == 0
-        assert main(["queue", str(file), "--job", "wide", "--seed", "7"]) == 0
+        assert main(["launch", str(file), "--job", "wide", "--seed", "7"]) == 0
         assert "wide@7  queued" in capsys.readouterr().out
         assert main(["status", "sweep@7"]) == 1
         assert "no run named 'sweep@7'" in capsys.readouterr().err
@@ -304,11 +304,11 @@ def test_local_declarations_need_no_hours_or_git_but_submission_and_smoke_do(
     data = read(tmp_path / "home/track", "sweep", "wide@0")
     assert data.rows == 4
     assert all(writer.commit is None for writer in data.writers)
-    for command in ("launch", "queue", "smoke"):
+    for command in ("launch", "smoke"):
         assert main([command, str(file)]) == 1
         assert "needs max_hours" in capsys.readouterr().err
     file.write_text(SELECTION.replace("name=name, seeds=", "max_hours=1, name=name, seeds="))
-    for command in ("launch", "queue", "smoke"):
+    for command in ("launch", "smoke"):
         assert main([command, str(file)]) == 1
         assert "no git checkout" in capsys.readouterr().err
 

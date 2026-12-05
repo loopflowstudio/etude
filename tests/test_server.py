@@ -3860,7 +3860,7 @@ def report() -> Report:
         url = server.url + "/experiments/queued/report"
         for seed, title in enumerate(("Original title", "Revised title")):
             recipe.write_text(declaration % (command, title))
-            assert main(["queue", str(recipe), "--source", str(source), "--seed", str(seed)]) == 0
+            assert main(["launch", str(recipe), "--source", str(source), "--seed", str(seed)]) == 0
             recipe.unlink()
             address = f"queued/base@{seed}"
             (status,) = scheduler.wait(address, every=0.05, timeout=30)

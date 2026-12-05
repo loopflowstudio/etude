@@ -1015,8 +1015,7 @@ class PostgresLauncherStore(LauncherStore):
                 terms=terms,
             )
         except LauncherError as error:
-            reason = str(error).removesuffix("; etude queue would wait")
-            raise EtudeError("quote_unavailable", 409, detail=reason) from error
+            raise EtudeError("quote_unavailable", 409, detail=str(error)) from error
         return ControlQuote(
             machines=quote.machines,
             limit_usd=quote.limit_usd,

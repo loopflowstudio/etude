@@ -322,7 +322,6 @@ def _follow(
                     source=source,
                     given=given,
                     target=target,
-                    queued=bool(active),
                     retry_failed=retry_failed,
                     scoped=scoped,
                     retained=observed.runs,

@@ -117,9 +117,7 @@ class AutomaticRental:
     def submit(
         self,
         runs: list[RunRequest],
-        experiment: str,
         *,
-        queued: bool,
         declaration: ExperimentCapture | None = None,
     ) -> tuple[str, ...]:
         remaining()

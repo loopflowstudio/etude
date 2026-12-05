@@ -20,9 +20,7 @@ class LaunchTarget(Protocol):
     def submit(
         self,
         runs: list[RunRequest],
-        experiment: str,
         *,
-        queued: bool,
         declaration: ExperimentCapture | None = None,
     ) -> tuple[str, ...]: ...
 
@@ -73,13 +71,10 @@ class ConfiguredTarget:
     def submit(
         self,
         runs: list[RunRequest],
-        experiment: str,
         *,
-        queued: bool,
         declaration: ExperimentCapture | None = None,
     ) -> tuple[str, ...]:
-        submit = client.queue if queued else client.launch
-        return submit(runs, self.pool, rent=self.rent, declaration=declaration)
+        return client.launch(runs, self.pool, rent=self.rent, declaration=declaration)
 
 
 def _ondemand(ondemands: Sequence[OnDemand], name: str) -> OnDemand:

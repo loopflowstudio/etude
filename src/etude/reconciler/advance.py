@@ -129,7 +129,6 @@ def advance(
     target: LaunchTarget | None = None,
     directory: Path | str | None = None,
     retry_failed: bool = False,
-    queued: bool = False,
     quote: bool = False,
     smoke_file_first: bool = False,
     given: Sequence[str] = (),
@@ -392,7 +391,7 @@ def advance(
                 if origin
                 else None
             )
-            submitted = target.submit(planned, experiment.name, queued=queued, declaration=captured)
+            submitted = target.submit(planned, declaration=captured)
             placed: dict[str | None, Standing] = {
                 item.record.id: item for item in client.standing(experiment.name)
             }

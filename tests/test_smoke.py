@@ -115,7 +115,7 @@ def test_a_passing_smoke_queues_and_its_runs_record_it(
     server: Served, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     file = experiment(tmp_path / "lab")
-    assert main(["queue", str(file), "--seeds", "2", "--smoke"]) == 0
+    assert main(["launch", str(file), "--seeds", "2", "--smoke"]) == 0
     said = capsys.readouterr()
     out, err = said.out, said.err
     # Two seeds of one job are smoked once; the seating plays each deal once.
@@ -186,7 +186,7 @@ def test_a_job_without_a_smoke_form_is_reported_and_queues_as_before(
     server: Served, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     file = experiment(tmp_path / "lab")
-    assert main(["queue", str(file), "--tiny", "", "--smoke"]) == 0
+    assert main(["launch", str(file), "--tiny", "", "--smoke"]) == 0
     said = capsys.readouterr()
     assert "smoke train ppo: not smoked (no smoke form)" in said.err
     (id,) = _ids(said.out)
@@ -197,7 +197,7 @@ def test_a_job_without_a_smoke_form_beside_one_with_it_is_not_recorded_passed(
     server: Served, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     file = experiment(tmp_path / "lab")
-    assert main(["queue", str(file), "--bare", "--smoke"]) == 0
+    assert main(["launch", str(file), "--bare", "--smoke"]) == 0
     said = capsys.readouterr()
     assert "smoke train plain: not smoked (no smoke form)" in said.err
     ppo, plain = (server.scheduler.record(id) for id in _ids(said.out))
@@ -219,7 +219,7 @@ def test_a_tiny_job_that_saves_no_checkpoint_leaves_eval_not_smoked(
     server: Served, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     file = experiment(tmp_path / "lab")
-    assert main(["queue", str(file), "--tiny", "1 unsaved", "--smoke"]) == 0
+    assert main(["launch", str(file), "--tiny", "1 unsaved", "--smoke"]) == 0
     said = capsys.readouterr()
     assert "smoke train ppo: passed in" in said.err and "(0 checkpoints)" in said.err
     assert "smoke eval: not smoked (no checkpoints)" in said.err
@@ -233,7 +233,7 @@ def test_without_smoke_a_broken_tiny_job_queues_unsmoked(
     server: Served, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     file = experiment(tmp_path / "lab")
-    assert main(["queue", str(file), "--tiny", "1 diverge"]) == 0
+    assert main(["launch", str(file), "--tiny", "1 diverge"]) == 0
     said = capsys.readouterr()
     assert "smoke" not in said.err
     (id,) = _ids(said.out)

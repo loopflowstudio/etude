@@ -226,7 +226,7 @@ def test_a_training_job_calls_its_function_with_its_typed_config(
     )
     (run,) = read_training_jobs(repo / "experiments" / "job.py", ["--python", job_python])
     assert run.job.repo == str(repo)
-    (launched,) = client.queue(run)
+    (launched,) = client.launch(run)
     (status,) = client.wait(launched, every=0.05, timeout=60)
     text = job_text(client.logs(run=launched))
     assert status.outcome == "succeeded", text
@@ -612,7 +612,7 @@ from etude.train.tracking import track
         max_attempts=1,
         runtime=Runtime(python=job_python),
     )
-    (run,) = client.queue(job.model_copy(update={"experiment": "pilot"}))
+    (run,) = client.launch(job.model_copy(update={"experiment": "pilot"}))
     (status,) = client.wait(run, every=0.05, timeout=30)
     assert (status.outcome, status.attempts, status.usd) == ("succeeded", 1, Decimal(0)), str(
         client.logs(run=run)

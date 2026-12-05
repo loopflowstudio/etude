@@ -9,7 +9,7 @@ import pytest
 
 from etude.cli import main
 from etude.errors import LauncherError
-from etude.launch.client import launch, queue, wait
+from etude.launch.client import launch, wait
 from etude.launch.errors import LaunchError, Refused
 from etude.launch.records import Offer, OnDemand, Pool, Stale
 from etude.launch.scheduler.loop import Scheduler
@@ -82,7 +82,7 @@ def test_queue_uses_an_added_machine(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("several", [False, True])
-def test_cli_queue_records_the_choice(
+def test_cli_launch_records_the_choice(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -101,7 +101,7 @@ def training_jobs(): return TrainingJob(train=train_command, runtime=RUNTIME, co
         assert (
             main(
                 [
-                    "queue",
+                    "launch",
                     str(path),
                     "--rent",
                     "l4",
@@ -126,16 +126,16 @@ def training_jobs(): return TrainingJob(train=train_command, runtime=RUNTIME, co
         assert b.service.creates == (2 if several else 1)
 
 
-def test_public_queue_functions_run_on_the_default_pool(
+def test_public_launch_runs_on_the_default_pool(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     with served(tmp_path, monkeypatch):
-        (one,) = queue(
+        (one,) = launch(
             Job(command="echo queued", experiment="demo", max_hours=0.01, max_usd=Decimal(1))
         )
         assert wait(one, every=0.05, timeout=30)[0].outcome == "succeeded"
-        ids = queue(
+        ids = launch(
             Job(command="true", experiment="demo", max_hours=0.01, max_usd=Decimal(1)).runs(1, 2)
         )
         assert all(s.outcome == "succeeded" for s in wait(*ids, every=0.05, timeout=30))
@@ -183,7 +183,7 @@ def test_launch_refuses_without_recording(tmp_path: Path, reason: str) -> None:
             raise RuntimeError("provider has no capacity")
 
         b.service.offer = unavailable  # type: ignore[method-assign]
-    with pytest.raises(LauncherError, match=expected + ".*etude queue"):
+    with pytest.raises(LauncherError, match=expected):
         b.scheduler.launch(selected.runs(1, 2), pool, rent=rent)
     assert b.store.runs() == ()
     assert b.store.sessions() == ()
@@ -426,10 +426,9 @@ def test_launch_confirms_first_wave_before_delivering_any_work(tmp_path: Path) -
     assert len(b.service.sessions) == 2
 
 
-@pytest.mark.parametrize("queued", [False, True])
 @pytest.mark.parametrize("listed", [False, True])
 def test_seeded_jobs_expand_equally_for_file_and_python_clients(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, queued: bool, listed: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, listed: bool
 ) -> None:
     b = bench()
     with operating(b.url, monkeypatch):
@@ -444,10 +443,9 @@ def training_jobs() -> Job:
         )
         expected = read_training_jobs(file)
         job = expected[0].job
-        submit = queue if queued else launch
         # An explicit request remains independent of the Job's declared repetitions.
         explicit = RunRequest(job=job, id="chosen/explicit", seed=42, params={"width": 64})
-        ids = submit([job, explicit] if listed else job, rent="l4")
+        ids = launch([job, explicit] if listed else job, rent="l4")
         records = [b.scheduler.record(identity) for identity in ids]
         assert [(record.id, record.seed) for record in records[:2]] == [
             (request.id, request.seed) for request in expected
@@ -460,14 +458,12 @@ def training_jobs() -> Job:
             )
 
 
-@pytest.mark.parametrize("queued", [False, True])
-def test_singular_python_clients_use_the_jobs_declared_seed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, queued: bool
+def test_singular_python_launch_uses_the_jobs_declared_seed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     b = bench()
     with operating(b.url, monkeypatch):
-        submit = queue if queued else launch
-        (identity,) = submit(
+        (identity,) = launch(
             Job(
                 command="train",
                 experiment="lab",

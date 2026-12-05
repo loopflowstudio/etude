@@ -67,7 +67,6 @@ from etude.s3 import open_bucket
 from etude.spec import Job, Record, RunRequest, expand_runs
 
 __all__ = (
-    "queue",
     "launch",
     "quote",
     "status",
@@ -376,17 +375,6 @@ def _experiment(runs: Sequence[RunRequest]) -> str:
     return experiment
 
 
-def queue(
-    runs: RunRequest | Job | Sequence[RunRequest | Job],
-    pool: str | None = None,
-    *,
-    rent: str | None = None,
-    declaration: ExperimentCapture | None = None,
-) -> tuple[str, ...]:
-    """Record runs to start when their target has room."""
-    return server().launch(runs, pool, rent=rent, declaration=declaration)
-
-
 def launch(
     runs: RunRequest | Job | Sequence[RunRequest | Job],
     pool: str | None = None,
@@ -394,7 +382,7 @@ def launch(
     rent: str | None = None,
     declaration: ExperimentCapture | None = None,
 ) -> tuple[str, ...]:
-    """Etude Server admits every launch as an ask, so this queues like `queue`."""
+    """Queue runs on Etude Server and return their addresses without waiting for placement."""
     return server().launch(runs, pool, rent=rent, declaration=declaration)
 
 

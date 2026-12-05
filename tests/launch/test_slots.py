@@ -359,7 +359,7 @@ def test_a_real_worker_runs_two_slots_at_once_with_their_own_outputs(
     meet.mkdir()
     job = Job(experiment="capacity", command=RENDEZVOUS.format(meet=meet), max_hours=0.1)
     with served(tmp_path, monkeypatch, slots=2) as running:
-        runs = client.queue(job.runs(1, 2), "local")
+        runs = client.launch(job.runs(1, 2), "local")
         statuses = client.wait(*runs, every=0.05, timeout=20)
         assert [s.outcome for s in statuses] == ["succeeded"] * 2
         first, second = (running.scheduler.attempts(run)[0] for run in runs)

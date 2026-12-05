@@ -207,7 +207,7 @@ def test_a_killed_build_leaves_no_receipt_and_is_built_again(
         ' else touch "$ETUDE_PREPARED_DIR/partial"; sleep 5; fi'
     )
     prepare = Preparation(command=command, paths=("lock.txt",))
-    (run,) = client.queue(_job(repo, count, prepare=prepare, command="true", max_attempts=2))
+    (run,) = client.launch(_job(repo, count, prepare=prepare, command="true", max_attempts=2))
     for _ in range(300):
         partial = [p for p in home().glob("*/partial")] if home().exists() else []
         if partial:
