@@ -169,6 +169,8 @@ def test_a_failing_step_submits_nothing_and_is_named(
     summary = err.rsplit("\netude:", 1)[-1]
     assert f"smoke {step}" in summary and said in summary
     assert summary.rstrip().endswith("nothing was submitted")
+    if step == "train":
+        assert "1 updates diverged" in err  # the job's own output, from its attempt's log
     assert default().runs(done=True) == ()
 
 
