@@ -30,3 +30,9 @@
 
 ## 27. `--gpu` against Etude Server matches stored on-demands loosely (2h)
 Assumed: a stored on-demand serves `--gpu G` when its provider kind, provider GPU name, `gpu_count == 1`, spot flag and storage match; its image, price ceiling, slots and allowances are its owner's choice. Nothing is created from the laptop; the refusal prints the commands to add one. Reversible: tighten `AutomaticRental._matches`.
+
+## 28. Without a server, `standing()` is empty and other client calls raise (3b)
+Assumed: `client.standing()` returns `()` when `ETUDE_SERVER_URL` is unset (nothing was launched), while every other module function raises the setup guidance from `client.server()`. Direct `etude train` no longer consults a local launcher's allocations. Reversible: make `standing()` raise too.
+
+## 29. `etude availability` is a read with no `--timeout` (3b)
+Assumed: it answers from the provisioner's cached offer in one request, so it is `Kind.read` and its `--timeout` option is gone. Ondemand listings show no safeguards (Web holds no provider driver), as 2d already chose.
