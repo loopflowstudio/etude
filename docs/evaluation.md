@@ -224,8 +224,8 @@ play omitted stays empty for that match.
 
 Tournaments in the same experiment and environment share matches. A queued or
 running worker records its own tournament. When another tournament covers the
-whole schedule, the controller can record it after submitting launches or
-finishing local play. The controller prints `recorded` for each record it writes.
+whole schedule, the CLI can record it after Etude Server admits the launches or
+after local play finishes. The CLI prints `recorded` for each record it writes.
 If a write fails, the command still prints the submitted run addresses.
 `--quote` leaves storage untouched.
 

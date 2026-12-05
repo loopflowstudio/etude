@@ -602,9 +602,10 @@ attributed from the hourly ledger. See
 An unfinished paid run commits the greater of its attributed spend and its
 job's `max_usd`. A finished run commits its attributed spend. Training,
 evaluation, retries, continuations and smoke stages all count. A resume
-reserves any increase over the run's current commitment. Owned-only launches
-ask for zero dollars. Idle time on hand-rented machines, storage, transfers
-and unlabelled runs fall outside the total.
+reserves any increase over the run's current commitment. Launches to an
+owned-only pool ask for zero dollars, even when that pool is the default.
+Idle time on hand-rented machines, storage, transfers and unlabelled runs
+fall outside the total.
 
 `run`, `status`, `machines` and `limits` show positive costs below one cent.
 A live run's estimate can fall when the scheduler learns that its attempt

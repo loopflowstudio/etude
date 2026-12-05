@@ -36,7 +36,12 @@ class ConfiguredTarget:
     def limit(self, experiment: str) -> ExperimentLimit | None:
         if self.rent is None and self.pool is not None:
             return None
-        return client.limit(experiment)
+        limit = client.limit(experiment)
+        if limit is not None and self.pool is None and self.rent is None:
+            # A ceiling applies to the default target only if it rents.
+            if client.server().overview().default_target.rent is None:
+                return None
+        return limit
 
     def preview(self, runs: list[RunRequest]) -> Quote:
         return client.quote(runs, self.pool, rent=self.rent, refresh=self.refresh_quote)
