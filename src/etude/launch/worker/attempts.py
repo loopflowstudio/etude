@@ -60,7 +60,6 @@ from etude.launch.records import Output, Prepared
 from etude.launch.runtime import PROBE, find_python, select_runtime
 from etude.launch.schemas import ConsoleTail, Finished, Packet, Work, read_progress
 from etude.launch.storage.files import append_usage, digest, write
-from etude.launch.storage.transport import attribute, emit, observe
 from etude.launch.worker.prepared import key, prepare
 from etude.publisher import AttemptPublisher, AttemptState
 from etude.push import ConsoleObservation, ServerGrantTarget
@@ -74,6 +73,7 @@ from etude.records import (
     read_result,
 )
 from etude.spec import Input, Record, Runtime, number
+from etude.transport import attribute, emit, observe
 
 # Set when the worker is told to end: running phases stop as they would at SIGTERM.
 _halt = threading.Event()

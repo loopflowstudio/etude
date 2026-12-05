@@ -33,10 +33,11 @@ report locally before launching. No smoke rents compute, though your own game
 code can still call paid APIs. The tiny training run uses the job's
 `max_hours` if set and has a one-hour allowance if omitted.
 
-Install `etude-sdk[controller]` for launching and S3/R2 bucket access. For an
-`r2://` delivery source, supply `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and
-`R2_SECRET_ACCESS_KEY`, plus `R2_API_TOKEN` for granting rented machines
-temporary access.
+Launching and S3/R2 bucket access work in the base `etude-sdk` install; install
+`etude-sdk[controller]` for Google Colab. S3 and EC2 use the
+[AWS credential sources](tracking.md#storage) Etude reads; R2 uses
+`R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`, plus
+`R2_API_TOKEN` for granting rented machines temporary access.
 
 ## Running an experiment
 
@@ -300,8 +301,9 @@ uv run etude run experiment.py --gpu L4
   spaces and hyphens, so `rtx4090` matches `4090`).
 - **Source.** Resolved from `--source`, else `ETUDE_STORAGE`, else the sole
   stored storage. Pass either a stored storage name or an `s3://bucket/prefix`
-  or `r2://bucket/prefix` URI. An S3 region comes from `AWS_REGION` or
-  `AWS_DEFAULT_REGION`. `ETUDE_STORAGE` applies only to `etude run --gpu`.
+  or `r2://bucket/prefix` URI. When launching with an S3 URI that has no
+  configured storage record, set `AWS_REGION` (or `AWS_DEFAULT_REGION`) to
+  the bucket's region. `ETUDE_STORAGE` applies only to `etude run --gpu`.
   Configured targets deliver to their configured storage. Set up bucket
   credentials as described in [tracking](tracking.md#storage).
 - **Provider selection.** When new work needs a machine, `etude run --gpu`
@@ -329,7 +331,7 @@ uv run etude run experiment.py --gpu L4
 | RunPod | `runpod` | `RUNPOD_API_KEY` | `"NVIDIA L4"` | no |
 | Vast.ai | `vast` | `VAST_API_KEY` | `"RTX 4090"` | yes |
 | Lium | `lium` | `LIUM_API_KEY`, `LIUM_SSH_PUBLIC_KEY` | `"RTX 5090"` | yes |
-| AWS EC2 | `ec2` | the `AWS_*` keys your S3 storage uses | `L4` | yes |
+| AWS EC2 | `ec2` | the [AWS credentials](tracking.md#storage) your S3 storage uses | `L4` | yes |
 | Lambda Cloud | `lambda` | `LAMBDA_API_KEY`, `LAMBDA_TERMINATE_KEY` | `"A10 (24 GB PCIe)"` | no |
 | Google Colab | `colab` | `gcloud` ADC (`colaboratory` scope) or [Colab OAuth credentials](dev/providers.md#google-colab) | `L4` | no |
 

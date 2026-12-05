@@ -14,7 +14,7 @@ from hashlib import sha256
 from typing import Literal, get_args
 
 from etude.deadline import remaining
-from etude.errors import LauncherError, sanitize
+from etude.errors import EtudeError, LauncherError, sanitize
 from etude.launch import client
 from etude.launch.commands import ProviderKind
 from etude.launch.provisioner.gpus import canonical_gpu, gpu_for
@@ -33,10 +33,12 @@ from etude.launch.records import (
 from etude.launch.remote_controller import retained_scheduler
 from etude.launch.scheduler.placement import quote_new_rental
 from etude.launch.source import freeze
-from etude.launch.storage.s3 import _send, longest_grant, open_bucket, require_grant_credentials
+from etude.launch.storage.bucket import longest_grant
 from etude.push import ExperimentCapture
+from etude.s3 import open_bucket, require_grant_credentials
 from etude.spec import RunRequest
 from etude.storage_timeout import StorageUnavailable
+from etude.transport import send_http
 
 
 @dataclass(frozen=True)
@@ -131,7 +133,7 @@ class AutomaticRental:
     ) -> tuple[str, ...]:
         remaining()
         require_spending_limit(experiment, client.limit(experiment))
-        require_grant_credentials(self.storage)
+        require_grant_credentials(self.storage.provider)
         if self._bound is not None:
             rental = self._bound
             offer = None
@@ -267,13 +269,15 @@ class AutomaticRental:
                         )
                     choices.append(Candidate(kind, gpu, rental=rental, reason=reason))
                     continue
-                bucket = open_bucket(self.storage)
+                bucket = open_bucket(
+                    self.storage.bucket, self.storage.provider, region=self.storage.region
+                )
                 offer = service.machines(
                     rental.account,
                     ondemand.template,
                     bucket,
                     self.storage,
-                    _send,
+                    send_http,
                 ).offer()
                 remaining()
                 problem = refusal(ondemand, count, offer)
@@ -282,7 +286,7 @@ class AutomaticRental:
                 )
             except TimeoutError:
                 raise
-            except (OSError, LauncherError, StorageUnavailable, ValueError) as failure:
+            except (EtudeError, OSError, LauncherError, StorageUnavailable, ValueError) as failure:
                 remaining()
                 choices.append(
                     Candidate(kind, gpu, reason=sanitize(str(failure) or type(failure).__name__))

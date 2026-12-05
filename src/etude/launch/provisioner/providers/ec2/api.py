@@ -13,12 +13,12 @@ from urllib.parse import urlencode
 
 from pydantic import AliasPath, Field, ValidationError
 
-from etude.errors import sanitize
-from etude.launch.aws import Keys, Signer
+from etude.aws import Credentials, Keys, Signer
+from etude.errors import EtudeError, sanitize
 from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.records import GPU, MachineTemplate, Offer
-from etude.launch.storage.transport import HTTPReply, Send
 from etude.spec import Record
+from etude.transport import HTTPReply, Send
 
 # One week of us-west-2 L4 prices moved within this margin over a day.
 SPOT_HEADROOM = Decimal("1.10")
@@ -125,15 +125,20 @@ def location(template: MachineTemplate, storage_region: str | None) -> tuple[str
 
 
 class EC2API:
-    def __init__(self, keys: Keys, region: str, send: Send) -> None:
-        self.keys, self.region, self.send = keys, region, send
+    def __init__(self, keys: Keys | Credentials, region: str, send: Send) -> None:
+        self._credentials, self.region, self.send = keys, region, send
 
     def _post(
         self, service: str, region: str, host: str, body: bytes, headers: dict[str, str]
     ) -> HTTPReply:
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-        signed = Signer(self.keys, region).request(
-            "POST", host, "", stamp, service, body, None, headers
+        credentials = self._credentials
+        try:
+            keys = credentials.keys() if isinstance(credentials, Credentials) else credentials
+        except EtudeError as error:
+            raise ProviderUnavailable(str(error), fix=error.fix) from None
+        signed = Signer(keys, region).request(
+            "POST", host, "/", stamp, service, body, None, headers
         )
         return self.send("POST", signed.url, body, signed.headers)
 

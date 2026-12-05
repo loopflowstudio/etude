@@ -11,10 +11,8 @@ import statistics
 import time
 from pathlib import Path
 
-import boto3  # type: ignore[import-untyped]
 import numpy as np
 import pytest
-from moto import mock_aws
 
 from etude.block_file import block_key
 from etude.page import build
@@ -25,7 +23,7 @@ from etude.train.manifest import Index
 from etude.train.read import buckets, read
 from etude.train.records import Time
 from tests.experiments import experiment_file
-from tests.run.storage import MeasuredStorage
+from tests.run.storage import MeasuredStorage, MemoryBucket
 from tests.train.tracking import open_run
 
 pytestmark = pytest.mark.skipif(
@@ -101,94 +99,92 @@ def test_chart_read_time(tmp_path: Path) -> None:
 @pytest.mark.parametrize("rows", [500_000, 5_000_000])
 @pytest.mark.parametrize("backend", ["directory", "s3"])
 def test_store_measurement(tmp_path: Path, rows: int, backend: str) -> None:
-    """A reproducible 20-metric run; moto measures transport volume, not S3 latency."""
-    with mock_aws():
-        storage: Storage
+    """A reproducible 20-metric run; count bucket requests and bytes."""
+    storage: Storage
+    if backend == "s3":
+        client = MemoryBucket("etude-measure")
+        storage = S3Storage(client.bucket)
+    else:
+        storage = DirectoryStorage(tmp_path)
+    prefix = run_prefix("read")
+    writer = "abcdef123456"
+    size = 0
+    started = time.perf_counter()
+    files = 0
+    for sequence, start in enumerate(range(0, rows, 32768)):
+        x = np.arange(start, min(start + 32768, rows), dtype=np.float64)
+        table = Columns(
+            writer=writer,
+            first=sequence,
+            last=sequence,
+            wall_ms=(x * 100).astype("<i8"),
+            clocks={"updates": x, "training_seconds": x * 0.1},
+            series={
+                (f"rl/metric_{i}", "metric"): Series(rows=None, data=np.sin(x / (i + 1)))
+                for i in range(METRICS)
+            },
+        )
+        body = encode(table)
+        size += len(body)
+        key = prefix + block_key(2, sequence, sequence, writer)
+        storage.put(key, body)
         if backend == "s3":
-            client = boto3.client("s3", region_name="us-east-1")
-            client.create_bucket(Bucket="etude-measure")
-            storage = S3Storage("etude-measure", client=client)
-        else:
-            storage = DirectoryStorage(tmp_path)
-        prefix = run_prefix("read")
-        writer = "abcdef123456"
-        size = 0
-        started = time.perf_counter()
-        files = 0
-        for sequence, start in enumerate(range(0, rows, 32768)):
-            x = np.arange(start, min(start + 32768, rows), dtype=np.float64)
-            table = Columns(
-                writer=writer,
-                first=sequence,
-                last=sequence,
-                wall_ms=(x * 100).astype("<i8"),
-                clocks={"updates": x, "training_seconds": x * 0.1},
-                series={
-                    (f"rl/metric_{i}", "metric"): Series(rows=None, data=np.sin(x / (i + 1)))
-                    for i in range(METRICS)
-                },
-            )
-            body = encode(table)
-            size += len(body)
-            key = prefix + block_key(2, sequence, sequence, writer)
-            storage.put(key, body)
-            if backend == "s3":
-                DirectoryStorage(tmp_path).put(key, body)
-            files += 1
-        Index(tmp_path / prefix, writer).write()
-        if backend == "s3":
-            for manifest in sorted((tmp_path / prefix / "metrics").glob("*.json")):
-                storage.put(prefix + f"metrics/{manifest.name}", manifest.read_bytes())
-        declaration = RunRecord(id="read", experiment="measure", clocks=CLOCKS)
-        storage.put(prefix + "run.json", declaration.model_dump_json().encode())
-        written = time.perf_counter() - started
-        measured = MeasuredStorage(storage)
-        started = time.perf_counter()
-        data = read(measured, "measure", "read")
-        loaded = time.perf_counter() - started
-        metadata_bytes = measured.bytes
-        metadata_requests = measured.requests
-        started = time.perf_counter()
-        reduced = data.chart("rl/metric_3", "updates")
-        charted = time.perf_counter() - started
-        chart_bytes = measured.bytes - metadata_bytes
-        chart_requests = measured.requests - metadata_requests
-        before_bytes, before_requests = measured.bytes, measured.requests
-        started = time.perf_counter()
-        zoom_span = (rows * 0.4, rows * 0.5)
-        zoom = data.chart("rl/metric_3", "updates", span=zoom_span)
-        zoomed = time.perf_counter() - started
-        zoom_bytes, zoom_requests = (
-            measured.bytes - before_bytes,
-            measured.requests - before_requests,
-        )
-        before_bytes, before_requests = measured.bytes, measured.requests
-        started = time.perf_counter()
-        report = build(measured, experiment_file(tmp_path / "experiments", "measure"))
-        reported = time.perf_counter() - started
-        report_bytes, report_requests = (
-            measured.bytes - before_bytes,
-            measured.requests - before_requests,
-        )
-        print(
-            f"\nstore {backend} {rows:,}: {size / 1e6:.2f} MB, {files} files; "
-            f"write {written:.3f} s, load {loaded:.3f} s, chart {charted * 1000:.2f} ms; "
-            f"metadata {metadata_bytes} bytes/{metadata_requests} GETs, "
-            f"chart {chart_bytes} bytes/{chart_requests} range GETs; "
-            f"zoom {zoomed * 1000:.2f} ms/{zoom_bytes} bytes/{zoom_requests} GETs; "
-            f"report {reported * 1000:.2f} ms/{report_bytes} bytes/{report_requests} GETs"
-        )
-        assert data.rows == rows
-        assert int(reduced.count.sum()) == rows
-        assert len(reduced) == 1000
-        if rows >= 4096 * 1000:
-            assert chart_bytes == 0 and chart_requests == 0
-            assert report_requests == metadata_requests
-        else:
-            assert chart_bytes == 2_250_000
-            assert chart_requests == 2 * files
-            assert report_requests == metadata_requests + 2 * files * METRICS * (len(CLOCKS) + 1)
-        assert int(zoom.count.sum()) == rows // 10 + 1
-        assert zoom.x_first[0] == zoom_span[0] and zoom.x_last[-1] == zoom_span[1]
-        assert zoom_bytes < rows * 16 / 4
-        assert report.training.runs[0].rows == rows
+            DirectoryStorage(tmp_path).put(key, body)
+        files += 1
+    Index(tmp_path / prefix, writer).write()
+    if backend == "s3":
+        for manifest in sorted((tmp_path / prefix / "metrics").glob("*.json")):
+            storage.put(prefix + f"metrics/{manifest.name}", manifest.read_bytes())
+    declaration = RunRecord(id="read", experiment="measure", clocks=CLOCKS)
+    storage.put(prefix + "run.json", declaration.model_dump_json().encode())
+    written = time.perf_counter() - started
+    measured = MeasuredStorage(storage)
+    started = time.perf_counter()
+    data = read(measured, "measure", "read")
+    loaded = time.perf_counter() - started
+    metadata_bytes = measured.bytes
+    metadata_requests = measured.requests
+    started = time.perf_counter()
+    reduced = data.chart("rl/metric_3", "updates")
+    charted = time.perf_counter() - started
+    chart_bytes = measured.bytes - metadata_bytes
+    chart_requests = measured.requests - metadata_requests
+    before_bytes, before_requests = measured.bytes, measured.requests
+    started = time.perf_counter()
+    zoom_span = (rows * 0.4, rows * 0.5)
+    zoom = data.chart("rl/metric_3", "updates", span=zoom_span)
+    zoomed = time.perf_counter() - started
+    zoom_bytes, zoom_requests = (
+        measured.bytes - before_bytes,
+        measured.requests - before_requests,
+    )
+    before_bytes, before_requests = measured.bytes, measured.requests
+    started = time.perf_counter()
+    report = build(measured, experiment_file(tmp_path / "experiments", "measure"))
+    reported = time.perf_counter() - started
+    report_bytes, report_requests = (
+        measured.bytes - before_bytes,
+        measured.requests - before_requests,
+    )
+    print(
+        f"\nstore {backend} {rows:,}: {size / 1e6:.2f} MB, {files} files; "
+        f"write {written:.3f} s, load {loaded:.3f} s, chart {charted * 1000:.2f} ms; "
+        f"metadata {metadata_bytes} bytes/{metadata_requests} GETs, "
+        f"chart {chart_bytes} bytes/{chart_requests} range GETs; "
+        f"zoom {zoomed * 1000:.2f} ms/{zoom_bytes} bytes/{zoom_requests} GETs; "
+        f"report {reported * 1000:.2f} ms/{report_bytes} bytes/{report_requests} GETs"
+    )
+    assert data.rows == rows
+    assert int(reduced.count.sum()) == rows
+    assert len(reduced) == 1000
+    if rows >= 4096 * 1000:
+        assert chart_bytes == 0 and chart_requests == 0
+        assert report_requests == metadata_requests
+    else:
+        assert chart_bytes == 2_250_000
+        assert chart_requests == 2 * files
+        assert report_requests == metadata_requests + 2 * files * METRICS * (len(CLOCKS) + 1)
+    assert int(zoom.count.sum()) == rows // 10 + 1
+    assert zoom.x_first[0] == zoom_span[0] and zoom.x_last[-1] == zoom_span[1]
+    assert zoom_bytes < rows * 16 / 4
+    assert report.training.runs[0].rows == rows

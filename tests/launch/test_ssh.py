@@ -25,10 +25,10 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
+from etude.aws import Keys
 from etude.cli import main
 from etude.jobs import continue_from
 from etude.launch import ssh_boot
-from etude.launch.aws import Keys
 from etude.launch.database import launcher_file
 from etude.launch.errors import Refused
 from etude.launch.executor import Executor, local
@@ -54,10 +54,10 @@ from etude.launch.ssh import (
 from etude.launch.storage.bucket import BucketJournal
 from etude.launch.storage.disk import DirectoryJournal
 from etude.launch.storage.files import write_bytes
-from etude.launch.storage.s3 import Bucket
 from etude.launch.worker import remote as remote_worker
 from etude.push import ServerGrantTarget
 from etude.records import Clock
+from etude.s3 import Bucket
 from etude.spec import Job, RunRequest, Until
 from tests.launch.counting import job_text
 from tests.launch.fake import Clock as FakeClock

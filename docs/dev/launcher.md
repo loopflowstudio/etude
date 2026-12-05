@@ -964,7 +964,8 @@ SSH remains the connection to a host, including its disk.
 
 ```text
 etude/
-  jobs.py  experiment.py
+  jobs.py  experiment.py  storage.py  cache.py  deadline.py  storage_timeout.py
+  tls.py  transport.py  aws.py  s3.py
   reconciler/  advance.py  declarations.py  smoke.py  local.py
   train/  eval/
   launch/
@@ -974,7 +975,7 @@ etude/
     scheduler/    loop.py  costs.py  placement.py
     provisioner/  machines.py  images.py  providers/
     worker/       main.py  attempts.py  courier.py  remote.py
-    storage/      disk.py  bucket.py  s3.py
+    storage/      disk.py  bucket.py  download.py
     migrations/
 ```
 
@@ -990,8 +991,13 @@ etude/
   client or providers.
 - Concrete providers are selected in `client.py`; generic cleanup and package
   manifests keep provider choices out of workers and SSH.
-- Guardian imports, including `provisioner/providers/runpod/pod.py`, use only
-  the standard library. `environment.py` is also independent of dependencies.
+- Guardian imports, including `etude.tls`, `etude.transport`, `etude.storage_timeout`,
+  `provisioner/providers/runpod/pod.py`, `environment.py`, `logging.py` and
+  `ssh_boot.py`, use only the standard library.
+- `etude.tls` is the only `urllib.request.urlopen` caller in `src/etude`.
+- `etude.storage` and `etude.launch` do not import each other; both import
+  downward from `etude.tls`, `etude.transport`, `etude.aws`, `etude.s3`,
+  `etude.cache`, `etude.deadline`, `etude.errors` and `etude.storage_timeout`.
 - Storage cannot reach machine connections or startup through imports.
 - Imports use full module paths and all package initializers stay empty.
 
@@ -1459,17 +1465,20 @@ failure is logged and makes an otherwise successful attempt fail; it never repla
 a setup/training failure, cancellation or time-limit outcome. Cleanup is best-effort
 and must not be the only owner of an essential external action.
 
-Storage GETs retry transport failures and HTTP 429/500/502/503/504 at most three
-times, with 0.1/0.2-second backoff. Connection and read timeouts follow this same
-retry policy; an exhausted storage request raises `StorageUnavailable`, not an
-absent-object result. All attempts share the caller's optional deadline,
-including backoff. Retry diagnostics include attempt and failure category,
-never signed URLs. Without a retained log destination, diagnostics go to stderr
-so command results stay readable on stdout. Missing objects and permanent/authentication errors are not
-retried. Bootstrap waits for a not-yet-published object, but an exhausted or
-permanent read failure ends startup instead of starting another retry loop.
-Writes, launch admission, provider creation and user commands gain no
-automatic replay from this policy.
+Storage GET, LIST, multipart part uploads and idempotent PUT requests retry
+transport failures and HTTP 429/500/502/503/504 at most three times, with
+0.1/0.2-second backoff. Connection and read timeouts follow this same retry
+policy, except timed-out uploads and conditional `put(once=True)` writes stay
+single-attempt because a lost reply is ambiguous. An exhausted storage request
+raises `StorageUnavailable`, not an absent-object result. All attempts share
+the caller's optional deadline, including backoff. Retry diagnostics include
+attempt and failure category, never signed URLs. Without a retained log
+destination, diagnostics go to stderr so command results stay readable on
+stdout. Missing objects and permanent/authentication errors are not retried.
+Bootstrap waits for a not-yet-published object, but an exhausted or permanent
+read failure ends startup instead of starting another retry loop. Launch
+admission, provider creation and user commands gain no automatic replay from
+this policy.
 
 
 
@@ -1514,7 +1523,8 @@ Every socket allowance is capped by an enclosing operation deadline. Set these
 variables in the launcher's environment before launching; rentals and SSH
 workers receive its explicit settings in their bootstrap environment. Job
 variables alone do not configure the parent uploader. Bootstrap log publication
-uses the same policy. For SDK clients, see [tracking](tracking.md#storage-outages-and-recovery).
+uses the same policy. `S3Storage` shares this policy; see
+[tracking](tracking.md#storage-outages-and-recovery).
 
 Status's delivery age comes from the latest retained successful write for the
 current attempt, or its allocation time before any write is observed. Failed
@@ -1683,7 +1693,7 @@ zero provider, SSH, git or artifact calls.
 This is a scoped estimate through completed-result retrieval. Two final
 usage-journal uploads cannot include their own completion in the bodies being
 published; their unretained requests remain unknown. Dependency installation,
-tracking boto3/report reads, other HTTP outside observed collection/fetch paths,
+tracking/report reads, other HTTP outside observed collection/fetch paths,
 SSH, machine cleanup, rental, persistent storage and private billing are outside
 the projection. Do not add it to a rental total and label it a full experiment
 cost. Tiny objects can cost more in request charges when chunked unusually small;

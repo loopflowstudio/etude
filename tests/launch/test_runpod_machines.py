@@ -27,10 +27,10 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 import pytest
 from pydantic import ValidationError
 
+from etude.aws import Keys
 from etude.carriage import restore_set
 from etude.errors import LauncherError
 from etude.jobs import continue_from
-from etude.launch.aws import Keys
 from etude.launch.database import Database, launcher_file
 from etude.launch.executor import Execution, Executor, ProviderService, local
 from etude.launch.listing import show_machines, show_runs
@@ -55,15 +55,15 @@ from etude.launch.schemas import (
 )
 from etude.launch.storage.bucket import BucketJournal
 from etude.launch.storage.files import write
-from etude.launch.storage.s3 import Bucket
-from etude.launch.storage.transport import HTTPReply, emit
 from etude.launch.worker import courier as courier_module
 from etude.launch.worker.courier import Courier
 from etude.launch.worker.courier import run as run_in_pod
 from etude.records import ArtifactRef, Clock
+from etude.s3 import Bucket
 from etude.spec import Input, Job, RunRequest, Until
 from etude.storage_timeout import StorageUnavailable
 from etude.train.tracking import TrainingRun as TrackedRun
+from etude.transport import HTTPReply, emit
 from tests.experiments import authored
 from tests.launch.counting import Counting, Counts, job_text
 from tests.launch.fake import Clock as TestClock
@@ -371,7 +371,7 @@ def cloud(
     )
     keys = Keys(access_key="access", secret_key="secret")
     bucket = (
-        Bucket("journals", "auto", keys, storage, account="account")
+        Bucket("journals", "auto", keys, storage, account="account", provider="r2")
         if r2
         else Bucket("journals", "us-west-2", keys, storage)
     )
@@ -1329,7 +1329,7 @@ def test_courier_keeps_old_files_when_replacement_upload_fails(
 def test_a_large_checkpoint_goes_in_parts_and_arrives_whole(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(courier_module, "PART_BYTES", 4)
+    monkeypatch.setattr("etude.s3.PART_BYTES", 4)
     storage = Storage()
     courier, _, tracked = machine(tmp_path, storage)
     (tracked / "checkpoints").mkdir()

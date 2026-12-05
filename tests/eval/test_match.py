@@ -11,11 +11,9 @@ from itertools import permutations
 from pathlib import Path
 from typing import Any
 
-import boto3  # type: ignore[import-untyped]
 import numpy as np
 import numpy.typing as npt
 import pytest
-from moto import mock_aws
 from pydantic import BaseModel
 
 from etude.checkpoints import CheckpointRef
@@ -43,7 +41,7 @@ from tests.eval.games import (
 )
 from tests.eval.playing import play_matches
 from tests.eval.stored import stored_inference
-from tests.run.storage import CountedClient, MeasuredStorage
+from tests.run.storage import MeasuredStorage, MemoryBucket
 
 
 def roster(tmp_path: Path) -> list[Player]:
@@ -263,25 +261,18 @@ def test_group_keyed_rows_compare_teams_in_a_two_on_two(tmp_path: Path) -> None:
     }
 
 
-def test_an_eval_run_delivered_to_a_bucket_is_queried_from_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
-        monkeypatch.setenv(name, "testing")
-    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
-    with mock_aws():
-        client = boto3.client("s3")
-        client.create_bucket(Bucket="runs")
-        bucket = S3Storage("runs", "evals", client=client)
-        play_matches(
-            experiment="league", environment=environment("duel"), play=play,
-            matches=seatings(roster(tmp_path), configs=[{}], games=4),
-            directory=tmp_path / "local", storages=[bucket],
-        )  # fmt: skip
-        db = statsdb("league", bucket)
-        assert db.sql("select count(*) from plays").fetchone() == (12 * 4 * 2,)
-        split = compare(db, table="plays", value="won", by=["on_play"])
-        names = dict(db.sql("select player, name from players").fetchall())
+def test_an_eval_run_delivered_to_a_bucket_is_queried_from_it(tmp_path: Path) -> None:
+    client = MemoryBucket("runs")
+    bucket = S3Storage(client.bucket, "evals")
+    play_matches(
+        experiment="league", environment=environment("duel"), play=play,
+        matches=seatings(roster(tmp_path), configs=[{}], games=4),
+        directory=tmp_path / "local", storages=[bucket],
+    )  # fmt: skip
+    db = statsdb("league", bucket)
+    assert db.sql("select count(*) from plays").fetchone() == (12 * 4 * 2,)
+    split = compare(db, table="plays", value="won", by=["on_play"])
+    names = dict(db.sql("select player, name from players").fetchall())
     assert {c.split["on_play"] for c in split} == {True, False}
     assert "deep" in {names[c.subject[0]] for c in split}
 
@@ -463,35 +454,31 @@ def test_estimates_over_a_few_block_counts_draw_each_counts_weights_once(
 
 
 def test_queries_reports_and_resumes_read_each_bucket_file_once_per_computer(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
-    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
-        monkeypatch.setenv(name, "testing")
-    with mock_aws():
-        client = CountedClient(boto3.client("s3", region_name="us-east-1"))
-        client.create_bucket(Bucket="runs")
-        matches = seatings(roster(tmp_path), configs=[{}], games=4)
-        play_matches(
-            experiment="league", environment=environment("duel"), play=play, matches=matches,
-            run="league-1", directory=tmp_path / "local", storages=[S3Storage("runs", client=client)],
-        )  # fmt: skip
-        written = client.stored("runs")
-        # Each use opens the bucket afresh, as separate commands on one computer do.
-        db = statsdb("league", S3Storage("runs", client=client))
-        assert db.sql("select count(*) from plays").fetchone() == (12 * 4 * 2,)
-        first = client.bytes
-        assert 0 < first <= written
-        for _ in range(3):
-            # A watched report opens the database again every few seconds.
-            statsdb("league", S3Storage("runs", client=client)).close()
-        shutil.rmtree(tmp_path / "local")
-        again = play_matches(
-            experiment="league", environment=environment("duel"), play=play, matches=matches,
-            run="league-1", directory=tmp_path / "local", storages=[S3Storage("runs", client=client)],
-        )  # fmt: skip
-        assert again.skipped == 12
-        # Later queries and the resume ask only by ETag, and storage sends no body.
-        assert client.bytes == first
+    client = MemoryBucket("runs")
+    matches = seatings(roster(tmp_path), configs=[{}], games=4)
+    play_matches(
+        experiment="league", environment=environment("duel"), play=play, matches=matches,
+        run="league-1", directory=tmp_path / "local", storages=[S3Storage(client.bucket)],
+    )  # fmt: skip
+    written = client.stored()
+    # Each use opens the bucket afresh, as separate commands on one computer do.
+    db = statsdb("league", S3Storage(client.bucket))
+    assert db.sql("select count(*) from plays").fetchone() == (12 * 4 * 2,)
+    first = client.bytes
+    assert 0 < first <= written
+    for _ in range(3):
+        # A watched report opens the database again every few seconds.
+        statsdb("league", S3Storage(client.bucket)).close()
+    shutil.rmtree(tmp_path / "local")
+    again = play_matches(
+        experiment="league", environment=environment("duel"), play=play, matches=matches,
+        run="league-1", directory=tmp_path / "local", storages=[S3Storage(client.bucket)],
+    )  # fmt: skip
+    assert again.skipped == 12
+    # Later queries and the resume ask only by ETag, and storage sends no body.
+    assert client.bytes == first
 
 
 def test_a_launched_eval_run_reports_its_tally_a_few_times_not_once_per_match(

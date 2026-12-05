@@ -25,8 +25,8 @@ from etude.launch.provisioner.providers.colab.http import (
 )
 from etude.launch.provisioner.providers.http import send_to_provider
 from etude.launch.records import CPU, GPU, Hardware, MachineTemplate
-from etude.launch.storage.transport import Send
 from etude.spec import Record
+from etude.transport import Send
 
 ExecuteKernel = Callable[[str, str, str, str], None]
 

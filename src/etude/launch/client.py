@@ -24,9 +24,9 @@ from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 
+from etude.aws import Credentials
 from etude.errors import LauncherError
 from etude.home import home
-from etude.launch.aws import AWS_KEYS, Keys
 from etude.launch.commands import ProviderKind
 from etude.launch.database import launcher_file, open_home, upgrade
 from etude.launch.executor import Execution, Executor, ProviderService, local
@@ -67,11 +67,11 @@ from etude.launch.remote_controller import (
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.ssh import SSH, SSHJournal, SSHStart
 from etude.launch.storage.bucket import BucketJournal
-from etude.launch.storage.s3 import Bucket, _send, open_bucket
-from etude.launch.storage.transport import HTTPReply, Send, observe
 from etude.launch.usage import Usage
 from etude.push import ExperimentCapture
+from etude.s3 import Bucket, open_bucket
 from etude.spec import Job, RunRequest
+from etude.transport import HTTPReply, Send, observe, send_http
 
 __all__ = (
     "queue",
@@ -123,7 +123,11 @@ def _ec2(
 ) -> Machines:
     region, zone = location(template, storage.region)
     return EC2Machines(
-        template, EC2API(Keys.from_environment("s3"), region, send), zone, bucket, storage.prefix
+        template,
+        EC2API(Credentials(), region, send),
+        zone,
+        bucket,
+        storage.prefix,
     )
 
 
@@ -166,9 +170,7 @@ RENTAL_PROVIDERS: dict[ProviderKind, RentalProvider] = {
         LambdaMachines.startup_seconds,
         (_LAMBDA_KEY, _LAMBDA_TERMINATE),
     ),
-    "ec2": RentalProvider(
-        _ec2, EC2Machines.safeguards, EC2Machines.startup_seconds, AWS_KEYS, spot=True
-    ),
+    "ec2": RentalProvider(_ec2, EC2Machines.safeguards, EC2Machines.startup_seconds, spot=True),
     "colab": RentalProvider(
         lambda _, template, bucket, storage, send: ColabMachines(
             template, ColabAPI(load_credentials()), bucket, storage.prefix
@@ -191,9 +193,9 @@ def _open(home: Path) -> Scheduler:
         # The store's SQLite connection belongs to the opening thread. A request on
         # another thread, such as a download part, keeps the sink its caller set there.
         if threading.get_ident() != owner:
-            return _send(method, url, body, headers)
+            return send_http(method, url, body, headers)
         with observe(store.retain_transfer_json):
-            return _send(method, url, body, headers)
+            return send_http(method, url, body, headers)
 
     def provider(service: RentalProvider) -> ProviderService:
         def rented(held: Machine | OnDemand) -> Execution:
@@ -201,7 +203,7 @@ def _open(home: Path) -> Scheduler:
                 raise LauncherError("rentals need an on-demand with storage")
             account = store.provider(held.template.provider)
             storage = store.storage(held.storage)
-            bucket = open_bucket(storage, send)
+            bucket = open_bucket(storage.bucket, storage.provider, region=storage.region, send=send)
             return Executor(
                 service.machines(account, held.template, bucket, storage, send),
                 None,
@@ -223,7 +225,7 @@ def _open(home: Path) -> Scheduler:
         journal = SSHJournal(connection)
         if machine.storage:
             storage = store.storage(machine.storage)
-            bucket = open_bucket(storage, send)
+            bucket = open_bucket(storage.bucket, storage.provider, region=storage.region, send=send)
             return Executor(
                 OwnedMachine(machine.address),
                 SSHStart(connection),

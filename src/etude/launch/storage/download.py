@@ -29,10 +29,10 @@ from pydantic import Field
 
 from etude.cache import Artifact, Cache, ContentMismatch, Corrupt, Fetched
 from etude.deadline import limit_time, remaining
-from etude.launch.storage.s3 import TRANSIENT_STATUSES, Denied, _send
-from etude.launch.storage.transport import HTTPReply, Send, attribute, deliver, emit, observe
+from etude.s3 import TRANSIENT_STATUSES, Denied
 from etude.spec import Record
 from etude.storage_timeout import StorageUnavailable
+from etude.transport import HTTPReply, Send, attribute, deliver, emit, observe, send_http
 
 PART_BYTES = 16 * 1024**2
 CONNECTIONS = 32
@@ -186,7 +186,7 @@ def download(
     destination: Path,
     *,
     timeout: float | None = None,
-    send: Send = _send,
+    send: Send = send_http,
     cache: Cache | None = None,
     holder: str | None = None,
 ) -> Path:

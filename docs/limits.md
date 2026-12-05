@@ -74,8 +74,8 @@ failure recovery requires.
   with the block's index; a block commits only after the server verifies each
   object is readable in storage (one uncached 1-byte range read). A run notes
   storage read failures until the latest attempt commits a block with objects or
-  a newer attempt starts. Install `etude-sdk[server]` (which includes the S3/R2
-  client and inherits DuckDB from the base package) and supply read-only bucket
+  a newer attempt starts. Install `etude-sdk[server]` (which inherits DuckDB
+  and the S3/R2 client from the base package) and supply read-only bucket
   credentials on the server host for bucket-backed evaluation reports. The
   bucket courier publishes attempt state, console, sealed training metrics and
   run metadata during uploads; evaluation blocks and outcomes follow successful
@@ -120,12 +120,13 @@ failure recovery requires.
   Queues and detached or interrupted `etude run` invocations require a
   scheduling loop (`etude run`, `etude wait`, or `etude controller run`) to keep
   advancing; otherwise a rented machine runs to its deadline guardian.
-- The launcher, its workers and guardians require TLS 1.3 for storage, provider
-  APIs, log publication and Colab WebSockets. Tracking and report reads through
-  boto3 keep its defaults. The TLS handshake selects the key exchange group
-  from those supported by both peers. Signed storage links and grants given to
-  a rented machine end at its deadline. See
-  [rental startup](dev/providers.md#rental-startup) for expiry and bucket retention.
+- Etude requires TLS 1.3 for all S3/R2 storage traffic (tracking, reports,
+  `etude sync`, `etude push run`, the launcher, workers and guardians),
+  Etude's STS calls, provider APIs, log publication and Colab WebSockets. The TLS
+  handshake selects the key exchange group from those supported by both peers.
+  Signed storage links and grants given to a rented machine end at its deadline.
+  See [rental startup](dev/providers.md#rental-startup) for expiry and bucket
+  retention.
 - Provider bills are fetched only by a running scheduling loop (`etude wait` or
   `etude controller run`), at most once an hour per process. An estimated (`~`)
   RunPod bill for a deleted rental closes on a sweep at least six hours after
@@ -143,11 +144,11 @@ failure recovery requires.
   (up to 1,440 asks and 5,760 records per on-demand per day).
 - Logging uses a bounded queue. Check incomplete-row counters and warnings.
   Reports reading a bucket see only delivered files, and list the bucket on
-  every build: a report from `--source s3://...` or `r2://...` needs
-  `etude-sdk[controller]`, the network and credentials even when its data is
-  cached. A report from a local runs directory needs none of those. A final
-  delivery wait can expire while a network library still has active transfer
-  threads.
+  every build: a report from `--source s3://...` or `r2://...` needs the
+  network and bucket credentials even when its data is cached. A report from a
+  local runs directory needs neither. A final delivery wait can expire while an
+  in-flight upload has not finished; expiry does not confirm cancellation or
+  delivery.
 - Released config panels and multi-game keys remain readable, alongside
   older player formats. Switching a stored tournament to indexed matches
   requires a fresh tournament name; old results are not silently reinterpreted.

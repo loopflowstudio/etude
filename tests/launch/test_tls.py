@@ -11,15 +11,19 @@ from pathlib import Path
 import pytest
 from websockets.sync.server import ServerConnection, serve
 
+from etude.aws import Keys
+from etude.cache import Cache
 from etude.deadline import limit_time
 from etude.errors import sanitize
 from etude.launch.errors import ProviderUnavailable
 from etude.launch.logging import publish
 from etude.launch.provisioner.providers.colab.http import execute_in_kernel
 from etude.launch.provisioner.providers.http import send_to_provider
-from etude.launch.storage.transport import send
-from etude.launch.tls import tls_context
+from etude.s3 import Bucket
+from etude.storage import S3Storage
 from etude.storage_timeout import StorageUnavailable
+from etude.tls import tls_context
+from etude.transport import send_http
 
 
 @pytest.fixture(params=[ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3])
@@ -72,17 +76,48 @@ def test_https_provider_storage_and_log_publication(
     tls_server: ssl.SSLContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     received: list[bytes] = []
+    objects: dict[str, bytes] = {}
     log = tmp_path / "worker.log"
     log.write_text("worker failed\n")
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
-            self.send_response(200)
+            if self.path == "/redirect":
+                self.send_response(301)
+                self.send_header("Location", f"http://{self.headers['Host']}/run/model")
+                self.end_headers()
+                return
+            if "list-type=2" in self.path:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(
+                    b"<ListBucketResult><Contents><Key>run/model</Key></Contents></ListBucketResult>"
+                )
+                return
+            body = objects.get(self.path)
+            requested = self.headers.get("Range")
+            if self.path == "/missing":
+                self.send_response(404)
+                self.end_headers()
+                return
+            if body is not None and requested == "bytes=4-20":
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes 4-{len(body) - 1}/{len(body)}")
+                body = body[4:]
+                self.send_header("Content-Length", str(len(body)))
+            else:
+                self.send_response(200)
             self.end_headers()
-            self.wfile.write(b"ok")
+            self.wfile.write(body if body is not None else b"ok")
 
         def do_PUT(self) -> None:
-            received.append(self.rfile.read(int(self.headers["Content-Length"])))
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            if self.path == "/run/model":
+                objects[self.path] = body
+                self.send_response(200)
+                self.end_headers()
+                return
+            received.append(body)
             self.send_response(204)
             self.end_headers()
 
@@ -93,13 +128,24 @@ def test_https_provider_storage_and_log_publication(
         server.socket = tls_server.wrap_socket(server.socket, server_side=True)
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
-        url = f"https://127.0.0.1:{server.server_port}/?signed=fixture-signature"
+        host = f"127.0.0.1:{server.server_port}"
+        url = f"https://{host}/?signed=fixture-signature"
+        wire = Bucket("bucket", "us-east-1", Keys(access_key="a", secret_key="s"), host=host)
+        bucket = S3Storage(wire, cache=Cache(tmp_path / "bucket-cache"))
         try:
             with limit_time(5):
                 publish(log, url)
                 if tls_server.maximum_version == ssl.TLSVersion.TLSv1_3:
                     assert send_to_provider("GET", url, None, {}).body == b"ok"
-                    assert send("GET", url, None, {}).body == b"ok"
+                    assert send_http("GET", url, None, {}).body == b"ok"
+                    bucket.put("run/model", b"weights")
+                    assert bucket.get("run/model") == b"weights"
+                    assert bucket.get_range("run/model", 4, 17) == b"hts"
+                    assert bucket.keys("run/") == ["run/model"]
+                    with pytest.raises(FileNotFoundError):
+                        bucket.get_range("missing", 0, 1)
+                    with pytest.raises(StorageUnavailable, match="301"):
+                        bucket.get("redirect")
                     monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "missing.pem"))
                     tls_context.cache_clear()
                     reason = "CERTIFICATE_VERIFY_FAILED"
@@ -108,8 +154,10 @@ def test_https_provider_storage_and_log_publication(
                 with pytest.raises(ProviderUnavailable) as provider:
                     send_to_provider("GET", url, None, {})
                 with pytest.raises(StorageUnavailable) as storage:
-                    send("GET", url, None, {})
-                for failure in (provider.value, storage.value):
+                    send_http("GET", url, None, {})
+                with pytest.raises(StorageUnavailable) as bucket_error:
+                    bucket.keys("run/")
+                for failure in (provider.value, storage.value, bucket_error.value):
                     assert reason in sanitize(str(failure))
                     assert "fixture-signature" not in str(failure)
         finally:

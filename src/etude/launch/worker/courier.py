@@ -16,7 +16,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextvars import copy_context
 from dataclasses import dataclass
@@ -25,7 +25,7 @@ from pathlib import Path
 from types import FrameType
 from typing import IO
 
-from etude.cache import Cache
+from etude.cache import Cache, Fetched
 from etude.carriage import (
     OUT_PRESENT,
     Publication,
@@ -65,18 +65,6 @@ from etude.launch.schemas import (
 )
 from etude.launch.storage.download import Download, StoredContentMismatch, download
 from etude.launch.storage.files import append_usage, write
-from etude.launch.storage.s3 import (
-    PART_BYTES,
-    Bucket,
-    Denied,
-    Grant,
-    Version,
-    _send,
-    post,
-    read,
-    read_version,
-)
-from etude.launch.storage.transport import Send, attribute, deliver, observe
 from etude.launch.worker.attempts import (
     input_path,
     remove_tree,
@@ -87,7 +75,17 @@ from etude.launch.worker.attempts import (
 from etude.out import MEMBERSHIP, OutFile, OutFiles, recovery
 from etude.publisher import AttemptPublisher
 from etude.records import RESULT, read_result
+from etude.s3 import (
+    PART_BYTES,
+    Denied,
+    Grant,
+    open_granted,
+    post,
+    read,
+    read_version,
+)
 from etude.storage_timeout import StorageUnavailable
+from etude.transport import Send, attribute, deliver, observe, send_http
 
 ROOT = Path("/run/etude/sessions")
 # A log piece waits about a twentieth of its log's age, between 15 seconds and
@@ -140,30 +138,20 @@ def _until_deadline() -> float | None:
     return None if not deadline else (datetime.fromisoformat(deadline) - _now()).total_seconds()
 
 
-def _chunks(stream: IO[bytes]) -> Iterator[bytes]:
-    stream.seek(0)
-    while chunk := stream.read(PART_BYTES):
-        yield chunk
-
-
 class _Folder:
     """Where one granted folder's files go, and with what this machine may write them."""
 
     def __init__(self, grant: Grant, send: Send) -> None:
         self.prefix, self.form, self._send = grant.prefix, grant.form, send
         granted = grant.bucket
-        self.bucket = (
-            None
-            if granted is None
-            else Bucket(granted.name, granted.region, granted.keys, send, host=granted.host)
-        )
+        self.bucket = None if granted is None else open_granted(granted, send)
 
     def write(self, key: str, stream: IO[bytes]) -> None:
         """Store one object from an open file, read from its start: in parts with keys."""
         bucket = self.bucket
         if bucket is not None:
             try:
-                bucket.put_parts(self.prefix + key, _chunks(stream))
+                bucket.put_file(self.prefix + key, stream)
                 return
             except Denied:
                 if self.form is None:
@@ -226,7 +214,7 @@ class Courier:
         home: Path,
         out: Grant,
         inbox_url: str,
-        send: Send = _send,
+        send: Send = send_http,
         runs: dict[str, Grant] | None = None,
         worker_log: Path | None = None,
     ) -> None:
@@ -243,7 +231,7 @@ class Courier:
         self._delivered: set[str] = set()  # attempts whose completion record is stored
         self._console_position = 0
         self._console = Console("worker output")
-        self._inbox: Version | None = None  # the inbox as last read
+        self._inbox: Fetched | None = None  # the inbox as last read
         self._usage_sent = -1  # bytes of the usage journal last delivered
         self._cache = _cache()
         # Monotonic time of the last pass that left every file delivered, or the
@@ -1068,7 +1056,7 @@ def run(
     bootstrap_url: str,
     delete_self: Callable[[], None],
     root: Path = ROOT,
-    send: Send = _send,  # the bucket transport: the boundary fixtures replace
+    send: Send = send_http,  # the bucket transport: the boundary fixtures replace
     every: float = 3.0,
 ) -> None:
     session = os.environ.get("ETUDE_SESSION")

@@ -16,10 +16,10 @@ from uuid import UUID
 
 import pytest
 
+from etude.aws import Keys
 from etude.cli import main
 from etude.errors import LauncherError
 from etude.launch import cli, database
-from etude.launch.aws import Keys
 from etude.launch.client import _open
 from etude.launch.database import Database, launcher_file, migrations, open_home, upgrade
 from etude.launch.errors import ProviderUnavailable, Refused
@@ -37,10 +37,10 @@ from etude.launch.records import GPU, BootstrapLinks, MachineTemplate, OnDemand,
 from etude.launch.records import Storage as Place
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.storage.bucket import BucketJournal
-from etude.launch.storage.s3 import Bucket
-from etude.launch.storage.transport import HTTPReply
 from etude.launch.worker.courier import run as run_courier
+from etude.s3 import Bucket
 from etude.spec import Job
+from etude.transport import HTTPReply
 from tests.launch.counting import query_plan
 from tests.launch.fake import claimed_session, open_database
 from tests.launch.test_runpod_machines import Storage, released, repository, until
