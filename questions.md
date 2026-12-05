@@ -69,3 +69,6 @@ Use one dated, sanitized map of placement waits in the existing launcher setting
 
 ## 40. A launch resumes on the joined pool, not in standalone training (3l)
 Use the original managed UID when a joined worker resumes a cancelled launch. `etude train` uses its own source's files and does not adopt a server allocation just because the address matches. Give pure state merge tests `Standing` records directly. For the default-target spending precheck, reuse the status snapshot only when a ceiling exists and neither target is explicit. The server still decides admission under its own lock.
+
+## 41. Read joined outputs where they live (3m)
+Use the real thin-client source upload for worker tests with a checkout. Without storage, assert `etude fetch` names the joined host and verify the bytes in its session folder. Pure continuation tests can use a submitted record directly. Close test-owned child processes when the served fixture exits, including an idle multi-slot session. Leave cross-bucket movement to courier fixtures rather than giving the scheduler filesystem access to the host.
