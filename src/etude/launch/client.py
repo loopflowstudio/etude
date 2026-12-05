@@ -26,6 +26,7 @@ from urllib.parse import quote as quote_path
 from urllib.parse import urlencode
 
 from etude.errors import LauncherError
+from etude.launch.pacing import Pacer, pace_state
 from etude.launch.records import (
     Availability,
     ExperimentLimit,
@@ -44,7 +45,6 @@ from etude.launch.records import (
     Target,
     refusal,
 )
-from etude.launch.scheduler.loop import Pacer, pace_state
 from etude.launch.schemas import (
     ControlQuote,
     ControlStatus,

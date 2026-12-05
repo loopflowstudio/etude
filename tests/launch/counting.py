@@ -1,4 +1,4 @@
-"""Count effects, including SQL statements and actual git/SSH subprocesses.
+"""Count effects at the transport, process and SQL boundaries.
 
 SQL text, subprocess arguments and network payloads are never retained. Counts
 start after fixture setup; resetting does not change the sessions or database.
@@ -10,14 +10,18 @@ import subprocess
 from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import Any, Literal, Self
+from contextvars import ContextVar
+from http.client import HTTPConnection
+from typing import Any, Literal
 from unittest.mock import patch
 
 from psycopg import Cursor
 from psycopg.rows import TupleRow
 
 from etude.launch.records import LogSnapshot
+from etude.push import OperatorMethod
 from etude.server.control import PostgresLauncherStore
+from etude.server.http import _ServerHandler
 from etude.spec import Record
 from tests.launch.fake import FakeService
 
@@ -28,6 +32,7 @@ class Counts(Record):
     ssh: int = 0
     git: int = 0
     database: int = 0
+    http: int = 0
 
 
 class Counting:
@@ -49,6 +54,7 @@ class Counting:
             ssh=self.calls["ssh"],
             git=self.calls["git"],
             database=self.calls["database"],
+            http=self.calls["http"],
         )
 
     def transport[T](
@@ -68,6 +74,9 @@ class Counting:
     def record(self) -> Iterator[Counting]:
         self.reset()
         original = subprocess.run
+        operator = _ServerHandler._operator
+        send = HTTPConnection.request
+        request_sql = ContextVar("request_sql", default=False)
 
         def run(*args: Any, **kwargs: Any) -> Any:
             command = args[0] if args else kwargs.get("args", ())
@@ -79,39 +88,70 @@ class Counting:
                 self.calls[command[0]] += 1
             return original(*args, **kwargs)
 
-        with _traced(self.database, lambda query, params: self.calls.update(["database"])):
-            with patch("subprocess.run", run):
-                yield self
+        def serve(
+            handler: _ServerHandler,
+            method: OperatorMethod,
+            action: str,
+            name: str = "",
+            *,
+            limit: int = 0,
+        ) -> None:
+            # Include authorization and the route's SQL, not background projection work.
+            token = request_sql.set(True)
+            try:
+                operator(handler, method, action, name, limit=limit)
+            finally:
+                request_sql.reset(token)
+
+        def request(connection: HTTPConnection, *args: Any, **kwargs: Any) -> None:
+            self.calls["http"] += 1
+            send(connection, *args, **kwargs)
+
+        def trace(cursor: Cursor[TupleRow], query: object, params: object) -> None:
+            if cursor.connection is self.database._db or request_sql.get():
+                self.calls["database"] += 1
+
+        with (
+            _traced(trace),
+            patch("subprocess.run", run),
+            patch.object(HTTPConnection, "request", request),
+            patch.object(_ServerHandler, "_operator", serve),
+        ):
+            yield self
 
 
-type _Trace = Callable[[object, object], None]
+type _Trace = Callable[[Cursor[TupleRow], object, object], None]
 
 
 @contextmanager
-def _traced(store: PostgresLauncherStore, trace: _Trace) -> Iterator[None]:
-    """Call `trace` with each statement and its parameters the store's connection runs."""
+def _traced(trace: _Trace) -> Iterator[None]:
+    """Call `trace` for explicit statements, excluding psycopg's transaction plumbing."""
+    execute = Cursor.execute
+    executemany = Cursor.executemany
 
-    class Traced(Cursor[TupleRow]):
-        def execute(self, query: Any, params: Any = None, **options: Any) -> Self:
-            trace(query, params)
-            return super().execute(query, params, **options)
+    def one(
+        cursor: Cursor[TupleRow], query: Any, params: Any = None, **options: Any
+    ) -> Cursor[TupleRow]:
+        trace(cursor, query, params)
+        return execute(cursor, query, params, **options)
 
-        def executemany(self, query: Any, params_seq: Any, **options: Any) -> None:
-            trace(query, params_seq)
-            super().executemany(query, params_seq, **options)
+    def many(cursor: Cursor[TupleRow], query: Any, params_seq: Any, **options: Any) -> None:
+        trace(cursor, query, params_seq)
+        executemany(cursor, query, params_seq, **options)
 
-    original = store._db.cursor_factory
-    store._db.cursor_factory = Traced
-    try:
+    with patch.object(Cursor, "execute", one), patch.object(Cursor, "executemany", many):
         yield
-    finally:
-        store._db.cursor_factory = original
 
 
 def query_plan(store: PostgresLauncherStore, call: Callable[[], object]) -> list[str]:
     """The Postgres plan of the one statement `call` runs, preferring any usable index."""
     statements: list[tuple[object, object]] = []
-    with _traced(store, lambda query, params: statements.append((query, params))):
+
+    def collect(cursor: Cursor[TupleRow], query: object, params: object) -> None:
+        if cursor.connection is store._db:
+            statements.append((query, params))
+
+    with _traced(collect):
         call()
     ((query, params),) = statements
     with store._db.transaction():

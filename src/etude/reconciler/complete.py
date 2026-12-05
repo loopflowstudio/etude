@@ -31,9 +31,9 @@ from etude.launch.commands import ProviderKind
 from etude.launch.errors import SchemaAdvanced
 from etude.launch.listing import describe_status
 from etude.launch.logs import LogCursor
+from etude.launch.pacing import Pacer, pace_state
 from etude.launch.records import RunObservation, Standing
 from etude.launch.rental import AutomaticRental
-from etude.launch.scheduler.loop import Pacer, pace_state
 from etude.launch.target import ConfiguredTarget
 from etude.push import configured_origin
 from etude.reconciler.advance import FailedTraining, Pass, advance

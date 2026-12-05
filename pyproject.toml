@@ -52,8 +52,6 @@ files = ["src", "tests"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = '-m "not scale"'
-markers = ["scale: opt-in counting workloads at 10, 100 and 1000 workers"]
 
 [tool.ruff]
 target-version = "py312"

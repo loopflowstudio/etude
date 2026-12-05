@@ -83,14 +83,7 @@ def test_folder_rules() -> None:
                 assert all(name.split(".")[0] in sys.stdlib_module_names for name in imports), path
             else:
                 assert path.read_bytes() == b"", path
-        if (
-            module.startswith("etude.launch.")
-            and ".providers." not in module
-            and module
-            not in {
-                "etude.launch.client",  # the only composition of provider implementations
-            }
-        ):
+        if module.startswith("etude.launch.") and ".providers." not in module:
             assert not any(f".{provider}" in name for name in imports for provider in providers), (
                 path
             )
@@ -147,6 +140,18 @@ def test_folder_rules() -> None:
             )
         ), module
 
+    assert not any(
+        name == forbidden or name.startswith(forbidden + ".")
+        for name in reachable("etude.launch.client")
+        for forbidden in (
+            "etude.launch.scheduler",
+            "etude.launch.provisioner",
+            "etude.server",
+            "psycopg",
+            "sqlite3",
+            "websockets",
+        )
+    )
     forbidden = {"scheduler", "client", "cli"}
     for module in modules:
         if module.startswith("etude.launch.worker."):

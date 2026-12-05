@@ -28,7 +28,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -50,6 +50,7 @@ from etude.launch.errors import (
 )
 from etude.launch.executor import Execution, ProviderService
 from etude.launch.logging import bounded
+from etude.launch.pacing import Pacer, pace_state
 from etude.launch.provisioner.machines import (
     Allocation,
     Safeguards,
@@ -76,7 +77,6 @@ from etude.launch.records import (
     MachineTemplate,
     Offer,
     OnDemand,
-    Phase,
     PlacementWait,
     Pool,
     Provider,
@@ -161,58 +161,10 @@ _JOB_LOG_SECONDS = 30.0
 # the pass that ends every other machine at its deadline.
 _LOG_SECONDS = 30.0
 _SERVER_PUSH_SECONDS = 1.0
-_PACE_MIN = 1.0
-_PACE_MAX = 10.0
 _BILL_INTERVAL = timedelta(hours=1)
 _OFFER_TTL = timedelta(seconds=60)
 _RATE_LIMIT_INITIAL = timedelta(minutes=1)
 _RATE_LIMIT_MAX = timedelta(minutes=30)
-
-
-@dataclass(frozen=True)
-class _PaceState:
-    """Scheduler-acted state compared between wait passes: no clocks or spend."""
-
-    runs: tuple[tuple[str, Phase, Outcome | None, str | None, str | None], ...]
-    finishing: tuple[str, ...]
-
-
-class Pacer:
-    """Delay between wait passes: fixed `every`, or 1 s doubling to cap while state is steady."""
-
-    def __init__(self, every: float | None = None, *, idle_max: float | None = None) -> None:
-        if every is not None and (not math.isfinite(every) or every <= 0):
-            raise ValueError("every must be positive and finite, or None")
-        self._every = every
-        self._idle_max = _PACE_MAX if idle_max is None else idle_max
-        self._previous: _PaceState | None = None
-        self._interval = _PACE_MIN
-
-    def delay(self, state: _PaceState | None) -> float:
-        if self._every is not None:
-            return self._every
-        cap = (
-            self._idle_max
-            if state is not None and not state.runs and not state.finishing
-            else _PACE_MAX
-        )
-        if self._previous is None or state != self._previous:
-            self._interval = _PACE_MIN
-        else:
-            self._interval = min(self._interval * 2, cap)
-        self._previous = state
-        return self._interval
-
-
-def pace_state(statuses: Sequence[Status], ending: Sequence[Session]) -> _PaceState:
-    """Summarize placement and cleanup changes that affect the next poll."""
-    return _PaceState(
-        runs=tuple(
-            (status.run, status.phase, status.outcome, status.attempt, status.machine)
-            for status in statuses
-        ),
-        finishing=tuple(session.id for session in ending),
-    )
 
 
 def _validate_experiment(experiment: str) -> None:
@@ -1411,10 +1363,6 @@ class Scheduler:
             for r in self._store.runs(unfinished=True)
             if not (status := self.read(r.id)).done
         ]
-
-    def _pace_snapshot(self, runs: Sequence[str] = ()) -> _PaceState:
-        active = [self.read(run) for run in runs] if runs else self._unfinished_statuses()
-        return pace_state(active, self._store.finishing_sessions(runs))
 
     def wait(
         self, *runs: str, every: float | None = None, timeout: float | None = None

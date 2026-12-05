@@ -874,15 +874,19 @@ launches and Postgres SQL statements. Fixture construction is outside
 measurement. Counts retain no SQL text, process arguments, payloads or
 credentials.
 
-The normal suite pins read/ask/wait costs (including one HTTP request per read
-command with zero provider or bucket calls), worker startup imports (at most 41
-`etude.*` modules, zero `etude.server`, `scheduler`, `client`, `numpy`,
-`duckdb`, `websockets` or `cryptography`), thin CLI startup imports (`etude
-pools` around 20 `etude.*` modules), and five Etude modules loaded by `--help`.
-Scale cases are excluded by default and run explicitly with:
+The counting tests serve a bench's Postgres database over loopback. They pin
+one HTTP request for status, run history, inventories, usage, limits, cached
+availability and single-run logs, with zero provider or bucket calls. The
+provisioner pass is measured separately with one and ten active rentals.
+Finished history and refusal tests also check the Postgres index plans.
+
+`etude --help` loads eight `etude.*` modules, `etude pools` loads 36, and
+`etude worker` loads 41. The client loads no scheduler, provisioner or database
+driver. The worker loads no Etude Server, scheduler, client, NumPy, DuckDB,
+WebSockets or cryptography.
 
 ```sh
-uv run pytest tests/launch/test_measurement.py -m scale -s
+uv run pytest tests/launch/test_measurement.py
 ```
 
 ## Checks

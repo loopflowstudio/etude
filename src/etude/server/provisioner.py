@@ -17,6 +17,7 @@ from etude.aws import Credentials
 from etude.errors import LauncherError, sanitize
 from etude.launch.commands import ProviderKind
 from etude.launch.executor import Execution, Executor, ProviderService
+from etude.launch.pacing import Pacer
 from etude.launch.provisioner.machines import Machines, OwnedMachine, Safeguards
 from etude.launch.provisioner.providers.colab.api import ColabAPI
 from etude.launch.provisioner.providers.colab.http import load_credentials
@@ -32,7 +33,7 @@ from etude.launch.provisioner.providers.runpod.machines import RunPodMachines
 from etude.launch.provisioner.providers.vast.api import VastAPI
 from etude.launch.provisioner.providers.vast.machines import VastMachines
 from etude.launch.records import Machine, MachineTemplate, OnDemand, Provider, Stale, Storage
-from etude.launch.scheduler.loop import Pacer, Scheduler
+from etude.launch.scheduler.loop import Scheduler
 from etude.launch.storage.bucket import BucketJournal
 from etude.push import ServerSigner, configured_origin
 from etude.records import RunRecord
