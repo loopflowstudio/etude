@@ -102,3 +102,6 @@ The direct scheduler paths continue to serve provider and placement fixtures.
 
 ## 49. The scheduler's in-process submission goes; fixtures use the served admission (concept review, built pass 2)
 Assumed: `Scheduler.launch`, `queue`, `prepare_launch`, `submit_launch` and `_admit` are the laptop controller's submission, unreachable from `src/` since #19 and #48, and belong to this Task's "delete the old stack whole". Supersedes the last paragraph of #48, which kept them for fixtures. Tests that assert a refusal at launch-call time assert the placement wait after a tick instead, or go when that refusal was their only subject. Passed over: restoring a place-now-or-refuse `etude launch`, which is new behaviour and reverses #19. Reversible: no wire, schema or CLI change.
+
+## 50. Admission evidence is final on commit (implemented #49)
+Keep historical preparation and linked-rental reads for retained Postgres data, but no new preparation or acquisition evidence is written by admission. An archived launch in a provider fixture needs the same upload receipt as a real launch. Give formerly unlabelled fixtures the `fixture` experiment when they have no authored label. Cached quotes price a requested timed horizon while the live placer can shorten it at full rate; kept both existing behaviors and made tests assert the path they use. No API, CLI or schema expansion.

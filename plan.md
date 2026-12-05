@@ -220,37 +220,9 @@ Deletes all replaced SQLite, SSH, `DirectoryJournal`, `[controller]`, and `recov
 
 ## Review targets
 
-Built concept-review pass 2. Both pass-1 follow-ups hold: settlement commits the
-allocation, bill and run page exit together (5d6c1ae), and `etude launch` /
-`etude.launch.client.launch` are the one public ask (b867654). Eight pinning
-tests passed with outside networking denied. One target remains.
+**Built and verified.** Settlement commits the ledger, bill and run-page exit together (5d6c1ae2); `etude launch` is the single public submission ask (b867654e).
 
-- **One admission, one ceiling check, one placer.** `PostgresLauncherStore.submit_request`
-  (`server/control.py:1029`, what `POST /api/launches` calls) is the only code that
-  admits runs, and `_check_spending` the only spending check; `Scheduler.tick` is the
-  only placer. Today the scheduler also keeps the laptop controller's path, with no
-  caller under `src/` and about 300 under `tests/`. Checkable:
-  - `Scheduler` has no `launch`, `queue`, `submit_rental`, `quote`, `_submit`,
-    `prepare_launch`, `submit_launch`, `fail_launch`, `renew_preparation` or `_admit`.
-    Delete whatever then has no caller under `src/` too; check `_check_limits`,
-    `_measure_limit`, `limit`, `limits`, `rental_counts`, `safeguards`, `record`,
-    `_address_requests`, `_validate_job`, and the `LauncherStore` methods only they used.
-    Keep anything `tick`, `preview` or a Web read still calls.
-  - `submitted_run` takes no `queued` argument and `RunSubmission.queued` is gone; the
-    insert keeps writing `true` to `launcher_runs.queued` (merged migration, older binaries).
-  - Scheduler fixtures submit a `LaunchOrder` through `submit_request` on the
-    `PostgresLauncherStore` they already hold, then `tick()`. One test helper in
-    `tests/launch/fake.py` may build the order; add nothing to production for it.
-  - `tests/launch/test_experiment_limits.py` exercises `_check_spending`: refusal over
-    the ceiling, in-flight dollars, two submitters racing for the last dollars, a resume
-    replacing its prior commitment, an unknown create holding its reservation.
-  - Tests whose subject is the deleted two-phase prepare/stage/admit protocol are
-    deleted. A test asserting "cannot launch ... refused" at call time moves its
-    assertion to the placement wait after a tick when the provider behaviour is the
-    subject, and is deleted otherwise (questions #49).
-  - `grep -rnE '\.(queue|prepare_launch|submit_launch)\(' src tests` finds no scheduler call.
-  - No wire, schema or CLI change. Focused network-denied runs of the touched test
-    files; full pytest stays the CI gate.
+**One admission (57c1b311).** Postgres alone checks ceilings and commits queued runs with launch evidence; `Scheduler.tick` alone places them. Scheduler fixtures submit a `LaunchOrder` and use the provisioner's archive upload receipts. Network-denied checks pinned refusals, in-flight dollars, two submitters, resume, an unknown create, and five fewer SQL statements per served admission with the same single HTTP request. Touched-file mypy and Ruff passed. Full pytest and the wheel build stay with CI.
 
 ## Deferred findings
 
