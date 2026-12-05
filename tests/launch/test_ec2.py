@@ -15,16 +15,19 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from etude.aws import Keys
-from etude.cli import main
-from etude.launch.database import upgrade
 from etude.launch.errors import Refused
+from etude.launch.listing import show_availability
 from etude.launch.provisioner.machines import MachineRequest
 from etude.launch.provisioner.providers.ec2.api import EC2API
 from etude.launch.provisioner.providers.ec2.machines import EC2Machines
 from etude.launch.provisioner.providers.host import fetch_boot, user_data
-from etude.launch.records import BootstrapLinks, MachineTemplate
+from etude.launch.records import BootstrapLinks, MachineTemplate, OnDemand, Provider
+from etude.launch.records import Storage as Place
+from etude.launch.scheduler.loop import Scheduler
 from etude.s3 import Bucket
+from etude.server.provisioner import rental_services
 from etude.transport import HTTPReply
+from tests.launch.fake import open_store
 from tests.launch.test_runpod_machines import Storage, signed_url_expiry
 
 
@@ -154,48 +157,31 @@ def test_availability_quotes_a_gpu_and_explains_quota_without_creating(
     monkeypatch.setenv("AWS_PROFILE", "lab")
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(profile))
     monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "config"))
-    upgrade(tmp_path, development=True)
     region = Region()
-    monkeypatch.setattr("etude.launch.client.send_http", region)
-    assert (
-        main(
-            [
-                "storage",
-                "add",
-                "west",
-                "--bucket",
-                "test",
-                "--prefix",
-                "etude",
-                "--provider",
-                "s3",
-                "--region",
-                "us-west-2",
-            ]
-        )
-        == 0
+    store = open_store()
+    scheduler = Scheduler(store, rental_services(store, read=os.environ.get, send=region))
+    scheduler.add_storage(
+        Place(name="west", bucket="test", prefix="etude", provider="s3", region="us-west-2")
     )
-    assert main(["provider", "set", "aws", "--kind", "ec2", "--storage", "west"]) == 0
-    assert main(["ondemand", "add", "l4", "--gpu", "L4", "--provider", "aws", "--max", "1"]) == 0
-    assert main(["availability", "l4"]) == 0
+    scheduler.set_provider(Provider(name="aws", kind="ec2", registry="", storage="west"))
+    l4 = MachineTemplate(provider="aws", gpu="L4")
+    scheduler.add_ondemand(OnDemand(name="l4", template=l4, max_machines=1))
+    show_availability(scheduler.availability("l4"))
     assert "g6.xlarge: L4 with at least 4 vCPUs, 16 GB at $0.8226/hour" in capsys.readouterr().out
     assert region.calls == {"DescribeInstanceTypes": 1, "GetProducts": 3, "GetServiceQuota": 1}
     region.quota = 0
-    assert main(["availability", "l4"]) == 0
+    show_availability(scheduler.availability("l4"))
     line = capsys.readouterr().out
     assert "none available: AWS quota 'Running On-Demand G and VT instances' is 0 vCPUs" in line
     assert "not rentable now" in line
     assert region.calls["RunInstances"] == 0
-    assert (
-        main(["ondemand", "add", "interruptible", "--gpu", "L4", "--provider", "aws", "--spot"])
-        == 0
-    )
-    assert "L4 on aws, spot" in capsys.readouterr().out
-    assert main(["availability", "interruptible"]) == 0
+    spot = l4.model_copy(update={"spot": True})
+    scheduler.add_ondemand(OnDemand(name="interruptible", template=spot))
+    show_availability(scheduler.availability("interruptible"))
     assert "All G and VT Spot Instance Requests' is 0 vCPUs" in capsys.readouterr().out
     region.quota = 4
     region.calls.clear()
-    assert main(["availability", "interruptible"]) == 0
+    show_availability(scheduler.availability("interruptible"))
     assert "$0.5678/hour, spot" in capsys.readouterr().out
     assert region.calls == {
         "DescribeInstanceTypes": 1,

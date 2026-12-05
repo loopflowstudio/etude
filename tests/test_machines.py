@@ -1331,7 +1331,7 @@ def test_thin_client_reads_each_answer_with_one_request(
         assert client.logs(run=run).settled
         assert all(event.run == run for event in client.usage(run=run).events)
         assert client.standing("other") == ()
-        observed = client.observe_runs("demo", {run: {}}, refresh=True)
+        observed = client.observe_runs("demo", {run: {}})
         assert [s.record.id for s in observed.runs] == [run] and observed.consoles[run].settled
         overview = client.server().overview()
         assert [p.name for p in overview.pools] == ["mini"]

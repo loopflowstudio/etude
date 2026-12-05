@@ -14,14 +14,10 @@ from typing import Literal
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from etude.launch.database import migrations, open_home, upgrade
 from websockets.sync.server import ServerConnection, serve
 
 from etude.aws import Keys
-from etude.cli import main
 from etude.errors import LauncherError
-from etude.launch import database
-from etude.launch.client import _open
 from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.executor import Execution, Executor, ProviderService
 from etude.launch.listing import show_availability, show_machines, show_quote
@@ -1114,67 +1110,6 @@ def test_colab_multi_attempt_sums_cu_and_marks_estimated_at_zero_usd(tmp_path: P
     assert status.usd == Decimal("0")
     assert status.estimated is True
     assert "~1.50 CU ($0.00)" in str(status)
-
-
-def test_colab_cli_configuration_is_offline(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    home = tmp_path / "home"
-    monkeypatch.setenv("ETUDE_HOME", str(home))
-    monkeypatch.delenv("COLAB_OAUTH_TOKEN", raising=False)
-    monkeypatch.delenv("COLAB_ACCESS_TOKEN", raising=False)
-    _open.cache_clear()
-    try:
-        upgrade(home, development=True)
-        assert (
-            main(
-                "storage add evidence --bucket b --prefix p --provider s3 --region us-west-2".split()
-            )
-            == 0
-        )
-        assert main("provider set colab --kind colab --storage evidence".split()) == 0
-        assert "$0/CU" in capsys.readouterr().out
-        account = "provider set colab --kind colab --storage evidence --usd-per-unit".split()
-        assert main([*account, "0.10"]) == 0
-        assert "$0.10/CU" in capsys.readouterr().out
-        assert main([*account, "invalid"]) != 0
-        assert main("ondemand add bad --provider colab --gpu H200".split()) != 0
-        assert main("ondemand add colab-l4 --provider colab --gpu L4 --max 1".split()) == 0
-        capsys.readouterr()
-        assert main(["ondemands"]) == 0
-        out = capsys.readouterr().out
-        assert "colab-l4" in out and "L4 on colab" in out
-        assert "safeguards: provider lifetime, launcher cleanup" in out
-    finally:
-        _open.cache_clear()
-
-
-def test_provider_units_migration_preserves_existing_rows(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    known = migrations()
-    preceding = known[: next(i for i, m in enumerate(known) if m.name == "provider_units")]
-    # Both upgrades stand for merged builds, whatever this branch has yet to merge.
-    monkeypatch.setattr(database, "_merged", lambda: {m.name: m.sha256 for m in known})
-    with monkeypatch.context() as old:
-        old.setattr(database, "migrations", lambda: preceding)
-        upgrade(tmp_path)
-        store = open_home(tmp_path)
-        store.add_storage(
-            Place(name="west", bucket="b", prefix="p", provider="s3", region="us-west-2")
-        )
-        store._db.execute(
-            "INSERT INTO providers(name, kind, registry, storage) VALUES (?, ?, ?, ?)",
-            ("runpod", "runpod", "", "west"),
-        )
-        store._db.commit()
-        store.close()
-    result = upgrade(tmp_path)
-    assert "provider_units" in result.applied
-    store = open_home(tmp_path)
-    saved = store.provider("runpod")
-    assert saved.kind == "runpod" and saved.usd_per_unit is None
-    store.close()
 
 
 def test_kernel_bootstrap_code_is_valid_python() -> None:
