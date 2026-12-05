@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Concept review: owned-machine dispatch and the thin client (plan, before code)</title>
+<title>Concept review: owned-machine dispatch and the thin client (built, pass 1)</title>
 <style>
 /* Default review page theme tokens (light and dark).
  * Override per repository in `.lf/theme.css` (CSS custom properties only). */
@@ -848,182 +848,268 @@ button.lf-btn-quiet[aria-pressed="true"] {
 </head>
 <body>
 <main class="lf-page">
-<h1>Concept review: owned-machine dispatch and the thin client (plan, before code)</h1>
+<h1>Concept review: owned-machine dispatch and the thin client (built, pass 1)</h1>
 
-<p><strong>Area:</strong> how work reaches a machine you own and how its result is recorded, once <code>etude</code> is an HTTP client of Etude Server. <strong>Setup it serves:</strong> one laptop and one always-on Mac Mini behind NAT, with a teammate opening results from a second laptop. No code exists yet (<code>HEAD</code> is the checkout base), so this reviews <code>.lf/scratch/plan.md</code> against the code it will change. <code>plan.md</code> had no <code>## Review targets</code>; this pass adds them.</p>
+<p><strong>Area:</strong> how work reaches a machine and how its result is recorded, now that <code>etude</code> is an HTTP client of Etude Server and the one <code>Scheduler</code> runs inside <code>etude server provisioner</code>. <strong>Setup it serves:</strong> one laptop and one always-on Mac Mini behind NAT, a teammate reading results from a second laptop, and rentals placed by the same provisioner. This pass reviews the built branch (46 commits, 141 files) against the eight targets the plan-stage review set.</p>
 
-<p><strong>Verdict.</strong> The thin client, the deletions and the two-process secret boundary line up with the domain. Owned-machine dispatch does not: the plan builds a second placement engine, a second wire vocabulary and two more ledger writers beside the ones the scheduler already has. The fix is smaller than the plan: a joined machine is one more <code>Execution</code> behind the one <code>Scheduler</code>. I applied that to <code>plan.md</code> and recorded the choice in <code>questions.md</code> for a person to confirm, because it departs from the route the Task brief names.</p>
+<p><strong>Verdict: iterate.</strong> All eight targets hold. The plan-stage mismatch (a second scheduler around joined machines) is gone: a joined machine is an <code>Execution</code>, the heartbeat carries <code>Observation</code> out and an <code>Outbox</code> back, and <code>Scheduler._record</code> is the only settler. Two leftovers of the laptop controller survive in the area this branch rewrote, and both are visible to a person: the scheduler still tells Etude Server how an attempt ended by HTTP, though they now share one database; and <code>etude launch</code> and <code>etude queue</code> are one operation with two names, one of which describes behaviour it no longer has.</p>
+
+<h2>Review targets from the plan stage</h2>
+
+<table>
+  <thead><tr><th>#</th><th>Target</th><th>State</th><th>Evidence</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td>One placement owner</td><td>Met</td><td><code>test_a_run_that_may_rent_takes_a_free_joined_machine_first</code> passes. The only <code>launcher_attempts</code> reads outside the scheduler's store are the source-download check (<code>server/store.py:680</code>) and the machines page (<code>server/machines.py:80</code>); neither selects a run.</td></tr>
+    <tr><td>2</td><td>One wire vocabulary</td><td>Met, with a recorded variation</td><td><code>Packet</code>, <code>Work</code>, <code>Observation</code> are reused. <code>etude.push</code> gained no claim, directive or assignment record. The reply is <code>Outbox</code> rather than <code>Inbox</code> because <code>Inbox.work</code> requires a bucket grant (questions #13).</td></tr>
+    <tr><td>3</td><td>One ledger writer</td><td>Met</td><td><code>test_a_cancelled_run_whose_host_goes_silent_settles_cancelled</code> passes; <code>ServerStore</code> has no write to <code>launcher_attempts</code>.</td></tr>
+    <tr><td>4</td><td>Outage at exit</td><td>Met for the ledger</td><td><code>test_a_job_that_ends_while_the_server_is_unreachable_reports_its_exit</code> passes. The run page's copy of the exit is the gap below.</td></tr>
+    <tr><td>5</td><td>One word: off / on</td><td>Met</td><td><code>etude machine off|on</code>, <code>machines.off</code>; no drain, undrain or resume for this state in commands, routes or docs.</td></tr>
+    <tr><td>6</td><td>One pool binding</td><td>Met</td><td>No <code>/pool</code> machine route in <code>server/http.py</code>; <code>test_join_token_binds_only_an_existing_pool</code> passes.</td></tr>
+    <tr><td>7</td><td>Every thin command is specified</td><td>Met</td><td><code>fetch</code> (wait, laptop's bucket keys, one location read), <code>availability</code> (read of the cached offer), <code>source</code> (wait on git, one read). <code>test_thin_client_reads_each_answer_with_one_request</code> passes; <code>standing()</code> is empty only when no server is configured.</td></tr>
+    <tr><td>8</td><td>AGENTS.md read rule</td><td>Met</td><td><code>AGENTS.md</code> "What a command may wait on" now reads: one request, no provider or bucket call, says how fresh.</td></tr>
+  </tbody>
+</table>
+
+<p>I ran those five tests here with the outside network denied (5 passed). The full gate stays with CI, as the plan records.</p>
 
 <h2>Do the person's concepts and the code's line up?</h2>
 
 <table>
-  <thead><tr><th>Domain concept</th><th>Code today</th><th>Plan as written</th><th>Aligned?</th></tr></thead>
+  <thead><tr><th>Domain concept</th><th>Code on this branch</th><th>Aligned?</th></tr></thead>
   <tbody>
-    <tr><td>One scheduler decides where a run goes; a free owned machine is used before anything is rented</td><td><code>Scheduler.tick</code>: pools, then on-demands, under per-supply locks</td><td>Pool placement moves into SQL inside Web's <code>claim</code> route; rentals stay in <code>Scheduler</code></td><td><strong>No.</strong> Two engines; a run launched with both <code>--pool</code> and <code>--rent</code> can be rented while an idle Mini is seconds from polling</td></tr>
-    <tr><td>What a machine is told: work, stop, no more work</td><td><code>Packet</code>, <code>Work</code>, <code>Inbox(stop, work, finish)</code></td><td>New <code>MachineDirectives(cancel_attempts, drain, …)</code>, <code>ClaimedAssignment</code>, <code>ClaimResponse</code></td><td><strong>No.</strong> Second vocabulary for the same three facts</td></tr>
-    <tr><td>What a machine reports: each attempt's start, progress and exit</td><td><code>Observation(alive, progress)</code>, read from the session folder the worker already writes</td><td><code>active_attempts</code> on the heartbeat, a <code>finish</code> route, and worker evidence mirrored onto <code>launcher_attempts</code></td><td><strong>No.</strong> Three channels; none is the journal</td></tr>
-    <tr><td>The allocation ledger has one writer</td><td><code>Scheduler._record</code> settles <code>launcher_attempts</code>; evidence (<code>attempts</code>) is a separate table that never writes it</td><td>Web settles joined attempts from evidence pushes, from heartbeat omission, and from a 120 s sweep</td><td><strong>No.</strong> Retry causes and limit outcomes are re-derived outside <code>_record</code></td></tr>
-    <tr><td>Web holds no cloud or bucket keys</td><td>Enforced by <code>tests/launch/test_layout.py</code></td><td>Kept; Web unwraps and relays an attempt-scoped grant</td><td>Yes, with one wording fix: Web relays attempt-scoped signed access; it holds no long-lived keys</td></tr>
-    <tr><td>Stop giving this thing new work</td><td><code>pool off</code> / <code>pool on</code>, <code>pools.off</code></td><td><code>drain</code> / <code>undrain</code> / UI "Resume", <code>machines.drain_requested_at</code>, no CLI command</td><td><strong>No.</strong> Two words for one concept, and the operator has no command for it</td></tr>
-    <tr><td>A machine's pool is decided by the server</td><td><code>join_tokens.pool</code></td><td>Token, plus <code>PUT /api/machines/{name}/pool</code>, plus auto-creating a missing pool at join</td><td>Mostly. Two ways to bind, and a typo makes a pool nobody targets</td></tr>
-    <tr><td>The CLI is a stateless client</td><td>Opens <code>launcher.sqlite</code>, imports the scheduler and providers</td><td><code>ServerClient</code> with <code>OperatorGrant</code></td><td>Yes. <code>fetch</code>, <code>availability</code> and <code>source</code> are listed as thin commands with no route or credential holder named</td></tr>
+    <tr><td>One scheduler places work; owned before rented</td><td><code>Scheduler</code> over <code>PostgresLauncherStore</code>, composed once in <code>server/provisioner.py</code></td><td>Yes</td></tr>
+    <tr><td>A joined machine is told what to hold and reports what it holds</td><td><code>MachineHeartbeat(sessions)</code> out, <code>MachineReply(Outbox…)</code> back; <code>join._Host</code> lays the outbox out as the session folder <code>etude worker</code> already reads</td><td>Yes. <code>Inbox</code> and <code>Outbox</code> are one concept in two transports (note 6)</td></tr>
+    <tr><td>How an attempt ended is one fact</td><td>Written twice: <code>launcher_attempts</code> in the scheduler's transaction, then <code>attempts.controller_exit</code> and <code>runs.attempt_state</code> through a signed HTTP POST from the provisioner to Web</td><td><strong>No.</strong> Two rows in one database joined by a best-effort network hop</td></tr>
+    <tr><td>Asking the server to run a file's work</td><td><code>etude launch</code> and <code>etude queue</code>; <code>client.launch</code> and <code>client.queue</code>; a <code>queued</code> flag through four layers</td><td><strong>No.</strong> One operation, two names, and the help for one is untrue</td></tr>
+    <tr><td>The CLI is a stateless client</td><td><code>ServerClient</code>, one signed request per read, 36 modules for <code>etude pools</code></td><td>Yes</td></tr>
+    <tr><td>Web holds no cloud or bucket key</td><td>Layout test; the outbox is wrapped by the provisioner and relayed</td><td>Yes</td></tr>
+    <tr><td>Each session keeps the storage it started with</td><td><code>sessions.storage</code> pinned at placement (#44)</td><td>Yes</td></tr>
   </tbody>
 </table>
 
-<h2>Biggest mismatch: a joined machine is an <code>Execution</code>, and the plan builds a second scheduler around it</h2>
+<h2>Biggest mismatch: the provisioner tells its own database how an attempt ended, over HTTP</h2>
 
-<p>The scheduler already separates <em>deciding</em> from <em>reaching a machine</em>. Reaching is the <code>Execution</code> seam: a <code>Machines</code> source plus a <code>Journal</code>, with an optional host-side <code>control</code> journal. An SSH host with a bucket is already "owned machine + bucket journal + host control".</p>
+<p>When the scheduler lived on a laptop with <code>launcher.sqlite</code>, it had two relays to Etude Server: experiment declarations and attempt exits. This branch removed the first for the right reason (questions #30: the scheduler shares the server's database, so the write is direct). The second is still here.</p>
 
-<div class="lf-codeblock" data-path="src/etude/launch/executor.py"><div class="lf-codeblock-header"><span class="lf-codeblock-path">src/etude/launch/executor.py:171-181</span></div><div class="lf-codeblock-scroll"><table class="lf-code-table"><tbody>
-<tr class="lf-code-row" data-line="171"><td class="lf-ln lf-ln-single">171</td><td>class Executor:</td></tr>
-<tr class="lf-code-row" data-line="172"><td class="lf-ln lf-ln-single">172</td><td>    def __init__(</td></tr>
-<tr class="lf-code-row" data-line="173"><td class="lf-ln lf-ln-single">173</td><td>        self,</td></tr>
-<tr class="lf-code-row" data-line="174"><td class="lf-ln lf-ln-single">174</td><td>        machines: Machines,</td></tr>
-<tr class="lf-code-row" data-line="175"><td class="lf-ln lf-ln-single">175</td><td>        starter: Starter | None,</td></tr>
-<tr class="lf-code-row" data-line="176"><td class="lf-ln lf-ln-single">176</td><td>        journal: Journal,</td></tr>
-<tr class="lf-code-row" data-line="177"><td class="lf-ln lf-ln-single">177</td><td>        *,</td></tr>
-<tr class="lf-code-row" data-line="178"><td class="lf-ln lf-ln-single">178</td><td>        control: Journal | None = None,</td></tr>
-<tr class="lf-code-row" data-line="179"><td class="lf-ln lf-ln-single">179</td><td>    ) -&gt; None:</td></tr>
-<tr class="lf-code-row" data-line="180"><td class="lf-ln lf-ln-single">180</td><td>        self.machines, self.starter, self.journal = machines, starter, journal</td></tr>
-<tr class="lf-code-row" data-line="181"><td class="lf-ln lf-ln-single">181</td><td>        self.control = control or journal</td></tr>
+<div class="lf-codeblock" data-path="src/etude/launch/scheduler/loop.py"><div class="lf-codeblock-header"><span class="lf-codeblock-path">src/etude/launch/scheduler/loop.py:3202-3243</span></div><div class="lf-codeblock-scroll"><table class="lf-code-table"><tbody>
+<tr class="lf-code-row" data-line="3202"><td class="lf-ln lf-ln-single">3202</td><td>    def _finish_attempt(self, session: Session, attempt: RunAttempt, finished: Finished) -&gt; None:</td></tr>
+<tr class="lf-code-row" data-line="3203"><td class="lf-ln lf-ln-single">3203</td><td>        self._store.finish(</td></tr>
+<tr class="lf-code-row" data-line="3204"><td class="lf-ln lf-ln-single">3204</td><td>            attempt,</td></tr>
+<tr class="lf-code-row" data-line="3205"><td class="lf-ln lf-ln-single">3205</td><td>            finished.finished_at,</td></tr>
+<tr class="lf-code-row" data-line="3206"><td class="lf-ln lf-ln-single">3206</td><td>            finished.outcome,</td></tr>
+<tr class="lf-code-row" data-line="3207"><td class="lf-ln lf-ln-single">3207</td><td>            cause=finished.cause,</td></tr>
+<tr class="lf-code-row" data-line="3208"><td class="lf-ln lf-ln-single">3208</td><td>            clocks=finished.clocks,</td></tr>
+<tr class="lf-code-row" data-line="3209"><td class="lf-ln lf-ln-single">3209</td><td>            outputs=finished.outputs,</td></tr>
+<tr class="lf-code-row" data-line="3210"><td class="lf-ln lf-ln-single">3210</td><td>            exit_code=finished.exit_code,</td></tr>
+<tr class="lf-code-row" data-line="3211"><td class="lf-ln lf-ln-single">3211</td><td>            prepared=finished.prepared,</td></tr>
+<tr class="lf-code-row" data-line="3212"><td class="lf-ln lf-ln-single">3212</td><td>            tally=finished.tally,</td></tr>
+<tr class="lf-code-row" data-line="3213"><td class="lf-ln lf-ln-single">3213</td><td>            writers=finished.writers,</td></tr>
+<tr class="lf-code-row" data-line="3214"><td class="lf-ln lf-ln-single">3214</td><td>        )</td></tr>
+<tr class="lf-code-row" data-line="3215"><td class="lf-ln lf-ln-single">3215</td><td>        # The ledger has settled. Publishing its exit is best effort and reads no run files.</td></tr>
+<tr class="lf-code-row" data-line="3216"><td class="lf-ln lf-ln-single">3216</td><td>        try:</td></tr>
+<tr class="lf-code-row" data-line="3217"><td class="lf-ln lf-ln-single">3217</td><td>            run = self._store.run(attempt.run)</td></tr>
+<tr class="lf-code-row" data-line="3218"><td class="lf-ln lf-ln-single">3218</td><td>            signer = ServerSigner.configured() if self._sign_run is None else self._sign_run(run)</td></tr>
+<tr class="lf-code-row" data-line="3219"><td class="lf-ln lf-ln-single">3219</td><td>            if signer is None:</td></tr>
+<tr class="lf-code-row" data-line="3220"><td class="lf-ln lf-ln-single">3220</td><td>                return</td></tr>
+<tr class="lf-code-row" data-line="3221"><td class="lf-ln lf-ln-single">3221</td><td>            if run.uid is None:</td></tr>
+<tr class="lf-code-row" data-line="3222"><td class="lf-ln lf-ln-single">3222</td><td>                return</td></tr>
+<tr class="lf-code-row" data-line="3223"><td class="lf-ln lf-ln-single">3223</td><td>            context = describe_attempt(session, run)</td></tr>
+<tr class="lf-code-row" data-line="3224"><td class="lf-ln lf-ln-single">3224</td><td>            target = signer.issue(</td></tr>
+<tr class="lf-code-row" data-line="3225"><td class="lf-ln lf-ln-single">3225</td><td>                run=attempt.run,</td></tr>
+<tr class="lf-code-row" data-line="3226"><td class="lf-ln lf-ln-single">3226</td><td>                run_uid=run.uid,</td></tr>
+<tr class="lf-code-row" data-line="3227"><td class="lf-ln lf-ln-single">3227</td><td>                attempt=attempt.id,</td></tr>
+<tr class="lf-code-row" data-line="3228"><td class="lf-ln lf-ln-single">3228</td><td>                attempt_number=attempt.number,</td></tr>
+<tr class="lf-code-row" data-line="3229"><td class="lf-ln lf-ln-single">3229</td><td>                expires=int(time.time()) + 60,</td></tr>
+<tr class="lf-code-row" data-line="3230"><td class="lf-ln lf-ln-single">3230</td><td>                context=context,</td></tr>
+<tr class="lf-code-row" data-line="3231"><td class="lf-ln lf-ln-single">3231</td><td>                repair=True,</td></tr>
+<tr class="lf-code-row" data-line="3232"><td class="lf-ln lf-ln-single">3232</td><td>            )</td></tr>
+<tr class="lf-code-row" data-line="3233"><td class="lf-ln lf-ln-single">3233</td><td>            post_exit(target, build_exit(attempt, finished, context), seconds=_SERVER_PUSH_SECONDS)</td></tr>
+<tr class="lf-code-row" data-line="3234"><td class="lf-ln lf-ln-single">3234</td><td>        except (DispatchRefused, SupersededAttempt):</td></tr>
+<tr class="lf-code-row" data-line="3235"><td class="lf-ln lf-ln-single">3235</td><td>            return</td></tr>
+<tr class="lf-code-row" data-line="3236"><td class="lf-ln lf-ln-single">3236</td><td>        except (LauncherError, OSError, ValueError) as error:</td></tr>
+<tr class="lf-code-row" data-line="3237"><td class="lf-ln lf-ln-single">3237</td><td>            self._diagnose(</td></tr>
+<tr class="lf-code-row" data-line="3238"><td class="lf-ln lf-ln-single">3238</td><td>                &quot;Etude Server&quot;,</td></tr>
+<tr class="lf-code-row" data-line="3239"><td class="lf-ln lf-ln-single">3239</td><td>                &quot;could not publish attempt exit&quot;,</td></tr>
+<tr class="lf-code-row" data-line="3240"><td class="lf-ln lf-ln-single">3240</td><td>                error,</td></tr>
+<tr class="lf-code-row" data-line="3241"><td class="lf-ln lf-ln-single">3241</td><td>                session=session.id,</td></tr>
+<tr class="lf-code-row" data-line="3242"><td class="lf-ln lf-ln-single">3242</td><td>                attempt=attempt.id,</td></tr>
+<tr class="lf-code-row" data-line="3243"><td class="lf-ln lf-ln-single">3243</td><td>            )</td></tr>
 </tbody></table></div></div>
 
-<p>What goes out and comes back is already typed. The plan's "cancel" is <code>Inbox.stop</code>; its "drain" is <code>Inbox.finish</code>; its <code>finish</code> route and <code>active_attempts</code> are <code>Observation.progress</code> and <code>Observation.alive</code>.</p>
+<p>The receiving side is the only writer that moves a run page off its last worker push:</p>
 
-<div class="lf-codeblock" data-path="src/etude/launch/schemas.py"><div class="lf-codeblock-header"><span class="lf-codeblock-path">src/etude/launch/schemas.py:390-395</span></div><div class="lf-codeblock-scroll"><table class="lf-code-table"><tbody>
-<tr class="lf-code-row" data-line="390"><td class="lf-ln lf-ln-single">390</td><td>class Inbox(Record):</td></tr>
-<tr class="lf-code-row" data-line="391"><td class="lf-ln lf-ln-single">391</td><td>    stop: tuple[str, ...] = ()</td></tr>
-<tr class="lf-code-row" data-line="392"><td class="lf-ln lf-ln-single">392</td><td>    work: tuple[Delivery, ...] = ()</td></tr>
-<tr class="lf-code-row" data-line="393"><td class="lf-ln lf-ln-single">393</td><td>    # No more work will come: the session ends once its work is done, after</td></tr>
-<tr class="lf-code-row" data-line="394"><td class="lf-ln lf-ln-single">394</td><td>    # delivering its final files and its end receipt.</td></tr>
-<tr class="lf-code-row" data-line="395"><td class="lf-ln lf-ln-single">395</td><td>    finish: bool = False</td></tr>
-</tbody></table></div></div>
-<div class="lf-codeblock" data-path="src/etude/launch/schemas.py"><div class="lf-codeblock-header"><span class="lf-codeblock-path">src/etude/launch/schemas.py:159-163</span></div><div class="lf-codeblock-scroll"><table class="lf-code-table"><tbody>
-<tr class="lf-code-row" data-line="159"><td class="lf-ln lf-ln-single">159</td><td>class Observation(Record):</td></tr>
-<tr class="lf-code-row" data-line="160"><td class="lf-ln lf-ln-single">160</td><td>    alive: bool  # False once the session can write nothing more</td></tr>
-<tr class="lf-code-row" data-line="161"><td class="lf-ln lf-ln-single">161</td><td>    progress: tuple[Progress, ...]</td></tr>
-<tr class="lf-code-row" data-line="162"><td class="lf-ln lf-ln-single">162</td><td>    transfers: tuple[Transfer, ...] = ()</td></tr>
-<tr class="lf-code-row" data-line="163"><td class="lf-ln lf-ln-single">163</td><td>    start_unknown: bool = False  # durable startup intent, but attempt claims may not have arrived</td></tr>
-</tbody></table></div></div>
-
-<p>The rule the plan breaks without saying so is in <code>tick</code>. It holds only while one loop visits both kinds of supply:</p>
-
-<div class="lf-codeblock" data-path="src/etude/launch/scheduler/loop.py"><div class="lf-codeblock-header"><span class="lf-codeblock-path">src/etude/launch/scheduler/loop.py:1841-1856</span></div><div class="lf-codeblock-scroll"><table class="lf-code-table"><tbody>
-<tr class="lf-code-row" data-line="1841"><td class="lf-ln lf-ln-single">1841</td><td>    def tick(self) -&gt; None:</td></tr>
-<tr class="lf-code-row" data-line="1842"><td class="lf-ln lf-ln-single">1842</td><td>        &quot;&quot;&quot;Take every step that can be taken now. Safe to call from anywhere, often.</td></tr>
-<tr class="lf-code-row" data-line="1843"><td class="lf-ln lf-ln-single">1843</td><td></td></tr>
-<tr class="lf-code-row" data-line="1844"><td class="lf-ln lf-ln-single">1844</td><td>        Every pool goes before any on-demand, so a run that may use both takes a</td></tr>
-<tr class="lf-code-row" data-line="1845"><td class="lf-ln lf-ln-single">1845</td><td>        free owned machine before anything is rented for it.</td></tr>
-<tr class="lf-code-row" data-line="1846"><td class="lf-ln lf-ln-single">1846</td><td>        &quot;&quot;&quot;</td></tr>
-<tr class="lf-code-row" data-line="1847"><td class="lf-ln lf-ln-single">1847</td><td>        self._store.check_schema()</td></tr>
-<tr class="lf-code-row" data-line="1848"><td class="lf-ln lf-ln-single">1848</td><td>        self._trouble.clear()</td></tr>
-<tr class="lf-code-row" data-line="1849"><td class="lf-ln lf-ln-single">1849</td><td>        if not self._retain_clients:</td></tr>
-<tr class="lf-code-row" data-line="1850"><td class="lf-ln lf-ln-single">1850</td><td>            self._reached.clear()</td></tr>
-<tr class="lf-code-row" data-line="1851"><td class="lf-ln lf-ln-single">1851</td><td>            self._grants.clear()</td></tr>
-<tr class="lf-code-row" data-line="1852"><td class="lf-ln lf-ln-single">1852</td><td>        supplies: tuple[Supply, ...] = (*self._store.pools(), *self._store.ondemands())</td></tr>
-<tr class="lf-code-row" data-line="1853"><td class="lf-ln lf-ln-single">1853</td><td>        for supply in supplies:</td></tr>
-<tr class="lf-code-row" data-line="1854"><td class="lf-ln lf-ln-single">1854</td><td>            remaining()</td></tr>
-<tr class="lf-code-row" data-line="1855"><td class="lf-ln lf-ln-single">1855</td><td>            with self._store.lock(supply.name, self._clock) as acquired:</td></tr>
-<tr class="lf-code-row" data-line="1856"><td class="lf-ln lf-ln-single">1856</td><td>                if acquired:</td></tr>
+<div class="lf-codeblock" data-path="src/etude/server/store.py"><div class="lf-codeblock-header"><span class="lf-codeblock-path">src/etude/server/store.py:757-786</span></div><div class="lf-codeblock-scroll"><table class="lf-code-table"><tbody>
+<tr class="lf-code-row" data-line="757"><td class="lf-ln lf-ln-single">757</td><td>    def accept_exit(self, grant: AttemptGrant, exited: AttemptExit) -&gt; None:</td></tr>
+<tr class="lf-code-row" data-line="758"><td class="lf-ln lf-ln-single">758</td><td>        &quot;&quot;&quot;Retain controller facts under the existing fence and leave producer cursors alone.&quot;&quot;&quot;</td></tr>
+<tr class="lf-code-row" data-line="759"><td class="lf-ln lf-ln-single">759</td><td>        uid = grant.run_uid</td></tr>
+<tr class="lf-code-row" data-line="760"><td class="lf-ln lf-ln-single">760</td><td>        # A controller can record a ledger exit before a job starts tracking.</td></tr>
+<tr class="lf-code-row" data-line="761"><td class="lf-ln lf-ln-single">761</td><td>        with self._attempt(grant) as (db, number, _):</td></tr>
+<tr class="lf-code-row" data-line="762"><td class="lf-ln lf-ln-single">762</td><td>            body = Jsonb(exited.model_dump(mode=&quot;json&quot;))</td></tr>
+<tr class="lf-code-row" data-line="763"><td class="lf-ln lf-ln-single">763</td><td>            accepted = db.execute(</td></tr>
+<tr class="lf-code-row" data-line="764"><td class="lf-ln lf-ln-single">764</td><td>                &quot;&quot;&quot;UPDATE attempts SET controller_exit=%s,summary=%s</td></tr>
+<tr class="lf-code-row" data-line="765"><td class="lf-ln lf-ln-single">765</td><td>                   WHERE run_uid=%s AND number=%s AND controller_exit IS DISTINCT FROM %s</td></tr>
+<tr class="lf-code-row" data-line="766"><td class="lf-ln lf-ln-single">766</td><td>                   RETURNING 1&quot;&quot;&quot;,</td></tr>
+<tr class="lf-code-row" data-line="767"><td class="lf-ln lf-ln-single">767</td><td>                (</td></tr>
+<tr class="lf-code-row" data-line="768"><td class="lf-ln lf-ln-single">768</td><td>                    body,</td></tr>
+<tr class="lf-code-row" data-line="769"><td class="lf-ln lf-ln-single">769</td><td>                    _attempt_summary(number, exited),</td></tr>
+<tr class="lf-code-row" data-line="770"><td class="lf-ln lf-ln-single">770</td><td>                    uid,</td></tr>
+<tr class="lf-code-row" data-line="771"><td class="lf-ln lf-ln-single">771</td><td>                    number,</td></tr>
+<tr class="lf-code-row" data-line="772"><td class="lf-ln lf-ln-single">772</td><td>                    body,</td></tr>
+<tr class="lf-code-row" data-line="773"><td class="lf-ln lf-ln-single">773</td><td>                ),</td></tr>
+<tr class="lf-code-row" data-line="774"><td class="lf-ln lf-ln-single">774</td><td>            ).fetchone()</td></tr>
+<tr class="lf-code-row" data-line="775"><td class="lf-ln lf-ln-single">775</td><td>            if accepted:</td></tr>
+<tr class="lf-code-row" data-line="776"><td class="lf-ln lf-ln-single">776</td><td>                db.execute(</td></tr>
+<tr class="lf-code-row" data-line="777"><td class="lf-ln lf-ln-single">777</td><td>                    &quot;&quot;&quot;UPDATE runs SET attempt_state=%s,machine=%s,attempt_progress=%s,</td></tr>
+<tr class="lf-code-row" data-line="778"><td class="lf-ln lf-ln-single">778</td><td>                       accepted_rev=accepted_rev+1</td></tr>
+<tr class="lf-code-row" data-line="779"><td class="lf-ln lf-ln-single">779</td><td>                       WHERE uid=%s&quot;&quot;&quot;,</td></tr>
+<tr class="lf-code-row" data-line="780"><td class="lf-ln lf-ln-single">780</td><td>                    (</td></tr>
+<tr class="lf-code-row" data-line="781"><td class="lf-ln lf-ln-single">781</td><td>                        &quot;finished&quot; if exited.outcome == &quot;succeeded&quot; else exited.outcome,</td></tr>
+<tr class="lf-code-row" data-line="782"><td class="lf-ln lf-ln-single">782</td><td>                        exited.context.machine,</td></tr>
+<tr class="lf-code-row" data-line="783"><td class="lf-ln lf-ln-single">783</td><td>                        AttemptProgress.of(exited).model_dump_json(),</td></tr>
+<tr class="lf-code-row" data-line="784"><td class="lf-ln lf-ln-single">784</td><td>                        uid,</td></tr>
+<tr class="lf-code-row" data-line="785"><td class="lf-ln lf-ln-single">785</td><td>                    ),</td></tr>
+<tr class="lf-code-row" data-line="786"><td class="lf-ln lf-ln-single">786</td><td>                )</td></tr>
 </tbody></table></div></div>
 
-<p>And settlement is not a one-line write. Which outcome a dead or stopped attempt gets (and so whether the run retries) is decided here; the plan's Web-side sweep writes <code>lost/machine_lost</code> unconditionally, which turns a cancelled run into a retry and ignores limit kinds.</p>
+<p>And this is the shape the declaration relay took once it stopped being a relay:</p>
 
-<div class="lf-codeblock" data-path="src/etude/launch/scheduler/loop.py"><div class="lf-codeblock-header"><span class="lf-codeblock-path">src/etude/launch/scheduler/loop.py:3231-3262</span></div><div class="lf-codeblock-scroll"><table class="lf-code-table"><tbody>
-<tr class="lf-code-row" data-line="3231"><td class="lf-ln lf-ln-single">3231</td><td>            )</td></tr>
-<tr class="lf-code-row" data-line="3232"><td class="lf-ln lf-ln-single">3232</td><td>        elif not alive:</td></tr>
-<tr class="lf-code-row" data-line="3233"><td class="lf-ln lf-ln-single">3233</td><td>            # Confirmed shutdown fences the old attempt before a replacement is allowed.</td></tr>
-<tr class="lf-code-row" data-line="3234"><td class="lf-ln lf-ln-single">3234</td><td>            if run.launch.cancel_requested_at is not None:</td></tr>
-<tr class="lf-code-row" data-line="3235"><td class="lf-ln lf-ln-single">3235</td><td>                outcome, cause = &quot;cancelled&quot;, None</td></tr>
-<tr class="lf-code-row" data-line="3236"><td class="lf-ln lf-ln-single">3236</td><td>                message = &quot;attempt cancelled; session ended without final receipt&quot;</td></tr>
-<tr class="lf-code-row" data-line="3237"><td class="lf-ln lf-ln-single">3237</td><td>            elif refused and attempt.started_at is None:</td></tr>
-<tr class="lf-code-row" data-line="3238"><td class="lf-ln lf-ln-single">3238</td><td>                outcome, cause = &quot;lost&quot;, CAPACITY_REFUSED</td></tr>
-<tr class="lf-code-row" data-line="3239"><td class="lf-ln lf-ln-single">3239</td><td>                message = &quot;attempt lost (capacity_refused); host refused work delivery&quot;</td></tr>
-<tr class="lf-code-row" data-line="3240"><td class="lf-ln lf-ln-single">3240</td><td>            elif (</td></tr>
-<tr class="lf-code-row" data-line="3241"><td class="lf-ln lf-ln-single">3241</td><td>                run.launch.spec.max_hours is None</td></tr>
-<tr class="lf-code-row" data-line="3242"><td class="lf-ln lf-ln-single">3242</td><td>                and (rental := self._store.rental_for(session)) is not None</td></tr>
-<tr class="lf-code-row" data-line="3243"><td class="lf-ln lf-ln-single">3243</td><td>                and now &gt;= rental.deadline</td></tr>
-<tr class="lf-code-row" data-line="3244"><td class="lf-ln lf-ln-single">3244</td><td>            ):</td></tr>
-<tr class="lf-code-row" data-line="3245"><td class="lf-ln lf-ln-single">3245</td><td>                outcome, cause = self._rental_limit(run, session, rental, rental.deadline)</td></tr>
-<tr class="lf-code-row" data-line="3246"><td class="lf-ln lf-ln-single">3246</td><td>                ending = f&quot;{outcome} ({cause})&quot; if cause else outcome</td></tr>
-<tr class="lf-code-row" data-line="3247"><td class="lf-ln lf-ln-single">3247</td><td>                message = f&quot;attempt ended: {ending}; final exit status not received&quot;</td></tr>
-<tr class="lf-code-row" data-line="3248"><td class="lf-ln lf-ln-single">3248</td><td>                if outcome == &quot;lost&quot;:</td></tr>
-<tr class="lf-code-row" data-line="3249"><td class="lf-ln lf-ln-single">3249</td><td>                    message += &quot;; rental deadline reached&quot;</td></tr>
-<tr class="lf-code-row" data-line="3250"><td class="lf-ln lf-ln-single">3250</td><td>            else:</td></tr>
-<tr class="lf-code-row" data-line="3251"><td class="lf-ln lf-ln-single">3251</td><td>                outcome = &quot;lost&quot;</td></tr>
-<tr class="lf-code-row" data-line="3252"><td class="lf-ln lf-ln-single">3252</td><td>                cause = (</td></tr>
-<tr class="lf-code-row" data-line="3253"><td class="lf-ln lf-ln-single">3253</td><td>                    &quot;machine_lost_before_start&quot;</td></tr>
-<tr class="lf-code-row" data-line="3254"><td class="lf-ln lf-ln-single">3254</td><td>                    if attempt.started_at is None and not unknown_start</td></tr>
-<tr class="lf-code-row" data-line="3255"><td class="lf-ln lf-ln-single">3255</td><td>                    else &quot;create_unconfirmed&quot;</td></tr>
-<tr class="lf-code-row" data-line="3256"><td class="lf-ln lf-ln-single">3256</td><td>                    if attempt.started_at is None</td></tr>
-<tr class="lf-code-row" data-line="3257"><td class="lf-ln lf-ln-single">3257</td><td>                    else &quot;machine_lost&quot;</td></tr>
-<tr class="lf-code-row" data-line="3258"><td class="lf-ln lf-ln-single">3258</td><td>                )</td></tr>
-<tr class="lf-code-row" data-line="3259"><td class="lf-ln lf-ln-single">3259</td><td>                if cause == &quot;machine_lost&quot;:</td></tr>
-<tr class="lf-code-row" data-line="3260"><td class="lf-ln lf-ln-single">3260</td><td>                    supply = self._store.supply(session.supply)</td></tr>
-<tr class="lf-code-row" data-line="3261"><td class="lf-ln lf-ln-single">3261</td><td>                    if isinstance(supply, OnDemand) and supply.template.spot:</td></tr>
-<tr class="lf-code-row" data-line="3262"><td class="lf-ln lf-ln-single">3262</td><td>                        cause = &quot;spot_machine_lost&quot;</td></tr>
+<div class="lf-codeblock" data-path="src/etude/server/control.py"><div class="lf-codeblock-header"><span class="lf-codeblock-path">src/etude/server/control.py:2017-2027</span></div><div class="lf-codeblock-scroll"><table class="lf-code-table"><tbody>
+<tr class="lf-code-row" data-line="2017"><td class="lf-ln lf-ln-single">2017</td><td>    def retain_experiment(self, declaration: ExperimentCapture) -&gt; bool:</td></tr>
+<tr class="lf-code-row" data-line="2018"><td class="lf-ln lf-ln-single">2018</td><td>        &quot;&quot;&quot;Store a launch&#39;s declaration for its report; False when a later one is kept.&quot;&quot;&quot;</td></tr>
+<tr class="lf-code-row" data-line="2019"><td class="lf-ln lf-ln-single">2019</td><td>        if self._owner is None:</td></tr>
+<tr class="lf-code-row" data-line="2020"><td class="lf-ln lf-ln-single">2020</td><td>            raise LauncherError(&quot;an experiment declaration needs an owner&quot;)</td></tr>
+<tr class="lf-code-row" data-line="2021"><td class="lf-ln lf-ln-single">2021</td><td>        body = declaration.body.encode()</td></tr>
+<tr class="lf-code-row" data-line="2022"><td class="lf-ln lf-ln-single">2022</td><td>        return store_declaration(</td></tr>
+<tr class="lf-code-row" data-line="2023"><td class="lf-ln lf-ln-single">2023</td><td>            self._db,</td></tr>
+<tr class="lf-code-row" data-line="2024"><td class="lf-ln lf-ln-single">2024</td><td>            ExperimentDeclaration.model_validate_json(body),</td></tr>
+<tr class="lf-code-row" data-line="2025"><td class="lf-ln lf-ln-single">2025</td><td>            self._owner,</td></tr>
+<tr class="lf-code-row" data-line="2026"><td class="lf-ln lf-ln-single">2026</td><td>            sha256(body).hexdigest(),</td></tr>
+<tr class="lf-code-row" data-line="2027"><td class="lf-ln lf-ln-single">2027</td><td>        )</td></tr>
 </tbody></table></div></div>
+
+<p><strong>What a person sees.</strong> Alice launches on a rental; Web is down (a deploy, a crash) while the job exits. The worker's final push fails. The provisioner reads the bucket journal, settles <code>launcher_attempts</code> as <code>succeeded</code>, tries the POST once, records a diagnostic and moves on. When Web returns, Bob's <code>etude status</code> says succeeded and his browser's run page says running, from the same Postgres, with nothing that will ever reconcile them. On <code>main</code> the repair was <code>etude push run</code>; this branch deletes it. The joined-host case escapes only because settlement itself waits for a heartbeat, which needs Web up.</p>
 
 <div class="lf-before-after">
   <div class="lf-before-after-pane">
     <div class="lf-before-after-label">Before</div>
     
-    <h4>Plan as written (proposed, not in the tree)</h4>
+    <h4>Built</h4>
     <ul>
-      <li>Web's <code>POST /api/machines/{name}/claim</code> picks a run with new SQL (pool, labels, CUDA, slots) and builds the assignment.</li>
-      <li><code>Scheduler</code> is filtered to <code>kind='rented'</code>; nobody says what its pool branch does once <code>OwnedMachine</code> is deleted.</li>
-      <li>Cancel and drain travel as <code>MachineDirectives</code>; exits travel by evidence mirror, a <code>finish</code> route, heartbeat omission and a 120 s sweep.</li>
-      <li>New columns: <code>launcher_attempts.storage_grant</code>, <code>dispatched_at</code>, <code>launcher_runs.required_labels</code>, <code>machines.drain_requested_at</code>.</li>
-      <li>Worker finishes while the server is down: the publisher gives up after its allowance, the next heartbeat omits the attempt, the ledger says <code>lost</code>, and the finished job runs again.</li>
-      <li>Pools without storage need no provisioner.</li>
+      <li><code>Scheduler._finish_attempt</code>: <code>store.finish(...)</code>, then sign a 60-second <code>repair</code> grant with the run owner's unwrapped key and POST <code>/api/attempts/exit</code> to Web.</li>
+      <li>The provisioner needs <code>ETUDE_SERVER_URL</code> to reach the process beside it; without it <code>sign_run</code> returns nothing and exits are never published.</li>
+      <li>A failed POST is a diagnostic. No retry, no repair command.</li>
+      <li>Kept for it: <code>post_exit</code>, the <code>/api/attempts/exit</code> route, the <code>repair</code> claim on <code>AttemptGrant</code> and its fencing rule, <code>build_exit</code>'s wire shape.</li>
     </ul>
   
   </div>
   <div class="lf-before-after-pane">
     <div class="lf-before-after-label">After</div>
     
-    <h4>Recommended (now in <code>plan.md</code>)</h4>
+    <h4>Recommended (proposed, not in the tree)</h4>
     <ul>
-      <li><code>Scheduler</code> keeps placing pools before on-demands. A joined machine is <code>OwnedMachine</code> plus a journal whose rows live in Postgres (<code>PostgresJournal</code>, beside <code>BucketJournal</code>).</li>
-      <li>The host's heartbeat carries its <code>Observation</code>, read from the session folder with the existing <code>read_progress</code>; the reply is its <code>Packet</code> or <code>Inbox</code>. One round-trip, no <code>claim</code> or <code>finish</code> route.</li>
-      <li><code>Scheduler._record</code> stays the only writer of <code>launcher_attempts</code> outcomes. Evidence never writes the ledger.</li>
-      <li>One wrapped outbox per session replaces <code>storage_grant</code> and <code>dispatched_at</code>. A storage-backed pool is the composition that exists today: bucket journal, host control.</li>
-      <li>Worker finishes while the server is down: <code>finished.json</code> is on the host's disk, so the next poll reports the real exit. No rerun.</li>
-      <li>Cost: the provisioner must run for pool work to move (one more line in the demo). The plan's own solo guidance already tells people to start it.</li>
+      <li><code>PostgresLauncherStore.finish</code> writes the ledger row and the run's exit (<code>attempts.controller_exit</code>, <code>runs.attempt_state</code>) in one transaction, sharing one function with what <code>accept_exit</code> does today, as <code>store_declaration</code> is shared. Web redraws after commit as it does for declarations.</li>
+      <li><code>_finish_attempt</code> makes no HTTP call. <code>post_exit</code>, the route and the <code>repair</code> claim go, with their rows in <code>docs/dev/server.md</code>.</li>
+      <li>Status and the run page cannot disagree about an outcome, whether or not Web was up.</li>
+      <li>What stays open: the metrics and console tail a worker could not push during the outage (finding 4).</li>
     </ul>
   
   </div>
 </div>
 
 
-<p><strong>What this deletes from the plan:</strong> the claim SQL, <code>MachineDirectives</code>, <code>ClaimedAssignment</code>, <code>ClaimResponse</code>, <code>post_machine_claim</code>, <code>post_machine_finish</code>, the <code>finish</code> route, the evidence-to-ledger mirror, the stale sweep in Web, the <code>kind='rented'</code> filter, and three of five migration columns. <strong>What it keeps from "What Goes":</strong> everything except the <code>Executor</code>/<code>Journal</code> seam and the scheduler's pool branch, which now have a caller again.</p>
+<p><strong>One thing to check while doing it:</strong> <code>docs/dev/server.md</code> says released grant claims change only with a new protocol version. The <code>repair</code> claim was only ever issued by the controller this branch deletes, and a grant without it stays valid, so removing the field refuses nothing a released worker sends. Recorded in <code>questions.md</code> #47 in case a person reads that rule more strictly.</p>
 
-<h2>Two teammates, two machines</h2>
+<h2>Second mismatch: <code>launch</code> and <code>queue</code> are one ask</h2>
+
+<p>Questions #19 settled that a hosted launch always queues. The wire followed; the surface did not.</p>
+
+<div class="lf-codeblock" data-path="src/etude/launch/client.py"><div class="lf-codeblock-header"><span class="lf-codeblock-path">src/etude/launch/client.py:379-398</span></div><div class="lf-codeblock-scroll"><table class="lf-code-table"><tbody>
+<tr class="lf-code-row" data-line="379"><td class="lf-ln lf-ln-single">379</td><td>def queue(</td></tr>
+<tr class="lf-code-row" data-line="380"><td class="lf-ln lf-ln-single">380</td><td>    runs: RunRequest | Job | Sequence[RunRequest | Job],</td></tr>
+<tr class="lf-code-row" data-line="381"><td class="lf-ln lf-ln-single">381</td><td>    pool: str | None = None,</td></tr>
+<tr class="lf-code-row" data-line="382"><td class="lf-ln lf-ln-single">382</td><td>    *,</td></tr>
+<tr class="lf-code-row" data-line="383"><td class="lf-ln lf-ln-single">383</td><td>    rent: str | None = None,</td></tr>
+<tr class="lf-code-row" data-line="384"><td class="lf-ln lf-ln-single">384</td><td>    declaration: ExperimentCapture | None = None,</td></tr>
+<tr class="lf-code-row" data-line="385"><td class="lf-ln lf-ln-single">385</td><td>) -&gt; tuple[str, ...]:</td></tr>
+<tr class="lf-code-row" data-line="386"><td class="lf-ln lf-ln-single">386</td><td>    &quot;&quot;&quot;Record runs to start when their target has room.&quot;&quot;&quot;</td></tr>
+<tr class="lf-code-row" data-line="387"><td class="lf-ln lf-ln-single">387</td><td>    return server().launch(runs, pool, rent=rent, declaration=declaration)</td></tr>
+<tr class="lf-code-row" data-line="388"><td class="lf-ln lf-ln-single">388</td><td></td></tr>
+<tr class="lf-code-row" data-line="389"><td class="lf-ln lf-ln-single">389</td><td></td></tr>
+<tr class="lf-code-row" data-line="390"><td class="lf-ln lf-ln-single">390</td><td>def launch(</td></tr>
+<tr class="lf-code-row" data-line="391"><td class="lf-ln lf-ln-single">391</td><td>    runs: RunRequest | Job | Sequence[RunRequest | Job],</td></tr>
+<tr class="lf-code-row" data-line="392"><td class="lf-ln lf-ln-single">392</td><td>    pool: str | None = None,</td></tr>
+<tr class="lf-code-row" data-line="393"><td class="lf-ln lf-ln-single">393</td><td>    *,</td></tr>
+<tr class="lf-code-row" data-line="394"><td class="lf-ln lf-ln-single">394</td><td>    rent: str | None = None,</td></tr>
+<tr class="lf-code-row" data-line="395"><td class="lf-ln lf-ln-single">395</td><td>    declaration: ExperimentCapture | None = None,</td></tr>
+<tr class="lf-code-row" data-line="396"><td class="lf-ln lf-ln-single">396</td><td>) -&gt; tuple[str, ...]:</td></tr>
+<tr class="lf-code-row" data-line="397"><td class="lf-ln lf-ln-single">397</td><td>    &quot;&quot;&quot;Etude Server admits every launch as an ask, so this queues like `queue`.&quot;&quot;&quot;</td></tr>
+<tr class="lf-code-row" data-line="398"><td class="lf-ln lf-ln-single">398</td><td>    return server().launch(runs, pool, rent=rent, declaration=declaration)</td></tr>
+</tbody></table></div></div>
+<div class="lf-codeblock" data-path="src/etude/launch/target.py"><div class="lf-codeblock-header"><span class="lf-codeblock-path">src/etude/launch/target.py:75-82</span></div><div class="lf-codeblock-scroll"><table class="lf-code-table"><tbody>
+<tr class="lf-code-row" data-line="75"><td class="lf-ln lf-ln-single">75</td><td>        runs: list[RunRequest],</td></tr>
+<tr class="lf-code-row" data-line="76"><td class="lf-ln lf-ln-single">76</td><td>        experiment: str,</td></tr>
+<tr class="lf-code-row" data-line="77"><td class="lf-ln lf-ln-single">77</td><td>        *,</td></tr>
+<tr class="lf-code-row" data-line="78"><td class="lf-ln lf-ln-single">78</td><td>        queued: bool,</td></tr>
+<tr class="lf-code-row" data-line="79"><td class="lf-ln lf-ln-single">79</td><td>        declaration: ExperimentCapture | None = None,</td></tr>
+<tr class="lf-code-row" data-line="80"><td class="lf-ln lf-ln-single">80</td><td>    ) -&gt; tuple[str, ...]:</td></tr>
+<tr class="lf-code-row" data-line="81"><td class="lf-ln lf-ln-single">81</td><td>        submit = client.queue if queued else client.launch</td></tr>
+<tr class="lf-code-row" data-line="82"><td class="lf-ln lf-ln-single">82</td><td>        return submit(runs, self.pool, rent=self.rent, declaration=declaration)</td></tr>
+</tbody></table></div></div>
+<div class="lf-codeblock" data-path="src/etude/cli.py"><div class="lf-codeblock-header"><span class="lf-codeblock-path">src/etude/cli.py:344-364</span></div><div class="lf-codeblock-scroll"><table class="lf-code-table"><tbody>
+<tr class="lf-code-row" data-line="344"><td class="lf-ln lf-ln-single">344</td><td>)</td></tr>
+<tr class="lf-code-row" data-line="345"><td class="lf-ln lf-ln-single">345</td><td>@kind(Kind.wait)</td></tr>
+<tr class="lf-code-row" data-line="346"><td class="lf-ln lf-ln-single">346</td><td>def launch(</td></tr>
+<tr class="lf-code-row" data-line="347"><td class="lf-ln lf-ln-single">347</td><td>    ctx: typer.Context,</td></tr>
+<tr class="lf-code-row" data-line="348"><td class="lf-ln lf-ln-single">348</td><td>    file: FileArgument = None,</td></tr>
+<tr class="lf-code-row" data-line="349"><td class="lf-ln lf-ln-single">349</td><td>    pool: PoolOption = None,</td></tr>
+<tr class="lf-code-row" data-line="350"><td class="lf-ln lf-ln-single">350</td><td>    rent: RentOption = None,</td></tr>
+<tr class="lf-code-row" data-line="351"><td class="lf-ln lf-ln-single">351</td><td>    quote: Annotated[</td></tr>
+<tr class="lf-code-row" data-line="352"><td class="lf-ln lf-ln-single">352</td><td>        bool, typer.Option(help=&quot;print the machines and planned rental costs; rent nothing&quot;)</td></tr>
+<tr class="lf-code-row" data-line="353"><td class="lf-ln lf-ln-single">353</td><td>    ] = False,</td></tr>
+<tr class="lf-code-row" data-line="354"><td class="lf-ln lf-ln-single">354</td><td>    smoke: SmokeOption = False,</td></tr>
+<tr class="lf-code-row" data-line="355"><td class="lf-ln lf-ln-single">355</td><td>    help: FileHelp = False,</td></tr>
+<tr class="lf-code-row" data-line="356"><td class="lf-ln lf-ln-single">356</td><td>    experiment: ExperimentOption = None,</td></tr>
+<tr class="lf-code-row" data-line="357"><td class="lf-ln lf-ln-single">357</td><td>    job: JobOption = None,</td></tr>
+<tr class="lf-code-row" data-line="358"><td class="lf-ln lf-ln-single">358</td><td>    seed: SeedOption = None,</td></tr>
+<tr class="lf-code-row" data-line="359"><td class="lf-ln lf-ln-single">359</td><td>    resume: ResumeOption = False,</td></tr>
+<tr class="lf-code-row" data-line="360"><td class="lf-ln lf-ln-single">360</td><td>    until: UntilOption = None,</td></tr>
+<tr class="lf-code-row" data-line="361"><td class="lf-ln lf-ln-single">361</td><td>    source: SourceOption = None,</td></tr>
+<tr class="lf-code-row" data-line="362"><td class="lf-ln lf-ln-single">362</td><td>    retry_failed: RetryFailedOption = False,</td></tr>
+<tr class="lf-code-row" data-line="363"><td class="lf-ln lf-ln-single">363</td><td>) -&gt; None:</td></tr>
+<tr class="lf-code-row" data-line="364"><td class="lf-ln lf-ln-single">364</td><td>    &quot;&quot;&quot;Queue a file&#39;s runs and get the machines to start them now, or fail and queue nothing.&quot;&quot;&quot;</td></tr>
+</tbody></table></div></div>
+
+<p><code>etude launch --help</code> promises "start them now, or fail and queue nothing" and declares itself a wait; it queues, exactly as <code>etude queue</code> does, and a queued run can rent a machine minutes later. <code>src/etude/guide.md</code> ("starts what fits and queues the rest … <code>etude queue</code> records intent without waiting for a provider") and the refusal transcript at <code>docs/launcher.md:419</code> ("cannot launch on 'gpu': provider refused … etude queue would wait") describe output nobody will see again. This is the "consequential actions are explicit" rule failing by documentation.</p>
+
+<p><strong>Recommendation (questions #48):</strong> keep <code>etude launch</code> and <code>client.launch</code> as the one ask (it carries <code>--quote</code> and every doc example), delete <code>etude queue</code>, <code>client.queue</code> and the <code>queued</code> parameter, mark <code>launch</code> as an ask, and rewrite the help, guide and the refusal example to say the run is queued and a provider's refusal shows up in <code>etude status</code>. Removing a released command is reversible (a name can come back) and Manabot churn is free; I flag it because a person may prefer the truer word <code>queue</code> to survive instead.</p>
+
+<h2>Two teammates, two machines (as built)</h2>
 
 <table>
   <thead><tr><th>Step</th><th>Who holds what</th><th>Where it is recorded</th></tr></thead>
   <tbody>
-    <tr><td>Alice runs <code>etude launch … --pool mini</code></td><td>Laptop: <code>ETUDE_SERVER_URL</code>, her operator key</td><td>Postgres <code>launcher_runs</code>, <code>source_archives</code></td></tr>
-    <tr><td>The scheduler places the run on the Mini</td><td>Provisioner: database URL, encryption key (unwraps Alice's key to sign the <code>AttemptGrant</code>)</td><td><code>sessions</code>, <code>launcher_attempts</code>, wrapped outbox</td></tr>
-    <tr><td>The Mini polls, runs, streams</td><td>Mini: <code>machine.json</code> (machine key). Worker child: one <code>AttemptGrant</code>, no <code>ETUDE_SERVER_*</code></td><td>Evidence in <code>runs</code>/<code>attempts</code>/files; ledger from the reported journal</td></tr>
-    <tr><td>Bob opens <code>/experiments/demo</code> or runs <code>etude status</code></td><td>Browser behind the proxy, or his own operator key</td><td>Read from Postgres</td></tr>
-    <tr><td>Worker finishes while the server is down</td><td colspan="2">Storage-backed pool: record is in the bucket and the ledger settles through it. Storage-less pool: the journal is on the Mini's disk and is reported when the server returns. In both cases the final metrics tail reaches the server only if something replays it; the plan deletes <code>etude push run</code> without a replacement (finding 6).</td></tr>
+    <tr><td>Alice runs <code>etude launch … --pool mini</code></td><td>Laptop: URL and her operator key. Source is frozen and archived on the laptop.</td><td><code>launcher_runs</code>, <code>source_archives</code>, <code>experiments</code></td></tr>
+    <tr><td>Provisioner places it</td><td>Database URL, encryption key, cloud and bucket keys</td><td><code>sessions</code> (storage pinned, wrapped <code>outbox</code>), <code>launcher_attempts</code></td></tr>
+    <tr><td>The Mini heartbeats, runs, streams</td><td><code>machine.json</code>. The worker child holds one <code>AttemptGrant</code> and no <code>ETUDE_SERVER_*</code></td><td>Evidence in <code>runs</code>/<code>attempts</code>; <code>sessions.report</code> for settlement</td></tr>
+    <tr><td>Bob reads <code>etude status</code>, <code>logs</code>, the browser</td><td>His own operator key, or the proxy</td><td>One request each, stamped with the read time</td></tr>
+    <tr><td>Bob runs <code>etude fetch</code></td><td>Needs his own bucket credentials; a storage-less pool's files stay on the Mini and the command says so</td><td>One location read, then the bucket</td></tr>
+    <tr><td>Worker finishes while Web is down</td><td colspan="2">Joined host: the session folder holds the exit and the next heartbeat reports it; ledger correct. Rental: the bucket holds it and the provisioner settles; the run page stays stale (biggest mismatch). In both, the worker's unpushed metrics tail is not replayed.</td></tr>
   </tbody>
 </table>
 
-<p><strong>Walked locally:</strong> the same path on one laptop needs no separate mode: server, provisioner and <code>machine join</code> on loopback. What does change is first contact. <code>etude queue FILE</code> used to run on this computer with nothing started; it now takes nine steps (encryption key, upgrade, operator key, export URL, <code>server run</code>, <code>server provisioner</code>, <code>pool add</code>, <code>token create</code>, <code>machine join</code>). The brief accepts "guide cleanly"; see finding 8.</p>
+<p><strong>Walked locally:</strong> the same three processes on loopback; no separate mode exists and none is needed. <code>etude train</code>, <code>eval</code>, <code>smoke</code>, <code>check</code> and <code>report</code> need no server. First contact for pool work is still the nine-step setup (finding 5).</p>
 
 <h2>Findings</h2>
 
 <div class="lf-decision" data-decision-id="f1">
   <div class="lf-decision-head">
-    <span class="lf-decision-title">1. One scheduler: joined machines plug into Execution (this work, applied to plan.md)</span>
+    <span class="lf-decision-title">1. One record of how an attempt ended (this work)</span>
     <span class="lf-decision-rec">Recommended: Fix here</span>
   </div>
   <div class="lf-decision-body">
-  <p>Target tests: a run launched with <code>--pool</code> and <code>--rent</code> while a joined machine is idle rents nothing; a cancelled run on a host that then disappears settles <code>cancelled</code>, not <code>lost</code>; no module under <code>etude.server</code> other than through <code>Scheduler</code> writes <code>launcher_attempts.outcome</code>. Departs from the brief's <code>POST /api/machines/{name}/claim</code>; recorded in <code>questions.md</code> #8.</p>
+  <p>Target: settle a rental attempt while Web is stopped; after Web starts, the run page's state and <code>etude status</code> agree with no further action. <code>Scheduler._finish_attempt</code> makes no HTTP request; <code>post_exit</code>, <code>POST /api/attempts/exit</code> and the <code>repair</code> claim are gone. The Task brief names "the obsolete controller-to-server exit/recovery bridge" for deletion; half of it was <code>recovery.py</code>, this is the other half.</p>
 </div>
-  <div data-choice="f1" data-label="1. One scheduler: joined machines plug into Execution (this work, applied to plan.md)">
+  <div data-choice="f1" data-label="1. One record of how an attempt ended (this work)">
     <button type="button" data-value="Fix here">Fix here</button>
     <button type="button" data-value="File Task">File Task</button>
     <button type="button" data-value="Drop">Drop</button>
@@ -1033,13 +1119,13 @@ button.lf-btn-quiet[aria-pressed="true"] {
 
 <div class="lf-decision" data-decision-id="f2">
   <div class="lf-decision-head">
-    <span class="lf-decision-title">2. A job that finishes while the server is unreachable keeps its real outcome (this work)</span>
+    <span class="lf-decision-title">2. One ask for running a file&#39;s work (this work; removes a released command)</span>
     <span class="lf-decision-rec">Recommended: Fix here</span>
   </div>
   <div class="lf-decision-body">
-  <p>Falls out of finding 1 if the host reports from its session folder. Target: stop the server before a job exits, start it after; the run reads <code>succeeded</code> with one attempt.</p>
+  <p>Target: one CLI command and one client function submit runs; no <code>queued</code> parameter in <code>cli.py</code>, <code>reconciler/advance.py</code>, <code>reconciler/complete.py</code> or <code>launch/target.py</code>; help, <code>guide.md</code>, <code>docs/launcher.md</code> and <code>release/UNRELEASED.md</code> describe a queued ask and where a later refusal appears; <code>tests/test_public.py</code> updated.</p>
 </div>
-  <div data-choice="f2" data-label="2. A job that finishes while the server is unreachable keeps its real outcome (this work)">
+  <div data-choice="f2" data-label="2. One ask for running a file&#39;s work (this work; removes a released command)">
     <button type="button" data-value="Fix here">Fix here</button>
     <button type="button" data-value="File Task">File Task</button>
     <button type="button" data-value="Drop">Drop</button>
@@ -1049,13 +1135,13 @@ button.lf-btn-quiet[aria-pressed="true"] {
 
 <div class="lf-decision" data-decision-id="f3">
   <div class="lf-decision-head">
-    <span class="lf-decision-title">3. One word for &#39;no new work&#39;: off / on (this work)</span>
+    <span class="lf-decision-title">3. Laptop-scheduler remnants around the bridge (deferred to ship-review)</span>
     <span class="lf-decision-rec">Recommended: Fix here</span>
   </div>
   <div class="lf-decision-body">
-  <p><code>etude machine off NAME</code> and <code>etude machine on NAME</code>, <code>machines.off boolean</code>, UI buttons "Off" and "On", matching <code>pool off|on</code>. It is a standing state like <code>pools.off</code>, not an ask like <code>cancel_requested_at</code>. Prior art uses a separate word only where the semantics differ (Kubernetes cordon vs drain, Slurm drain/resume); here they do not. The plan had no CLI command for it at all.</p>
+  <p>Small deletions that need no decision: <code>Scheduler.launch</code> and <code>_work</code> fall back to <code>ServerSigner.configured()</code> and an "attempt will run without publication" branch, which only made sense when the scheduler ran beside a person's environment (<code>loop.py:802</code>, <code>:2646</code>); <code>environment.install(controller=True)</code> passes <code>--extra controller</code>, an extra this branch removed, and has no caller; <code>client.quote(refresh=)</code> is accepted and ignored. Stale prose: <code>docs/dev/server.md:519</code> ("controller exits"), <code>docs/dev/launcher.md:348</code> and <code>:968</code> ("launcher database"), module notes in <code>src/etude/cli.py:3</code> and <code>launch/listing.py:1</code>.</p>
 </div>
-  <div data-choice="f3" data-label="3. One word for &#39;no new work&#39;: off / on (this work)">
+  <div data-choice="f3" data-label="3. Laptop-scheduler remnants around the bridge (deferred to ship-review)">
     <button type="button" data-value="Fix here">Fix here</button>
     <button type="button" data-value="File Task">File Task</button>
     <button type="button" data-value="Drop">Drop</button>
@@ -1065,13 +1151,14 @@ button.lf-btn-quiet[aria-pressed="true"] {
 
 <div class="lf-decision" data-decision-id="f4">
   <div class="lf-decision-head">
-    <span class="lf-decision-title">4. One way to bind a machine to a pool (this work)</span>
-    <span class="lf-decision-rec">Recommended: Fix here</span>
+    <span class="lf-decision-title">4. Nothing replays a worker&#39;s unpushed evidence after an outage (separate outcome, about one Task)</span>
+    <span class="lf-decision-rec">Recommended: File Task</span>
   </div>
   <div class="lf-decision-body">
-  <p>Drop <code>PUT /api/machines/{name}/pool</code>: to move a machine, issue a token for the new pool and rejoin (<code>--token</code> already replaces <code>machine.json</code>). <code>etude server token create --pool NAME</code> fails when the pool does not exist; join never creates a pool. Recorded as reversible in <code>questions.md</code> #9.</p>
+  <p>Unchanged from the plan-stage review, and narrower once finding 1 lands: the outcome survives; the last metrics and console the worker could not push do not. The joined host holds the grant file and run folder; a rental's bucket holds the record.</p>
+  <button data-lf='{"kind":"task.create","directory":"/Users/jack/src/etude.3f2331-thin-http-client","request_id":"__LF_REQUEST_ID__","title":"Replay retained run evidence to Etude Server after an outage","request":null,"wave":null,"parent":null,"graph":null,"session":null,"run":false}'>File this Task</button>
 </div>
-  <div data-choice="f4" data-label="4. One way to bind a machine to a pool (this work)">
+  <div data-choice="f4" data-label="4. Nothing replays a worker&#39;s unpushed evidence after an outage (separate outcome, about one Task)">
     <button type="button" data-value="Fix here">Fix here</button>
     <button type="button" data-value="File Task">File Task</button>
     <button type="button" data-value="Drop">Drop</button>
@@ -1081,13 +1168,14 @@ button.lf-btn-quiet[aria-pressed="true"] {
 
 <div class="lf-decision" data-decision-id="f5">
   <div class="lf-decision-head">
-    <span class="lf-decision-title">5. Every thin command names its route, its kind and who holds the credential (this work)</span>
-    <span class="lf-decision-rec">Recommended: Fix here</span>
+    <span class="lf-decision-title">5. Solo first contact is nine steps (separate outcome, about one Task)</span>
+    <span class="lf-decision-rec">Recommended: File Task</span>
   </div>
   <div class="lf-decision-body">
-  <p><code>fetch</code>: Web cannot read a bucket. The server answers where the file is (unsigned locator, fingerprint); the laptop reads it with its own storage credentials through <code>etude.cache</code>. For a storage-less pool the reply names the machine and path, and the command says so. <code>availability</code>: becomes a read of the cached offer with <code>offer_observed_at</code>, because nothing the laptop can reach holds a provider key. Reads are one request each, pinned by a counting test. <code>standing()</code> returns <code>()</code> only when no server is configured; a URL without a key, or an unreachable server, raises. AGENTS.md's "a read must work with no network" is reworded in Pass 4: no provider or bucket call, one request to the server, says how fresh.</p>
+  <p>The <code>fix=</code> guidance is the agreed floor. One command that starts server, provisioner and a joined local machine on loopback would restore "run this on my computer through the queue".</p>
+  <button data-lf='{"kind":"task.create","directory":"/Users/jack/src/etude.3f2331-thin-http-client","request_id":"__LF_REQUEST_ID__","title":"One command to start a local Etude Server, provisioner and joined machine on loopback","request":null,"wave":null,"parent":null,"graph":null,"session":null,"run":false}'>File this Task</button>
 </div>
-  <div data-choice="f5" data-label="5. Every thin command names its route, its kind and who holds the credential (this work)">
+  <div data-choice="f5" data-label="5. Solo first contact is nine steps (separate outcome, about one Task)">
     <button type="button" data-value="Fix here">Fix here</button>
     <button type="button" data-value="File Task">File Task</button>
     <button type="button" data-value="Drop">Drop</button>
@@ -1097,47 +1185,13 @@ button.lf-btn-quiet[aria-pressed="true"] {
 
 <div class="lf-decision" data-decision-id="f6">
   <div class="lf-decision-head">
-    <span class="lf-decision-title">6. Nothing replays evidence after a server outage (separate outcome, about one Task)</span>
-    <span class="lf-decision-rec">Recommended: File Task</span>
-  </div>
-  <div class="lf-decision-body">
-  <p>The brief deletes <code>etude push run</code> and I am not reversing that. The gap it leaves: a rental's bucket holds the full record, but the server's curves stop at the last push before the outage. On a joined host the agent holds the grant file and the run folder and could re-run the publisher's final push; on a rental the provisioner could replay from the bucket. Flagged because it removes a recovery path with no successor.</p>
-  <button data-lf='{"kind":"task.create","directory":"/Users/jack/src/etude.3f2331-thin-http-client","request_id":"__LF_REQUEST_ID__","title":"Replay retained run evidence to Etude Server after an outage","request":null,"wave":null,"parent":null,"graph":null,"session":null,"run":false}'>File this Task</button>
-</div>
-  <div data-choice="f6" data-label="6. Nothing replays evidence after a server outage (separate outcome, about one Task)">
-    <button type="button" data-value="Fix here">Fix here</button>
-    <button type="button" data-value="File Task">File Task</button>
-    <button type="button" data-value="Drop">Drop</button>
-  </div>
-</div>
-
-
-<div class="lf-decision" data-decision-id="f7">
-  <div class="lf-decision-head">
-    <span class="lf-decision-title">7. Run folders cannot move between two storage-less machines (note)</span>
+    <span class="lf-decision-title">6. Notes: names that outlived their reason</span>
     <span class="lf-decision-rec">Recommended: Drop</span>
   </div>
   <div class="lf-decision-body">
-  <p>Not the named setup. With two machines in a pool that has no storage, a retry or an eval input placed on the other machine waits forever on a folder nobody can carry. <code>plan.md</code> now states the rule (place such work only on the holder; the wait reason names the machine) under Notes; no extra mechanism.</p>
+  <p><code>Inbox</code> (bucket) and <code>Outbox</code> (heartbeat) both mean "what the scheduler wants this session to hold"; they differ by transport and by whether work carries a bucket grant (#13). Worth one record if a third transport ever appears, not before. The <code>Control*</code> wire records and <code>launcher_*</code> tables are named for a controller and a launcher that no longer exist as processes; the tables are frozen by merged migrations. <code>LauncherStore</code> is a Protocol with one implementation, kept because <code>etude.launch</code> may not import <code>etude.server</code>. <code>machine join --label</code> records labels nothing selects on (#14).</p>
 </div>
-  <div data-choice="f7" data-label="7. Run folders cannot move between two storage-less machines (note)">
-    <button type="button" data-value="Fix here">Fix here</button>
-    <button type="button" data-value="File Task">File Task</button>
-    <button type="button" data-value="Drop">Drop</button>
-  </div>
-</div>
-
-
-<div class="lf-decision" data-decision-id="f8">
-  <div class="lf-decision-head">
-    <span class="lf-decision-title">8. Solo first contact went from zero steps to nine (separate outcome, about one Task)</span>
-    <span class="lf-decision-rec">Recommended: File Task</span>
-  </div>
-  <div class="lf-decision-body">
-  <p>A single command that starts server, provisioner and a joined local machine on loopback would restore "queue on this computer". Out of scope here; the guidance in <code>fix=</code> is the agreed floor.</p>
-  <button data-lf='{"kind":"task.create","directory":"/Users/jack/src/etude.3f2331-thin-http-client","request_id":"__LF_REQUEST_ID__","title":"One command to start a local Etude Server, provisioner and joined machine on loopback","request":null,"wave":null,"parent":null,"graph":null,"session":null,"run":false}'>File this Task</button>
-</div>
-  <div data-choice="f8" data-label="8. Solo first contact went from zero steps to nine (separate outcome, about one Task)">
+  <div data-choice="f6" data-label="6. Notes: names that outlived their reason">
     <button type="button" data-value="Fix here">Fix here</button>
     <button type="button" data-value="File Task">File Task</button>
     <button type="button" data-value="Drop">Drop</button>
@@ -1147,22 +1201,22 @@ button.lf-btn-quiet[aria-pressed="true"] {
 
 <h2>Open questions</h2>
 
-<div data-choice="q1" data-label="1. Who places work on owned machines">
-  <p>1. The Task brief names <code>POST /api/machines/{name}/claim</code> with the host claiming eligible work. Headless, I took 1a and rewrote Pass 1; the migration columns freeze at merge, so this wants a yes before implementation lands.</p>
-  <button data-value="1a">1a. Scheduler places; heartbeat carries Observation out and Inbox back (applied)</button>
-  <button data-value="1b">1b. Scheduler places; Web also ticks storage-less pools on poll so they need no provisioner</button>
-  <button data-value="1c">1c. Keep the plan: claim SQL in Web, and state how owned-before-rented and retry causes are preserved</button>
+<div data-choice="q1" data-label="1. Which name survives for the one ask">
+  <p>1. <code>launch</code> and <code>queue</code> now do the same thing. Headless, the next pass takes 1a.</p>
+  <button data-value="1a">1a. Keep <code>etude launch</code> / <code>client.launch</code>; delete <code>queue</code></button>
+  <button data-value="1b">1b. Keep <code>etude queue</code> / <code>client.queue</code>; delete <code>launch</code> and move <code>--quote</code></button>
+  <button data-value="1c">1c. Keep both names and give <code>launch</code> back a real refusal when its first wave cannot be placed now</button>
 </div>
 
-<div data-choice="q2" data-label="2. Label selectors on runs">
-  <p>2. <code>launcher_runs.required_labels</code> is a second way to choose machines beside pools, and the column is permanent once merged. The brief says "pool/labels/hardware". I left it in the plan and recommend 2a: adding it later is additive, removing it is not.</p>
-  <button data-value="2a">2a. Leave it out now; pools select machines, hardware (CUDA) still filters</button>
-  <button data-value="2b">2b. Keep <code>required_labels</code> and a <code>--label</code> launch flag</button>
+<div data-choice="q2" data-label="2. The repair claim on AttemptGrant">
+  <p>2. With the exit written in the database, nothing issues <code>repair: true</code>. Headless, the next pass takes 2a.</p>
+  <button data-value="2a">2a. Remove the field; a grant without it is unchanged on the wire</button>
+  <button data-value="2b">2b. Keep the field accepted but unused until the next grant version</button>
 </div>
 
-<div data-question="q3" data-label="3. Anything else to fold into Pass 1"><textarea></textarea></div>
+<div data-question="q3" data-label="3. Anything else for the next pass"><textarea></textarea></div>
 </main>
-<script type="application/json" id="lf-page">{"work":{"kind":"task","issue":"3f2331"},"directory":"/Users/jack/src/etude.3f2331-thin-http-client","base":"6bc179d0d5e3f9869514b1a3be452de4e27dac14","head":"6bc179d0","path":".lf/scratch/concept-review.html","build_id":"5addd5f283792fee","protocol":{"revision":15,"min_revision":10}}</script>
+<script type="application/json" id="lf-page">{"work":{"kind":"task","issue":"3f2331"},"directory":"/Users/jack/src/etude.3f2331-thin-http-client","base":"6bc179d0d5e3f9869514b1a3be452de4e27dac14","head":"2ae83dcd","path":".lf/scratch/concept-review.html","build_id":"617d3459909bbcda","protocol":{"revision":15,"min_revision":10}}</script>
 <script>
 (function () {
   "use strict";

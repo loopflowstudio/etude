@@ -87,3 +87,10 @@ An unpinned token cannot claim an existing machine name. A pinned rejoin is expl
 
 ## 46. One retained snapshot for a log selection (4b)
 Experiment and job filters select admitted runs, including history, as they did when the CLI used standings. A refused admission is still available by its exact address. Follow reapplies the filter on each poll and keeps one cursor for the selected producers, so overlapping selections of launch or session evidence do not replay it. An explicit run can be qualified by its experiment but is not combined with a job filter. Scoped usage keeps the existing latest-event timestamp and session-based machine attribution.
+
+
+## 47. The scheduler writes an attempt's exit in the database, not over HTTP (concept review, built pass 1)
+Assumed: with the scheduler inside the provisioner, the exit relay (`post_exit` to `/api/attempts/exit`) is the same leftover as the declaration relay #30 removed, and a missed POST leaves the run page disagreeing with `etude status` with no repair now that `etude push run` is gone. Remove the `repair` claim field too: only the deleted controller issued it and a grant without it is unchanged on the wire, so no released worker is refused. A person reading "released claims change only with a new protocol version" more strictly can keep the field accepted and unused. Reversible.
+
+## 48. `etude launch` is the one ask; `etude queue` goes (concept review, built pass 1)
+Assumed: since #19 both submit identically, so one name survives. Kept `launch` because it carries `--quote` and every doc example; `queue` is the truer word and a person may prefer it. Removes a released CLI command and `etude.launch.client.queue`; either name can return. (Passed over: keeping both and giving `launch` a real place-now-or-refuse check, which is new behavior.)

@@ -220,21 +220,60 @@ Deletes all replaced SQLite, SSH, `DirectoryJournal`, `[controller]`, and `recov
 
 ## Review targets
 
-From the plan-stage concept review (`.lf/scratch/concept-review.html`). Each is a checkable behavior.
+From the built concept review, pass 1 (`.lf/scratch/concept-review.html`). The eight
+plan-stage targets all hold (one placement owner, one wire vocabulary, one ledger
+writer, outage at exit, off/on, one pool binding, specified thin commands, the
+AGENTS.md read rule); their tests in `tests/test_machines.py` stay as the pins.
+Two remain, each a checkable behavior.
 
-1. **One placement owner.** A run launched with both `--pool` and `--rent` while a joined machine in that pool is idle rents nothing (provider call count 0) and runs on the joined machine. No SQL outside `Scheduler`/`LauncherStore` selects a run for a machine.
-2. **One wire vocabulary.** Joined-machine dispatch uses `Packet`, `Work`, `Inbox` and `Observation` from `etude.launch.schemas`. `etude.push` gains no directive, assignment or claim record.
-3. **One ledger writer.** Only `Scheduler` (through `LauncherStore.start/record_progress/finish`) writes `launcher_attempts` outcomes; `ServerStore.accept_observation` does not touch the table. A cancelled run whose host then goes silent settles `cancelled`, never `lost`.
-4. **Outage at exit.** Stop Etude Server before a joined job exits and start it afterwards: the run reads `succeeded` with exactly one attempt.
-5. **One word.** `etude machine off|on NAME`, `machines.off`, UI "Off"/"On". The words drain, undrain and resume do not appear in commands, routes, columns or docs for this state.
-6. **One pool binding.** No `PUT /api/machines/{name}/pool`; `token create --pool missing` fails; join creates no pool.
-7. **Every thin command is specified.** `fetch`, `availability` and `source` each have a route (or are local), a kind (read/ask/wait) and a named credential holder; each read is one HTTP request, pinned by a counting test; `standing()` raises on a configured but unusable server.
-8. **AGENTS.md read rule.** Pass 4 rewords "a read must work with no provider key and no network" to: one request to Etude Server, no provider or bucket call behind it, and the answer says how fresh it is.
+1. **One record of how an attempt ended.** The scheduler shares Etude Server's
+   database, so `PostgresLauncherStore.finish` writes the ledger row and the run's
+   exit (`attempts.controller_exit`, `runs.attempt_state`, what
+   `ServerStore.accept_exit` writes today) in one transaction through one shared
+   function, as `store_declaration` already does for declarations (questions #30),
+   and Web redraws after commit. `Scheduler._finish_attempt`
+   (`src/etude/launch/scheduler/loop.py:3202`) makes no HTTP request. Delete
+   `push.post_exit`, `POST /api/attempts/exit` (`src/etude/server/http.py:92`), the
+   `repair` claim on `AttemptGrant` with its fencing branch
+   (`src/etude/server/store.py:319`), and their rows in `docs/dev/server.md`
+   (`:190`, `:202`, `:519`). Test: settle a bucket-backed attempt while Web is
+   stopped; once Web starts, the run page state and `etude status` agree with no
+   further action, and the settle made zero HTTP requests. (questions #47)
+2. **One ask for running a file's work.** `etude launch` and `client.launch` are
+   the only submission; `etude queue`, `client.queue` and the `queued` parameter
+   (`src/etude/cli.py`, `src/etude/reconciler/advance.py`,
+   `src/etude/reconciler/complete.py`, `src/etude/launch/target.py`) are deleted.
+   `launch` is `Kind.ask`; its help says the runs are queued for the provisioner.
+   `src/etude/guide.md:36`, `docs/launcher.md` (the `:419` refusal transcript now
+   belongs to `etude status`), `README.md`, `release/UNRELEASED.md` and
+   `tests/test_public.py` say the same. (questions #48)
+
+## Deferred findings
+
+For `ship-review`; none blocks the outcome.
+
+- **Laptop-scheduler remnants.** `Scheduler.launch` and `_work` fall back to
+  `ServerSigner.configured()` with an "attempt will run without publication" branch
+  (`loop.py:802`, `:2646`); make `sign_run` required. `environment.install(controller=True)`
+  passes the removed `--extra controller` and has no caller. `client.quote(refresh=)`
+  is accepted and ignored.
+- **Stale prose.** `docs/dev/launcher.md:348` and `:968` ("launcher database");
+  module notes in `src/etude/cli.py:3`, `src/etude/launch/listing.py:1`,
+  `src/etude/run.py:413`, `src/etude/launch/schemas.py:240`, `src/etude/push.py:432`
+  still say controller.
+- **Separate outcomes, one Task each:** replay a worker's unpushed metrics and
+  console after an outage; one command for a local server, provisioner and joined
+  machine on loopback.
+- **Notes.** `Inbox` and `Outbox` are one concept in two transports (#13);
+  `Control*` records and `launcher_*` tables are named for processes that no longer
+  exist (tables frozen by merged migrations); `LauncherStore` is a Protocol with one
+  implementation, kept by the `etude.launch`/`etude.server` import rule;
+  `machine join --label` records labels nothing selects on (#14).
 
 ## Notes
 
 - **Run folders in a storage-less pool.** Nothing can carry a run's folder between two joined machines without storage. Place a retry, or work whose `Input.run` folder lives on a machine, only on that machine; the placement wait names it. Not reachable in the one-machine setup; no further mechanism in this slice.
-- **Evidence replay after an outage** (the successor to `etude push run`) and **a one-command local server** are separate outcomes; see the review page, findings 6 and 8.
+- **Evidence replay after an outage** (the successor to `etude push run`) and **a one-command local server** are separate outcomes; see `## Deferred findings`.
 - **`required_labels`** stays in this plan pending `questions.md` #10; the column is permanent once merged.
 
 ---
