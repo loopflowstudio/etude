@@ -630,7 +630,8 @@ class ServerStore:
     def record_heartbeat(self, grant: MachineGrant, heartbeat: MachineHeartbeat) -> MachineReply:
         """Keep the host's inventory and session reports; answer with its open sessions."""
         with self.pool.connection() as db:
-            self._authorize(db, grant.kid, machine=grant.name)
+            # Lock the machine before checking revocation. A rejoin takes the same
+            # lock before revoking old keys. An unauthorized upsert rolls back.
             saved = db.execute(
                 """INSERT INTO machines (name, labels, hardware, ended_at)
                    VALUES (%s, %s, %s, CASE WHEN %s THEN now() END)
@@ -647,6 +648,7 @@ class ServerStore:
                     heartbeat.ended,
                 ),
             )
+            self._authorize(db, grant.kid, machine=grant.name)
             if saved.rowcount != 1:
                 raise EtudeError("machine_name_in_use", 409)
             # A report names its session; the machine's pin keeps it to its own.

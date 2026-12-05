@@ -13,7 +13,7 @@ provisioner (no HTTP; sole Scheduler + secrets / etude.aws) ──┼──┼�
                                                                  │  │
 owned host (behind NAT; zero SSH)                                │  │
   ├─Bearer etudejoin_…──────────▶ POST /api/machines/join ───────┘  │
-  ├─MachineGrant (pinned name)──▶ PUT /api/machines/{name} ─────────┤ (Observation out; Packet/Inbox back)
+  ├─MachineGrant (pinned name)──▶ PUT /api/machines/{name} ─────────┤ (SessionReport out; Outbox back)
   ├─MachineGrant────────────────▶ GET /api/machines/{name}/sources/{sha256}
   └─spawns isolated `etude worker` (ETUDE_SERVER_* stripped; AttemptGrant in session/.server/<attempt>.json)
 ```
@@ -165,8 +165,9 @@ Each write checks revocation in its transaction and enforces the issuer's
 authenticated scope and the run's owner.
 
 For rotation, deploy `NEW_ENC,OLD_ENC` to all replicas and key issuers. Run
-`etude server encryption-key rewrap` to lock and re-encrypt every active row
-in one transaction. Drop the old key after success. If any row fails to
+`etude server encryption-key rewrap` to lock and re-encrypt active issuer
+keys and open session outboxes in one transaction. Drop the old key after
+success. If any row fails to
 unwrap, the transaction rolls back. Diagnostics redact encryption keys, join
 tokens and issuer secrets while preserving the issuer key ID.
 
@@ -201,8 +202,8 @@ The server retains the submitted bytes and validates the fields it understands.
 | `POST /api/attempts/exit` | Scheduler `AttemptExit` JSON for one numbered attempt, authorized by a grant with `repair: true`. |
 | `POST /api/experiments` | Issuer-authorized `ExperimentDeclaration` JSON, up to 32 MiB. The signed body names the experiment. |
 | `POST /api/files` | Bounded binary run files, including `run.json`, outcomes, sealed metrics, checkpoint descriptors and evaluation Parquet tables and indexes. Headers give the run-relative key, SHA256 and modification time. |
-| `POST /api/machines/join` | `MachineJoinRequest` JSON up to 64 KiB, authorized by `Authorization: Bearer etudejoin_…`. Burns the one-time token, binds `join_tokens.pool` onto `machines.pool` (`409 machine_name_in_use` if rented), and returns `MachineCredential` (with `Cache-Control: no-store`) containing the resolved machine name and a minted `machine`-scoped issuer key. |
-| `PUT /api/machines/{name}` | `MachineHeartbeat` JSON up to 64 KiB with labels, hardware, optional clean-stop marker, and optional `observations: dict[session, Observation]`. Stores each observation on its `sessions` row and returns the unwrapped outbox for the machine's open session: a `Packet` if not yet started, else its `Inbox(stop, work, finish)`. |
+| `POST /api/machines/join` | `MachineJoinRequest` JSON up to 64 KiB, authorized by `Authorization: Bearer etudejoin_…`. Burns the one-time token, binds `join_tokens.pool` onto `machines.pool`, and returns a fresh `MachineCredential` with `Cache-Control: no-store`. An unpinned token cannot claim an existing name, and no token can take over a rental (`409 machine_name_in_use`). |
+| `PUT /api/machines/{name}` | `MachineHeartbeat` JSON up to 64 KiB with labels, hardware, optional clean-stop marker and `sessions` mapping session IDs to `SessionReport`. Stores reports on the session rows and returns `MachineReply` with the machine's open outboxes. |
 | `GET /api/machines/{name}/sources/{sha256}` | `MachineGrant` with empty body. Streams `source_archives.body` only while `{name}` holds an open attempt referencing `sha256` (`403` otherwise, `404` if absent). |
 
 A one-time join token is `"etudejoin_" + base64url(os.urandom(48))` (384 bits);
@@ -212,8 +213,9 @@ default 1), `used_at` and `created_at`. `etude server token create --pool NAME`
 requires `NAME` to exist in `pools`, and `POST /api/machines/join` never creates
 a pool: pool binding has one owner, `join_tokens.pool`. `POST /api/machines/join`
 locks the row with `SELECT ... FOR UPDATE` in one transaction, checks state,
-sets `used_at`, upserts `machines` (`409 machine_name_in_use` if a rented
-machine holds that name), inserts the minted `machine`-scoped key wrapped under
+sets `used_at`, and upserts `machines`. Only a pinned token may replace an
+existing joined identity. It revokes every prior machine key for that name
+before inserting the fresh scoped key, wrapped under
 the first encryption key, commits, and populates the in-memory key cache
 immediately. Missing or non-Bearer headers return `401 missing_join_token`;
 unknown or malformed tokens return `401 invalid_join_token`; expired rows return
@@ -234,10 +236,10 @@ Each heartbeat uses a fresh `MachineGrant` for the machine name, valid for up
 to 60 seconds. The grant must match the decoded route name (and, for a `machine`
 key, its pinned `machine_name`). The accepting transaction checks key
 revocation and scope, replaces the named machine's labels, hardware and
-heartbeat time, stores each reported `Observation` on its `sessions` row
-(`sessions.observation`, `sessions.observed_at`) without touching
-`launcher_attempts`, and unwraps `sessions.outbox` with `EncryptionKeyring`
-(AAD `[session, machine]`) to return the session's `Packet` or `Inbox`. The
+heartbeat time, and stores each `SessionReport` on its `sessions` row
+(`sessions.report`, `sessions.reported_at`) without touching
+`launcher_attempts`. Web unwraps `sessions.outbox` with `EncryptionKeyring`
+(AAD `[session, machine]`) to return the cumulative `Outbox`. The
 exchange is idempotent: the host acknowledges received work by reporting the
 attempt in its next `Observation`. A live heartbeat after a clean stop starts a
 new join. If the row was deleted, the next heartbeat recreates it.
@@ -384,7 +386,7 @@ admitted = operator_request(
 | `PUT /api/limits/{experiment}` | `OperatorGrant` (ask) | Store or update the shared spending ceiling (`max_usd`) for `experiment`. |
 | `DELETE /api/limits/{experiment}` | `OperatorGrant` (ask) | Remove the spending ceiling (`404 limit_not_found`). |
 | `POST /api/quote` | `OperatorGrant` (read) | Dry-run placement on `pool`, `rent`, or both using cached offers (`offer_observed_at`) and current pool availability. A missing offer returns `409 ondemand_offer_unavailable`; insufficient capacity or funding returns `409 quote_unavailable`. |
-| `POST /api/launch` | `OperatorGrant` (ask) | Admit structured runs on `pool`, `rent`, or both (with optional `queued`, `labels`, `declaration`, `resume=True`, and base64 `source_archive` staged in `source_archives`). Requests over 32 MiB return `413 payload_too_large`. Admission checks any ceiling under a per-experiment lock and returns `409 experiment_limit_exceeded` if exceeded. |
+| `POST /api/launch` | `OperatorGrant` (ask) | Queue structured runs on `pool`, `rent`, or both (with optional `declaration`, per-run `resume=True`, and base64 `source_archive` staged in `source_archives`). Requests over 32 MiB return `413 payload_too_large`. Admission checks any ceiling under a per-experiment lock and returns `409 experiment_limit_exceeded` if exceeded. |
 | `POST /api/ondemands/{name}/rent` | `OperatorGrant` (ask) | Store a `rental_requests` row (`hours`, optional `max_usd`) and return its `RentalRequest`; `404 ondemand_not_found`. The provisioner takes each request once and settles it with the kept machine or a refusal; `GET /api/status` lists waiting requests and those refused in the last day. A request taken by a provisioner that then stopped is refused, never retried. |
 | `GET /api/status` | `OperatorGrant` (read) | Return `default_target`, `pools` (with member machines & `off`), `machines` (joined + active rentals), `storages`, `providers`, `ondemands` (with cached `offer`, `offer_observed_at` and nullable `wait`), `spending`, `runs`, `rentals`, `observed_at`, the last completed pass, and up to 20 sanitized diagnostics ordered by `last_seen_at`. |
 | `GET /api/runs` | `OperatorGrant` (read) | Filtered `RunStandings` (`experiment`, `job`, `done`, or repeated `run`) returning `Standing` (`RunRecord` + `Status`). `finishing=1` includes pending machine shutdowns for the named runs or for all work when no runs are named. |
@@ -466,14 +468,14 @@ deadline guardians. It uses supply placement `locks` and versioned
 
 - **Joined owned machines (`OwnedMachine` + `PostgresJournal`)**: each joined
   machine is an `Execution` behind the same `Scheduler`. `PostgresJournal`'s
-  `prepare`/`add`/`stop`/`finish` write the session's `Packet`/`Inbox` (carrying
+  `start`/`add`/`stop`/`finish` write the session's `Outbox` (carrying
   `AttemptGrant`s, and bucket bootstrap links when the pool sets `--storage`)
   wrapped under `ETUDE_SERVER_ENCRYPTION_KEY` (AAD `[session, machine]`) into
-  `sessions.outbox`. `observe` reads `sessions.observation`, treating a
+  `sessions.outbox`. `observe` reads `sessions.report`, treating a
   heartbeat older than 120 seconds as `alive=False`. A storage-backed pool uses
   `Executor(OwnedMachine, ..., BucketJournal, control=PostgresJournal)`.
   `_free_owned` skips machines that are `off`, stale, or lack required hardware
-  (`runtime.cuda` requires `accelerator == 'cuda'`) or labels. Only
+  (`runtime.cuda` requires `accelerator == 'cuda'`). Only
   `Scheduler._record` settles `launcher_attempts` outcomes.
 - **Source archive staging** stages bounded source archives in Postgres
   (`source_archives`). For rentals and storage-backed pools, the provisioner
@@ -526,8 +528,8 @@ Hosted reports stage Parquet from Postgres for sandboxed DuckDB reads.
 | `ondemands` | Cloud rental templates, machine/hourly limits, cached `offer` and `offer_observed_at`, and latest pass's `wait` |
 | `limits` | Shared per-experiment dollar ceilings (`max_usd`) |
 | `source_archives`, `source_uploads` | Bounded launch archives keyed by SHA256, with upload receipts per storage and object key |
-| `launcher_runs` | Scheduler submissions linked 1:1 to the owner and identity in `runs(uid)`, with a target supply, optional `required_labels`, optional staged archive and cancellation time |
-| `sessions` | Internal per-start execution sessions with provider IDs, the storage selected at placement, AES-256-GCM wrapped `outbox`, reported `observation`/`observed_at`, claim/start/refusal/end timestamps and `terminate_requested_at` |
+| `launcher_runs` | Scheduler submissions linked 1:1 to the owner and identity in `runs(uid)`, with a target supply, optional staged archive and cancellation time |
+| `sessions` | Internal per-start execution sessions with provider IDs, the storage selected at placement, AES-256-GCM wrapped `outbox`, `report`/`reported_at`, claim/start/refusal/end timestamps and `terminate_requested_at` |
 | `rentals` | Paid cloud rental windows keyed by `machine`, with the rate, dollar cap, deadline and billed totals |
 | `launcher_attempts` | Scheduler `RunAttempt` lifecycle, separate from evidence ingest in `attempts` |
 | `billing_hours` | Attributed spend by rental, UTC hour and run UID, indexed by experiment |

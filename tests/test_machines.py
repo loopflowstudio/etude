@@ -1439,6 +1439,69 @@ def test_join_token_binds_only_an_existing_pool(postgres: str) -> None:
         create_join_token(postgres, owner="fixture", machine_name=None, pool="missing", hours=1)
 
 
+def test_only_a_pinned_join_can_replace_a_machine_with_open_work(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        pool.scheduler.queue(Job(command="true", max_hours=1, experiment="demo"), "mini")
+        pool.scheduler.tick()
+        name = "mini-host"
+        heartbeat = MachineHeartbeat(hardware=HARDWARE).model_dump_json().encode()
+        prior = push._machine_grant(pool.joined.signer, name)
+        status, original = _put(pool.url, name, prior, heartbeat, length=str(len(heartbeat)))
+        assert status == 200 and len(MachineReply.model_validate_json(original).sessions) == 1
+        original_digest = sha256(original.encode()).digest()
+
+        request = MachineJoinRequest(name=name)
+        unpinned = create_join_token(
+            postgres, owner="fixture", machine_name=None, pool=None, hours=1
+        )
+        assert _join_request(pool.url, f"Bearer {unpinned}", request) == (
+            409,
+            "machine_name_in_use",
+        )
+        status, retained = _put(pool.url, name, prior, heartbeat, length=str(len(heartbeat)))
+        assert status == 200 and sha256(retained.encode()).digest() == original_digest
+
+        # A rejected collision does not consume an otherwise valid enrollment.
+        another = MachineJoinRequest(name="unused-name")
+        assert _join_request(pool.url, f"Bearer {unpinned}", another)[0] == 200
+        pinned = create_join_token(
+            postgres, owner="fixture", machine_name=name, pool="mini", hours=1
+        )
+        credentials = push.post_machine_join(pool.url, pinned, request, seconds=5)
+        assert _put(pool.url, name, prior, heartbeat, length=str(len(heartbeat))) == (
+            401,
+            "server_key_revoked",
+        )
+        replacement = ServerSigner(pool.url, IssuerKey.parse(credentials.key))
+        assert sha256(put_heartbeat(replacement, name, heartbeat, seconds=5)).digest() == (
+            original_digest
+        )
+
+
+def test_active_joined_dispatch_survives_encryption_key_rotation(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        (run,) = pool.scheduler.queue(Job(command="true", max_hours=1, experiment="demo"), "mini")
+        pool.scheduler.tick()
+        (attempt,) = pool.scheduler.attempts(run)
+        identity = pool.joined.signer.key
+        old = os.environ["ETUDE_SERVER_ENCRYPTION_KEY"]
+        new = generate_encryption_key()
+        monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", f"{new},{old}")
+        assert main(["server", "encryption-key", "rewrap"]) == 0
+
+    monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", new)
+    with live_server(postgres) as origin:
+        heartbeat = MachineHeartbeat(hardware=HARDWARE).model_dump_json().encode()
+        reply = put_heartbeat(ServerSigner(origin, identity), "mini-host", heartbeat, seconds=5)
+        (outbox,) = MachineReply.model_validate_json(reply).sessions
+        assert outbox.packet.session == attempt.session
+        assert tuple(outbox.grants) == (attempt.id,)
+
+
 def test_thin_client_reads_each_answer_with_one_request(
     postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

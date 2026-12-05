@@ -59,6 +59,8 @@ uv run etude report experiment.py --open
   `ETUDE_SERVER_URL=... etude machine join --token TOKEN [--label TAG]`. That
   writes `$ETUDE_HOME/machine.json` (mode `0600`) with a narrow machine-scoped
   key so later `etude machine join` runs need no token or server environment.
+  Rejoin an existing name with a token pinned by `--machine HOST`. The exchange
+  revokes that name's prior keys. Run only code you trust on the join account.
   Turn scheduling off or on for a joined host with `etude machine off NAME` and
   `etude machine on NAME`. If the joined name differs from the hostname and you
   also run local jobs there, set `ETUDE_MACHINE` for those runs so they share

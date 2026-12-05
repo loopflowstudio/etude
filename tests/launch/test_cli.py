@@ -438,14 +438,13 @@ def test_bootstrap_session_carries_records_without_a_launcher(
     thread = Thread(target=server.serve_forever)
     thread.start()
     try:
+        monkeypatch.setenv("ETUDE_BOOTSTRAP_URL", url + "/bootstrap")
         done = subprocess.run(
             [
                 sys.executable,
                 "-m",
                 "etude",
                 "worker",
-                "--bootstrap",
-                url + "/bootstrap",
                 "--root",
                 str(tmp_path / "sessions"),
             ],

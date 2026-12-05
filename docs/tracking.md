@@ -657,8 +657,10 @@ A token's `--machine NAME` pin sets the joined name. With an unpinned token,
 the host uses positional `NAME`, then `ETUDE_MACHINE`, then its hostname.
 Set `--hours` to change the one-hour lifetime and `--pool NAME` to assign the
 machine to an existing pool (`token create --pool` fails if the pool does not
-exist, and joining never creates a pool). To move a machine to another pool,
-rejoin with a fresh token for the new pool. Postgres stores only the token's
+exist, and joining never creates a pool). To replace a machine's membership or
+move it to another pool, issue a fresh token with `--machine NAME` and the
+desired `--pool`. The exchange revokes prior machine keys for that name.
+Postgres stores only the token's
 SHA-384 digest. `etude server token list` shows each token's owner, pin, pool,
 expiry and state.
 
@@ -667,8 +669,8 @@ The command chooses credentials in this order.
 1. With `--token`, it contacts `ETUDE_SERVER_URL` and saves the returned
    name, origin and machine-scoped HMAC-SHA384 key in
    `$ETUDE_HOME/machine.json` (mode `0600`). A successful exchange replaces
-   the prior membership. Use a fresh token to rename a host, change its pool,
-   move servers or replace a revoked key. Reusing a token returns HTTP 401.
+   the prior membership. An unpinned token can only enroll an unused name.
+   Reusing a token returns HTTP 401.
 2. With a saved membership, it polls under the joined name even when
    the shell has an operator key. After a token replay on a joined host,
    restart with plain `etude machine join`.
@@ -689,8 +691,8 @@ heartbeats arrive, **stale** after 120 seconds without a heartbeat, or
 **offline** after a clean stop. Hosts with active runs and no recent heartbeat
 appear as **seen through its runs**.
 
-`join` polls every 5 seconds while in a pool or running attempts (30 seconds
-when idle without a pool). Repeat `--label` to add labels. It retries outages
+`join` polls every 5 seconds with a saved membership (30 seconds with an
+environment key). Repeat `--label` to add labels. It retries outages
 with exponential backoff up to 30 seconds. On `SIGINT` or `SIGTERM` it has 5
 seconds to record the end time. If a job finishes while the server is
 unreachable, the host keeps its session folder on disk and reports the exit on

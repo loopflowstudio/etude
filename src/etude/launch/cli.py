@@ -59,7 +59,7 @@ for name, sub in (
 @kind(Kind.wait)
 def worker(
     directory: Annotated[Path | None, typer.Argument()] = None,
-    bootstrap: str | None = None,
+    bootstrap: Annotated[str | None, typer.Option(envvar="ETUDE_BOOTSTRAP_URL")] = None,
     root: Path = Path("/run/etude/sessions"),
     cleanup: Annotated[str | None, typer.Option(hidden=True)] = None,
 ) -> None:

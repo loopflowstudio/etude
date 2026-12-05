@@ -316,8 +316,9 @@ class _Host:
             self._spawn(
                 session,
                 # An empty cleanup leaves this host as it is: nothing here is rented.
-                ["--bootstrap", links.url, "--root", str(self._sessions), "--cleanup", "[]"],
+                ["--root", str(self._sessions), "--cleanup", "[]"],
                 "courier.log",
+                ETUDE_BOOTSTRAP_URL=links.url,
                 ETUDE_SESSION=packet.session,
                 ETUDE_WORKER_LOG_URL=links.worker_log_url,
                 ETUDE_STARTUP_DEADLINE="" if deadline is None else deadline.isoformat(),
@@ -332,7 +333,8 @@ class _Host:
         environment = {
             name: value
             for name, value in os.environ.items()
-            if not name.startswith("ETUDE_SERVER_") and name != "ETUDE_DEADLINE"
+            if not name.startswith("ETUDE_SERVER_")
+            and name not in {"ETUDE_DEADLINE", "ETUDE_BOOTSTRAP_URL"}
         }
         with (session / log_name).open("wb") as log:
             self._children[session.name] = Popen(

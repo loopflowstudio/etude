@@ -12,7 +12,6 @@ whose report grows old.
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
@@ -26,23 +25,19 @@ from etude.launch.provisioner.machines import Allocation
 from etude.launch.records import BootstrapLinks, LogStream
 from etude.launch.schemas import Observation, Outbox, Packet, SessionReport, Work
 from etude.push import ServerGrantTarget
-from etude.server.keys import EncryptionKeyring
+from etude.server.keys import EncryptionKeyring, outbox_context
 
 # A host heartbeats every 5 seconds while it holds a session; past this, it is gone.
 _QUIET = "interval '120 seconds'"
 
 
-def _context(session: str, machine: str) -> bytes:
-    return json.dumps((session, machine)).encode()
-
-
 def seal_outbox(keyring: EncryptionKeyring, machine: str, outbox: Outbox) -> bytes:
     session = outbox.packet.session
-    return keyring.seal(outbox.model_dump_json().encode(), _context(session, machine))
+    return keyring.seal(outbox.model_dump_json().encode(), outbox_context(session, machine))
 
 
 def open_outbox(keyring: EncryptionKeyring, session: str, machine: str, sealed: bytes) -> Outbox:
-    data = keyring.open(sealed, _context(session, machine))
+    data = keyring.open(sealed, outbox_context(session, machine))
     if data is None:
         raise LauncherError(
             f"could not open the outbox of session {session!r}. Check ETUDE_SERVER_ENCRYPTION_KEY."

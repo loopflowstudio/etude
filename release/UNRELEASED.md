@@ -40,11 +40,12 @@ to `ETUDE_SERVER_URL`. Standalone local commands (`check`, `smoke`, `train`,
   and exchange it once on the host with
   `ETUDE_SERVER_URL=... etude machine join --token TOKEN [--label TAG]`.
   Joined hosts poll outbound over HTTPS (`PUT /api/machines/{name}` every 5 s
-  while in a pool or active), run jobs in isolated `etude worker` child
+  with a saved membership), run jobs in separate `etude worker` child
   processes with `ETUDE_SERVER_*` stripped, stream live console/metrics/inline
   eval Parquet to Etude Server, and report their real exit on the next
-  heartbeat after a server outage. Move a machine to another pool by rejoining
-  with a fresh token. Use `etude machine off NAME` and `etude machine on NAME`
+  heartbeat after a server outage. Move a machine to another pool with a token
+  issued using `--machine NAME --pool NEW_POOL`. Rejoining revokes the prior
+  keys for that name. Use `etude machine off NAME` and `etude machine on NAME`
   (or **Off**/**On** on `/machines`) to stop or restore new placement on a
   joined machine.
 - **One scheduler for pools and rentals.** `etude server provisioner` drives

@@ -316,20 +316,38 @@ def redeem_join_token(
         role="machine",
         machine_name=row.machine_name or request.name,
     )
-    _insert_issuer(db, issuer, keyring)
-    # The token alone decides the pool: joining again moves the machine.
+    # Only a token naming the machine may take over its existing identity.
+    # The upsert serializes pinned replacements with heartbeats and other joins.
     try:
         with db.transaction():
             bound = db.execute(
                 """INSERT INTO machines(name,kind,pool) VALUES (%s,'joined',%s)
                    ON CONFLICT(name) DO UPDATE SET pool=excluded.pool
-                   WHERE machines.kind='joined'""",
-                (issuer.machine_name, row.pool),
+                   WHERE machines.kind='joined' AND %s""",
+                (issuer.machine_name, row.pool, row.machine_name is not None),
             )
     except psycopg.errors.ForeignKeyViolation:
         raise EtudeError("pool_not_found", 409) from None
     if bound.rowcount != 1:
         raise EtudeError("machine_name_in_use", 409)
+    if row.machine_name is None:
+        # A machine key can exist before that host has sent its first heartbeat.
+        if (
+            db.execute(
+                """SELECT FROM issuer_keys WHERE role='machine' AND machine_name=%s
+               AND revoked_at IS NULL LIMIT 1""",
+                (issuer.machine_name,),
+            ).fetchone()
+            is not None
+        ):
+            raise EtudeError("machine_name_in_use", 409)
+    else:
+        db.execute(
+            """UPDATE issuer_keys SET revoked_at=statement_timestamp()
+               WHERE role='machine' AND machine_name=%s AND revoked_at IS NULL""",
+            (issuer.machine_name,),
+        )
+    _insert_issuer(db, issuer, keyring)
     return issuer
 
 
@@ -368,10 +386,32 @@ def run_issuer(db: Connection[TupleRow], keyring: EncryptionKeyring, uid: str) -
     return keyring.unwrap(row).key
 
 
+def outbox_context(session: str, machine: str) -> bytes:
+    """Bind a sealed dispatch to both the session and its recipient."""
+    return json.dumps((session, machine)).encode()
+
+
 def rewrap_keys(url: str | None) -> int:
-    """Replace every active key's wrapping in one transaction."""
+    """Rewrap active issuers and open dispatch outboxes in one transaction."""
     keyring = configured_encryption_keyring(url)
     with _connect(url) as db:
+        outboxes = db.execute(
+            """SELECT id,machine,outbox FROM sessions
+               WHERE outbox IS NOT NULL AND ended_at IS NULL AND refused_at IS NULL
+               ORDER BY seq FOR UPDATE"""
+        ).fetchall()
+        for session, machine, sealed in outboxes:
+            context = outbox_context(session, machine)
+            data = keyring.open(sealed, context)
+            if data is None:
+                raise LauncherError(
+                    f"could not open the outbox of session {session!r}. "
+                    "Check ETUDE_SERVER_ENCRYPTION_KEY."
+                )
+            db.execute(
+                "UPDATE sessions SET outbox=%s WHERE id=%s",
+                (keyring.seal(data, context), session),
+            )
         with db.cursor(row_factory=class_row(_WrappedKey)) as locked:
             rows = locked.execute(
                 """SELECT key_id AS kid,owner,role,machine_name,wrapped_key

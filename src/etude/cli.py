@@ -579,12 +579,13 @@ def encryption_key_generate() -> None:
 def encryption_key_rewrap(
     database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
 ) -> None:
-    """Re-encrypt active issuer keys with the first configured encryption key."""
+    """Re-encrypt active issuer keys and open outboxes with the first configured key."""
     # Entry points load only the command being run.
     from etude.server.keys import rewrap_keys
 
     count = rewrap_keys(database_url)
     print(f"Rewrapped {count} active issuer {'key' if count == 1 else 'keys'}.")
+    print("Rewrapped open session outboxes.")
 
 
 key_app = launch_cli._app(help="Create, revoke or list issuer keys.")

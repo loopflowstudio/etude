@@ -909,7 +909,14 @@ def _serve(
             process = subprocess.Popen(
                 [sys.executable, "-m", "etude", "worker", str(home)],
                 cwd=home,
-                env={**os.environ, "PYTHONPATH": package_root},
+                env={
+                    **{
+                        key: value
+                        for key, value in os.environ.items()
+                        if key != "ETUDE_BOOTSTRAP_URL"
+                    },
+                    "PYTHONPATH": package_root,
+                },
                 stdin=subprocess.DEVNULL,
                 stdout=log,
                 stderr=subprocess.STDOUT,

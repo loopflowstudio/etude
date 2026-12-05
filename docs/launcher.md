@@ -256,14 +256,16 @@ The host needs Python 3.12, `uv`, and the base `etude-sdk` install.
   (mode `0600`) with a narrow `machine`-scoped key pinned to that machine name.
   Later starts run plain `etude machine join` with no token or
   `ETUDE_SERVER_*` variables (see [Start join at boot](tracking.md#start-join-at-boot)).
-  To move a machine to another pool, rejoin with a fresh token for the new pool.
+  To move a machine, rejoin with a fresh token issued with `--machine NAME`
+  and `--pool NEW_POOL`. This revokes the prior keys for that name.
 - **Polling, isolation and placement.** `etude machine join` polls
-  `PUT /api/machines/{name}` every 5 seconds while in a pool or running attempts
-  (30 seconds when idle without a pool), reporting its session journal and
+  `PUT /api/machines/{name}` every 5 seconds with a saved membership, reporting its session journal and
   receiving the work, stop and finish notes placed by `etude server provisioner`.
   It strips all `ETUDE_SERVER_*` variables before spawning `etude worker` in an
   isolated child process, giving each attempt only a scoped `AttemptGrant`. The
-  job uses its own Python environment, separate from Etude's. The scheduler
+  job uses its own Python environment, separate from Etude's. Workers still
+  run under the join account, so only schedule code you trust that account to
+  run. The scheduler
   skips machines that are `off`, stale (more than 120 seconds without a
   heartbeat), or lack required hardware (for example, `runtime.cuda` requires a
   CUDA GPU).
