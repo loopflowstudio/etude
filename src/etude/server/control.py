@@ -7,7 +7,7 @@ The caller owns the connection and may use one transaction for an entire ask.
 
 from base64 import b64decode
 from binascii import Error as Base64Error
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -40,6 +40,7 @@ from etude.launch.records import (
     Offer,
     OnDemand,
     Output,
+    PlacementWait,
     Pool,
     Prepared,
     Provider,
@@ -125,7 +126,7 @@ RUN_PLACEMENT_COLUMNS = f"""CASE WHEN r.id IS NOT NULL THEN
          WHEN r.cancel_requested_at IS NOT NULL AND a.id IS NULL THEN 'cancelled'
          ELSE a.outcome END END AS launcher_state,
     r.cancel_requested_at, a.number AS launcher_attempt, a.cause AS launcher_cause"""
-DIAGNOSTIC_BODY = "body || jsonb_build_object('last_seen_at',last_seen_at)"
+_DIAGNOSTIC_BODY = "body || jsonb_build_object('last_seen_at',last_seen_at)"
 RETRY_CAUSES = (sorted(RETRYABLE), list(TRY_EXEMPT))
 _PASS_SETTING = "provisioner_last_pass_at"
 _PENDING = "l.body ->> 'state' IN ('preparing', 'admitting')"
@@ -216,6 +217,7 @@ class TerminationRequest(Record):
 class ControlOnDemand(OnDemand):
     offer: Offer | None
     offer_observed_at: datetime | None
+    wait: str | None
 
 
 class ControlSpend(ExperimentSpend):
@@ -529,7 +531,7 @@ class PostgresLauncherStore(LauncherStore):
 
     def change_ondemand(self, ondemand: OnDemand) -> None:
         if not self._db.execute(
-            """UPDATE ondemands SET body=%s, offer=NULL, offer_observed_at=NULL,
+            """UPDATE ondemands SET body=%s, offer=NULL, offer_observed_at=NULL, wait=NULL,
                updated_at=now() WHERE name=%s""",
             (_json(ondemand), ondemand.name),
         ).rowcount:
@@ -770,22 +772,13 @@ class PostgresLauncherStore(LauncherStore):
         ask = sum((target.ask_usd(run.job) for run in runs), Decimal(0))
         self._check_spending(order.experiment, ask)
         row = self._db.execute(
-            "SELECT offer,offer_observed_at FROM ondemands WHERE name=%s", (demand.name,)
+            "SELECT offer,offer_observed_at,wait FROM ondemands WHERE name=%s", (demand.name,)
         ).fetchone()
         if row is None:
             raise RuntimeError("on-demand disappeared while quoting")
-        offer, offer_at = row
+        offer, offer_at, wait = row
         if offer is None:
-            diagnostic = self._db.execute(
-                """SELECT body ->> 'message' FROM diagnostics
-                   WHERE (body ->> 'supply')=%s ORDER BY last_seen_at DESC,id DESC LIMIT 1""",
-                (demand.name,),
-            ).fetchone()
-            reason = (
-                diagnostic[0]
-                if diagnostic
-                else f"no cached offer for on-demand {demand.name!r} yet"
-            )
+            reason = wait or f"no cached offer for on-demand {demand.name!r} yet"
             raise EtudeError("ondemand_offer_unavailable", 409, detail=reason)
         records = tuple(submitted_run(run, target, at) for run in runs)
         try:
@@ -796,7 +789,8 @@ class PostgresLauncherStore(LauncherStore):
                 terms=RentalTerms.for_provider(account.kind),
             )
         except LauncherError as error:
-            raise EtudeError("quote_unavailable", 409, detail=str(error)) from error
+            reason = str(error).removesuffix("; etude queue would wait")
+            raise EtudeError("quote_unavailable", 409, detail=reason) from error
         return ControlQuote(
             machines=quote.machines,
             limit_usd=quote.limit_usd,
@@ -879,10 +873,11 @@ class PostgresLauncherStore(LauncherStore):
                     **body,
                     "offer": offer,
                     "offer_observed_at": observed,
+                    "wait": wait,
                 }
             )
-            for body, offer, observed in self._db.execute(
-                """SELECT body,offer,offer_observed_at FROM ondemands
+            for body, offer, observed, wait in self._db.execute(
+                """SELECT body,offer,offer_observed_at,wait FROM ondemands
                    ORDER BY created_at,name"""
             )
         )
@@ -1769,7 +1764,7 @@ class PostgresLauncherStore(LauncherStore):
         return tuple(
             Diagnostic.model_validate(body)
             for (body,) in self._db.execute(
-                f"SELECT {DIAGNOSTIC_BODY} FROM diagnostics ORDER BY {order} LIMIT %s",
+                f"SELECT {_DIAGNOSTIC_BODY} FROM diagnostics ORDER BY {order} LIMIT %s",
                 (recent,),
             )
         )
@@ -1884,10 +1879,20 @@ class PostgresLauncherStore(LauncherStore):
             )
         )
 
-    def record_provisioner_heartbeat(self, at: datetime) -> None:
-        self._db.execute(
-            """INSERT INTO launcher_settings(name,value) VALUES (%s,%s)
-               ON CONFLICT(name) DO UPDATE SET value=excluded.value
-               WHERE launcher_settings.value::timestamptz<excluded.value::timestamptz""",
-            (_PASS_SETTING, at.astimezone(UTC).isoformat()),
-        )
+    def record_provisioner_pass(self, at: datetime, waits: Mapping[str, PlacementWait]) -> None:
+        """Publish the heartbeat and replace the waits for the completed pass together."""
+        messages = Jsonb({name: bounded(wait.message) for name, wait in waits.items()})
+        with self._db.transaction():
+            saved = self._db.execute(
+                """INSERT INTO launcher_settings(name,value) VALUES (%s,%s)
+                   ON CONFLICT(name) DO UPDATE SET value=excluded.value
+                   WHERE launcher_settings.value::timestamptz<excluded.value::timestamptz""",
+                (_PASS_SETTING, at.astimezone(UTC).isoformat()),
+            )
+            if saved.rowcount:
+                self._db.execute(
+                    """UPDATE ondemands SET wait=pass.waits ->> name
+                       FROM (SELECT %s::jsonb AS waits) pass
+                       WHERE wait IS DISTINCT FROM (pass.waits ->> name)""",
+                    (messages,),
+                )

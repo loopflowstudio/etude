@@ -57,7 +57,6 @@ from etude.records import BUILT_IN_NAMES, RunOutcome, RunRecord, RunWriter
 from etude.report import Report
 from etude.run import DeclarationCache, LocatedRun, RunListing
 from etude.server.control import (
-    DIAGNOSTIC_BODY,
     RETRY_CAUSES,
     RUN_PLACEMENT_COLUMNS,
     RUN_PLACEMENT_JOIN,
@@ -1267,14 +1266,10 @@ class Snapshot:
                            {facts},{parent} AS parent,
                            {attempt} AS attempt,{marks} AS checkpoints,e.experiment,e.kind,{files} AS files,
                            (e.accepted_rev>0 OR e.latest_attempt_number>0) AS has_evidence,
-                           {RUN_PLACEMENT_COLUMNS},
-                           CASE WHEN r.id IS NOT NULL AND (a.id IS NULL OR a.outcome IS NOT NULL) THEN (
-                               SELECT {DIAGNOSTIC_BODY} FROM diagnostics
-                               WHERE (body ->> 'supply')=coalesce(r.rent,r.pool)
-                               ORDER BY last_seen_at DESC,id DESC LIMIT 1
-                           ) END AS supply_diagnostic
+                           {RUN_PLACEMENT_COLUMNS}, demand.wait AS placement_wait
                     FROM runs e {join} LEFT JOIN attempts ON attempts.run_uid=e.uid
-                        AND attempts.number=e.latest_attempt_number {RUN_PLACEMENT_JOIN} WHERE e.uid=%s""",
+                        AND attempts.number=e.latest_attempt_number {RUN_PLACEMENT_JOIN}
+                        LEFT JOIN ondemands demand ON demand.name=r.rent WHERE e.uid=%s""",
                 (*payload_args, *RETRY_CAUSES, uid),
             ).fetchone()
         return RunDetail.model_validate(row) if row is not None else None

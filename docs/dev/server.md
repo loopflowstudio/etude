@@ -359,13 +359,16 @@ admitted = operator_request(
 | --- | --- | --- |
 | `PUT /api/storages/{name}` | `OperatorGrant` (ask) | Register or update S3/R2 storage metadata (bucket, prefix, region). Active rentals prevent a location change (`409 storage_in_use`). A location change clears upload receipts for that storage. |
 | `PUT /api/providers/{name}` | `OperatorGrant` (ask) | Register or update a cloud provider account (`kind`, `storage`, optional `registry` or `usd_per_unit`). Missing storage returns `404 storage_not_found`. On-demands that use the account prevent a change of kind (`409 provider_in_use`). |
-| `PUT /api/ondemands/{name}` | `OperatorGrant` (ask) | Register or update a cloud on-demand (`template`, `max_machines`, `max_usd_per_hour`, `slots`, timing allowances, optional `storage`). The template names a registered provider. Changed settings clear the cached offer. Active rentals prevent moving the on-demand to another provider or storage (`409 ondemand_in_use`). |
+| `PUT /api/ondemands/{name}` | `OperatorGrant` (ask) | Register or update a cloud on-demand (`template`, `max_machines`, `max_usd_per_hour`, `slots`, timing allowances, optional `storage`). The template names a registered provider. Changed settings clear the cached offer and wait. Active rentals prevent moving the on-demand to another provider or storage (`409 ondemand_in_use`). |
 | `PUT /api/limits/{experiment}` | `OperatorGrant` (ask) | Store or update the shared spending ceiling (`max_usd`) for `experiment`. |
-| `POST /api/quote` | `OperatorGrant` (read) | Dry-run placement on `rent` using its last cached offer, returning `offer_observed_at`. A missing offer returns `409 ondemand_offer_unavailable` with the on-demand's latest diagnostic when available. If the cached offer and current capacity cannot place work, the route returns `409 quote_unavailable` with the scheduler's reason. Both replies include a sanitized `message`. |
+| `POST /api/quote` | `OperatorGrant` (read) | Dry-run placement on `rent` using its last cached offer, returning `offer_observed_at`. A missing offer returns `409 ondemand_offer_unavailable` with the latest pass's wait reason when available. If the cached offer and current capacity cannot place work, the route returns `409 quote_unavailable` with the scheduler's reason. Both replies include a sanitized `message`. |
 | `POST /api/launch` | `OperatorGrant` (ask) | Admit structured runs on `rent` with an optional source archive (staged in `source_archives`). Requests over 32 MiB return `413 payload_too_large`. Admission checks any ceiling under a per-experiment lock and returns `409 experiment_limit_exceeded` with `experiment`, `max_usd`, `committed_usd`, `reserved_usd` and `ask_usd` if it would exceed the limit. |
-| `GET /api/status` | `OperatorGrant` (read) | Return configuration, `spending` (`max_usd` and `set_at` are null without a ceiling), queued and active runs, active rentals, `observed_at`, the last completed pass, and up to 20 sanitized diagnostics ordered by `last_seen_at`. |
+| `GET /api/status` | `OperatorGrant` (read) | Return configuration with each on-demand's nullable `wait`, `spending` (`max_usd` and `set_at` are null without a ceiling), queued and active runs, active rentals, `observed_at`, the last completed pass, and up to 20 sanitized diagnostics ordered by `last_seen_at`. |
 | `POST /api/runs/{uid}/cancel` | `OperatorGrant` (ask) | Record `launcher_runs.cancel_requested_at` for a managed run with zero provider calls (`404 run_not_found`, `409 run_not_managed`, `200` idempotently when already done). |
 | `POST /api/machines/{name}/terminate` | `OperatorGrant` (ask) | Request termination of the active rental and cancellation of its unfinished managed runs in one transaction. The response's `cancel_requested_runs` lists the run UIDs newly marked for cancellation. An idle rental or a repeated request returns an empty list. Unknown and non-rented machines return `404 machine_not_found` and `409 machine_not_rented`, respectively. |
+
+A hosted quote previews placement now. A hosted launch queues admitted runs
+even when placement must wait.
 
 An unfinished rental run commits the greater of its hourly ledger spend and
 its dollar cap. A finished run commits its retained spend. `reserved_usd`
@@ -417,7 +420,8 @@ the environment every time a provider or bucket client is constructed:
 
 Missing secrets record a sanitized diagnostic without stopping other
 providers. Work can proceed on the next pass after the secret file appears.
-A queued run page shows its supply's most recently seen diagnostic.
+A queued run page shows its on-demand's wait reason from the last completed pass.
+The pass clears the reason when there is no longer a wait.
 
 The provisioner wires `PostgresLauncherStore` (the Postgres implementation of
 `LauncherStore`), `etude.server.secrets` and `etude.server.keys` into the
@@ -473,7 +477,7 @@ Hosted reports stage Parquet from Postgres for sandboxed DuckDB reads.
 | `storages` | S3 and R2 bucket locations (provider, bucket, prefix, region; never credentials) |
 | `providers` | Cloud provider accounts (`kind`, `storage`, optional `registry` or `usd_per_unit`; never credentials) |
 | `pools` | Owned-machine pool definitions (`slots`, `off`, timing allowances) |
-| `ondemands` | Cloud rental templates, machine/hourly limits and provisioner-cached `offer` and `offer_observed_at` |
+| `ondemands` | Cloud rental templates, machine/hourly limits, cached `offer` and `offer_observed_at`, and latest pass's `wait` |
 | `limits` | Shared per-experiment dollar ceilings (`max_usd`) |
 | `source_archives`, `source_uploads` | Bounded launch archives keyed by SHA256, with upload receipts per storage and object key |
 | `launcher_runs` | Scheduler submissions linked 1:1 to the owner and identity in `runs(uid)`, with a target supply, optional staged archive and cancellation time |

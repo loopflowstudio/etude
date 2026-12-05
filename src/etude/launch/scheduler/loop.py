@@ -1852,6 +1852,10 @@ class Scheduler:
 
     # The loop
 
+    def placement_waits(self) -> Mapping[str, PlacementWait]:
+        """Snapshot the waits observed by the latest scheduling and offer pass."""
+        return self._trouble.copy()
+
     def tick(self) -> None:
         """Take every step that can be taken now. Safe to call from anywhere, often.
 
@@ -2310,11 +2314,18 @@ class Scheduler:
             try:
                 at, offer = self._observed_offer(ondemand)
             except (OSError, EtudeError, LauncherError, StorageUnavailable, ValueError) as error:
+                self._trouble.setdefault(ondemand.name, self._offer_wait(error))
                 self._diagnose(
                     "offer", f"{ondemand.name}: offer pending", error, supply=ondemand.name
                 )
                 return
             retain(ondemand, offer, at)
+
+    @staticmethod
+    def _offer_wait(error: Exception) -> PlacementWait:
+        name = type(error).__name__
+        detail = explain(error).partition("\n")[0].removeprefix(f"{name}: ")
+        return PlacementWait(detail or name)
 
     def _observed_offer(self, ondemand: OnDemand) -> tuple[datetime, Offer]:
         provider = ondemand.template.provider
@@ -2360,9 +2371,7 @@ class Scheduler:
                     offer = self._offer(ondemand, background=background)
             except Exception as trouble:  # noqa: BLE001
                 # No price, no rental: the runs stay queued, and status says why.
-                name = type(trouble).__name__
-                detail = explain(trouble).partition("\n")[0].removeprefix(f"{name}: ")
-                self._trouble[ondemand.name] = PlacementWait(detail or name)
+                self._trouble[ondemand.name] = self._offer_wait(trouble)
                 if background:
                     self._diagnose(
                         "offer", f"{ondemand.name}: offer pending", trouble, supply=ondemand.name

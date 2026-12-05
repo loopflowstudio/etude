@@ -23,7 +23,15 @@ from etude.launch.commands import ProviderKind
 from etude.launch.executor import Executor, ProviderService
 from etude.launch.provisioner.machines import Bill, Safeguards
 from etude.launch.provisioner.providers.colab.machines import ColabKernels
-from etude.launch.records import Machine, MachineTemplate, OnDemand, Provider, Session, Storage
+from etude.launch.records import (
+    Diagnostic,
+    Machine,
+    MachineTemplate,
+    OnDemand,
+    Provider,
+    Session,
+    Storage,
+)
 from etude.launch.schemas import Bootstrap, Packet
 from etude.launch.storage.bucket import BucketJournal
 from etude.launch.store import LauncherStore
@@ -70,21 +78,34 @@ def test_queued_run_explains_a_missing_secret_and_quotes_only_read_cached_offers
         signer = ServerSigner(origin, key)
         _configure(signer)
         order = _order(source=False)
+        first = clock()
+        run_provisioner(postgres_database, once=True, clock=clock)
+        missing = "RUNPOD_API_KEY_FILE does not point to a secret file"
+        status = ControlStatus.model_validate(operator_request(signer, "GET", "/api/status"))
+        assert status.runs == ()
+        wait = status.ondemands[0].wait
+        assert wait is not None and missing in wait and "[redacted URL]" in wait
+        log = tmp_path / "sql.log"
+        mark = log.stat().st_size
+        with pytest.raises(EtudeError, match=r"^ondemand_offer_unavailable: .*" + missing) as error:
+            operator_request(signer, "POST", "/api/quote", body=order)
+        assert error.value.status == 409 and error.value.detail == wait
+        assert b"FROM diagnostics" not in log.read_bytes()[mark:]
+
         admitted = LaunchAdmission.model_validate(
             operator_request(signer, "POST", "/api/launch", body=order)
         )
         (run,) = admitted.runs
         path = f"/runs/{run.uid}"
 
-        first = clock()
+        clock.advance(1)
         run_provisioner(postgres_database, once=True, clock=clock)
-        missing = "RUNPOD_API_KEY_FILE does not point to a secret file"
-        log = tmp_path / "sql.log"
         for suffix in ("", "?observe=1", "?tab=files"):
             mark = log.stat().st_size
             page = _get(origin + path + suffix)
             assert missing in page and signed_url not in page
-            assert log.read_bytes()[mark:].count(b": SELECT") == 3
+            queries = log.read_bytes()[mark:]
+            assert queries.count(b": SELECT") == 3 and b"FROM diagnostics" not in queries
 
         clock.advance(1)
         secret.touch()
@@ -103,19 +124,13 @@ def test_queued_run_explains_a_missing_secret_and_quotes_only_read_cached_offers
 
         operator_request(signer, "POST", f"/api/runs/{run.uid}/cancel")
         assert missing not in _get(origin + path)
-        mark = log.stat().st_size
-        with pytest.raises(
-            EtudeError, match=r"ondemand_offer_unavailable: gpu: offer pending.*" + missing
-        ) as unavailable:
-            operator_request(signer, "POST", "/api/quote", body=order)
-        assert unavailable.value.status == 409
-        assert unavailable.value.detail == " ".join(repeated.message.split())[:300]
-        assert log.read_bytes()[mark:].count(b"FROM diagnostics") == 1
-        assert cloud.offers == cloud.creates == 0
 
         secret.write_text("fixture-key")
+        clock.advance(1)
         run_provisioner(postgres_database, once=True, clock=clock)
         assert cloud.offers == 1
+        status = ControlStatus.model_validate(operator_request(signer, "GET", "/api/status"))
+        assert status.ondemands[0].wait is None
         clock.advance(59)
         quote = operator_request(signer, "POST", "/api/quote", body=order)
         assert quote["ask_usd"] == "10"
@@ -124,6 +139,67 @@ def test_queued_run_explains_a_missing_secret_and_quotes_only_read_cached_offers
         clock.advance(1)
         run_provisioner(postgres_database, once=True, clock=clock)
         assert cloud.offers == 2 and cloud.creates == 0
+
+
+def test_hosted_machine_limit_wait_clears_when_the_first_run_finishes(
+    postgres_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert main(["server", "upgrade"]) == 0
+    clock = Clock()
+    clock.now = datetime.now(UTC)
+    cloud = FakeService(clock, seconds=30)
+    reach = ProviderService(lambda demand: cloud, Safeguards(), startup_seconds=0)
+    monkeypatch.setattr(provisioner, "rental_services", lambda *a, **kw: {"runpod": reach})
+    key = IssuerKey.generate()
+    create_key(postgres_database, key, owner="alice")
+    with (
+        _live_server(postgres_database) as origin,
+        psycopg.connect(postgres_database, autocommit=True) as db,
+    ):
+        monkeypatch.setenv("ETUDE_SERVER_URL", origin)
+        signer = ServerSigner(origin, key)
+        _configure(signer)
+        store = PostgresLauncherStore(db)
+        assert store.ondemand("gpu").max_machines == 1
+        old = Diagnostic(
+            id="old-offer",
+            observed_at=clock() - timedelta(minutes=2),
+            operation="offer",
+            supply="gpu",
+            message="gpu: an earlier provider outage",
+        )
+        store.retain_diagnostic(old)
+        job = Job(experiment="demo", command="train", max_hours=1, max_usd=Decimal(5))
+        runs = [
+            RunRequest(id=f"train@{seed}", seed=seed, job=job).model_dump(mode="json")
+            for seed in (0, 1)
+        ]
+        order = {"experiment": "demo", "rent": "gpu", "runs": runs}
+        first, second = LaunchAdmission.model_validate(
+            operator_request(signer, "POST", "/api/launch", body=order)
+        ).runs
+        run_provisioner(postgres_database, once=True, clock=clock)
+        first_page, second_page = (f"{origin}/runs/{run.uid}" for run in (first, second))
+        wait = "at its machine limit"
+        calls = cloud.calls.copy()
+        page = _get(second_page)
+        assert ">queued</span>" in page and wait in page and old.message not in page
+        status = ControlStatus.model_validate(operator_request(signer, "GET", "/api/status"))
+        assert status.ondemands[0].wait == wait
+        assert old.message in {diagnostic.message for diagnostic in status.diagnostics}
+        with pytest.raises(EtudeError, match=f"^quote_unavailable: cannot launch on gpu: {wait}$"):
+            operator_request(signer, "POST", "/api/quote", body={**order, "runs": runs[1:]})
+        assert cloud.calls == calls and cloud.creates == 1
+
+        clock.advance(cloud.seconds)
+        run_provisioner(postgres_database, once=True, clock=clock)
+        assert ">succeeded</span>" in _get(first_page)
+        clock.advance(1)
+        run_provisioner(postgres_database, once=True, clock=clock)
+        page = _get(second_page)
+        assert ">queued</span>" not in page and wait not in page
+        status = ControlStatus.model_validate(operator_request(signer, "GET", "/api/status"))
+        assert status.ondemands[0].wait is None
 
 
 def _configure(signer: ServerSigner, template: MachineTemplate = L4, *, slots: int = 1) -> None:

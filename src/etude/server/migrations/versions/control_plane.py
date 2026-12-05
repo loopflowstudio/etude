@@ -50,6 +50,7 @@ def upgrade() -> None:
                 REFERENCES storages(name),
             offer jsonb,
             offer_observed_at timestamptz,
+            wait text,
             created_at timestamptz NOT NULL DEFAULT now(),
             updated_at timestamptz NOT NULL DEFAULT now(),
             CHECK ((offer IS NULL) = (offer_observed_at IS NULL))
@@ -216,8 +217,6 @@ def upgrade() -> None:
             body jsonb NOT NULL
         );
         CREATE INDEX diagnostics_recent ON diagnostics(last_seen_at DESC, id DESC);
-        CREATE INDEX diagnostics_by_supply
-            ON diagnostics ((body ->> 'supply'), last_seen_at DESC, id DESC);
         CREATE TABLE log_streams (id text PRIMARY KEY, body jsonb NOT NULL);
         CREATE TABLE transfers (
             id text PRIMARY KEY,

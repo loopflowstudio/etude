@@ -693,7 +693,7 @@ def test_operator_quotes_and_admits_under_the_shared_ceiling(
             {
                 "code": "quote_unavailable",
                 "message": "cannot launch on gpu: region is full Provider request [redacted URL] "
-                "was refused; etude queue would wait",
+                "was refused",
             },
         )
         assert launcher.record_ondemand_offer(
@@ -767,7 +767,7 @@ def test_operator_quotes_and_admits_under_the_shared_ceiling(
         assert f'action="{cancel}"' in run_page
         assert "No evidence received yet." in run_page and ">queued</span>" in run_page
         assert status["warning"] in _get(origin + "/machines")
-        launcher.record_provisioner_heartbeat(now)
+        launcher.record_provisioner_pass(now, {})
         status = operator_request(signer, "GET", "/api/status")
         assert (
             status["warning"] is None

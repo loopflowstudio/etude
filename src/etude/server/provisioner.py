@@ -101,7 +101,7 @@ def run_provisioner(
                 if billed_at != hour:
                     store.record_active_billing(at)
                     billed_at = hour
-            store.record_provisioner_heartbeat(clock())
+            store.record_provisioner_pass(clock(), scheduler.placement_waits())
             if once:
                 return
             sleep(pacer.delay(None))
