@@ -832,10 +832,16 @@ class ExperimentLimit(ExperimentCeiling, ExperimentSpend):
     ) -> str:
         return self.format_commitment(self.max_usd if show_limit else None, committed=committed)
 
-    def explain_refusal(self, ask: Decimal) -> str:
+    def explain_refusal(self, ask: Decimal, *, pending: Decimal) -> str:
+        suggestion = (
+            "Retry after in-flight launches settle, or use"
+            if self.allows(self.committed_usd - pending, ask)
+            else "Use"
+        )
         return (
             f"experiment {self.experiment!r} is limited to {self.format_usd(self.max_usd)}: "
-            f"{self.format_committed()} and this launch asks {self.format_usd(ask)}"
+            f"{self.format_committed()} and this launch asks {self.format_usd(ask)}. "
+            f"{suggestion} `etude limit set {self.experiment} --max-usd D` to raise the limit"
         )
 
 

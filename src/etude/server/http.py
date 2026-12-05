@@ -514,6 +514,8 @@ class _ServerHandler(BaseHTTPRequestHandler):
                     if limit and self.headers.get_content_type() != "application/json":
                         raise EtudeError("expected_json", 415)
                     result = self._control(control, action, name, data)
+                if isinstance(result, SpendingRefused):
+                    raise result
                 if isinstance(result, LaunchAdmission):
                     # After commit: the launch may have declared the experiment's report.
                     for experiment in sorted({run.experiment for run in result.runs}):
@@ -525,7 +527,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
                 json.dumps(
                     {
                         "code": error.code,
-                        "message": error.limit.explain_refusal(error.ask),
+                        "message": error.detail,
                         **details,
                         "ask_usd": str(error.ask),
                     }
@@ -559,7 +561,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
 
     def _control(
         self, control: PostgresLauncherStore, action: str, name: str, data: bytes
-    ) -> Record | None:
+    ) -> Record | SpendingRefused | None:
         now = datetime.now(UTC)
         query = _query(self.path)
         match action:

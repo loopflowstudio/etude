@@ -489,15 +489,7 @@ class Scheduler:
         )
         ask = _additional_usd(requests, commitments)
         if not limit.allows(measured.committed_usd, ask):
-            suggestion = (
-                "Retry after in-flight launches settle, or use"
-                if limit.allows(measured.committed_usd - pending, ask)
-                else "Use"
-            )
-            raise LauncherError(
-                f"{measured.explain_refusal(ask)}. "
-                f"{suggestion} `etude limit set {limit.experiment} --max-usd D` to raise the limit"
-            )
+            raise LauncherError(measured.explain_refusal(ask, pending=pending))
         return measured
 
     def _check_limits(

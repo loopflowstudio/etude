@@ -227,8 +227,8 @@ class ServerClient:
             delay = pacer.delay(pace_state(active, ()))
             time.sleep(delay if give_up is None else min(delay, give_up - time.monotonic()))
 
-    def limits(self, experiment: str | None = None) -> tuple[ExperimentLimit, ...]:
-        return Limits.model_validate(self._read("limits", experiment=experiment)).limits
+    def limits(self, experiment: str | None = None) -> Limits:
+        return Limits.model_validate(self._read("limits", experiment=experiment))
 
     def set_default(self, target: Target) -> None:
         operator_request(self.signer, "PUT", "/api/default", body=target)
@@ -277,7 +277,7 @@ class ServerClient:
             f"/api/limits/{quote_path(experiment, safe='')}",
             body={"max_usd": str(max_usd)},
         )
-        (limit,) = self.limits(experiment)
+        (limit,) = self.limits(experiment).limits
         return limit
 
     def _pool(self, name: str) -> Pool:
@@ -447,13 +447,13 @@ def observe_runs(
 def limit(experiment: str) -> ExperimentLimit | None:
     """Read an experiment's spending ceiling and commitments; none without a server."""
     client = ServerClient.configured()
-    found = client.limits(experiment) if client is not None else ()
+    found = client.limits(experiment).limits if client is not None else ()
     return found[0] if found else None
 
 
 def limits() -> tuple[ExperimentLimit, ...]:
     """Read all configured spending ceilings and commitments."""
-    return server().limits()
+    return server().limits().limits
 
 
 def server() -> ServerClient:

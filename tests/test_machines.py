@@ -1430,6 +1430,7 @@ def test_thin_cli_configures_and_lists_through_etude_server(
         assert main(["pool", "off", "mini"]) == 0
         assert main(["default", "--pool", "mini"]) == 0
         assert main(["limit", "set", "demo", "--max-usd", "2"]) == 0
+        assert main(["limits"]) == 0
         assert main(["machines"]) == 0
         out = capsys.readouterr().out
         assert "records  r2://b/p  -" in out
@@ -1437,6 +1438,7 @@ def test_thin_cli_configures_and_lists_through_etude_server(
         assert "mini  mini-host (off)\n" in out
         assert "default: pool mini, rent none\n" in out
         assert "demo  limited to $2.00" in out
+        assert "demo  $0.00 of $2.00 committed\nread at " in out
         assert out.endswith("mini-host  mini  unavailable, owned, $0.00 committed, never expires\n")
 
         (stored,) = pool.scheduler.pools()
@@ -1463,6 +1465,7 @@ def test_thin_cli_configures_and_lists_through_etude_server(
             status,
             "PUT /api/limits/demo",
             "GET /api/limits?experiment=demo",
+            "GET /api/limits",
             "GET /api/machines",
         ]
 

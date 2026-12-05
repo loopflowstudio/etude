@@ -321,8 +321,10 @@ def ondemands() -> None:
 @kind(Kind.read)
 def limits() -> None:
     """List experiment spending limits and committed totals from the database."""
-    for limit in _server().limits():
+    snapshot = _server().limits()
+    for limit in snapshot.limits:
         print(f"{limit.experiment}  {limit.format_committed(show_limit=True)}")
+    print(f"read at {snapshot.observed_at.astimezone(UTC):%Y-%m-%d %H:%M:%S} UTC")
 
 
 @limit_app.command("set")

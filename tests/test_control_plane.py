@@ -39,7 +39,7 @@ from etude.launch.records import (
 )
 from etude.launch.scheduler.costs import Place
 from etude.launch.scheduler.loop import Scheduler
-from etude.launch.schemas import LaunchOrder
+from etude.launch.schemas import LaunchAdmission, LaunchOrder
 from etude.launch.store import LauncherStore
 from etude.launch.usage import Transfer
 from etude.push import (
@@ -221,6 +221,7 @@ def test_postgres_admission_stages_source_and_termination_retains_the_rental(
                 source_archive=b64encode(archive).decode(),
             )
         )
+        assert isinstance(admission, LaunchAdmission)
         run, plain = admission.runs
         assert [(item.id, item.launch.archive) for item in worker.waiting("l4")] == [
             (run.address, Content.of(archive)),
@@ -719,14 +720,17 @@ def test_operator_quotes_and_admits_under_the_shared_ceiling(
         assert refused_status == 409 and refused == {
             "code": "experiment_limit_exceeded",
             "message": "experiment 'demo' is limited to $5.00: $3.00 committed ($3.00 in flight)"
-            " and this launch asks $3.00",
+            " and this launch asks $3.00. Use `etude limit set demo --max-usd D` to raise the limit",
             "experiment": "demo",
             "max_usd": "5",
             "committed_usd": "3",
             "reserved_usd": "3",
             "ask_usd": "3",
         }
-        assert db.execute("SELECT count(*) FROM launches").fetchone() == (1,)
+        assert db.execute("SELECT body ->> 'state' FROM launches ORDER BY 1").fetchall() == [
+            ("admitted",),
+            ("failed",),
+        ]
         (run,) = launcher.waiting("gpu")
         assert db.execute("SELECT uid,owner,attempt_state FROM runs").fetchall() == [
             (run.uid, "alice", "queued")
@@ -744,14 +748,18 @@ def test_operator_quotes_and_admits_under_the_shared_ceiling(
         queries = log.read_bytes()[mark:].decode()
         # Seven of these read the default target, pools and held machines' statuses;
         # one reads waiting and refused rental requests.
-        assert queries.count(": SELECT") == 18
+        assert queries.count(": SELECT") + queries.count(": WITH") == 18
         assert all(table not in queries for table in ("source_archives", "run_files", "run_charts"))
         assert status["runs"] == admitted["runs"]
         assert isinstance(admitted["runs"], list)
         assert status["pools"] == [] and admitted["runs"][0]["pool"] is None
         assert status["warning"] == "work is waiting and no pass has completed in 30 seconds"
         assert status["rentals"] == []
-        assert status["diagnostics"] == []
+        assert isinstance(status["diagnostics"], list)
+        (diagnostic,) = status["diagnostics"]
+        assert (
+            diagnostic["operation"] == "admission" and refused["message"] in diagnostic["message"]
+        )
         run_path = f"/runs/{run.uid}"
         cancel = run_path + "/cancel"
         for path in ("/experiments/demo", "/experiments/demo/status"):

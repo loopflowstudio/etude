@@ -8,8 +8,8 @@ from pathlib import Path
 import pytest
 
 from etude.cli import main
-from etude.errors import LauncherError
-from etude.launch.client import limit, limits, queue
+from etude.errors import EtudeError, LauncherError
+from etude.launch.client import limit, limits, queue, server
 from etude.launch.provisioner.machines import check_creation
 from etude.launch.records import Offer, OnDemand, Pool, RunAttempt
 from etude.launch.scheduler.loop import Scheduler
@@ -57,7 +57,7 @@ def test_queue_counts_prior_runs_and_owned_work_can_pass_a_full_limit(
         assert queue(_request("owned")) == ("ppo/owned",)
         b.scheduler.set_default(rent="l4")
         with pytest.raises(
-            LauncherError, match=r"\$1.00 committed.*asks \$1.00.*limit set ppo"
+            EtudeError, match=r"\$1.00 committed.*asks \$1.00.*limit set ppo"
         ) as refused:
             queue(_request("second"))
         assert {r.id for r in b.store.runs()} == {first, "ppo/owned"}
@@ -74,7 +74,7 @@ def test_queue_counts_prior_runs_and_owned_work_can_pass_a_full_limit(
         assert b.service.creates == 0
         reopened.unset_limit("ppo")
         assert reopened.limit("ppo") is None
-        with pytest.raises(LauncherError, match="has no spending limit"):
+        with pytest.raises(EtudeError, match="has no spending limit"):
             reopened.unset_limit("ppo")
 
 
@@ -112,7 +112,7 @@ def test_removed_limit_flag_is_refused_on_an_eval_only_file(
     assert "etude limit set EXPERIMENT --max-usd D" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize(("rate", "displayed"), [("0.59", "~$0.10"), ("0.0024", "~$0.0004")])
+@pytest.mark.parametrize(("rate", "displayed"), [("0.59", "~$0.10"), ("0.0024", "~$0.000401")])
 def test_cli_lists_retained_estimated_commitments_without_provider_keys(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -130,12 +130,14 @@ def test_cli_lists_retained_estimated_commitments_without_provider_keys(
         assert main(["limit", "set", "ppo", "--max-usd", "0.30"]) == 0
         assert capsys.readouterr().out == f"ppo  limited to $0.30; {displayed} committed\n"
         assert main(["limits"]) == 0
-        assert capsys.readouterr().out == f"ppo  {displayed} of $0.30 committed\nlast loop: never\n"
+        line, freshness = capsys.readouterr().out.splitlines()
+        assert line == f"ppo  {displayed} of $0.30 committed"
+        assert freshness.startswith("read at ") and freshness.endswith(" UTC")
         (configured,) = limits()
         assert limit("ppo") == configured
         assert configured.estimated
-        with pytest.raises(LauncherError) as refused:
-            b.scheduler.launch(_request("second", usd="0.30"), rent="l4")
+        with pytest.raises(EtudeError) as refused:
+            queue(_request("second", usd="0.30"), rent="l4")
         assert f"{displayed} committed and this launch asks $0.30" in str(refused.value)
         assert b.service.creates == 1
         assert main(["limit", "unset", "ppo"]) == 0
@@ -147,7 +149,7 @@ def test_cli_lists_retained_estimated_commitments_without_provider_keys(
         assert "--max-usd must be a dollar amount" in capsys.readouterr().err
 
 
-def test_limits_shows_in_flight_dollars_and_warns_when_the_loop_is_stale(
+def test_limits_and_admission_count_in_flight_dollars(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     b = bench(usd_per_hour="0.000001")
@@ -164,15 +166,13 @@ def test_limits_shows_in_flight_dollars_and_warns_when_the_loop_is_stale(
             "ppo  limited to $0.005; $0.0012 committed ($0.0012 in flight)\n"
         )
         assert main(["limits"]) == 0
-        captured = capsys.readouterr()
-        assert captured.out == (
-            "ppo  $0.0012 of $0.005 committed ($0.0012 in flight)\nlast loop: never\n"
+        assert capsys.readouterr().out.splitlines()[0] == (
+            "ppo  $0.0012 of $0.005 committed ($0.0012 in flight)"
         )
-        assert "work is waiting; no controller loop has run recently" in captured.err
-        with pytest.raises(LauncherError, match=r"limited to \$0.005: .* asks \$0.0041"):
-            b.scheduler.queue(_request("above", usd="0.0041"), rent="l4")
-        with pytest.raises(LauncherError) as refused:
-            b.scheduler.queue(_request("held", usd="0.004"), rent="l4")
+        with pytest.raises(EtudeError, match=r"limited to \$0.005: .* asks \$0.0041"):
+            queue(_request("above", usd="0.0041"), rent="l4")
+        with pytest.raises(EtudeError) as refused:
+            queue(_request("held", usd="0.004"), rent="l4")
         assert "$0.0012 committed ($0.0012 in flight)" in str(refused.value)
         assert "Retry after in-flight launches settle" in str(refused.value)
 
@@ -219,23 +219,36 @@ def training_jobs() -> list[TrainingJob]:
                         config=Command(command='true', text='{}'),
                         repo=None, max_hours=1, max_usd=1)]
 """
-    file.write_text(recipe)
-    argv = ["queue", str(file), "--rent", "l4", "--source", str(tmp_path / "tracking")]
-    assert main(argv) == 0
-    (prior,) = b.store.runs()
-    file.write_text(recipe.replace("max_usd=1", "max_usd=2"))
-    b.scheduler.set_limit("ppo", Decimal(1))
-    assert main([*argv, "--resume"]) == 1
-    assert "$1.00 committed ($1.00 in flight) and this launch asks $1.00" in capsys.readouterr().err
-    assert b.store.runs() == (prior,)
-    b.scheduler.set_limit("ppo", Decimal(2))
-    assert main([*argv, "--resume"]) == 0
-    (resumed,) = b.store.runs()
-    assert resumed.id == prior.id and resumed.launch.spec.max_usd == 2
-    assert b.scheduler.limits()[0].committed_usd == 2
-    # Resuming at the same cap asks nothing more, so a lowered limit does not refuse it.
-    b.scheduler.set_limit("ppo", Decimal(1))
-    assert main([*argv, "--resume"]) == 0
+        file.write_text(recipe)
+        argv = ["queue", str(file), "--rent", "l4", "--source", str(tmp_path / "tracking")]
+        assert main(argv) == 0
+        (prior,) = b.store.runs()
+        file.write_text(recipe.replace("max_usd=1", "max_usd=2"))
+        b.scheduler.set_limit("ppo", Decimal(1))
+        assert main([*argv, "--resume"]) == 1
+        assert (
+            "$1.00 committed ($1.00 in flight) and this launch asks $1.00"
+            in capsys.readouterr().err
+        )
+        assert b.store.runs() == (prior,)
+        b.scheduler.set_limit("ppo", Decimal(2))
+        demand = b.store.ondemand("l4")
+        assert b.store.record_ondemand_offer(demand, b.service.offer(), b.clock())
+        revised = RunRequest(
+            id=prior.id,
+            seed=prior.seed,
+            job=prior.launch.spec.model_copy(update={"max_usd": Decimal(2)}),
+            resume=True,
+        )
+        priced = server().quote([revised], rent="l4")
+        assert priced.ask_usd == 1 and priced.limit_usd == 2
+        assert main([*argv, "--resume"]) == 0
+        (resumed,) = b.store.runs()
+        assert resumed.id == prior.id and resumed.launch.spec.max_usd == 2
+        assert limits()[0].committed_usd == 2
+        # Resuming at the same cap asks nothing more, so a lowered limit does not refuse it.
+        b.scheduler.set_limit("ppo", Decimal(1))
+        assert main([*argv, "--resume"]) == 0
 
 
 @pytest.mark.parametrize("historical", [False, True], ids=["expired", "predates-leases"])
@@ -253,11 +266,9 @@ def test_abandoned_launch_logs_finish_after_retry_before_the_scheduler_sweeps(
         assert not b.scheduler.logs(run="ppo/retry").complete
 
         if historical:
-            with b.store._db:
-                b.store._db.execute(
-                    "UPDATE launches SET body=json_remove(body, '$.expires_at') WHERE id=?",
-                    (abandoned.id,),
-                )
+            b.store._db.execute(
+                "UPDATE launches SET body=body - 'expires_at' WHERE id=%s", (abandoned.id,)
+            )
         else:
             b.clock.advance(300)
         (run,) = b.scheduler.queue(request, rent="l4")
@@ -494,7 +505,7 @@ def test_two_launches_racing_for_the_last_dollars_create_one_machine(
 ) -> None:
     b = bench()
     b.scheduler.add_ondemand(OnDemand(name="other", template=L4, max_machines=1))
-    other = Scheduler(open_store(), {"runpod": lambda held: b.service}, b.clock)
+    other = Scheduler(open_store(b.url), {"runpod": lambda held: b.service}, b.clock)
     b.scheduler.set_limit("ppo", Decimal(1))
     create = b.service.create
 
@@ -518,7 +529,7 @@ def test_a_limit_set_or_bill_revised_during_create_holds_for_the_next_launch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
     b = bench()
-    other_store = open_store()
+    other_store = open_store(b.url)
     other = Scheduler(other_store, {}, clock=b.clock)
     (finished,) = b.scheduler.launch(_request("finished"), rent="l4")
     b.run(601)
@@ -555,16 +566,19 @@ def test_unlimited_admission_and_limited_queries_use_bounded_reads(tmp_path: Pat
     count = Counting(b.store, b.service)
     with count.record():
         b.scheduler.queue(_request("queued"), rent="l4")
-    assert count.snapshot() == Counts(database=39)
+    assert count.snapshot() == Counts(database=22)
     lookup = query_plan(b.store, lambda: b.store.limit("ppo"))
     runs = query_plan(b.store, lambda: b.store.runs(experiment="ppo"))
     reservations = query_plan(b.store, lambda: b.store.reservations("ppo", b.clock()))
     sweep = query_plan(b.store, lambda: b.store.expire_launches(b.clock))
-    assert any("SEARCH experiment_limits USING INDEX" in step for step in lookup), lookup
-    assert any("SEARCH r USING INDEX runs_experiment" in step for step in runs), runs
-    for index in ("launches_reserving", "sessions_open_machines", "launch_acquisitions"):
+    measured = query_plan(b.store, lambda: b.store.measured_limits(b.clock(), "ppo"))
+    assert any("using limits_pkey" in step for step in lookup), lookup
+    assert any("using experiment_runs" in step for step in runs), runs
+    for index in ("pending_launches", "open_sessions_by_machine", "launch_sessions_by_session"):
         assert any(index in step for step in reservations), reservations
-    assert sum("SEARCH l USING INDEX launches_reserving" in step for step in sweep) == 1, sweep
+    for index in ("limits_pkey", "experiment_runs", "billing_hours_experiment", "pending_launches"):
+        assert any(index in step for step in measured), measured
+    assert sum("pending_launches" in step for step in sweep) == 1, sweep
 
 
 def test_unfinished_run_commits_its_spend_when_the_bill_exceeds_its_cap(tmp_path: Path) -> None:

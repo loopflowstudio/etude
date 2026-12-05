@@ -124,12 +124,10 @@ _TRIES = """(SELECT count(*) FROM launcher_attempts a WHERE a.run = r.id
     AND (a.cause IS NULL OR a.cause <> ALL(%s)))"""
 _QUEUED = f"({_WAITING} AND {_TRIES} < (r.spec ->> 'max_attempts')::bigint)"
 _UNFINISHED = f"({_OPEN_ATTEMPT} OR {_QUEUED})"
-# Reserve only the unspent portion of an unfinished run's cap. Keep bills after run deletion.
-_SPEND = f"""CROSS JOIN LATERAL (
-    SELECT coalesce(sum(greatest(held.cap-coalesce(billed.usd,0),0)),0) AS reserved_usd,
-           coalesce(sum(greatest(held.cap,coalesce(billed.usd,0))),0) AS committed_usd,
-           coalesce(bool_or(billed.estimated AND (held.cap IS NULL OR billed.usd>=held.cap)),false)
-               AS estimated
+# Keep bills after run deletion, and only reserve the unspent part of each unfinished run's cap.
+_COMMITMENTS = f"""SELECT run, coalesce(billed.usd,0) AS spent,
+       greatest(held.cap,coalesce(billed.usd,0)) AS committed,
+       billed.estimated AND (held.cap IS NULL OR billed.usd>=held.cap) AS estimated
     FROM (
         SELECT r.run_uid AS run,(r.spec ->> 'max_usd')::numeric AS cap
         FROM runs e JOIN launcher_runs r ON r.run_uid=e.uid
@@ -137,8 +135,7 @@ _SPEND = f"""CROSS JOIN LATERAL (
     ) held FULL JOIN (
         SELECT run,sum(usd) AS usd,bool_or(estimated) AS estimated
         FROM billing_hours WHERE experiment=scope.experiment GROUP BY run
-    ) billed USING (run)
-) spend"""
+    ) billed USING (run)"""
 _ACTIVE_STATE = """CASE WHEN a.id IS NULL THEN 'queued'
     WHEN r.cancel_requested_at IS NOT NULL THEN 'stopping'
     WHEN s.provider_id IS NULL AND EXISTS (SELECT FROM rentals WHERE machine=a.machine)
@@ -168,6 +165,41 @@ _HAS_RENTAL = f"""EXISTS (SELECT FROM launch_sessions s
     JOIN sessions w ON w.id = s.session
     JOIN machines m ON m.name = w.machine
     WHERE s.launch = l.id AND {_ACQUIRED})"""
+_LIVE_LAUNCHES = f"""SELECT l.id FROM launches l WHERE {_PENDING} AND {_EXPIRY}>%s
+    UNION
+    SELECT l.id FROM sessions w JOIN machines m ON m.name=w.machine
+    JOIN launch_sessions s ON s.session=w.id JOIN launches l ON l.id=s.launch
+    WHERE {_ACQUIRED}"""
+_SPENDING_ASKS = f"""WITH live AS ({_LIVE_LAUNCHES}), asks AS MATERIALIZED (
+    SELECT req.body, false AS proposed
+    FROM live JOIN launches l ON l.id=live.id
+    CROSS JOIN LATERAL jsonb_array_elements(l.body -> 'requests') req(body)
+    UNION ALL SELECT body,true FROM jsonb_array_elements(%s) req(body)
+)"""
+# Both held and proposed resumes ask only for the increase over the same ledger snapshot.
+_SPEND = f"""CROSS JOIN LATERAL (
+    WITH commitments AS MATERIALIZED ({_COMMITMENTS}),
+    totals AS (
+        SELECT coalesce(sum(committed-spent),0) AS reserved,
+               coalesce(sum(committed),0) AS committed,
+               coalesce(bool_or(estimated),false) AS estimated FROM commitments
+    ), additions AS (
+        SELECT coalesce(sum(usd) FILTER (WHERE NOT proposed),0) AS pending,
+               coalesce(sum(usd) FILTER (WHERE proposed),0) AS asked
+        FROM (
+            SELECT greatest((a.body ->> 'ask_usd')::numeric-coalesce(c.committed,0),0) AS usd,
+                   a.proposed
+            FROM asks a LEFT JOIN launcher_runs r
+              ON a.body ->> 'resume_version' IS NOT NULL AND r.id=a.body ->> 'run'
+            LEFT JOIN commitments c ON c.run=r.run_uid
+            WHERE a.body ->> 'experiment'=scope.experiment
+        ) amounts
+    )
+    SELECT totals.reserved+additions.pending AS reserved_usd,
+           totals.committed+additions.pending AS committed_usd,
+           totals.estimated, additions.pending AS pending_usd, additions.asked AS ask_usd
+    FROM totals, additions
+) spend"""
 
 _Name = Annotated[str, Field(pattern=SAFE_NAME.pattern)]
 _PASS_STALE = timedelta(seconds=30)
@@ -178,9 +210,21 @@ class ProvisionerStatus(Record):
     warning: str | None
 
 
+class _Spending(ControlSpend):
+    pending_usd: Decimal = Field(exclude=True)
+    ask_usd: Decimal = Field(exclude=True)
+
+    def limit(self) -> ExperimentLimit | None:
+        return None if self.max_usd is None else ExperimentLimit.model_validate(self.model_dump())
+
+
 class SpendingRefused(EtudeError):
-    def __init__(self, limit: ExperimentLimit, ask: Decimal) -> None:
-        super().__init__("experiment_limit_exceeded", 409)
+    def __init__(self, limit: ExperimentLimit, ask: Decimal, pending: Decimal) -> None:
+        super().__init__(
+            "experiment_limit_exceeded",
+            409,
+            detail=limit.explain_refusal(ask, pending=pending),
+        )
         self.limit = limit
         self.ask = ask
 
@@ -763,42 +807,63 @@ class PostgresLauncherStore(LauncherStore):
             )
 
     def experiment_spending(self, experiment: str | None = None) -> tuple[ControlSpend, ...]:
+        return self._spending(self._clock(), experiment)
+
+    def measured_limits(self, at: datetime, experiment: str | None = None) -> Limits:
+        """Spending ceilings with their commitments, one experiment's or all of them."""
+        return Limits(
+            observed_at=at,
+            limits=tuple(
+                limit
+                for spend in self._spending(at, experiment, limited=True)
+                if (limit := spend.limit()) is not None
+            ),
+        )
+
+    def _spending(
+        self,
+        at: datetime,
+        experiment: str | None,
+        *,
+        limited: bool = False,
+        requests: Sequence[LaunchRequest] = (),
+    ) -> tuple[_Spending, ...]:
         args: tuple[str, ...] = ()
-        if experiment is None:
-            labels = """SELECT experiment FROM limits
-                UNION SELECT experiment FROM billing_hours
-                UNION SELECT e.experiment FROM runs e
-                      JOIN launcher_runs r ON r.run_uid=e.uid WHERE r.rent IS NOT NULL"""
-        else:
+        if experiment is not None:
             labels = "VALUES (%s::text)"
             args = (experiment,)
+        elif limited:
+            labels = "SELECT experiment FROM limits"
+        else:
+            labels = """SELECT experiment FROM limits
+                UNION SELECT experiment FROM billing_hours
+                UNION SELECT body ->> 'experiment' FROM asks
+                      WHERE body ->> 'experiment' IS NOT NULL AND (body ->> 'ask_usd')::numeric > 0
+                UNION SELECT e.experiment FROM runs e
+                      JOIN launcher_runs r ON r.run_uid=e.uid WHERE r.rent IS NOT NULL"""
+        where = "WHERE l.experiment IS NOT NULL" if limited else ""
         return self._records(
-            ControlSpend,
-            f"""SELECT scope.experiment,l.max_usd,l.set_at,spend.*
+            _Spending,
+            f"""{_SPENDING_ASKS}
+                SELECT scope.experiment,l.max_usd,l.set_at,spend.*
                 FROM ({labels}) scope(experiment) LEFT JOIN limits l USING (experiment)
-                {_SPEND} ORDER BY scope.experiment""",
+                {_SPEND} {where} ORDER BY scope.experiment""",
+            at,
+            Jsonb([request.model_dump(mode="json") for request in requests]),
             *args,
             *RETRY_CAUSES,
         )
 
-    def measured_limits(self, at: datetime, experiment: str | None = None) -> Limits:
-        """Spending ceilings with their commitments, one experiment's or all of them."""
-        limits = self._records(
-            ExperimentLimit,
-            f"""SELECT scope.experiment,scope.max_usd,scope.set_at,spend.*
-                FROM limits scope {_SPEND}
-                WHERE %s::text IS NULL OR scope.experiment=%s ORDER BY scope.experiment""",
-            *RETRY_CAUSES,
-            experiment,
-            experiment,
-        )
-        return Limits(observed_at=at, limits=limits)
-
-    def _check_spending(self, experiment: str, ask: Decimal) -> None:
-        found = self.measured_limits(self._clock(), experiment).limits
-        limit = found[0] if found else None
-        if limit is not None and not limit.allows(limit.committed_usd, ask):
-            raise SpendingRefused(limit, ask)
+    def _check_spending(
+        self, experiment: str, requests: Sequence[LaunchRequest], at: datetime
+    ) -> Decimal:
+        if not any(req.ask_usd for req in requests):
+            return Decimal(0)
+        (measured,) = self._spending(at, experiment, requests=requests)
+        ask = measured.ask_usd
+        if (limit := measured.limit()) is not None and not limit.allows(limit.committed_usd, ask):
+            raise SpendingRefused(limit, ask, measured.pending_usd)
+        return ask
 
     def _prepare_order(self, order: QuoteRequest, at: datetime) -> _Order:
         """Check the runs against their target; resumed runs read their prior record."""
@@ -848,8 +913,7 @@ class PostgresLauncherStore(LauncherStore):
 
     def quote_request(self, order: QuoteRequest, at: datetime) -> ControlQuote:
         prepared = self._prepare_order(order, at)
-        ask = sum((request.ask_usd for request in prepared.requests), Decimal(0))
-        self._check_spending(order.experiment, ask)
+        ask = self._check_spending(order.experiment, prepared.requests, at)
         offer = terms = offer_at = None
         if (demand := prepared.demand) is not None and (account := prepared.account) is not None:
             row = self._db.execute(
@@ -867,7 +931,11 @@ class PostgresLauncherStore(LauncherStore):
         try:
             quote = Scheduler(self, {}, clock=lambda: at).preview(
                 prepared.records,
-                limit_usd=ask if prepared.target.rent is not None else None,
+                limit_usd=(
+                    sum((request.ask_usd for request in prepared.requests), Decimal(0))
+                    if prepared.target.rent is not None
+                    else None
+                ),
                 offer=offer,
                 terms=terms,
             )
@@ -884,8 +952,12 @@ class PostgresLauncherStore(LauncherStore):
             offer_observed_at=offer_at,
         )
 
-    def submit_request(self, order: LaunchOrder) -> LaunchAdmission:
+    def submit_request(self, order: LaunchOrder) -> LaunchAdmission | SpendingRefused:
         archive = order_archive(order)
+
+        def check(requests: Sequence[LaunchRequest], at: datetime) -> None:
+            self._check_spending(order.experiment, requests, at)
+
         with self._db.transaction():
             now = self._clock()
             prepared = self._prepare_order(order, now)
@@ -893,12 +965,11 @@ class PostgresLauncherStore(LauncherStore):
             launch = Launch(
                 id=uuid4().hex, created_at=now, target=target, requests=prepared.requests
             )
-            ask = sum((request.ask_usd for request in launch.requests), Decimal(0))
-            self.claim_launch(
-                launch,
-                self._clock,
-                lambda requests, at: self._check_spending(order.experiment, ask),
-            )
+            try:
+                self.claim_launch(launch, self._clock, check)
+            except SpendingRefused as error:
+                # Commit the failed admission, so logs can explain a run that never started.
+                return error
             self.finish_preparation(launch.id, self._clock)
             self.launch(
                 prepared.records,
@@ -1042,8 +1113,14 @@ class PostgresLauncherStore(LauncherStore):
 
     def run_logs(self, at: datetime, *, run: str | None, machine: str | None) -> LogSnapshot:
         """Retained evidence only: Web reaches no machine or bucket to refresh it."""
-        if run is not None and self._record(RunRecord, f"{_RUNS} WHERE r.id=%s", run) is None:
-            raise EtudeError("run_not_found", 404, detail=f"no run named {run!r}")
+        if run is not None:
+            known = self._db.execute(
+                "SELECT FROM launcher_runs WHERE id=%s UNION ALL "
+                "SELECT FROM launch_runs WHERE run=%s LIMIT 1",
+                (run, run),
+            ).fetchone()
+            if known is None:
+                raise EtudeError("run_not_found", 404, detail=f"no run named {run!r}")
         if (
             machine is not None
             and self._record(Machine, f"{_MACHINES} WHERE m.name=%s", machine) is None
@@ -1090,7 +1167,7 @@ class PostgresLauncherStore(LauncherStore):
         *,
         require_ceiling: str | None = None,
     ) -> Launch:
-        refused: LauncherError | None = None
+        refused: LauncherError | SpendingRefused | None = None
         with self._db.transaction():
             experiments = [req.experiment for req in launch.requests if req.experiment is not None]
             self._lock_experiments(experiments)
@@ -1123,7 +1200,7 @@ class PostgresLauncherStore(LauncherStore):
                 if require_ceiling is not None:
                     require_spending_limit(require_ceiling, self.limit(require_ceiling))
                 check(launch.requests, now)
-            except LauncherError as error:
+            except (LauncherError, SpendingRefused) as error:
                 refused = error
                 self._record_admission_failure(launch, now, str(error))
             else:
@@ -1246,13 +1323,7 @@ class PostgresLauncherStore(LauncherStore):
         return tuple(
             LaunchRequest.model_validate(body)
             for (body,) in self._db.execute(
-                f"""WITH live AS (
-                    SELECT l.id FROM launches l WHERE {_PENDING} AND {_EXPIRY}>%s
-                    UNION
-                    SELECT l.id FROM sessions w JOIN machines m ON m.name=w.machine
-                    JOIN launch_sessions s ON s.session=w.id JOIN launches l ON l.id=s.launch
-                    WHERE {_ACQUIRED}
-                )
+                f"""WITH live AS ({_LIVE_LAUNCHES})
                 SELECT req.body FROM live JOIN launches l ON l.id=live.id
                 CROSS JOIN LATERAL jsonb_array_elements(l.body -> 'requests') req(body)
                 WHERE req.body ->> 'experiment'=%s""",

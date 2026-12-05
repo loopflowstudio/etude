@@ -575,12 +575,12 @@ $ uv run etude limit set ppo --max-usd 50
 ppo  limited to $50.00; $0.00 committed
 $ uv run etude launch ppo.py --rent gpu
 ppo: state from s3://YOUR_BUCKET/etude/launch: 0 training runs, 0 eval runs; $0.00 of $50.00 committed
-ppo/base@0  new, running
+ppo/base@0  new, queued
 $ uv run etude continue --run ppo/base@0 --until steps=90000
-etude: experiment 'ppo' is limited to $50.00: $46.00 committed and this launch asks $6.00. Use `etude limit set ppo --max-usd D` to raise the limit
+etude: experiment_limit_exceeded: experiment 'ppo' is limited to $50.00: $46.00 committed and this launch asks $6.00. Use `etude limit set ppo --max-usd D` to raise the limit
 $ uv run etude limits
 ppo  $46.00 of $50.00 committed
-last loop: 12 seconds ago
+read at 2026-12-05 12:00:00 UTC
 $ uv run etude limit set ppo --max-usd 60
 ppo  limited to $60.00; $46.00 committed
 $ uv run etude limit unset ppo
@@ -589,9 +589,8 @@ ppo  no spending limit
 
 `limit set` takes the experiment label. The ceiling lives in Postgres on Etude
 Server and covers every run with that label across all clients connected to the
-same server, including runs recorded before you set it. Use `etude limits` to
-read totals and freshness (`observed_at` and the last provisioner pass) in one
-HTTP request to Etude Server, with no provider keys or calls behind it. A `~`
+same server, including runs recorded before you set it. `etude limits` prints
+the totals and their read time in one HTTP request, with no provider keys or calls behind it. A `~`
 marks an estimated total. `in flight` shows the committed dollars beyond the
 spend already attributed. The experiment's Status tab on `/experiments/NAME`
 shows the stored ceiling and the same committed and in-flight totals, with spend
