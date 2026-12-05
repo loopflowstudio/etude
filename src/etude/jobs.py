@@ -61,6 +61,7 @@ from etude.eval.records import (
     Code,
     Composition,
     Config,
+    Entrant,
     Environment,
     Line,
     Match,
@@ -925,6 +926,8 @@ def _seatings(
     for opponent in opponents:
         if isinstance(opponent, CheckpointPlayer):
             label = opponent.checkpoint.key
+        elif isinstance(opponent, Entrant):
+            label = opponent.label
         elif isinstance(opponent, (Code, Composition)):
             label = opponent.name
         elif isinstance(opponent, CheckpointSlot):

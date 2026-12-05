@@ -37,11 +37,13 @@ import importlib
 import json
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from datetime import datetime
 from hashlib import sha256
 from itertools import combinations, islice, product
 from math import prod
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Generic, Literal, Self
+from urllib.parse import urlsplit
 
 from pydantic import (
     AliasChoices,
@@ -73,6 +75,12 @@ from etude.records import BUILT_IN_NAMES, Digest, Name, Record, TableIdentifier
 __all__ = (
     "CheckpointPlayer",
     "Code",
+    "PinnedArtifact",
+    "UvRuntime",
+    "ContainerRuntime",
+    "EntrantRuntime",
+    "EntrantMetadata",
+    "Entrant",
     "CheckpointSlot",
     "checkpoint_player",
     "Composition",
@@ -296,7 +304,7 @@ def _tree_identity(value: JsonValue) -> JsonValue:
         if value.get("kind") == "mapping":
             items = _CONFIG.validate_python(value["items"])
             return {key: _tree_identity(each) for key, each in items.items()}
-        if value.get("kind") in ("model", "code", "composition"):
+        if value.get("kind") in ("model", "code", "composition", "entrant"):
             return _PLAYER.validate_python(value).key
         return {key: _tree_identity(each) for key, each in value.items()}
     if isinstance(value, list):
@@ -310,7 +318,7 @@ def _tree_name(value: JsonValue) -> str:
         if kind == "mapping":
             items = _CONFIG.validate_python(value["items"])
             return "{" + ", ".join(f"{k}: {_tree_name(v)}" for k, v in items.items()) + "}"
-        if kind in ("model", "code", "composition"):
+        if kind in ("model", "code", "composition", "entrant"):
             return _PLAYER.validate_python(value).name
         if isinstance(kind, str):
             return kind
@@ -320,7 +328,9 @@ def _tree_name(value: JsonValue) -> str:
 
 
 def _encode_tree(value: object) -> JsonValue:
-    if isinstance(value, (CheckpointPlayer, Code, CheckpointSlot, Composition, *_RELATIVE)):
+    if isinstance(
+        value, (CheckpointPlayer, Code, Entrant, CheckpointSlot, Composition, *_RELATIVE)
+    ):
         return _JSON.validate_python(value.model_dump(mode="json"))
     if isinstance(value, BaseModel):
         kind = type(value)
@@ -372,6 +382,143 @@ class Code(Record):
         return _encoded(f"code:{self.name}", self.config)
 
 
+_ARTIFACT_SCHEMES = frozenset({"hf", "r2", "s3", "https", "http", "file"})
+
+
+class PinnedArtifact(Record):
+    """Immutable external file staged read-only for an entrant before play."""
+
+    name: str = Field(min_length=1, max_length=200)
+    uri: str = Field(min_length=1)
+    sha256: Digest
+    bytes: int = Field(ge=0)
+
+    @field_validator("name")
+    @classmethod
+    def _relative_name(cls, value: str) -> str:
+        if "\\" in value or value.startswith("/"):
+            raise ValueError("artifact_name_must_be_relative_posix_path")
+        parts = PurePosixPath(value).parts
+        if not parts or any(part in ("", ".", "..") for part in parts):
+            raise ValueError("artifact_name_must_not_traverse")
+        return "/".join(parts)
+
+    @field_validator("uri")
+    @classmethod
+    def _supported_scheme(cls, value: str) -> str:
+        scheme = urlsplit(value).scheme.lower()
+        if scheme not in _ARTIFACT_SCHEMES:
+            raise ValueError(f"unsupported_artifact_scheme:{scheme or 'none'}")
+        return value
+
+
+class UvRuntime(Record):
+    """Reproducible Python entrant launched in an isolated uv environment."""
+
+    kind: Literal["uv"] = "uv"
+    source: str = Field(min_length=1)
+    revision: str = Field(min_length=1)
+    entrypoint: str = Field(min_length=1)
+    lock_sha256: Digest
+    python: str = Field(default="3.12", min_length=1)
+
+
+class ContainerRuntime(Record):
+    """Universal OCI container entrant pinned by immutable image digest."""
+
+    kind: Literal["container"] = "container"
+    image: str = Field(min_length=1)
+    digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    command: tuple[str, ...] = ()
+
+    @property
+    def reference(self) -> str:
+        """Immutable image@digest reference passed to the container runtime."""
+        return f"{self.image}@{self.digest}"
+
+
+type EntrantRuntime = Annotated[UvRuntime | ContainerRuntime, Field(discriminator="kind")]
+
+
+class EntrantMetadata(Record):
+    """Display provenance for an entrant; excluded from match identity."""
+
+    repo: str | None = None
+    license: str | None = None
+    description: str | None = None
+    submitted_at: datetime | None = None
+
+
+class Entrant(Record):
+    """External competitor with its own code, dependencies and pinned artifacts.
+
+    Identity (`key`) hashes execution facts only: runtime digest/revision,
+    sorted artifact digests, config and compute class. Moving weights across
+    mirrors or editing metadata preserves every prior match key.
+    """
+
+    kind: Literal["entrant"] = "entrant"
+    author: Name
+    name: Name
+    release: Name
+    runtime: EntrantRuntime
+    artifacts: tuple[PinnedArtifact, ...] = ()
+    config: _GivenConfig = {}
+    compute_class: Name = "default"
+    metadata: EntrantMetadata = EntrantMetadata()
+
+    @model_validator(mode="after")
+    def _unique_artifacts(self) -> Self:
+        names = [artifact.name for artifact in self.artifacts]
+        if len(set(names)) != len(names):
+            raise ValueError("duplicate_entrant_artifact_name")
+        return self
+
+    @property
+    def label(self) -> str:
+        """Human-readable handle combining author, name and release."""
+        return f"{self.author}/{self.name}:{self.release}"
+
+    @property
+    def version(self) -> Version:
+        """Runtime provenance matching the uniform `Player.version` contract."""
+        if isinstance(self.runtime, UvRuntime):
+            return Version(commit=self.runtime.revision, source=self.runtime.lock_sha256)
+        return Version(commit=self.runtime.digest, source=self.runtime.image)
+
+    @property
+    def key(self) -> str:
+        """Stable execution identity excluding mirrors and display metadata."""
+        if isinstance(self.runtime, UvRuntime):
+            runtime_id: dict[str, JsonValue] = {
+                "kind": "uv",
+                "revision": self.runtime.revision,
+                "entrypoint": self.runtime.entrypoint,
+                "lock_sha256": self.runtime.lock_sha256,
+                "python": self.runtime.python,
+            }
+        else:
+            runtime_id = {
+                "kind": "container",
+                "digest": self.runtime.digest,
+                "command": list(self.runtime.command),
+            }
+        artifacts_id: list[JsonValue] = [
+            [artifact.name, artifact.sha256, artifact.bytes]
+            for artifact in sorted(self.artifacts, key=lambda item: item.name)
+        ]
+        return f"entrant:{
+            digest(
+                {
+                    'runtime': runtime_id,
+                    'artifacts': artifacts_id,
+                    'config': self.config,
+                    'compute_class': self.compute_class,
+                }
+            )
+        }"
+
+
 def _player(data: Any) -> Any:
     """A player as published etude-sdk stored it (an `Agent`), as a `CheckpointPlayer` or `Code`.
 
@@ -383,7 +530,7 @@ def _player(data: Any) -> Any:
     if isinstance(data, (CheckpointRef, CheckpointRecord)):
         return checkpoint_player(data)
     if isinstance(data, BaseModel) and not isinstance(
-        data, (CheckpointPlayer, Code, Composition, CheckpointSlot, *_RELATIVE)
+        data, (CheckpointPlayer, Code, Composition, Entrant, CheckpointSlot, *_RELATIVE)
     ):
         if type(data).__module__.startswith("etude."):
             raise LauncherError(
@@ -391,7 +538,7 @@ def _player(data: Any) -> Any:
                 fix="pass a checkpoint from run.checkpoints() or a player",
             )
         return _encode_tree(data)
-    if not isinstance(data, dict) or data.get("kind") == "model":
+    if not isinstance(data, dict) or data.get("kind") in ("model", "entrant"):
         return data
     if "key" in data:
         key, version = data["key"], data.get("version") or {}
@@ -426,9 +573,11 @@ def _player(data: Any) -> Any:
     return data
 
 
-# What takes a seat: a checkpoint playing some way, or code.
+# What takes a seat: a checkpoint playing some way, code, composition, or external entrant.
 type Player = Annotated[
-    CheckpointPlayer | Code | Composition, Field(discriminator="kind"), BeforeValidator(_player)
+    CheckpointPlayer | Code | Composition | Entrant,
+    Field(discriminator="kind"),
+    BeforeValidator(_player),
 ]
 
 
@@ -445,7 +594,7 @@ def _decode(value: JsonValue) -> object:
         return {key: _decode(each) for key, each in items.items()}
     if value.get("kind") == "composition":
         return _restore(Composition.model_validate(value))
-    if value.get("kind") in ("model", "code"):
+    if value.get("kind") in ("model", "code", "entrant"):
         return _PLAYER.validate_python(value)
     return {key: _decode(each) for key, each in value.items()}
 
@@ -587,7 +736,7 @@ class Match(Record, Generic[_MatchConfig]):
     @model_validator(mode="after")
     def seated(self) -> Self:
         if any(
-            not isinstance(leaf, (CheckpointPlayer, Code))
+            not isinstance(leaf, (CheckpointPlayer, Code, Entrant))
             for player in self.players
             for leaf in seat_leaves(player)
         ):
@@ -1380,6 +1529,7 @@ def _map_fields(
             if value.get("kind") in (
                 "model",
                 "code",
+                "entrant",
                 "held",
                 "composition",
                 "earlier",
@@ -1417,6 +1567,11 @@ def player_checkpoints(player: Seat) -> tuple[CheckpointRef, ...]:
     return tuple(
         leaf.checkpoint for leaf in seat_leaves(player) if isinstance(leaf, CheckpointPlayer)
     )
+
+
+def player_entrants(player: Seat) -> tuple[Entrant, ...]:
+    """Every external entrant in a player tree, including repeated leaves."""
+    return tuple(leaf for leaf in seat_leaves(player) if isinstance(leaf, Entrant))
 
 
 def player_checkpoint(player: Player) -> CheckpointRef | None:
@@ -1673,7 +1828,7 @@ def resolve_player(player: Player, lines: Sequence[Line], *, experiment: str) ->
     if isinstance(player, Composition):
 
         def leaf(seat: Seat) -> JsonValue:
-            if isinstance(seat, (Code, Composition, CheckpointPlayer)):
+            if isinstance(seat, (Code, Composition, CheckpointPlayer, Entrant)):
                 return resolve_player(seat, lines, experiment=experiment).model_dump(mode="json")
             return seat.model_dump(mode="json")
 
@@ -1716,7 +1871,7 @@ class TournamentRun(Record):
             return resolve_checkpoint(ref, lines, experiment=experiment)
 
         def player(given: Seat) -> Seat:
-            if isinstance(given, (Code, Composition, CheckpointPlayer)):
+            if isinstance(given, (Code, Composition, CheckpointPlayer, Entrant)):
                 return resolve_player(given, lines, experiment=experiment)
             return given
 

@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 
 from etude.call import Function
 from etude.checkpoints import CheckpointId
-from etude.eval.records import Match, player_checkpoints
+from etude.eval.records import Match, player_checkpoints, player_entrants
 
 
 def checkpoints(match: Match) -> frozenset[CheckpointId]:
@@ -26,23 +26,33 @@ def _find_checkpoints(match: Match) -> list[CheckpointId]:
     return [checkpoint.key for player in match.players for checkpoint in player_checkpoints(player)]
 
 
+def _find_entrants(match: Match) -> list[str]:
+    """The external entrants seated by a match, in seat order."""
+    return [entrant.key for player in match.players for entrant in player_entrants(player)]
+
+
+def _find_resources(match: Match) -> list[str]:
+    """Checkpoint and entrant locality keys seated by a match, in seat order."""
+    return [*_find_checkpoints(match), *_find_entrants(match)]
+
+
 def ordered(matches: Sequence[Match]) -> Iterator[Match]:
     """Order matches so consecutive matches are likely to reuse checkpoints.
 
     Each match counts as using its checkpoints once it is yielded. A caller
     cutting its own batches should cut contiguous runs of this order.
     """
-    # Matches seating the same checkpoints, each group in the caller's order.
-    groups: dict[frozenset[CheckpointId], deque[tuple[int, Match]]] = {}
+    # Matches seating the same checkpoints/entrants, each group in the caller's order.
+    groups: dict[frozenset[str], deque[tuple[int, Match]]] = {}
     for index, match in enumerate(matches):
-        groups.setdefault(checkpoints(match), deque()).append((index, match))
-    # Checkpoints by when they were last used, least recent first.
-    used: dict[CheckpointId, None] = {}
+        groups.setdefault(frozenset(_find_resources(match)), deque()).append((index, match))
+    # Resources by when they were last used, least recent first.
+    used: dict[str, None] = {}
     while groups:
-        # How many checkpoints were used since each one: its stack distance.
+        # How many resources were used since each one: its stack distance.
         since = _distances(used)
 
-        def cost(group: frozenset[CheckpointId]) -> tuple[int, ...]:
+        def cost(group: frozenset[str]) -> tuple[int, ...]:
             cold, warm, distance = _affinity(group, since)
             return (len(cold), warm, distance, groups[group][0][0])
 
@@ -51,23 +61,21 @@ def ordered(matches: Sequence[Match]) -> Iterator[Match]:
         _, match = waiting.popleft()
         if not waiting:
             del groups[group]
-        # Seat order gives checkpoint recency the same tie break in every process.
-        _remember(used, _find_checkpoints(match))
+        # Seat order gives recency the same tie break in every process.
+        _remember(used, _find_resources(match))
         yield match
 
 
-def _distances(used: dict[CheckpointId, None]) -> dict[CheckpointId, int]:
+def _distances(used: dict[str, None]) -> dict[str, int]:
     return {key: len(used) - 1 - at for at, key in enumerate(used)}
 
 
-def _affinity(
-    keys: frozenset[CheckpointId], since: dict[CheckpointId, int]
-) -> tuple[frozenset[CheckpointId], int, int]:
+def _affinity(keys: frozenset[str], since: dict[str, int]) -> tuple[frozenset[str], int, int]:
     warm = [since[key] for key in keys if key in since]
     return keys.difference(since), -len(warm), max(warm, default=0)
 
 
-def _remember(used: dict[CheckpointId, None], keys: Iterable[CheckpointId]) -> None:
+def _remember(used: dict[str, None], keys: Iterable[str]) -> None:
     for key in keys:
         used.pop(key, None)
         used[key] = None
@@ -87,9 +95,15 @@ class BucketKey:
     batch: bool
     environment: str
     checkpoints: frozenset[CheckpointId]
+    entrants: frozenset[str] = frozenset()
+
+    @property
+    def resources(self) -> frozenset[str]:
+        return frozenset((*self.checkpoints, *self.entrants))
 
     def __str__(self) -> str:
-        seats = ", ".join(sorted(self.checkpoints)) if self.checkpoints else "code only"
+        items = sorted((*self.checkpoints, *self.entrants))
+        seats = ", ".join(items) if items else "code only"
         return f"{self.play} ({seats})"
 
 
@@ -106,19 +120,25 @@ class Bucket:
 def bucket_matches(
     matches: Iterable[tuple[Function, bool, str, Scheduled]],
 ) -> tuple[Bucket, ...]:
-    """Group homogeneous matches in first-seen order and measure their checkpoint footprint."""
+    """Group homogeneous matches in first-seen order and measure their checkpoint/entrant footprint."""
     buckets: dict[BucketKey, Bucket] = {}
     for play, batch, environment, scheduled in matches:
         sizes: dict[CheckpointId, int] = {}
+        entrant_sizes: dict[str, int] = {}
         for player in scheduled.match.players:
             for ref in player_checkpoints(player):
                 sizes[ref.key] = max(sizes.get(ref.key, 0), ref.artifact.size_bytes or 0)
-        key = BucketKey(play, batch, environment, frozenset(sizes))
+            for entrant in player_entrants(player):
+                footprint = sum(artifact.bytes for artifact in entrant.artifacts)
+                entrant_sizes[entrant.key] = max(entrant_sizes.get(entrant.key, 0), footprint)
+        key = BucketKey(play, batch, environment, frozenset(sizes), frozenset(entrant_sizes))
         if key not in buckets:
             buckets[key] = Bucket(key, deque())
         bucket = buckets[key]
         bucket.matches.append(scheduled)
-        bucket.checkpoint_bytes = max(bucket.checkpoint_bytes, sum(sizes.values()))
+        bucket.checkpoint_bytes = max(
+            bucket.checkpoint_bytes, sum(sizes.values()) + sum(entrant_sizes.values())
+        )
     return tuple(buckets.values())
 
 
@@ -130,7 +150,7 @@ class Batch:
 
 @dataclass
 class _Seat:
-    used: dict[CheckpointId, None] = field(default_factory=dict)
+    used: dict[str, None] = field(default_factory=dict)
     last: BucketKey | None = None
     active: Batch | None = None
 
@@ -152,7 +172,7 @@ class Router:
         for bucket in buckets:
             count = len(bucket.matches)
             bucket.shared = (
-                not bucket.key.checkpoints or len(buckets) < workers or count > fair + _WAVE
+                not bucket.key.resources or len(buckets) < workers or count > fair + _WAVE
             )
             if bucket.key.batch:
                 share = count
@@ -189,12 +209,10 @@ class Router:
         peers = [peer for index, peer in enumerate(self._seats) if index != worker]
         peer_active = {peer.active.key for peer in peers if peer.active is not None}
         peer_last = {peer.last for peer in peers if peer.last is not None}
-        peer_held = {
-            checkpoint for key in peer_active | peer_last for checkpoint in key.checkpoints
-        }
+        peer_held = {resource for key in peer_active | peer_last for resource in key.resources}
 
         def cost(bucket: Bucket) -> tuple[int, bool, int, int, int]:
-            cold, warm, distance = _affinity(bucket.key.checkpoints, since)
+            cold, warm, distance = _affinity(bucket.key.resources, since)
             return (len(cold), bucket.key in peer_active, len(cold & peer_held), warm, distance)
 
         # Dict order breaks ties by the first match that formed the bucket.
@@ -230,8 +248,8 @@ class Router:
         batch, seat.active = seat.active, None
         assert batch is not None
         if not startup_failed:
-            # The last match touches every checkpoint in the homogeneous batch.
-            _remember(seat.used, _find_checkpoints(batch.matches[-1].match))
+            # The last match touches every checkpoint/entrant in the homogeneous batch.
+            _remember(seat.used, _find_resources(batch.matches[-1].match))
             seat.last = batch.key
 
     def release(self, worker: int) -> None:

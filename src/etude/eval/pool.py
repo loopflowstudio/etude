@@ -126,7 +126,7 @@ def _lanes(buckets: Sequence[Bucket], workers: int | None) -> tuple[tuple[_Lane,
         )
         return lane, Router(group, count)
 
-    checkpoint = tuple(bucket for bucket in buckets if bucket.key.checkpoints)
+    checkpoint = tuple(bucket for bucket in buckets if bucket.key.resources)
     if not checkpoint:
         return (size(buckets, "cpu", _CODE_PROCESS_BYTES),)
     try:
@@ -137,7 +137,7 @@ def _lanes(buckets: Sequence[Bucket], workers: int | None) -> tuple[tuple[_Lane,
     if isinstance(detected, str):
         return (size(buckets, "cpu", cost, fallback=detected),)
     accelerated = size(checkpoint, detected.kind, cost)
-    code = tuple(bucket for bucket in buckets if not bucket.key.checkpoints)
+    code = tuple(bucket for bucket in buckets if not bucket.key.resources)
     return (accelerated, size(code, "cpu", _CODE_PROCESS_BYTES)) if code else (accelerated,)
 
 

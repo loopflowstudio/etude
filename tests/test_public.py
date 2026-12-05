@@ -14,10 +14,12 @@ ROOT = Path(__file__).resolve().parents[1]
 SURFACE: dict[str, tuple[str, ...]] = {
     "etude": tuple(
         "Benchmark CheckpointPlayer CheckpointRecord CheckpointRef CheckpointSlot "
-        "Code Composition Emit Environment Estimate EvalJob ExperimentState "
-        "Match Record Report Result RetryRequested RoundRobin Scenario Scenarios "
-        "Score Seat Seating Stopped Tables TrainingJob TrainingRunSummary "
-        "Until checkpoint_player compare compose continue_from environment push_experiment "
+        "Code Composition ContainerRuntime Emit Entrant EntrantChannel EntrantFault "
+        "EntrantMetadata EntrantRuntime EntrantUsage Environment Estimate EvalJob "
+        "ExperimentState Match PinnedArtifact Record Report ResourceLimits Result "
+        "RetryRequested RoundRobin Scenario Scenarios Score Seat Seating Stopped "
+        "Tables TrainingJob TrainingRunSummary Until UvRuntime checkpoint_player "
+        "compare compose continue_from environment open_entrants push_experiment "
         "push_run restore statsdb track".split()
     ),
     "etude.reconciler.declarations": ("push_experiment",),
@@ -38,8 +40,17 @@ SURFACE: dict[str, tuple[str, ...]] = {
     "etude.errors": tuple("EtudeError LauncherError RetryRequested".split()),
     "etude.deadline": ("limit_time",),
     "etude.eval.records": tuple(
-        "CheckpointPlayer Code CheckpointSlot checkpoint_player Composition compose restore Benchmark RoundRobin Seating Seat Earlier "
-        "Fraction At Final Aligned Match Environment Scenario Scenarios Player Rollup".split()
+        "CheckpointPlayer Code PinnedArtifact UvRuntime ContainerRuntime EntrantRuntime "
+        "EntrantMetadata Entrant CheckpointSlot checkpoint_player Composition compose "
+        "restore Benchmark RoundRobin Seating Seat Earlier Fraction At Final Aligned "
+        "Match Environment Scenario Scenarios Player Rollup".split()
+    ),
+    "etude.eval.artifacts": tuple(
+        "HfRef parse_hf_uri resolve_hf_url stage_artifact stage_artifacts".split()
+    ),
+    "etude.eval.sandbox": tuple(
+        "ResourceLimits EntrantUsage EntrantFault EntrantChannel "
+        "build_container_command open_entrants serve_channel".split()
     ),
     "etude.eval.match": ("environment",),
     "etude.eval.result": tuple("Tables Row Value Result Emit".split()),
