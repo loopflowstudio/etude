@@ -42,3 +42,6 @@ The server's scheduler shares Etude Server's database, so `PostgresLauncherStore
 
 ## 31. `etude.join` is launch machinery, not shared run code (3c)
 `join.py` reads the host's session journal through `etude.launch`, so it left `SHARED` in `tests/run/test_layout.py`.
+
+## 32. Spending freshness is the server's read time (3d)
+`etude limits` prints `read at … UTC` in its one request. A stale provisioner is separate from the freshness of the spending read and stays on the server's status surfaces. The listing keeps the shared cents/three-significant-digit formatter rather than rounding ledger spend a second way. Reversible.
