@@ -46,7 +46,7 @@ from etude.launch import client, remote_controller
 from etude.launch.executor import Executor, ProviderService
 from etude.launch.logging import log_to
 from etude.launch.provisioner.machines import OwnedMachine, Safeguards
-from etude.launch.records import OnDemand, Pool, Provider, Storage, Target
+from etude.launch.records import Offer, OnDemand, Pool, Provider, Storage, Target
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import (
     ControlQuote,
@@ -1470,4 +1470,70 @@ def test_thin_cli_configures_and_lists_through_etude_server(
             "PUT /api/limits/demo",
             "GET /api/limits?experiment=demo",
             "GET /api/machines",
+        ]
+
+
+def test_thin_cli_reads_and_asks_about_runs_through_etude_server(
+    postgres: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        greet = Job(command="echo hello", max_hours=1, experiment="demo", name="greet")
+        (run,) = client.launch(greet, "mini")
+        _until(pool.step, lambda: client.logs(run=run).settled)
+        (waiting,) = client.queue(greet.model_copy(update={"name": "idle"}), "mini")
+        pool.scheduler.add_storage(
+            Storage(name="bucket", provider="s3", bucket="b", prefix="p", region="us-west-2")
+        )
+        pool.scheduler.set_provider(
+            Provider(name="fake", kind="runpod", registry="", storage="bucket")
+        )
+        pool.scheduler.add_ondemand(OnDemand(name="l4", template=L4, max_machines=2))
+        (demand,) = pool.scheduler.ondemands()
+        offer = Offer(available=True, hardware=None, usd_per_hour=Decimal("0.5"))
+        store = PostgresLauncherStore(pool.db, owner="fixture")
+        assert store.record_ondemand_offer(demand, offer, datetime.now(UTC))
+        capsys.readouterr()
+
+        requests: list[str] = []
+        exchange = push._response
+
+        def counted(
+            method: OperatorMethod, origin: str, token: str, route: str, *rest: Any
+        ) -> AbstractContextManager[HTTPResponse]:
+            requests.append(f"{method} {route}")
+            return exchange(method, origin, token, route, *rest)
+
+        monkeypatch.setattr(push, "_response", counted)
+        assert main(["status"]) == 0
+        assert main(["status", run]) == 0
+        assert main(["runs", "--experiment", "demo"]) == 0
+        assert main(["logs", "--run", run, "--job-only"]) == 0
+        assert main(["availability", "l4"]) == 0
+        assert main(["cancel", waiting]) == 0
+        assert main(["wait", "--experiment", "demo"]) == 0
+        out = capsys.readouterr().out
+        lines = out.splitlines()
+        assert lines[0].startswith(f"{waiting}  idle@0  queued")
+        assert f"{run}  greet@0  done: succeeded" in lines[2]
+        assert (
+            "l4  a machine at $0.5/hour (no ceiling)  available  0 of 2 in use  rentable now" in out
+        )
+        assert f"{waiting}  idle@0  done: cancelled" in out
+        assert sum(line.startswith("read at ") for line in lines) == 5
+
+        named = quote(run, safe="")
+        assert requests == [
+            "GET /api/runs",
+            f"GET /api/runs?run={named}",
+            "GET /api/runs?experiment=demo&done=1",
+            f"GET /api/logs?run={named}",
+            "GET /api/status",
+            f"POST /api/runs/{quote(waiting, safe='')}/cancel",
+            f"GET /api/runs?run={quote(waiting, safe='')}",
+            "GET /api/runs?experiment=demo&done=1",
+            f"GET /api/runs?run={named}&run={quote(waiting, safe='')}",
+            f"GET /api/runs?run={named}&run={quote(waiting, safe='')}",
         ]

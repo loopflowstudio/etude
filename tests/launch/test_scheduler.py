@@ -257,7 +257,7 @@ def test_refused_machine_is_only_listed_with_all(
     assert capsys.readouterr().out == (
         f"{attempt.machine}  l4  unavailable, nothing rented {b.clock():%Y-%m-%d %H:%M} UTC\n"
     )
-    show_runs(b.scheduler, [run])
+    show_runs([s for s in b.scheduler.standing() if s.record.id == run])
     output = capsys.readouterr().out
     assert "queued (provider refused: no capacity), $0.00" in output
     assert "machine " not in output
@@ -349,7 +349,7 @@ def test_a_lost_machine_retries_the_same_run_with_remaining_hours(
     status = b.scheduler.read(one)
     assert status.usd >= before.usd > 0
     assert status.attempts == (1 if spot else 2)
-    show_runs(b.scheduler, [one])
+    show_runs([s for s in b.scheduler.standing() if s.record.id == one])
     used = f", {status.attempts} of {1 if spot else 2} attempts used"
     assert used in capsys.readouterr().out
     assert attempts[1].limit_seconds == 3500

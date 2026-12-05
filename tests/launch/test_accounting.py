@@ -10,7 +10,7 @@ import pytest
 
 from etude.cli import main
 from etude.errors import LauncherError
-from etude.launch import cli
+from etude.launch import cli, client
 from etude.launch.errors import ProviderRejected
 from etude.launch.executor import Execution
 from etude.launch.provisioner.machines import Allocation, Bill
@@ -89,6 +89,7 @@ def test_wait_bills_hourly_while_status_and_cancel_never_bill(
     b.service.seconds = 7200
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
     monkeypatch.setattr(cli, "default", lambda: b.scheduler)
+    monkeypatch.setattr(client, "default", lambda: b.scheduler)
     b.scheduler.rent("l4", hours=4)
     job = Job(command="true", max_hours=2, max_usd=Decimal(2))
     (cancelled,) = b.scheduler.launch(job, rent="l4")

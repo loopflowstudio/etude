@@ -4391,19 +4391,15 @@ def train(config: Config) -> None:
         with closing(sqlite3.connect(launcher_file(host))) as writer, writer:
             # An older writer can still insert a run without a UID.
             writer.execute("UPDATE runs SET uid=NULL WHERE id=?", (address,))
-        capsys.readouterr()
         monkeypatch.setenv("ETUDE_HOME", str(host))
-        assert main(["status", address]) == 0
-        assert "server:" not in capsys.readouterr().out
         assert scheduler.wait(address, every=0.05, timeout=30)[0].outcome == "succeeded"
         launched = RunRecord.model_validate_json(
             (host / "track" / address / "run.json").read_bytes()
         )
         assert launched.uid == scheduler.record(address).uid and launched.uid != first.uid
+        # A configured server answers `etude status`; this run is in the local launcher.
+        launched_link = f"{origin}/runs/{launched.uid}"
         capsys.readouterr()
-        assert main(["status", address]) == 0
-        launched_link = _printed_run_link(capsys.readouterr().out)
-        assert launched_link == f"{origin}/runs/{launched.uid}"
         assert '<span class="pill">finished</span>' in _get(launched_link)
         assert len({first.uid, second.uid, reborn.uid, launched.uid}) == 4
         continued = train_at(host, recipe, "--resume", "--until", "steps=2")

@@ -106,7 +106,6 @@ def _rental(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Bench, lis
     monkeypatch.setattr("etude.deadline.time", clock)
     monkeypatch.setattr(client, "_client", lambda: b.scheduler)
     monkeypatch.setattr(client, "default", lambda: b.scheduler)
-    monkeypatch.setattr(client, "standing", b.scheduler.standing)
     monkeypatch.setattr(client, "retained_scheduler", lambda: nullcontext(b.scheduler))
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)

@@ -2,9 +2,9 @@
 
 import os
 from collections.abc import Mapping, Sequence
+from datetime import UTC
 from decimal import Decimal
 
-from etude.identity import run_address
 from etude.launch.records import (
     Availability,
     HourlyRate,
@@ -14,11 +14,10 @@ from etude.launch.records import (
     Pool,
     Quote,
     Spend,
+    Standing,
     Status,
     Target,
 )
-from etude.launch.remote_controller import PythonClient
-from etude.launch.scheduler.loop import Scheduler
 from etude.launch.source import line
 from etude.push import print_server
 from etude.records import RunRecord
@@ -43,40 +42,17 @@ def describe_status(status: Status, record: RunRecord) -> str:
     )
 
 
-def show_runs(
-    scheduler: Scheduler | PythonClient, ids: Sequence[str], *, origin: str | None = None
-) -> None:
-    linked: list[RunRecord] = []
-    for run in ids:
-        status = scheduler.read(run)
-        record = scheduler.record(run)
-        print(run, record.name, describe_status(status, record), sep="  ")
+def show_runs(runs: Sequence[Standing], *, origin: str | None = None) -> None:
+    for standing in runs:
+        record = standing.record
+        print(record.id, record.name, describe_status(standing.status, record), sep="  ")
         if record.launch.spec.repo is not None:
             print("  source: " + line(record.launch.source, record.launch.spec.revision or "HEAD"))
         if record.launch.smoke.outcome != "not_smoked":
             print(f"  smoke: {record.launch.smoke}")
-        if origin:
-            linked.append(record)
-    for record in linked:
-        print_server(record.uid, origin=origin)
-
-
-def resolve_runs(
-    scheduler: Scheduler,
-    names: Sequence[str],
-    *,
-    experiment: str | None = None,
-    job: str | None = None,
-) -> list[str]:
-    """Resolve addresses or select runs by their experiment and job labels."""
-    if names:
-        return [run_address(name, experiment) for name in names]
-    return [
-        r.id
-        for r in scheduler.runs(
-            done=experiment is not None or job is not None, experiment=experiment, job=job
-        )
-    ]
+    if origin:
+        for standing in runs:
+            print_server(standing.record.uid, origin=origin)
 
 
 def _here() -> str:
@@ -273,6 +249,6 @@ def show_availability(answer: Availability) -> None:
         description,
         f"{answer.in_use} of {answer.max_machines} in use",
         "rentable now" if answer.rentable else "not rentable now",
-        f"asked {answer.observed_at:%Y-%m-%d %H:%M:%S} UTC",
+        f"asked {answer.observed_at.astimezone(UTC):%Y-%m-%d %H:%M:%S} UTC",
         sep="  ",
     )

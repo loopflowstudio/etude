@@ -51,6 +51,7 @@ from etude.launch.provisioner.providers.runpod.machines import RunPodMachines
 from etude.launch.provisioner.providers.vast.api import VastAPI
 from etude.launch.provisioner.providers.vast.machines import VastMachines
 from etude.launch.records import (
+    Availability,
     ExperimentLimit,
     Image,
     LogSnapshot,
@@ -66,6 +67,7 @@ from etude.launch.records import (
     Status,
     Storage,
     Target,
+    refusal,
 )
 from etude.launch.remote_controller import (
     LimitsRequest,
@@ -351,11 +353,30 @@ class ServerClient:
         path = f"/api/{route}" + (f"?{urlencode(fields)}" if fields else "")
         return operator_request(self.signer, "GET", path)
 
+    def runs(
+        self,
+        experiment: str | None = None,
+        *,
+        job: str | None = None,
+        runs: Sequence[str] = (),
+        done: bool = True,
+    ) -> RunStandings:
+        """Named runs, or the selected ones; finished ones only when named or with `done`."""
+        # Named runs answer finished or not; the server takes names or a selection.
+        if runs:
+            return RunStandings.model_validate(self._read("runs", run=runs))
+        reply = self._read("runs", experiment=experiment, job=job, done="1" if done else None)
+        return RunStandings.model_validate(reply)
+
     def standing(
-        self, experiment: str | None = None, *, job: str | None = None
+        self,
+        experiment: str | None = None,
+        *,
+        job: str | None = None,
+        runs: Sequence[str] = (),
+        done: bool = True,
     ) -> tuple[Standing, ...]:
-        reply = self._read("runs", experiment=experiment, job=job, done="1")
-        return RunStandings.model_validate(reply).runs
+        return self.runs(experiment, job=job, runs=runs, done=done).runs
 
     def status(self, run: str) -> Status:
         (standing,) = RunStandings.model_validate(self._read("runs", run=run)).runs
@@ -520,6 +541,31 @@ class ServerClient:
                 return self.add_ondemand(OnDemand.model_validate(changed))
         raise LauncherError(f"no pool or on-demand named {name!r}")
 
+    def availability(self, name: str) -> Availability:
+        """The provisioner's cached offer for an on-demand; nothing asks the provider."""
+        overview = self.overview()
+        for demand in overview.ondemands:
+            if demand.name != name:
+                continue
+            if demand.offer is None or demand.offer_observed_at is None:
+                raise LauncherError(
+                    f"Etude Server has no offer for on-demand {name!r} yet",
+                    fix="run etude server provisioner; it asks the provider on each pass",
+                )
+            in_use = sum(rental.ondemand == name for rental in overview.rentals)
+            problem = refusal(demand, in_use, demand.offer)
+            return Availability(
+                ondemand=name,
+                offer=demand.offer,
+                spot=demand.template.spot,
+                max_usd_per_hour=demand.max_usd_per_hour,
+                in_use=in_use,
+                max_machines=demand.max_machines,
+                observed_at=demand.offer_observed_at,
+                refusal=None if problem is None else problem.message,
+            )
+        raise LauncherError(f"no on-demand named {name!r}")
+
     def set_ondemand_max(self, name: str, maximum: int) -> None:
         if maximum < 0:
             raise LauncherError("an on-demand's machine limit must be zero or greater")
@@ -633,16 +679,29 @@ def usage(*, run: str | None = None, machine: str | None = None) -> Usage:
 
 
 def standing(
-    experiment: str | None = None, *, local: bool = False, job: str | None = None
+    experiment: str | None = None,
+    *,
+    local: bool = False,
+    job: str | None = None,
+    runs: Sequence[str] = (),
+    done: bool = True,
 ) -> tuple[Standing, ...]:
-    """Retained runs and statuses; a page can explicitly read only this computer."""
+    """Named runs, or the selected ones; finished ones only when named or with `done`.
+
+    A page can explicitly read only this computer.
+    """
     if not local and (server := ServerClient.configured()):
-        return server.standing(experiment, job=job)
+        return server.standing(experiment, job=job, runs=runs, done=done)
+    if runs:
+        reader = _client()
+        return tuple(Standing(record=reader.record(run), status=reader.read(run)) for run in runs)
     address = None if local else selected()
     if address:
-        return PythonClient(address).standing(experiment, job=job)
-    with retained_scheduler() as reader:
-        return reader.standing(experiment, job=job) if reader is not None else ()
+        found = PythonClient(address).standing(experiment, job=job)
+    else:
+        with retained_scheduler() as retained:
+            found = retained.standing(experiment, job=job) if retained is not None else ()
+    return tuple(item for item in found if done or not item.status.done)
 
 
 def observe_runs(

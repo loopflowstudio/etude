@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -89,6 +90,42 @@ def worker(
     raise typer.Exit(work(directory, bootstrap, root, cleanup))
 
 
+def _selected(runs: Sequence[str], experiment: str | None, job: str | None) -> list[str]:
+    """Addresses of the named runs, or of the selected ones (finished too with a label)."""
+    from etude.identity import run_address
+    from etude.launch.client import standing
+
+    if runs:
+        return [run_address(name, experiment) for name in runs]
+    done = experiment is not None or job is not None
+    return [item.record.id for item in standing(experiment, job=job, done=done)]
+
+
+def _show(
+    runs: Sequence[str],
+    *,
+    experiment: str | None = None,
+    job: str | None = None,
+    done: bool = True,
+    linked: bool = False,
+) -> None:
+    """Print the named runs, or the selected ones, from one read and say how fresh it is."""
+    from etude.identity import run_address
+    from etude.launch import remote_controller
+    from etude.launch.client import ServerClient, standing
+    from etude.launch.listing import show_runs
+
+    named = [run_address(name, experiment) for name in runs]
+    if server := ServerClient.configured():
+        found = server.runs(experiment, job=job, runs=named, done=done)
+        show_runs(found.runs, origin=server.signer.origin if linked else None)
+        print(f"read at {found.observed_at:%Y-%m-%d %H:%M:%S} UTC")
+        return
+    origin = remote_controller.server_url() if linked else None
+    show_runs(standing(experiment, job=job, runs=named, done=done), origin=origin)
+    remote_controller.show_freshness(default())
+
+
 @app.command()
 @kind(Kind.read)
 def status(
@@ -101,9 +138,8 @@ def status(
     ] = None,
     job: Annotated[str | None, typer.Option(help="select a job")] = None,
 ) -> None:
-    """Show where runs stand, as of the controller loop's last pass."""
+    """Show where runs stand, as of the scheduler's last pass."""
     from etude.launch import remote_controller
-    from etude.launch.listing import resolve_runs, show_runs
 
     if address := remote_controller.selected():
         args = ["status", *(runs or [])]
@@ -112,10 +148,8 @@ def status(
         if job is not None:
             args += ["--job", job]
         raise typer.Exit(remote_controller.forward(address, args))
-    scheduler = default()
-    selected = resolve_runs(scheduler, runs or [], experiment=experiment, job=job)
-    show_runs(scheduler, selected, origin=remote_controller.server_url() if runs else None)
-    remote_controller.show_freshness(scheduler)
+    done = experiment is not None or job is not None
+    _show(runs or [], experiment=experiment, job=job, done=done, linked=bool(runs))
 
 
 @app.command("runs")
@@ -127,13 +161,7 @@ def history(
     experiment: Annotated[str | None, typer.Option(help="only runs of this experiment")] = None,
 ) -> None:
     """List every launched run, finished ones included."""
-    from etude.launch.listing import show_runs
-
-    scheduler = default()
-    show_runs(
-        scheduler,
-        [r.id for r in scheduler.runs(done=True, job=job, experiment=experiment)],
-    )
+    _show([], experiment=experiment, job=job)
 
 
 @app.command()
@@ -145,13 +173,11 @@ def source(
     ] = None,
 ) -> None:
     """Fetch the exact source a run used from git and check it out."""
-    from etude.launch import remote_controller
+    from etude.launch.client import standing
     from etude.launch.source import checkout
 
-    address = remote_controller.selected()
-    client = remote_controller.PythonClient(address) if address else default()
-    record = client.record(run)
-    print(checkout(record, directory or Path(f"etude-source-{record.id}")))
+    (found,) = standing(runs=_selected([run], None, None))
+    print(checkout(found.record, directory or Path(f"etude-source-{found.record.id}")))
 
 
 @app.command()
@@ -164,13 +190,13 @@ def wait(
     experiment: Annotated[str | None, typer.Option(help="select an experiment")] = None,
     job: Annotated[str | None, typer.Option(help="select a job")] = None,
 ) -> None:
-    """Keep work moving until these runs finish."""
-    from etude.launch.listing import resolve_runs, show_runs
+    """Wait until these runs finish."""
+    from etude.launch.client import wait as wait_for
 
-    scheduler = default()
-    ids = resolve_runs(scheduler, runs or [], experiment=experiment, job=job)
-    scheduler.wait(*ids)
-    show_runs(scheduler, ids)
+    ids = _selected(runs or [], experiment, job)
+    wait_for(*ids)
+    if ids:
+        _show(ids)
 
 
 @app.command()
@@ -181,15 +207,15 @@ def cancel(
     job: Annotated[str | None, typer.Option(help="select a job")] = None,
 ) -> None:
     """Ask runs to stop."""
-    from etude.launch.listing import resolve_runs, show_runs
+    from etude.launch.client import cancel as ask_cancel
 
     if not runs and experiment is None and job is None:
         raise typer.BadParameter("name run addresses, --experiment or --job")
-    scheduler = default()
-    ids = resolve_runs(scheduler, runs or [], experiment=experiment, job=job)
+    ids = _selected(runs or [], experiment, job)
     for run in ids:
-        scheduler.cancel(run)
-    show_runs(scheduler, ids)
+        ask_cancel(run)
+    if ids:
+        _show(ids)
 
 
 @app.command()
@@ -216,7 +242,8 @@ def logs(
     import time
 
     from etude.identity import run_address
-    from etude.launch.client import _client
+    from etude.launch.client import ServerClient, standing
+    from etude.launch.client import logs as read_logs
     from etude.launch.logs import LogCursor, render
 
     if machine is not None and any(value is not None for value in (run, experiment, job)):
@@ -225,18 +252,19 @@ def logs(
         raise typer.BadParameter("name --run, --machine, --experiment or --job")
     if timeout and not follow:
         raise typer.BadParameter("--timeout bounds --follow")
-    scheduler = _client()
     runs: list[str | None] = (
         [run_address(run, experiment) if run is not None else None]
         if run is not None or machine is not None
-        else [r.record.id for r in scheduler.standing(experiment, job=job)]
+        else [r.record.id for r in standing(experiment, job=job)]
     )
     if not follow:
-        snapshots = [scheduler.logs(run=identity, machine=machine) for identity in runs]
+        snapshots = [read_logs(run=identity, machine=machine) for identity in runs]
         sys.stdout.write("".join(render(snapshot, job_only=job_only) for snapshot in snapshots))
         if not all(snapshot.complete for snapshot in snapshots):
             print("retained evidence only; --follow collects new evidence from machines")
         return
+    # Etude Server's provisioner collects evidence; following it rereads what it retained.
+    collect = ServerClient.configured() is None
     cursors = {identity: LogCursor() for identity in runs}
     deadline = time.monotonic() + timeout if timeout else None
     while True:
@@ -246,7 +274,11 @@ def logs(
             if left is not None and left <= 0:
                 print("log time limit reached; incomplete")
                 return
-            snapshot = scheduler.logs(run=identity, machine=machine, refresh=True, timeout=left)
+            snapshot = (
+                read_logs(run=identity, machine=machine, refresh=True, timeout=left)
+                if collect
+                else read_logs(run=identity, machine=machine)
+            )
             complete = complete and snapshot.complete
             sys.stdout.write(cursors[identity].render(snapshot, job_only=job_only))
         sys.stdout.flush()
@@ -382,10 +414,17 @@ def availability(
         float, typer.Option(min=0, help="total seconds; 0 disables the timeout")
     ] = 0,
 ) -> None:
-    """Ask the provider what an on-demand would rent now, and at what price. Rents nothing."""
+    """Say what an on-demand would rent now, and at what price. Rents nothing.
+
+    Etude Server answers from its provisioner's last offer; without one this asks the provider.
+    """
+    from etude.launch.client import ServerClient
     from etude.launch.listing import show_availability
 
-    show_availability(default().availability(ondemand, timeout=timeout or None))
+    if server := ServerClient.configured():
+        show_availability(server.availability(ondemand))
+    else:
+        show_availability(default().availability(ondemand, timeout=timeout or None))
 
 
 @app.command("default")
