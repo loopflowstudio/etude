@@ -24,7 +24,7 @@ from etude.push import AttemptStatus, run_path
 from etude.server.machines import render_machines
 from etude.server.markup import age, table
 from etude.server.projection import RunDetail, RunLink, RunRow
-from etude.server.reports import ReportCard
+from etude.server.reports import ReportCard, strip_refresh_control
 from etude.server.store import Snapshot
 from etude.spec import number
 
@@ -32,15 +32,18 @@ _REFRESH = 5
 REPORT_ROUTE = re.compile(r"/experiments/([^/]+)/report")
 EXPERIMENT_ROUTE = re.compile(r"/experiments/([^/]+)(/status/?|/)?")
 _RUN_TABS = ("overview", "charts", "console", "config", "checkpoints", "files")
+_PUBLIC_RUN_TABS = ("overview", "charts", "config", "checkpoints", "files")
 _DETAIL_TABS = ("console", "curves", "config", "checkpoints")
+_PUBLIC_DETAIL_TABS = ("curves", "config", "checkpoints")
 _WAITING_FOR_METRICS = "<p>Waiting for sealed metrics.</p>"
 
 
 class Pages:
     """Render the routes for a single committed snapshot."""
 
-    def __init__(self, snapshot: Snapshot) -> None:
+    def __init__(self, snapshot: Snapshot, *, public: bool = False) -> None:
         self.snapshot = snapshot
+        self.public = public
         self.open_experiments = snapshot.open_experiments()
 
     def rail(self, section: str) -> str:
@@ -48,12 +51,14 @@ class Pages:
             f'<a href="/experiments/{quote(name)}">{escape(name)}</a>'
             for name in self.open_experiments
         )
-        nav = []
-        for path, label in (
+        items: tuple[tuple[str, str], ...] = (
             ("/", "Experiments"),
             ("/reports", "Reports"),
-            ("/machines", "Machines"),
-        ):
+        )
+        if not self.public:
+            items = (*items, ("/machines", "Machines"))
+        nav = []
+        for path, label in items:
             current = ' aria-current="location"' if path == section else ""
             nav.append(f'<a href="{path}"{current}>{label}</a>')
         return (
@@ -90,26 +95,30 @@ class Pages:
         heading = (
             _breadcrumbs(chart.experiment, run=chart)
             + f'<header class="head"><h1>{title}</h1></header>'
-            + f"<p>{_run_summary(chart, state)}</p>"
+            + f"<p>{_run_summary(chart, state, public=self.public)}</p>"
         )
         if evaluation:
             heading += f'<p>Evaluation scores are in the <a href="/experiments/{quote(chart.experiment)}#report">experiment report</a>.</p>'
-            links = '<p><a href="?tab=console">Console</a> · <a href="?tab=files">Files</a></p>'
-            section = _attempt_panel(chart, "files" if tab == "files" else "console")
+            if self.public:
+                links = '<p><a href="?tab=files">Files</a></p>'
+                section = _attempt_panel(chart, "files", public=True)
+            else:
+                links = '<p><a href="?tab=console">Console</a> · <a href="?tab=files">Files</a></p>'
+                section = _attempt_panel(chart, "files" if tab == "files" else "console")
             return _document(address, heading + links + notice + section)
         if tab == "overview":
             heading += _continuation(chart)
-        heading += _run_tabs(tab) + notice
+        heading += _run_tabs(tab, public=self.public) + notice
         if tab in ("overview", "charts"):
             return _chart_page(
                 address,
                 chart.payload,
                 heading,
-                _overview_facts(chart, state) + _attempt_panel(chart, tab)
+                _overview_facts(chart, state) + _attempt_panel(chart, tab, public=self.public)
                 if tab == "overview"
                 else "",
             )
-        return _document(address, heading + _attempt_panel(chart, tab))
+        return _document(address, heading + _attempt_panel(chart, tab, public=self.public))
 
     def experiments(self, *, observe: bool) -> str:
         rows = self.snapshot.rows(None, observe=observe)
@@ -135,7 +144,9 @@ class Pages:
                     chart = training.model_dump_json(exclude_defaults=True)
             versions.append((name, version))
             cards = opened if name in self.open_experiments else completed
-            cards.append(_card(name, chart, runs, now, version=version, report=report))
+            cards.append(
+                _card(name, chart, runs, now, version=version, report=report, public=self.public)
+            )
         body = (
             _experiment_cards("Open", opened) + _experiment_cards("Completed", completed)
             if rows
@@ -208,11 +219,12 @@ class Pages:
                 label = " · ".join(part for part in (label, published) if part)
                 if labels[row.address, first, row.machine] > 1:
                     label += f" · {row.uid[:8]}"
+            machine_cell = "" if self.public else f"<td>{escape(row.machine or '—')}</td>"
             body.append(
                 f'<tr><td><a title="{escape(row.address)}" href="{pick}{tab}#run-detail"{current}>{escape(short)}</a>'
                 f'<small>{escape(label)}</small></td><td><span class="pill">{escape(state)}</span></td>'
                 f"<td>{escape(row.position or '—')}<small>{freshness}</small></td>"
-                f"<td>{escape(metric or '—')}</td><td>{escape(row.machine or '—')}</td>"
+                f"<td>{escape(metric or '—')}</td>{machine_cell}"
                 f"<td>{escape(row.owner)}</td></tr>"
             )
             if row.uid == selected:
@@ -227,13 +239,20 @@ class Pages:
                         else _WAITING_FOR_METRICS
                     )
                 else:
-                    section = _attempt_panel(found, tab)
+                    section = _attempt_panel(found, tab, public=self.public)
                 if found.error:
                     section += f'<p role="status">{escape(found.error)}</p>'
-                detail = _run_detail(found, pick, tab, section, _run_summary(found, state))
+                detail = _run_detail(
+                    found,
+                    pick,
+                    tab,
+                    section,
+                    _run_summary(found, state, public=self.public),
+                    public=self.public,
+                )
         if run and not detail:
             detail = "<p>The selected run is unavailable in this experiment.</p>"
-        return _live_status(_experiment_table(body, detail))
+        return _live_status(_experiment_table(body, detail, public=self.public))
 
     def browse(
         self,
@@ -244,9 +263,12 @@ class Pages:
     ) -> str | None:
         tab = query.get("tab", [""])[0]
         if path.startswith("/runs/"):
+            if self.public and tab == "console":
+                return None
+            allowed_run_tabs = _PUBLIC_RUN_TABS if self.public else _RUN_TABS
             html = self.run(
                 path.removeprefix("/runs/"),
-                tab=tab if tab in _RUN_TABS else "overview",
+                tab=tab if tab in allowed_run_tabs else "overview",
                 observe=observe,
             )
             if html is None:
@@ -264,16 +286,22 @@ class Pages:
             title, status = "Reports", self.reports()
             section = route
         elif route == "/machines":
+            if self.public:
+                return None
             title = "Machines"
             status = _live_status(render_machines(self.snapshot.machines(), self.snapshot.now))
             section = route
         elif match := EXPERIMENT_ROUTE.fullmatch(path):
+            if self.public and tab == "console":
+                return None
             fragment = observe or match[2] == "/status"
             title = match[1]
+            allowed_detail_tabs = _PUBLIC_DETAIL_TABS if self.public else _DETAIL_TABS
+            default_detail_tab = "curves" if self.public else "console"
             found = self.experiment_status(
                 title,
                 run=query.get("run", [""])[0] or None,
-                tab=tab if tab in _DETAIL_TABS else "console",
+                tab=tab if tab in allowed_detail_tabs else default_detail_tab,
                 curves=query.get("curves", [None])[0] if fragment else None,
                 observe=observe,
             )
@@ -306,6 +334,20 @@ def report_page(
     return _shell(report_html, rail, breadcrumbs) if rail else report_html
 
 
+def cached_report_page(experiment: str, html: str | None, rail: str, observe: bool) -> str:
+    """Serve a pre-built cached report without triggering DuckDB builds."""
+    breadcrumbs = _breadcrumbs(experiment, report=True) if rail and not observe else ""
+    if html is None:
+        notice = _observation("report", "waiting", "Report has not been built yet.")
+        return (
+            notice + rail if observe else _shell(_document(experiment, notice), rail, breadcrumbs)
+        )
+    if observe:
+        return _observation("report", "cached", "Report ready.") + rail
+    cleaned = strip_refresh_control(html)
+    return _shell(cleaned, rail, breadcrumbs) if rail else cleaned
+
+
 def report_error_page(experiment: str, reason: str, rail: str) -> str:
     html = _document(
         "Experiment report",
@@ -327,8 +369,12 @@ def _waiting_for_push() -> str:
     return _observation("run", "waiting", "No evidence received yet.")
 
 
-def _experiment_table(rows: list[str], detail: str) -> str:
-    columns = ("Run", "State", "Clock", "Latest metric", "Machine", "Owner")
+def _experiment_table(rows: list[str], detail: str, *, public: bool = False) -> str:
+    columns = (
+        ("Run", "State", "Clock", "Latest metric", "Owner")
+        if public
+        else ("Run", "State", "Clock", "Latest metric", "Machine", "Owner")
+    )
     runs = table(columns, rows) if rows else "<p>Waiting for the first push.</p>"
     return f'<div class="experiment-split"><section class="sec"><h2>Runs</h2>{runs}</section>{detail}</div>'
 
@@ -341,12 +387,15 @@ def _curves_section(kind: str | None, generation: str, payload: str | None) -> s
     return f'<div class="run-curves" data-generation="{generation}">{data}</div>'
 
 
-def _run_detail(run: RunDetail, pick: str, tab: str, section: str, summary: str) -> str:
+def _run_detail(
+    run: RunDetail, pick: str, tab: str, section: str, summary: str, *, public: bool = False
+) -> str:
+    choices = _PUBLIC_DETAIL_TABS if public else _DETAIL_TABS
     tabs = "".join(
         f'<a id="detail-{name}" href="{pick}{name}#run-detail"'
         + (' aria-current="page"' if name == tab else "")
         + f">{name.title()}</a>"
-        for name in _DETAIL_TABS
+        for name in choices
     )
     return (
         f'<aside id="run-detail" class="run-detail"><h2>{_run_link(run)}</h2>'
@@ -442,6 +491,7 @@ def _card(
     *,
     version: str,
     report: ReportCard | None,
+    public: bool = False,
 ) -> str:
     counts = Counter[str]()
     dots = []
@@ -449,7 +499,11 @@ def _card(
         state = run.display_state(now)
         counts[state] += 1
         freshness = _freshness(run.received, run.last_progress_at, now)
-        facts = (run.address, state, run.position, run.machine, freshness)
+        facts = (
+            (run.address, state, run.position, freshness)
+            if public
+            else (run.address, state, run.position, run.machine, freshness)
+        )
         label = escape(" · ".join(fact for fact in facts if fact))
         dots.append(
             f'<a class="run-dot" href="{run_path(run.uid)}" aria-label="{label}" title="{label}">'
@@ -462,7 +516,11 @@ def _card(
         built = report.evaluated_at.astimezone(UTC)
         fmt = "%H:%M UTC" if built.date() == now.astimezone(UTC).date() else "%Y-%m-%d %H:%M UTC"
         footer += f' · Evaluations as of <time datetime="{built.isoformat()}">{built:{fmt}}</time>'
-    if any(r.kind == "evaluation" for r in runs) and not (report and report.evaluations_current):
+    if (
+        not public
+        and any(r.kind == "evaluation" for r in runs)
+        and not (report and report.evaluations_current)
+    ):
         footer += f' · <a href="{link}#report">Update report</a>'
     badge = ""
     chart = ""
@@ -535,12 +593,13 @@ def _shell(html: str, rail: str, breadcrumbs: str = "") -> str:
     return html.replace("<body>", opening, 1).replace("</body>", closing, 1)
 
 
-def _run_tabs(tab: str) -> str:
+def _run_tabs(tab: str, *, public: bool = False) -> str:
+    choices = _PUBLIC_RUN_TABS if public else _RUN_TABS
     links = "".join(
         f'<a href="?tab={name}"'
         + (' aria-current="page"' if name == tab else "")
         + f">{name.title()}</a>"
-        for name in _RUN_TABS
+        for name in choices
     )
     return f'<nav class="tabs" aria-label="Run tabs">{links}</nav>'
 
@@ -591,7 +650,7 @@ def _overview_facts(chart: RunDetail, state: str) -> str:
     return "".join(f"<p><b>{label}</b> {escape(value)}</p>" for label, value in facts)
 
 
-def _attempt_panel(chart: RunDetail, tab: str) -> str:
+def _attempt_panel(chart: RunDetail, tab: str, *, public: bool = False) -> str:
     attempt = chart.attempt
     if tab == "files":
         files = "".join(f"<li><code>{escape(key)}</code></li>" for key in chart.files)
@@ -601,7 +660,7 @@ def _attempt_panel(chart: RunDetail, tab: str) -> str:
     if tab == "checkpoints":
         return checkpoints
     if tab == "console":
-        return _attempt_console(attempt)
+        return "" if public else _attempt_console(attempt)
     if attempt is None:
         waiting = "<p>Waiting for an attempt observation.</p>"
         return waiting + checkpoints if tab == "overview" else waiting
@@ -615,6 +674,8 @@ def _attempt_panel(chart: RunDetail, tab: str) -> str:
         )
     if tab == "config":
         return config or "<p>No config received.</p>"
+    if public:
+        return config + checkpoints
     return config + checkpoints + _attempt_console(attempt)
 
 
@@ -650,9 +711,14 @@ def _headline_panel(rows: list[RunRow]) -> tuple[str | None, int | None]:
     )
 
 
-def _run_summary(chart: RunDetail, state: str) -> str:
+def _run_summary(chart: RunDetail, state: str, *, public: bool = False) -> str:
+    summary = (
+        f"Attempt {chart.attempt_number}"
+        if public
+        else (chart.summary or f"Attempt {chart.attempt_number}")
+    )
     facts = (
-        chart.summary or f"Attempt {chart.attempt_number}",
+        summary,
         chart.position,
         f"Owner {chart.owner}",
     )

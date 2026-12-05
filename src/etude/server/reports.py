@@ -1,12 +1,20 @@
 """Report presentation and single-build coordination."""
 
+import json
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future, wait
 from dataclasses import dataclass
 from datetime import datetime
 
+from pydantic import JsonValue
+
 from etude.page import CardChart, Page, read_asset, render
+
+_REFRESH_CONTROL_START = '<span data-etude-refresh-control="1">'
+_REFRESH_CONTROL_END = "</span>"
+_PAGE_DATA_START = '<script type="application/json" id="data">'
+_PAGE_DATA_END = "</script>"
 
 
 @dataclass(frozen=True)
@@ -75,11 +83,40 @@ def stale_report(html: str) -> str:
     return html.replace("<body>", f'<body><p role="status">{notice}</p>', 1)
 
 
+def strip_refresh_control(html: str) -> str:
+    """Remove the browser report-refresh button for read-only public views."""
+    start = html.find(_REFRESH_CONTROL_START)
+    if start < 0:
+        return html
+    end = html.find(_REFRESH_CONTROL_END, start + len(_REFRESH_CONTROL_START))
+    if end < 0:
+        return html
+    return html[:start] + html[end + len(_REFRESH_CONTROL_END) :]
+
+
+def extract_page_data(html: str) -> dict[str, JsonValue] | None:
+    """Decode the JSON payload embedded in a rendered report HTML document."""
+    start = html.find(_PAGE_DATA_START)
+    if start < 0:
+        return None
+    body_start = start + len(_PAGE_DATA_START)
+    end = html.find(_PAGE_DATA_END, body_start)
+    if end < 0:
+        return None
+    try:
+        parsed = json.loads(html[body_start:end])
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 def render_report(page: Page, *, built: datetime) -> ServedReport:
     control = (
+        f"{_REFRESH_CONTROL_START}"
         '<button id="refresh-report">Refresh report</button> '
         '<span id="refresh-status" role="status"></span>'
         f"<script>{read_asset('refresh_report.js')}</script>"
+        f"{_REFRESH_CONTROL_END}"
     )
     html = render(page, heading=control)
     preview = page.preview()

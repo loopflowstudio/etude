@@ -37,15 +37,19 @@ from etude.push import (
 from etude.server.pages import (
     REPORT_ROUTE,
     Pages,
+    cached_report_page,
     report_error_page,
     report_page,
     waiting_run_page,
 )
+from etude.server.public_api import public_experiments, public_leaderboard
 from etude.server.store import ServerStore
 from etude.storage_timeout import StorageUnavailable
 
 _DISCONNECTED = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 _MACHINE_ROUTE = re.compile(r"/api/machines/([^/]+)")
+_PUBLIC_LEADERBOARD_ROUTE = re.compile(r"/api/public/experiments/([^/]+)/leaderboard")
+_PUBLIC_CACHE = "public, max-age=30, stale-while-revalidate=300"
 type _GrantKind = type[AttemptGrant] | type[ExperimentGrant] | type[MachineGrant]
 _EVIDENCE_ROUTES: dict[str, tuple[str, int, _GrantKind]] = {
     "/api/experiments": ("experiment", MAX_FILE_BYTES, ExperimentGrant),
@@ -75,12 +79,14 @@ class EtudeServer(ThreadingHTTPServer):
         *,
         request_timeout: float,
         request_limit: int,
+        public: bool = False,
     ) -> None:
         if not isfinite(request_timeout) or request_timeout <= 0 or request_limit < 1:
             raise ValueError("server request limits must be positive and finite")
         self.store = store
         self.origin = origin
         self.https = bool(origin and urlsplit(origin).scheme == "https")
+        self.public = public
         self.request_timeout = request_timeout
         self._requests = BoundedSemaphore(request_limit)
         super().__init__(address, _ServerHandler)
@@ -173,12 +179,22 @@ class _ServerHandler(BaseHTTPRequestHandler):
             return
         self._respond(refresh=False)
 
-    def _reply(self, status: int, body: str | bytes = "", media: str = "text/plain") -> None:
+    def _reply(
+        self,
+        status: int,
+        body: str | bytes = "",
+        media: str = "text/plain",
+        *,
+        cache_control: str = "no-store",
+        cors: bool = False,
+    ) -> None:
         data = body.encode() if isinstance(body, str) else body
         self.send_response(status)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Content-Type", media + "; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache_control)
+        if cors:
+            self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(data)
 
@@ -231,17 +247,46 @@ class _ServerHandler(BaseHTTPRequestHandler):
         path = unquote(url.path)
         observe = query.get("observe") == ["1"]
         store = self.server.store
+        public = self.server.public
+        cache = _PUBLIC_CACHE if (public and not observe) else "no-store"
         html: str | None
         rail: str | None = None
         report = REPORT_ROUTE.fullmatch(path)
         try:
+            if path == "/api/public/experiments":
+                with store.snapshot() as snapshot:
+                    payload = public_experiments(snapshot).model_dump_json()
+                return self._reply(200, payload, "application/json", cache_control=cache, cors=True)
+            if leaderboard := _PUBLIC_LEADERBOARD_ROUTE.fullmatch(path):
+                with store.snapshot() as snapshot:
+                    found = public_leaderboard(snapshot, leaderboard[1])
+                if found is None:
+                    return self._reply(404, "Not found.", cors=True)
+                return self._reply(
+                    200,
+                    found.model_dump_json(),
+                    "application/json",
+                    cache_control=cache,
+                    cors=True,
+                )
             if report:
                 experiment = report[1]
                 with store.snapshot() as snapshot:
                     ready = snapshot.report_ready(experiment)
-                    rail = "" if query.get("embed") == ["1"] else Pages(snapshot).rail("/reports")
+                    cached = snapshot.cached_report(experiment) if public else None
+                    rail = (
+                        ""
+                        if query.get("embed") == ["1"]
+                        else Pages(snapshot, public=public).rail("/reports")
+                    )
                 if ready is None:
                     return self._reply(404)
+                if public:
+                    html = cached_report_page(
+                        experiment, cached[1] if cached is not None else None, rail, observe
+                    )
+                    report_cache = cache if cached is not None else "no-store"
+                    return self._reply(200, html, "text/html", cache_control=report_cache)
                 if refresh and not ready:
                     return self._reply(404, "Waiting for run files.")
                 # Release the read transaction before building a missing or explicitly refreshed report.
@@ -255,11 +300,15 @@ class _ServerHandler(BaseHTTPRequestHandler):
                 code = 200
             else:
                 with store.snapshot() as snapshot:
-                    pages = Pages(snapshot)
+                    pages = Pages(snapshot, public=public)
 
                     html = pages.browse(path, query, observe=observe)
                     code = 200 if html else 404
-                    if html is None and path.startswith("/runs/"):
+                    if (
+                        html is None
+                        and path.startswith("/runs/")
+                        and not (public and query.get("tab") == ["console"])
+                    ):
                         html = waiting_run_page(
                             path.removeprefix("/runs/"),
                             pages.rail("/"),
@@ -274,12 +323,19 @@ class _ServerHandler(BaseHTTPRequestHandler):
             if report and rail is not None and not refresh:
                 return self._reply(code, report_error_page(report[1], reason, rail), "text/html")
             return self._reply(code, reason)
-        self._reply(code, html or "Not found.", "text/html")
+        self._reply(
+            code,
+            html or "Not found.",
+            "text/html",
+            cache_control=cache if code == 200 else "no-store",
+        )
 
     def do_POST(self) -> None:  # noqa: N802
         if self.path == MACHINE_JOIN_ROUTE:
             return self._join()
         if REPORT_ROUTE.fullmatch(unquote(urlsplit(self.path).path)):
+            if self.server.public:
+                return self._reply(403, "server_public_read_only")
             if not self._same_origin():
                 return self._reply(403, "server_report_origin_refused")
             return self._respond(refresh=True)

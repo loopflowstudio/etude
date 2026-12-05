@@ -1173,6 +1173,16 @@ class Snapshot:
         assert row
         return None if row[0] is None else bool(row[0])
 
+    def cached_report(self, experiment: str) -> tuple[datetime, str] | None:
+        """Read a pre-built report from Postgres without triggering a DuckDB build."""
+        row = self.db.execute(
+            "SELECT built_at, html FROM reports WHERE experiment=%s",
+            (experiment,),
+        ).fetchone()
+        if row is None:
+            return None
+        return row[0], str(row[1])
+
     def detail(
         self, uid: str, *, tab: str, observe: bool, mounted: str | None = None
     ) -> RunDetail | None:

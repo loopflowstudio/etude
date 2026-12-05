@@ -8,6 +8,7 @@ controller, and turns expected failures into one line on stderr.
 
 from __future__ import annotations
 
+import os
 import sys
 from collections.abc import Iterator, Sequence
 from inspect import getdoc
@@ -481,12 +482,24 @@ def server_run(
     port: Annotated[int, typer.Option(min=0, max=65535)] = 8765,
     request_timeout: Annotated[float, typer.Option(help="socket idle and body read seconds")] = 10,
     request_limit: Annotated[int, typer.Option(min=1, help="simultaneous HTTP requests")] = 8,
+    public: Annotated[
+        bool,
+        typer.Option(
+            "--public",
+            help="Serve read-only public views without machines, raw console logs, or browser report rebuilds.",
+        ),
+    ] = False,
 ) -> None:
     """Receive live run evidence and serve charts and reports."""
     # This command loads the optional server dependencies.
     from etude.push import configured_origin
 
     origin = configured_origin()
+    public_mode = public or os.getenv("ETUDE_SERVER_PUBLIC", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
     try:
         from etude.server.http import EtudeServer, serve
         from etude.server.store import ServerStore
@@ -501,6 +514,7 @@ def server_run(
             origin,
             request_timeout=request_timeout,
             request_limit=request_limit,
+            public=public_mode,
         ) as server,
     ):
         serve(server)
