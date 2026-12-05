@@ -54,3 +54,6 @@ Assumed: keep the existing one-request location lookup (#25) and measure the lap
 
 ## 35. Verify resume on the host that owns the save (3g)
 Use a storage-less joined pool so the revision-change test reads the saved state and tracking history on the worker, without involving bucket delivery. Postgres attempt and address probes replace the SQLite timing fixture. Experiment scope already has a Postgres plan check in `test_experiment_limits.py`.
+
+## 36. Keep the served CLI's storage and continuation boundaries (3h)
+Use `--source` to read a joined parent's files from a directory the CLI can reach. The old implicit launcher relay is gone. Test a continuation on the actual joined host, and leave byte-for-byte laptop fetch in the bucket-backed transfer cases. The server's storage PUT already permits updates when no session uses the name (`storage_in_use` otherwise). Keep that API rather than reviving the SQLite add-only restriction in this pass, and check that separate on-demands still keep independent storage when the provider default changes.
