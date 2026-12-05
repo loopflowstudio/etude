@@ -54,4 +54,14 @@ def upgrade() -> None:
         );
         CREATE INDEX rental_requests_unsettled ON rental_requests(requested_at)
             WHERE settled_at IS NULL;
+        CREATE INDEX diagnostics_by_launch ON diagnostics ((body ->> 'launch'));
+        CREATE INDEX diagnostics_by_session ON diagnostics ((body ->> 'session'));
+        CREATE INDEX transfers_by_run ON transfers ((body ->> 'run'))
+            WHERE body ->> 'run' IS NOT NULL;
+        CREATE INDEX shared_transfers_by_session ON transfers ((body ->> 'session'))
+            WHERE body ->> 'run' IS NULL;
+        CREATE INDEX transfers_by_machine ON transfers ((nullif(body ->> 'machine','')))
+            WHERE nullif(body ->> 'machine','') IS NOT NULL;
+        CREATE INDEX unattributed_transfers_by_session ON transfers ((body ->> 'session'))
+            WHERE nullif(body ->> 'machine','') IS NULL;
     """)

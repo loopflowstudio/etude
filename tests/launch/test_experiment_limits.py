@@ -61,7 +61,7 @@ def test_queue_counts_prior_runs_and_owned_work_can_pass_a_full_limit(
         ) as refused:
             queue(_request("second"))
         assert {r.id for r in b.store.runs()} == {first, "ppo/owned"}
-        (rejected,) = b.store.launches("ppo/second")
+        (rejected,) = b.store.launches(("ppo/second",))
         reopened = Scheduler(open_store(b.url), {}, clock=b.clock)
         assert main(["logs", "--run", "ppo/second"]) == 0
         output = capsys.readouterr().out
@@ -186,7 +186,7 @@ def test_quote_and_launch_refuse_before_source_or_provider_calls(tmp_path: Path)
     with count.record():
         with pytest.raises(LauncherError, match="limited to"):
             b.scheduler.quote([broken], rent="l4")
-        assert b.store.launches("ppo/new") == ()
+        assert b.store.launches(("ppo/new",)) == ()
         with pytest.raises(LauncherError, match="limited to"):
             b.scheduler.launch(broken, rent="l4")
         assert count.snapshot().provider == count.snapshot().git == count.snapshot().bucket == 0
@@ -471,7 +471,7 @@ def test_unknown_create_holds_reservation_until_the_rental_is_reconciled(
     with pytest.raises(LauncherError, match="create reply unknown"):
         b.scheduler.launch(runs, rent="l4")
     assert not b.store.runs()
-    assert b.store.launches("ppo/run0")[-1].state == "failed"
+    assert b.store.launches(("ppo/run0",))[-1].state == "failed"
     b.clock.advance(301)
     with pytest.raises(LauncherError, match="reconciling"):
         other.queue(runs[-1], rent="l4")

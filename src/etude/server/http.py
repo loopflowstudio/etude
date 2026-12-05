@@ -78,7 +78,7 @@ _MACHINE_NAME = TypeAdapter(MachineName)
 _READS = {
     "/api/status": ("status", frozenset()),
     "/api/runs": ("runs", frozenset({"experiment", "job", "run", "done", "finishing"})),
-    "/api/logs": ("logs", frozenset({"run", "machine"})),
+    "/api/logs": ("logs", frozenset({"run", "machine", "experiment", "job"})),
     "/api/outputs": ("outputs", frozenset({"run"})),
     "/api/usage": ("usage", frozenset({"run", "machine"})),
     "/api/limits": ("measured_limits", frozenset({"experiment"})),
@@ -577,7 +577,13 @@ class _ServerHandler(BaseHTTPRequestHandler):
                     finishing=_one(query, "finishing") == "1",
                 )
             case "logs":
-                return control.run_logs(now, run=_one(query, "run"), machine=_one(query, "machine"))
+                return control.run_logs(
+                    now,
+                    run=_one(query, "run"),
+                    machine=_one(query, "machine"),
+                    experiment=_one(query, "experiment"),
+                    job=_one(query, "job"),
+                )
             case "outputs":
                 run = _one(query, "run")
                 if run is None:

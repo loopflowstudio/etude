@@ -68,6 +68,7 @@ from etude.launch.records import (
     Launch,
     LaunchRequest,
     LogProducer,
+    LogSelection,
     LogSnapshot,
     LogStream,
     Machine,
@@ -127,7 +128,6 @@ from etude.launch.schemas import (
     describe_attempt,
 )
 from etude.launch.storage.bucket import longest_grant
-from etude.launch.usage import Usage
 from etude.push import (
     ExperimentCapture,
     ServerGrantTarget,
@@ -136,7 +136,7 @@ from etude.push import (
     post_exit,
 )
 from etude.records import Cause, Outcome, RunRecord
-from etude.spec import Job, Record, RunRequest, expand_runs
+from etude.spec import Job, RunRequest, expand_runs
 from etude.storage_timeout import StorageUnavailable
 from etude.transport import attribute, observe
 
@@ -249,18 +249,6 @@ def _new_session(id: str, supply: Supply, machine: Machine, now: datetime) -> Se
         version=1,
         autorun=machine.kind == "rented",
     )
-
-
-class LogSelection(Record):
-    """Shared launch/session evidence and only the requested run's attempts."""
-
-    launches: tuple[Launch, ...]
-    sessions: tuple[Session, ...]
-    attempts: tuple[RunAttempt, ...]
-
-    @property
-    def sessions_ended(self) -> bool:
-        return all(s.ended_at is not None or s.refused_at is not None for s in self.sessions)
 
 
 class Scheduler:
@@ -1440,38 +1428,16 @@ class Scheduler:
             self._store.cancel(record, self._clock())
         return self.status(run)
 
-    def _log_selection(self, run: str | None, machine: str | None) -> LogSelection:
-        if (run is None) == (machine is None):
-            raise LauncherError("name exactly one run or machine")
-        launches = self._store.launches(run) if run is not None else ()
-        attempts = self._store.attempts(run=run) if run is not None else ()
-        sessions = {s.id: s for launch in launches for s in self._store.launch_sessions(launch.id)}
-        for attempt in attempts:
-            if attempt.session not in sessions:
-                sessions[attempt.session] = self._store.session(attempt.session)
-        if machine is not None:
-            self._store.machine(machine)
-            sessions.update((s.id, s) for s in self._store.sessions() if s.machine == machine)
-        elif not launches and not attempts:
-            self._store.run(str(run))  # distinguish a queued run from an unknown identity
-        return LogSelection(launches=launches, sessions=tuple(sessions.values()), attempts=attempts)
-
     def diagnostics(
         self, *, run: str | None = None, machine: str | None = None
     ) -> tuple[Diagnostic, ...]:
         """Retained facts only: no provider, bucket, or scheduling work."""
-        return self._diagnostics(self._log_selection(run, machine))
-
-    def _diagnostics(self, selection: LogSelection) -> tuple[Diagnostic, ...]:
-        launch_ids = {launch.id for launch in selection.launches}
-        session_ids = {session.id for session in selection.sessions}
-        attempt_ids = {attempt.id for attempt in selection.attempts}
-        return tuple(
-            d
-            for d in self._store.diagnostics()
-            if d.launch in launch_ids
-            or (d.session in session_ids and (d.attempt is None or d.attempt in attempt_ids))
-        )
+        if (run is None) == (machine is None):
+            raise LauncherError("name exactly one run or machine")
+        selection = self._store.log_selection(() if run is None else (run,), machine)
+        if run is not None and not selection.launches and not selection.attempts:
+            self._store.run(run)
+        return self._store.log_diagnostics(selection)
 
     def _reserving(self, selection: LogSelection, now: datetime) -> set[str]:
         return {
@@ -1481,7 +1447,7 @@ class Scheduler:
     def _run_console(
         self, status: Status, positions: Mapping[str, int], now: datetime, *, resume_after: int
     ) -> RunConsole:
-        selection = self._log_selection(status.run, None)
+        selection = self._store.log_selection((status.run,), None)
         attempts, sessions = selection.attempts, selection.sessions
         if resume_after:
             attempts = tuple(a for a in attempts if a.number > resume_after)
@@ -1517,6 +1483,8 @@ class Scheduler:
         *,
         run: str | None = None,
         machine: str | None = None,
+        experiment: str | None = None,
+        job: str | None = None,
         refresh: bool = False,
         timeout: float | None = None,
     ) -> LogSnapshot:
@@ -1527,9 +1495,14 @@ class Scheduler:
         """
         if timeout is not None and not refresh:
             raise ValueError("a log timeout bounds a refresh")
+        filtered = experiment is not None or job is not None
+        if sum((run is not None, machine is not None, filtered)) != 1:
+            raise ValueError("name a run, a machine, or an experiment or job filter")
         with self._store.reading():
             observed_at = self._clock()
-            selection = self._log_selection(run, machine)
+            records = self._store.runs(experiment=experiment, job=job) if filtered else ()
+            names = (run,) if run is not None else tuple(record.id for record in records)
+            selection = self._store.log_selection(names, machine)
             reserving = self._reserving(selection, observed_at)
             settled = not reserving and selection.sessions_ended
             if (
@@ -1541,6 +1514,8 @@ class Scheduler:
                 )
             ):
                 settled = self.read(run).done
+            if settled and filtered:
+                settled = all(self._read(record, observed_at).done for record in records)
         streams = (
             self._collect_logs(selection.sessions, selection.attempts, timeout)
             if refresh
@@ -1550,7 +1525,7 @@ class Scheduler:
             settled=settled,
             observed_at=observed_at,
             launches=selection.launches,
-            diagnostics=self._diagnostics(selection),
+            diagnostics=self._store.log_diagnostics(selection),
             streams=streams,
             expired_launches=frozenset(
                 launch.id
@@ -1605,14 +1580,16 @@ class Scheduler:
         sessions: Sequence[Session], attempts: Sequence[RunAttempt]
     ) -> Iterator[tuple[Session, str | None, LogProducer]]:
         """Each started session's bootstrap and worker, then its attempts' jobs."""
+        jobs: dict[str, list[str]] = {}
+        for attempt in attempts:
+            jobs.setdefault(attempt.session, []).append(attempt.id)
         for session in sessions:
             if session.refused_at is not None:
                 continue
             yield session, None, "bootstrap"
             yield session, None, "worker"
-            for attempt in attempts:
-                if attempt.session == session.id:
-                    yield session, attempt.id, "job"
+            for identity in jobs.get(session.id, []):
+                yield session, identity, "job"
 
     @staticmethod
     def _unreceived(session: Session, attempt: str | None, producer: LogProducer) -> LogStream:
@@ -1680,25 +1657,6 @@ class Scheduler:
             machine=session.machine,
             finished=attempt.outcome is not None,
             storage=None if session.storage is None else self._store.storage(session.storage),
-        )
-
-    def usage(self, *, run: str | None = None, machine: str | None = None) -> Usage:
-        """Read retained observations offline; shared session traffic stays shared."""
-        sessions = set() if run is None else {a.session for a in self._store.attempts(run=run)}
-        machines = {session.id: session.machine for session in self._store.sessions()}
-        retained = tuple(
-            event.model_copy(update={"machine": event.machine or machines.get(event.session or "")})
-            for event in self._store.transfers()
-        )
-        retained = tuple(e for e in retained if machine is None or e.machine == machine)
-        events = tuple(e for e in retained if run is None or e.run == run)
-        shared = tuple(
-            e for e in retained if run is not None and e.run is None and e.session in sessions
-        )
-        return Usage(
-            events=events,
-            shared_events=shared,
-            observed_at=max((e.observed_at for e in (*events, *shared)), default=None),
         )
 
     def record(self, run: str) -> RunRecord:

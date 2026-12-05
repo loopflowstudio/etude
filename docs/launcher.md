@@ -695,7 +695,9 @@ explicitly lists that whole prefix so experiment-folder sources
 | `queue FILE.py` | Records intent on Etude Server and returns ids. |
 | `launch FILE.py` | Submits runs to Etude Server, staging source archives for `etude server provisioner` to place. |
 | `launch FILE.py --quote` | Previews placement against cached offers without submitting or renting. |
-| `status`, `runs`, `machines`, `logs`, `availability`, `usage` | Reads retained evidence in one request to Etude Server; prints freshness. |
+| `status`, `runs`, `machines`, `pools`, `ondemands`, `providers`, `storages`, `limits` | Reads one Etude Server snapshot and prints its read time. |
+| `logs --run RUN`, `--machine MACHINE`, `--experiment EXPERIMENT` or `--job JOB` | Reads retained logs in one request, including finished runs. Prints the snapshot time and when each stream was collected. |
+| `availability`, `usage` | Reads retained offers or transfer observations in one request and prints when the evidence was observed. |
 | `wait` | Polls Etude Server until selected runs finish and the machines rented for them read `deleted`. |
 | `logs --run RUN --follow --timeout SECONDS` | Polls Etude Server for new logs and prints them incrementally. |
 | `server run`, `server upgrade`, `server provisioner` | Serves the Postgres-backed Etude Server (zero cloud/bucket keys), applies Alembic migrations, and runs the headless scheduler/provisioner for pools and rentals (`$ETUDE_HOME/postgres` locally, or `ETUDE_SERVER_DATABASE_URL`). |

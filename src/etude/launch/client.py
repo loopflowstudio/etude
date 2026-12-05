@@ -146,8 +146,17 @@ class ServerClient:
         reply = operator_request(self.signer, "POST", "/api/observation", body=request)
         return RunObservation.model_validate(reply)
 
-    def logs(self, *, run: str | None = None, machine: str | None = None) -> LogSnapshot:
-        return LogSnapshot.model_validate(self._read("logs", run=run, machine=machine))
+    def logs(
+        self,
+        *,
+        run: str | None = None,
+        machine: str | None = None,
+        experiment: str | None = None,
+        job: str | None = None,
+    ) -> LogSnapshot:
+        return LogSnapshot.model_validate(
+            self._read("logs", run=run, machine=machine, experiment=experiment, job=job)
+        )
 
     def usage(self, *, run: str | None = None, machine: str | None = None) -> Usage:
         return Usage.model_validate(self._read("usage", run=run, machine=machine))
@@ -415,9 +424,15 @@ def cancel(run: str) -> Status:
     return server().cancel(run)
 
 
-def logs(*, run: str | None = None, machine: str | None = None) -> LogSnapshot:
+def logs(
+    *,
+    run: str | None = None,
+    machine: str | None = None,
+    experiment: str | None = None,
+    job: str | None = None,
+) -> LogSnapshot:
     """Read log evidence from Etude Server without reaching the machines."""
-    return server().logs(run=run, machine=machine)
+    return server().logs(run=run, machine=machine, experiment=experiment, job=job)
 
 
 def fetch(run: str, name: str, destination: Path) -> Path:

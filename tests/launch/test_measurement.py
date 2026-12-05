@@ -20,6 +20,7 @@ from etude.launch.client import server
 from etude.launch.commands import Kind
 from etude.launch.provisioner.providers.runpod.http import PodHTTP
 from etude.launch.schemas import Packet
+from etude.launch.usage import Transfer
 from etude.s3 import Bucket
 from etude.spec import Job
 from etude.transport import HTTPReply
@@ -47,7 +48,9 @@ _OFFLINE_READS = {
 def _active_rentals(count: int) -> tuple[Bench, tuple[str, ...]]:
     b = bench(max_machines=count)
     ids = b.scheduler.queue(
-        Job(command="true", max_hours=1, max_usd=Decimal(1)).runs(*range(count)),
+        Job(command="true", experiment="study", name="base", max_hours=1, max_usd=Decimal(1)).runs(
+            *range(count)
+        ),
         rent="l4",
     )
     b.scheduler.tick()
@@ -61,7 +64,11 @@ def test_live_session_costs(count: int, monkeypatch: pytest.MonkeyPatch) -> None
     counting = Counting(b.store, b.service)
     results: dict[str, Counts] = {}
     with operating(b.url, monkeypatch):
-        for argv in (["status", *ids], ["runs"]):
+        for argv in (
+            ["status", *ids],
+            ["runs"],
+            ["logs", "--experiment", "study", "--job", "base"],
+        ):
             with counting.record():
                 assert main(argv) == 0
                 results[argv[0]] = counting.snapshot()
@@ -71,6 +78,7 @@ def test_live_session_costs(count: int, monkeypatch: pytest.MonkeyPatch) -> None
     assert results == {
         "status": Counts(http=1, database=14 * count + 4),
         "runs": Counts(http=1, database=13 * count + 5),
+        "logs": Counts(http=1, database=9),
         "tick": Counts(provider=count, bucket=count, database=19 * count + 14),
     }
 
@@ -288,9 +296,9 @@ def test_reads_need_only_one_request_and_no_provider_keys(
         "providers": (["providers"], 19),
         "storages": (["storages"], 19),
         "availability": (["availability", "l4"], 19),
-        "usage": (["usage", "--machine", machine], 5),
+        "usage": (["usage", "--machine", machine], 4),
         "limits": (["limits"], 4),
-        "logs": (["logs", "--run", run], 10),
+        "logs": (["logs", "--run", run], 9),
     }
     declared = {
         command.callback.__name__
@@ -307,8 +315,69 @@ def test_reads_need_only_one_request_and_no_provider_keys(
             with counting.record():
                 assert main(argv) == 0, argv
                 results[name] = counting.snapshot()
-    assert "[job machine=" in capsys.readouterr().out
+            out = capsys.readouterr().out
+            match name:
+                case "logs":
+                    assert "[job machine=" in out and "; observed=" in out
+                case "availability":
+                    assert "asked " in out
+                case "usage":
+                    assert "no retained transfer observations" in out
+                case _:
+                    assert out.splitlines()[-1].startswith("read at "), argv
     assert results == {name: Counts(http=1, database=sql) for name, (_, sql) in reads.items()}
+
+
+def test_usage_probes_scoped_transfers_and_keeps_shared_events_separate(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    b, (own, other) = _active_rentals(2)
+    a, c = (b.scheduler.attempts(run)[0] for run in (own, other))
+    at = b.clock()
+    for identity, run, session, machine in (
+        ("direct", own, None, a.machine),
+        ("shared", None, a.session, None),
+        ("other-run", other, a.session, None),
+        ("other-session", None, c.session, None),
+        ("explicit-owner", own, a.session, c.machine),
+        ("unattributed", None, None, None),
+    ):
+        b.store.retain_transfer(
+            Transfer(
+                id=identity,
+                observed_at=at,
+                backend="fixture",
+                key=identity,
+                operation="GET",
+                purpose="input",
+                session=session,
+                machine=machine,
+                run=run,
+                completed=True,
+            )
+        )
+    counting = Counting(b.store, b.service)
+    with operating(b.url, monkeypatch):
+        with counting.record():
+            report = server().usage(run=own, machine=a.machine)
+            assert counting.snapshot() == Counts(http=1, database=4)
+        assert (tuple(e.id for e in report.events), tuple(e.id for e in report.shared_events)) == (
+            ("direct",),
+            ("shared",),
+        )
+        assert report.shared_events[0].machine == a.machine
+        assert report.observed_at == at
+        assert main(["usage", "--run", "absent"]) == 0
+        assert capsys.readouterr().out.endswith("no retained transfer observations\n")
+        assert main(["usage", "--run", own]) == 0
+        assert f"last transfer observed at {at:%Y-%m-%d %H:%M:%S} UTC" in capsys.readouterr().out
+
+    for filters, indexes in (
+        ({"run": own}, ("transfers_by_run", "shared_transfers_by_session")),
+        ({"machine": a.machine}, ("transfers_by_machine", "unattributed_transfers_by_session")),
+    ):
+        plan = "\n".join(query_plan(b.store, lambda: b.store.usage(**filters)))
+        assert all(index in plan for index in indexes), plan
 
 
 def test_offline_reads_do_not_contact_the_configured_server(

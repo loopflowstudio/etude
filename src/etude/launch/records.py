@@ -991,6 +991,18 @@ class LogSnapshot(RunConsole):
         )
 
 
+class LogSelection(Record):
+    """Shared launch/session evidence and only the selected runs' attempts."""
+
+    launches: tuple[Launch, ...] = ()
+    sessions: tuple[Session, ...] = ()
+    attempts: tuple[RunAttempt, ...] = ()
+
+    @property
+    def sessions_ended(self) -> bool:
+        return all(s.ended_at is not None or s.refused_at is not None for s in self.sessions)
+
+
 class BootstrapLinks(Record):
     """Read bootstrap instructions and write exactly the two startup log objects."""
 

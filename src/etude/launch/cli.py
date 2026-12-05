@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Sequence
-from datetime import UTC
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Literal
@@ -25,6 +25,10 @@ def _server() -> ServerClient:
     from etude.launch.client import server
 
     return server()
+
+
+def _print_read_time(at: datetime) -> None:
+    print(f"read at {at.astimezone(UTC):%Y-%m-%d %H:%M:%S} UTC")
 
 
 def _app(*, help: str | None = None, invoke_without_command: bool = False) -> typer.Typer:
@@ -98,7 +102,7 @@ def _show(
     named = [run_address(name, experiment) for name in runs]
     found = server.runs(experiment, job=job, runs=named, done=done)
     show_runs(found.runs, origin=server.signer.origin if linked else None)
-    print(f"read at {found.observed_at.astimezone(UTC):%Y-%m-%d %H:%M:%S} UTC")
+    _print_read_time(found.observed_at)
 
 
 @app.command()
@@ -211,9 +215,8 @@ def logs(
     """Read retained preparation, startup, execution and cleanup evidence."""
     import time
 
+    from etude.deadline import limit_time, remaining
     from etude.identity import run_address
-    from etude.launch.client import logs as read_logs
-    from etude.launch.client import standing
     from etude.launch.logs import LogCursor, render
     from etude.launch.records import LogSnapshot
 
@@ -223,14 +226,15 @@ def logs(
         raise typer.BadParameter("name --run, --machine, --experiment or --job")
     if timeout and not follow:
         raise typer.BadParameter("--timeout bounds --follow")
-    runs: list[str | None] = (
-        [run_address(run, experiment) if run is not None else None]
-        if run is not None or machine is not None
-        else [r.record.id for r in standing(experiment, job=job)]
-    )
+    if run is not None and job is not None:
+        raise typer.BadParameter("select --run or --job")
+    if run is not None:
+        run = run_address(run, experiment)
+        experiment = None
+    server = _server()
 
-    def read(identity: str | None) -> LogSnapshot:
-        snapshot = read_logs(run=identity, machine=machine)
+    def read() -> LogSnapshot:
+        snapshot = server.logs(run=run, machine=machine, experiment=experiment, job=job)
         if not job_only:
             return snapshot
         return snapshot.model_copy(
@@ -242,31 +246,30 @@ def logs(
         )
 
     if not follow:
-        snapshots = [read(identity) for identity in runs]
-        sys.stdout.write("".join(render(snapshot) for snapshot in snapshots))
-        if not all(snapshot.complete for snapshot in snapshots):
+        snapshot = read()
+        sys.stdout.write(render(snapshot))
+        if not snapshot.complete:
             print("retained evidence only; --follow waits for the rest")
         return
     # Workers and the provisioner publish independently of this poll.
-    cursors = {identity: LogCursor() for identity in runs}
-    deadline = time.monotonic() + timeout if timeout else None
-    while True:
-        complete = True
-        for identity in runs:
-            left = None if deadline is None else deadline - time.monotonic()
-            if left is not None and left <= 0:
-                print("log time limit reached; incomplete")
-                return
-            snapshot = read(identity)
-            complete = complete and snapshot.complete
-            sys.stdout.write(cursors[identity].render(snapshot))
-        sys.stdout.flush()
-        if complete:
-            return
-        if deadline is not None and time.monotonic() >= deadline:
-            print("log time limit reached; incomplete")
-            return
-        time.sleep(1 if deadline is None else min(1, max(0, deadline - time.monotonic())))
+    cursor = LogCursor()
+    last_read = None
+    try:
+        with limit_time(timeout or None):
+            while True:
+                snapshot = read()
+                last_read = snapshot.observed_at
+                sys.stdout.write(cursor.render(snapshot))
+                sys.stdout.flush()
+                if snapshot.complete:
+                    break
+                time.sleep(remaining(1) or 0)
+    except TimeoutError:
+        if not timeout:
+            raise
+        print("log time limit reached; incomplete")
+    if last_read is not None:
+        _print_read_time(last_read)
 
 
 @app.command()
@@ -318,6 +321,7 @@ def pools() -> None:
 
     overview = _server().overview()
     show_pools(overview.pools, overview.machines, overview.default_target)
+    _print_read_time(overview.observed_at)
 
 
 @app.command()
@@ -335,6 +339,7 @@ def ondemands() -> None:
         {},
         overview.rental_requests,
     )
+    _print_read_time(overview.observed_at)
 
 
 @app.command()
@@ -344,7 +349,7 @@ def limits() -> None:
     snapshot = _server().limits()
     for limit in snapshot.limits:
         print(f"{limit.experiment}  {limit.format_committed(show_limit=True)}")
-    print(f"read at {snapshot.observed_at.astimezone(UTC):%Y-%m-%d %H:%M:%S} UTC")
+    _print_read_time(snapshot.observed_at)
 
 
 @limit_app.command("set")
@@ -416,20 +421,23 @@ def machines(
     """List machines: added ones, and rented ones with their window and cost."""
     from etude.launch.listing import show_machines
 
-    show_machines(_server().machines(ended=all).machines)
+    snapshot = _server().machines(ended=all)
+    show_machines(snapshot.machines)
+    _print_read_time(snapshot.observed_at)
 
 
 @app.command()
 @kind(Kind.read)
 def providers() -> None:
     """List the accounts that supply machines."""
-    known_providers = _server().overview().providers
-    for known in known_providers:
+    overview = _server().overview()
+    for known in overview.providers:
         parts = [known.name, known.kind, f"storage {known.storage}"]
         if known.unit != "usd":
             rate = Decimal(0) if known.usd_per_unit is None else known.usd_per_unit
             parts.append(f"${rate}/{known.unit.upper()}")
         print(*parts, sep="  ")
+    _print_read_time(overview.observed_at)
 
 
 @provider_app.command("set")
@@ -473,9 +481,10 @@ def provider_set(
 @kind(Kind.read)
 def storages() -> None:
     """List the places in buckets where records are kept."""
-    places = _server().overview().storages
-    for place in places:
+    overview = _server().overview()
+    for place in overview.storages:
         print(place.name, place.uri, place.region or "-", sep="  ")
+    _print_read_time(overview.observed_at)
 
 
 @storage_app.command("add")
@@ -730,3 +739,9 @@ def usage(
         received = sum(event.received_bytes for event in these)
         reused = sum(event.reused_bytes for event in these)
         print(f"{purpose}: received {received} bytes, reused {reused} bytes")
+    if report.observed_at is None:
+        print("no retained transfer observations")
+    else:
+        print(
+            f"last transfer observed at {report.observed_at.astimezone(UTC):%Y-%m-%d %H:%M:%S} UTC"
+        )

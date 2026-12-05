@@ -37,6 +37,7 @@ from etude.launch.records import (
     Launch,
     LaunchRequest,
     LogChunk,
+    LogSelection,
     LogSnapshot,
     LogStream,
     Machine,
@@ -1167,7 +1168,15 @@ class PostgresLauncherStore(LauncherStore):
         except LauncherError as error:
             raise EtudeError("run_not_started", 409, detail=str(error)) from error
 
-    def run_logs(self, at: datetime, *, run: str | None, machine: str | None) -> LogSnapshot:
+    def run_logs(
+        self,
+        at: datetime,
+        *,
+        run: str | None,
+        machine: str | None,
+        experiment: str | None,
+        job: str | None,
+    ) -> LogSnapshot:
         """Retained evidence only: Web reaches no machine or bucket to refresh it."""
         if run is not None:
             known = self._db.execute(
@@ -1182,10 +1191,9 @@ class PostgresLauncherStore(LauncherStore):
             and self._record(Machine, f"{_MACHINES} WHERE m.name=%s", machine) is None
         ):
             raise EtudeError("machine_not_found", 404, detail=f"no machine named {machine!r}")
-        return Scheduler(self, {}, clock=lambda: at).logs(run=run, machine=machine)
-
-    def usage(self, *, run: str | None, machine: str | None) -> Usage:
-        return Scheduler(self, {}).usage(run=run, machine=machine)
+        return Scheduler(self, {}, clock=lambda: at).logs(
+            run=run, machine=machine, experiment=experiment, job=job
+        )
 
     def provisioner_status(self, at: datetime, *, work_waiting: bool | None) -> ProvisionerStatus:
         # An unscoped page probes the queue only when the heartbeat is stale.
@@ -1387,13 +1395,14 @@ class PostgresLauncherStore(LauncherStore):
             )
         )
 
-    def launches(self, run: str) -> tuple[Launch, ...]:
+    def launches(self, runs: Sequence[str]) -> tuple[Launch, ...]:
         return tuple(
             Launch.model_validate(body)
             for (body,) in self._db.execute(
-                """SELECT l.body FROM launches l JOIN launch_runs r ON l.id=r.launch
-                   WHERE r.run=%s ORDER BY (l.body ->> 'created_at')::timestamptz,l.id""",
-                (run,),
+                """SELECT l.body FROM launches l JOIN (
+                       SELECT DISTINCT launch FROM launch_runs WHERE run=ANY(%s)
+                   ) r ON l.id=r.launch ORDER BY (l.body ->> 'created_at')::timestamptz,l.id""",
+                (list(runs),),
             )
         )
 
@@ -2031,13 +2040,53 @@ class PostgresLauncherStore(LauncherStore):
             ),
         )
 
-    def transfers(self) -> tuple[Transfer, ...]:
-        return tuple(
-            Transfer.model_validate({**body, "id": identity, "observed_at": at})
-            for identity, at, body in self._db.execute(
-                "SELECT id,observed_at,body FROM transfers ORDER BY observed_at,id"
+    def usage(self, *, run: str | None = None, machine: str | None = None) -> Usage:
+        """Select only matching transfers and attribute older events by their session."""
+        explicit = "nullif(t.body ->> 'machine','')"
+        session = "t.body ->> 'session'"
+        effective = f"coalesce({explicit},s.machine)"
+        args: tuple[object, ...] = ()
+        if run is not None:
+            # Each side can use its own index. Shared events belong to sessions,
+            # never to each run that used the session.
+            selected = f"""
+                SELECT t.* FROM transfers t WHERE t.body ->> 'run'=%s
+                UNION ALL
+                SELECT t.* FROM (
+                    SELECT DISTINCT session FROM launcher_attempts WHERE run=%s
+                ) a JOIN transfers t ON ({session})=a.session
+                WHERE t.body ->> 'run' IS NULL
+            """
+            args = (run, run)
+        elif machine is not None:
+            selected = f"""
+                SELECT t.* FROM transfers t WHERE {explicit}=%s
+                UNION ALL
+                SELECT t.* FROM sessions m JOIN transfers t ON ({session})=m.id
+                WHERE m.machine=%s AND {explicit} IS NULL
+            """
+            args = (machine, machine)
+        else:
+            selected = "SELECT * FROM transfers"
+        where = ""
+        if run is not None and machine is not None:
+            where = f"WHERE {effective}=%s"
+            args += (machine,)
+        events: list[Transfer] = []
+        shared: list[Transfer] = []
+        observed_at = None
+        for identity, at, body, owner in self._db.execute(
+            f"""SELECT t.id,t.observed_at,t.body,{effective} FROM ({selected}) t
+                LEFT JOIN sessions s ON s.id=({session})
+                {where} ORDER BY t.observed_at,t.id""",
+            args,
+        ):
+            observed_at = at
+            event = Transfer.model_validate(
+                {**body, "id": identity, "observed_at": at, "machine": owner}
             )
-        )
+            (shared if run is not None and event.run is None else events).append(event)
+        return Usage(events=tuple(events), shared_events=tuple(shared), observed_at=observed_at)
 
     def last_delivery(self, attempt: str) -> datetime | None:
         row = self._db.execute(
@@ -2076,6 +2125,51 @@ class PostgresLauncherStore(LauncherStore):
             for (body,) in self._db.execute(
                 f"SELECT {_DIAGNOSTIC_BODY} FROM diagnostics ORDER BY {order} LIMIT %s",
                 (recent,),
+            )
+        )
+
+    def log_selection(self, runs: Sequence[str], machine: str | None) -> LogSelection:
+        if machine is not None:
+            sessions = self._records(
+                Session, f"{_SESSIONS} WHERE w.machine=%s ORDER BY w.seq", machine
+            )
+            if not sessions:
+                self.machine(machine)
+            return LogSelection(sessions=sessions)
+        if not runs:
+            return LogSelection()
+        launches = self.launches(runs)
+        attempts = self._records(
+            RunAttempt,
+            "SELECT * FROM launcher_attempts WHERE run=ANY(%s) ORDER BY session,position",
+            list(runs),
+        )
+        sessions = self._records(
+            Session,
+            f"""{_SESSIONS} JOIN (
+                    SELECT session FROM launch_sessions WHERE launch=ANY(%s)
+                    UNION SELECT unnest(%s::text[])
+                ) selected ON selected.session=w.id ORDER BY w.seq""",
+            [launch.id for launch in launches],
+            sorted({attempt.session for attempt in attempts}),
+        )
+        return LogSelection(launches=launches, sessions=sessions, attempts=attempts)
+
+    def log_diagnostics(self, selection: LogSelection) -> tuple[Diagnostic, ...]:
+        return tuple(
+            Diagnostic.model_validate(body)
+            for (body,) in self._db.execute(
+                f"""SELECT {_DIAGNOSTIC_BODY} FROM diagnostics
+                   WHERE body ->> 'launch'=ANY(%s) OR (
+                       body ->> 'session'=ANY(%s) AND
+                       (body ->> 'attempt' IS NULL OR body ->> 'attempt'=ANY(%s))
+                   )
+                   ORDER BY (body ->> 'observed_at')::timestamptz,id""",
+                (
+                    [launch.id for launch in selection.launches],
+                    [session.id for session in selection.sessions],
+                    [attempt.id for attempt in selection.attempts],
+                ),
             )
         )
 

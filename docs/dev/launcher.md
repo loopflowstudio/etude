@@ -52,6 +52,7 @@ etude logs --run sweep/baseline@7                     # retained evidence, from 
 etude logs --run sweep/baseline@7 --follow --timeout 60
 etude logs --run sweep/baseline@7 --job-only     # the job's output alone
 etude logs --machine MACHINE
+etude logs --experiment sweep --job baseline
 ```
 
 A run log includes launch preparation, shared machine startup, every execution
@@ -83,17 +84,19 @@ identity is a conflict; an unresolved acquisition remains fenced until confirmed
 refused or deleted. A new launch ID cannot bypass that fence. `LaunchError.launch`
 and `.runs` identify the retained evidence when admission fails.
 
-`etude logs` is a read: one HTTP request (`GET /api/logs`) to Etude Server
-returning retained `log_streams`, `attempts` console tails and `diagnostics`
-with each stream's collection time, with no provider or bucket call behind it.
+`etude logs` makes one HTTP request (`GET /api/logs`) to Etude Server,
+including when an experiment or job selects several runs. The server returns
+one snapshot of retained `log_streams`, `attempts` console tails and
+`diagnostics`, with shared launch and session evidence shown once. It stamps
+the snapshot and each collected stream without calling a provider or bucket.
 For bucket journals, the provisioner retains new job output at most every 30
 seconds and final output when the session ends. Collection uses the supply's
 `log_seconds`, or 30 seconds without one. In a pool without storage, the
 worker publishes a bounded job console directly to Etude Server. Startup and
-worker logs remain on the host. `--follow` is the
-wait: it polls Etude Server incrementally until the snapshot is complete, with
-no time limit unless `--timeout 30` bounds it. Use `--job-only --follow` to
-wait for the jobs' final output without waiting for startup or worker logs.
+worker logs remain on the host. `--follow` polls the same selection until the
+snapshot is complete, with no time limit unless `--timeout 30` bounds it. Use
+`--job-only --follow` to wait for the jobs' final output without waiting for
+startup or worker logs.
 Follow uses positions in each sanitized producer, stops at its time limit,
 and never schedules or retries work. It prints new evidence without
 replaying already seen output. Job exit alone does not close startup or cleanup
@@ -849,8 +852,9 @@ session id.
 
 Each command declares `Kind.read`, `Kind.ask` or `Kind.wait` beside its
 definition in `cli.py`. Every remote read is exactly one HTTP request to Etude
-Server with zero provider or bucket calls behind it, and prints the server's
-freshness timestamp (`observed_at` or `offer_observed_at`).
+Server with zero provider or bucket calls behind it. The answer states when
+Etude Server read the snapshot, collected the offer or last retained a
+transfer observation, depending on the command.
 
 | Kind | Commands | Allowed dependency | Expected result |
 | --- | --- | --- | --- |
@@ -889,9 +893,10 @@ credentials.
 
 The counting tests serve a bench's Postgres database over loopback. They pin
 one HTTP request for status, run history, inventories, usage, limits, cached
-availability and single-run logs, with zero provider or bucket calls. The
-provisioner pass is measured separately with one and ten active rentals.
-Finished history and refusal tests also check the Postgres index plans.
+availability, and logs scoped to one or many runs, with zero provider or bucket
+calls. Filtered live logs take nine SQL statements for one or ten active
+rentals. The provisioner pass is measured separately. Tests also check the
+Postgres index plans for scoped usage, finished history and refusals.
 
 `etude --help` loads eight `etude.*` modules, `etude pools` loads 36, and
 `etude worker` loads 41. The client loads no scheduler, provisioner or database
@@ -1367,8 +1372,9 @@ most 20 followed by `and N more`. The CLI prints `StorageUnavailable` as one
 line, here and for `report --source`.
 
 `etude usage --run RUN` reads retained Postgres `transfers` in one HTTP request
-(`GET /api/usage`). `observed_at` is the latest included event timestamp, not a
-claim that remote evidence is current. The provisioner's ordinary tick retains
+(`GET /api/usage`). Postgres selects matching events by run or machine before
+returning them. The CLI's `last transfer observed at` is the latest included
+event timestamp, not a claim that remote evidence is current. The provisioner's ordinary tick retains
 session events; the read never refreshes them and contacts no worker, provider
 or artifact store. Failed worker downloads and bootstrap runtime reads remain
 in session evidence when publication succeeds. Laptop downloads, including

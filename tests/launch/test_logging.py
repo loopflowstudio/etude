@@ -803,7 +803,7 @@ def test_failure_after_atomic_admission_does_not_relabel_it_as_failed_admission(
     with pytest.raises(LaunchError, match="run admitted; delivery unconfirmed"):
         b.scheduler.launch(RunRequest(id="admitted", job=job()), rent="l4")
     assert b.store.run("admitted").id == "admitted"
-    assert b.store.launches("admitted")[0].state == "admitted"
+    assert b.store.launches(("admitted",))[0].state == "admitted"
     with pytest.raises(LauncherError, match="already admitted"):
         b.scheduler.launch(RunRequest(id="admitted", job=job()), rent="l4")
     assert b.service.creates == 1

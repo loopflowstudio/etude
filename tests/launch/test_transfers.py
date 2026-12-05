@@ -614,7 +614,7 @@ def test_usage_reports_collected_transfers_without_reaching_the_worker(
     )
     monkeypatch.setattr(b.service, "observe", journal.observe)
     b.run(1)
-    failed = b.scheduler.usage()
+    failed = b.store.usage()
     assert [(e.status, e.received_bytes) for e in failed.events if e.purpose == "source"] == [
         (403, 0)
     ]
@@ -673,9 +673,9 @@ def test_usage_reports_collected_transfers_without_reaching_the_worker(
     published = http.objects["/" + root + "out/usage.jsonl"]
     # Collection must cross the ordinary scheduler observation path, twice.
     b.run(1)
-    collected = b.scheduler.usage()
+    collected = b.store.usage()
     b.run(1)
-    replayed = b.scheduler.usage()
+    replayed = b.store.usage()
     assert len(replayed.events) == len({e.id for e in replayed.events})
     assert {e.id for e in collected.events} <= {e.id for e in replayed.events}
     collected_ids = {e.id for e in collected.events}
@@ -700,8 +700,8 @@ def test_usage_reports_collected_transfers_without_reaching_the_worker(
             second_run = client.usage(run=runs[1])
             machine = client.usage(machine=first.machine)
         api_counts = counting.snapshot()
-    assert cli_counts == Counts(http=1, database=6)
-    assert api_counts == Counts(http=4, database=22)
+    assert cli_counts == Counts(http=1, database=4)
+    assert api_counts == Counts(http=4, database=16)
     assert (http.requests, http.posts, http.received) == before
     assert not err
     assert Usage.model_validate_json(out.splitlines()[0]) == first_run

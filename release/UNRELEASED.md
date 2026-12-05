@@ -53,6 +53,8 @@ to `ETUDE_SERVER_URL`. Standalone local commands (`check`, `smoke`, `train`,
   renting). Every read command (`status`, `runs`, `logs`, `machines`, `limits`,
   `availability`, `usage`, `pools`, `ondemands`, `providers`, `storages`) is
   one HTTP request to Etude Server with no provider or bucket calls behind it.
+  This includes logs for a whole experiment or job. Reads show the snapshot
+  time or when their retained evidence was last observed.
   `etude availability` reads the cached offer refreshed by the provisioner;
   `etude fetch` asks the server where the latest attempt delivered its files
   and reads and verifies the named file using your laptop's own S3/R2

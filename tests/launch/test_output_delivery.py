@@ -160,7 +160,7 @@ def test_transfer_retention_runs_on_the_invoking_database_thread_with_its_deadli
         observe(database.retain_transfer_json),
     ):
         courier._put_outputs(outputs, "study", "a1")
-    events = database.transfers()
+    events = database.usage().events
     assert len(events) == 4 and all(event.completed for event in events)
     assert all(
         (event.session, event.run, event.attempt) == ("session", "study", "a1") for event in events

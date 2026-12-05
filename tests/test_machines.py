@@ -1664,7 +1664,9 @@ def test_thin_cli_configures_and_lists_through_etude_server(
         assert "default: pool mini, rent none\n" in out
         assert "demo  limited to $2.00" in out
         assert "demo  $0.00 of $2.00 committed\nread at " in out
-        assert out.endswith("mini-host  mini  unavailable, owned, $0.00 committed, never expires\n")
+        assert (
+            "mini-host  mini  unavailable, owned, $0.00 committed, never expires\nread at " in out
+        )
 
         (stored,) = pool.scheduler.pools()
         assert (stored.off, stored.startup_seconds) == (True, 30)
@@ -1763,6 +1765,35 @@ def test_thin_cli_reads_and_asks_about_runs_through_etude_server(
             f"GET /api/runs?run={named}&run={quote(waiting, safe='')}",
             f"GET /api/outputs?run={named}",
         ]
+
+
+def test_filtered_logs_read_finished_joined_runs_and_share_launch_evidence(
+    postgres: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        job = Job(command="echo selected", max_hours=1, experiment="study", name="base")
+        selected = client.launch(job.runs(0, 1), "mini")
+        other = Job(command="echo unrelated", max_hours=1, experiment="study", name="other")
+        (unselected,) = client.launch(other, "mini")
+        _until(
+            pool.step, lambda: all(client.logs(run=run).settled for run in (*selected, unselected))
+        )
+        capsys.readouterr()
+
+        assert main(["logs", "--experiment", "study", "--job", "base"]) == 0
+        out = capsys.readouterr().out
+        assert out.count("\nselected\n") == 2 and "\nunrelated\n" not in out
+        assert out.count("\n[snapshot ") == 1 and "; observed=" in out
+        assert sum(line.startswith("launch ") for line in out.splitlines()) == 1
+        follow = ["logs", "--experiment", "study", "--job", "base", "--job-only", "--follow"]
+        assert main([*follow, "--timeout", "5"]) == 0
+        out = capsys.readouterr().out
+        assert out.count("\nselected\n") == 2 and "\nunrelated\n" not in out
+        assert out.splitlines()[-1].startswith("read at ")
+        assert "log time limit reached" not in out
 
 
 def test_thin_rent_is_an_ask_the_provisioner_settles_once(
