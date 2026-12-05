@@ -22,7 +22,7 @@ dependencies = [
 Repository = "https://github.com/loopflowstudio/etude"
 
 [project.optional-dependencies]
-controller = ["boto3>=1.35,<2", "websockets>=15,<17"]
+controller = ["websockets>=15,<17"]
 server = [
     "psycopg[binary,pool]>=3.2,<4",
     "alembic>=1.14,<2",
@@ -42,7 +42,6 @@ dev = [
     "pytest>=8,<10",
     "mypy>=1.15,<3",
     "ruff>=0.11,<1",
-    "moto[s3]>=5,<6",
     "etude-sdk[controller,server]",
 ]
 

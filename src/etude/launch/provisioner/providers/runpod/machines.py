@@ -24,7 +24,7 @@ from etude.launch.provisioner.providers.runpod.api import PodFact, PodIdentity, 
 from etude.launch.provisioner.providers.startup import Startup
 from etude.launch.records import GPU, Hardware, MachineTemplate, Offer, Provider, Session
 from etude.launch.records import STOCK_IMAGE as DEFAULT_IMAGE
-from etude.launch.storage.s3 import Bucket
+from etude.s3 import Bucket
 
 _LEDGER_LAG = timedelta(hours=6)
 

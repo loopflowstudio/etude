@@ -18,7 +18,7 @@ from etude.launch.provisioner.providers.package import (
     program_archive,
 )
 from etude.launch.records import Image
-from etude.launch.storage.s3 import Bucket
+from etude.s3 import Bucket
 from etude.spec import Record
 from etude.storage_timeout import storage_environment
 

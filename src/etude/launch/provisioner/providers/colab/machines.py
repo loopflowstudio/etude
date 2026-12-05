@@ -34,7 +34,7 @@ from etude.launch.provisioner.providers.colab.api import (
 )
 from etude.launch.provisioner.providers.startup import Boot, Startup
 from etude.launch.records import MachineTemplate, Offer, affordable_seconds, provider_unit
-from etude.launch.storage.s3 import AlreadyThere, Bucket
+from etude.s3 import AlreadyThere, Bucket
 from etude.spec import Record
 
 UNIT = provider_unit("colab")

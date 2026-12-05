@@ -22,10 +22,10 @@ from urllib.request import Request
 
 import pytest
 
+from etude.aws import Keys
 from etude.cli import main
 from etude.errors import LauncherError
 from etude.launch import logging, source
-from etude.launch.aws import Keys
 from etude.launch.database import launcher_file
 from etude.launch.environment import install
 from etude.launch.errors import LaunchError
@@ -53,13 +53,13 @@ from etude.launch.schemas import (
 from etude.launch.storage.bucket import BucketJournal
 from etude.launch.storage.disk import DirectoryJournal
 from etude.launch.storage.files import write
-from etude.launch.storage.s3 import Bucket, Grant, PostForm
-from etude.launch.storage.transport import HTTPReply
 from etude.launch.worker import courier as courier_module
 from etude.launch.worker.courier import Courier
 from etude.launch.worker.main import work
 from etude.push import AttemptContext, ServerGrantTarget
+from etude.s3 import Bucket, Grant, PostForm
 from etude.spec import RunRequest
+from etude.transport import HTTPReply
 from tests.launch.counting import Counting, Counts, job_text
 from tests.launch.fake import Clock, FakeService, bench, open_database
 from tests.launch.test_runpod_machines import Storage as MemoryStorage
@@ -468,14 +468,14 @@ def test_worker_leaves_cleanup_to_parent_only_when_explicit(
         status = 200
         headers: dict[str, str] = {}
 
-    def read(request: Request, *, timeout: float, context: object) -> _Response:
+    def read(request: Request, *, timeout: float | None, redirect: bool, proxy: bool) -> _Response:
         return _Response(b"{}")  # malformed bootstrap fails before a receipt or user code
 
     def delete(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
         deleted.touch()
         return subprocess.CompletedProcess([], 0)
 
-    monkeypatch.setattr("urllib.request.urlopen", read)
+    monkeypatch.setattr("etude.transport.open_http", read)
     monkeypatch.setattr(subprocess, "run", delete)
     with pytest.raises(ValueError, match="Bootstrap"):
         work(None, "https://fixture/bootstrap", tmp_path, cleanup)
@@ -746,8 +746,10 @@ def test_bootstrap_failure_remains_readable_after_deletion_and_restart(
         def poll(self) -> int | None:
             return None
 
-    def download(url: str, *, timeout: float) -> io.BytesIO:
-        return io.BytesIO(b"package")
+    def download(
+        method: str, url: str, body: bytes | None, headers: dict[str, str], *, redirect: bool
+    ) -> HTTPReply:
+        return HTTPReply(200, b"package")
 
     def install(code: bytes) -> Path:
         if failure == "install":
@@ -812,11 +814,7 @@ def test_bootstrap_failure_remains_readable_after_deletion_and_restart(
     monkeypatch.setattr(subprocess, "Popen", start)
     monkeypatch.setattr(pod, "_start_ssh", lambda: None)
     monkeypatch.setattr(bootstrap, "ensure_uv", lambda: None)
-    monkeypatch.setattr(
-        bootstrap,
-        "send",
-        lambda method, url, body, headers: HTTPReply(200, download(url, timeout=60).read()),
-    )
+    monkeypatch.setattr(bootstrap, "send_http", download)
     monkeypatch.setattr(bootstrap, "install", install)
     monkeypatch.setattr(pod.GuardianAPI, "delete_self", delete)
     monkeypatch.setattr(logging, "open_http", upload)

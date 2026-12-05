@@ -14,8 +14,8 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
+from etude.aws import Keys
 from etude.cli import main
-from etude.launch.aws import Keys
 from etude.launch.database import upgrade
 from etude.launch.errors import Refused
 from etude.launch.provisioner.machines import MachineRequest
@@ -23,8 +23,8 @@ from etude.launch.provisioner.providers.ec2.api import EC2API
 from etude.launch.provisioner.providers.ec2.machines import EC2Machines
 from etude.launch.provisioner.providers.host import fetch_boot, user_data
 from etude.launch.records import BootstrapLinks, MachineTemplate
-from etude.launch.storage.s3 import Bucket
-from etude.launch.storage.transport import HTTPReply
+from etude.s3 import Bucket
+from etude.transport import HTTPReply
 from tests.launch.test_runpod_machines import Storage, signed_url_expiry
 
 
@@ -147,11 +147,16 @@ def test_availability_quotes_a_gpu_and_explains_quota_without_creating(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
-    for key in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
-        monkeypatch.setenv(key, "fixture")
+    for key in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+        monkeypatch.delenv(key, raising=False)
+    profile = tmp_path / "credentials"
+    profile.write_text("[lab]\naws_access_key_id = fixture\naws_secret_access_key = fixture\n")
+    monkeypatch.setenv("AWS_PROFILE", "lab")
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(profile))
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "config"))
     upgrade(tmp_path, development=True)
     region = Region()
-    monkeypatch.setattr("etude.launch.client._send", region)
+    monkeypatch.setattr("etude.launch.client.send_http", region)
     assert (
         main(
             [

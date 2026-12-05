@@ -219,12 +219,12 @@ def training_jobs() -> etude.TrainingJob[Config]:
     )
 ```
 
-Install `etude-sdk[controller]` for launching and S3/R2 bucket access. Set your
-bucket URI and inject bucket credentials and a provider key through your secret
-store. Quote first and set the experiment ceiling before renting.
+The base `etude-sdk` install includes S3/R2 bucket access and launching (add
+`etude-sdk[controller]` for Colab). Set your bucket URI and inject bucket
+credentials and a provider key through your secret store. Quote first and set
+the experiment ceiling before renting.
 
 ```sh
-uv add 'etude-sdk[controller]'
 export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo
 uv run etude run experiment.py --gpu L4 --quote
 uv run etude limit set --max-usd 5 experiment

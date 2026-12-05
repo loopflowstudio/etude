@@ -26,16 +26,16 @@ from tests.train.tracking import open_run
         (["run", "--help"], 8, ("numpy", "pydantic")),
         (
             ["sync", "--directory", "{directory}"],
-            20,  # run and job specification, out membership and Etude's home
-            ("boto3", "numpy", "etude.page", "etude.train.report"),
+            24,  # run and job specification, out membership, home and shared bucket modules
+            ("numpy", "etude.page", "etude.train.report"),
         ),
         (
             ["sync", "--directory", "{directory}", "--seal"],
             # etude.out, etude.stopping for Stopped, etude.train.state for saves and
             # etude.checkpoints for the records a run publishes, and
             # etude.identity for config and seed validation shared with the launcher.
-            27,
-            ("boto3", "etude.page", "etude.train.report"),
+            31,
+            ("etude.page", "etude.train.report"),
         ),
     ],
 )
@@ -58,8 +58,7 @@ def test_tracking_command_import_counts(
         text=True,
         timeout=20,
     )
-    # The directory holds no runs, so the report says so and fails.
-    assert done.returncode == (1 if "--source" in command else 0), done.stderr
+    assert done.returncode == 0, done.stderr
     modules = json.loads(done.stdout.splitlines()[-1])
     loaded = [name for name in modules if name.startswith("etude")]
     # Pin help and execution separately: help builds no records, sync loads no

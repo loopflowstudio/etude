@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -31,10 +32,12 @@ from etude.report import (
     Score,
     Series,
 )
-from etude.storage import DirectoryStorage
+from etude.run import sync
+from etude.s3 import BucketProvider, open_bucket
+from etude.storage import DirectoryStorage, storage_from_uri
 from etude.train.read import read_all
 from tests.experiments import experiment_file
-from tests.run.storage import MeasuredStorage
+from tests.run.storage import MeasuredStorage, MemoryBucket
 from tests.train.tracking import open_run
 
 LAB = """
@@ -141,6 +144,32 @@ def test_an_absent_experiment_names_the_ones_the_source_holds(
     elsewhere = experiment_file(tmp_path, "elsewhere")
     assert main(["report", str(elsewhere), "--source", str(tmp_path / "runs")]) == 1
     assert "it holds lab" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("provider", ["s3", "r2"])
+def test_report_exports_bucket_results_to_the_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: BucketProvider
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    for name in (
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "R2_ACCOUNT_ID",
+        "R2_ACCESS_KEY_ID",
+        "R2_SECRET_ACCESS_KEY",
+    ):
+        monkeypatch.setenv(name, "fixture")
+    bucket = MemoryBucket("bucket", "auto" if provider == "r2" else "us-east-1")
+    monkeypatch.setattr("etude.storage.open_bucket", partial(open_bucket, send=bucket))
+    uri = f"{provider}://bucket/runs"
+    runs = tmp_path / "runs"
+    trained(runs, "lab", "a")
+    assert sync(runs, storages=[storage_from_uri(uri)]) == {}
+    listed = bucket.list_pages
+
+    assert main(["report", "--experiment", "lab", "--source", uri]) == 0
+    assert "uPlot" in (tmp_path / "reports/lab.html").read_text(encoding="utf-8")
+    assert bucket.list_pages - listed == 1
 
 
 def test_a_report_names_the_eval_columns_its_panels_split_by() -> None:

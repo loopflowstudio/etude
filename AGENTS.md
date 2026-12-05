@@ -132,7 +132,8 @@ while runtime validation expects JSON text. Keep `provisioner/providers/runpod/h
 `provisioner/providers/vast/instance.py`,
 `provisioner/providers/watchdog.py`,
 `provisioner/providers/http.py`, `provisioner/providers/bootstrap.py`,
-`provisioner/providers/package.py`, `environment.py`, `tls.py` and `ssh_boot.py`
+`provisioner/providers/package.py`, `environment.py`, and `ssh_boot.py`, plus
+the top-level `tls.py` and `transport.py`,
 standard-library-only: each rental guardian must start before
 client dependency installation. The client and each job use separate environments.
 `logging.py` and top-level `storage_timeout.py` are also in the standard-library

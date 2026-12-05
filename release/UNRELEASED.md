@@ -2,15 +2,17 @@
 
 These notes help existing Etude users upgrade their experiments to the next release.
 
-## Standalone offline `etude report` removed
+## Single-file report export and live server reports
 
-`etude server` (hosted or with local embedded Postgres) is now the single
-report UI. The standalone offline `etude report` command, `--open` on
-`etude run`, folder `index.html` generation, the `~/.etude/pages/` page cache
-and static `reports/<experiment>.html` side-writes during `etude run` and
-`etude smoke` are removed.
+`etude report` exports one self-contained HTML file. Use `etude server` for
+live reports, either hosted or with local embedded Postgres. Folder reports,
+`index.html` generation, `--watch`, and the `~/.etude/pages/` cache are removed.
+`etude run` and `etude smoke` stop writing HTML automatically. Use `--open`
+with `etude report` to view the export in your browser.
 
 ```sh
+uv run etude report examples/prototype.py --open
+
 # Start a local server (see docs/tracking.md#etude-server for one-time key setup):
 uv run --extra server etude server run
 
@@ -24,12 +26,52 @@ uv run etude push run --root ~/.etude/track/prototype
 - `etude smoke` still validates `report()` and renders the page in memory
   through the same declaration pipeline as `etude server`, without writing HTML
   files.
-- `etude check` on a report-only file now suggests `etude push experiment FILE`.
 - Pushed files remain capped at 32 MiB; oversized files stay in the retained
   run directory or bucket (readable locally via `etude.statsdb` and
   `etude.train.read`) and are omitted from hosted reports.
 - Upgraders can delete any orphaned `~/.etude/pages/` cache and old
   `reports/*.html` files.
+
+## Unified TLS 1.3 S3/R2 storage without boto3
+
+```sh
+# S3 and R2 bucket access now work in the base install (no boto3 or controller extra)
+uv add etude-sdk
+uv run etude sync --directory ~/.etude/track --to s3://YOUR_BUCKET/runs
+uv run etude report experiment.py --source s3://YOUR_BUCKET/runs --open
+```
+
+```python
+from etude.storage import S3Storage, storage_from_uri
+
+store = storage_from_uri("r2://YOUR_BUCKET/runs")
+same = S3Storage("YOUR_BUCKET", "runs", provider="r2")
+```
+
+Tracking, reports, recovery and launching now use the same signed bucket
+requests. S3, R2 and Etude's AWS STS requests require TLS 1.3 and a trusted
+certificate. The base install includes bucket access and launching. Install
+`etude-sdk[controller]` for Colab. The boto3, botocore and s3transfer
+dependencies are gone.
+
+- **AWS credentials.** S3 and EC2 read environment keys, static profile keys,
+  `credential_process` and EC2 IMDSv2 directly. SSO, role and web-identity
+  credentials require AWS CLI v2. See [credential precedence and profile
+  settings](../docs/tracking.md#storage).
+- **R2 credentials.** Set `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and
+  `R2_SECRET_ACCESS_KEY`. Launcher grants also need `R2_API_TOKEN`.
+- **Endpoints and cache.** Dotted S3 buckets use the regional host with the
+  bucket name in the path. Their first read after upgrade uses the new cache
+  locator. Custom endpoints set by `AWS_ENDPOINT_URL` or
+  `AWS_ENDPOINT_URL_S3` are refused.
+- **Timeouts and retries.** `ETUDE_STORAGE_TIMEOUT_SECONDS`,
+  `ETUDE_STORAGE_BYTES_PER_SECOND` and the caller's deadline apply to
+  bucket requests. Reads and repeatable uploads make up to three attempts
+  on transient failures. `AWS_MAX_ATTEMPTS` no longer applies. An upload
+  can outlive `finish()` without holding Python open. See [storage outages
+  and recovery](../docs/dev/tracking.md#storage-outages-and-recovery).
+- **Python migration.** Replace `S3Storage(client=...)` with a bucket URI or
+  bucket name as shown above.
 
 ## TLS 1.3 floor, Ubuntu 26.04 stock image and SSH hardening
 
@@ -50,9 +92,10 @@ export LIUM_SSH_PUBLIC_KEY="$(cat ~/.ssh/id_ed25519.pub)"
   via `Runtime(python=...)` or shell commands must declare PyTorch in their
   project or pin the previous image as shown above. It still meets the TLS
   1.3 floor; its OpenSSL 3.0 lacks only the hybrid key-exchange group.
-- **TLS 1.3 required for rental and storage traffic.** Provider APIs, S3/R2
-  storage, log publication, Colab WebSockets and EC2/Lambda host `curl` calls
-  require TLS 1.3. Tracking and report reads through boto3 keep its defaults. Vast now
+- **TLS 1.3 required for rental and storage traffic.** Provider APIs, all S3/R2
+  storage (tracking, reports, sync, launcher, workers and guardians), Etude's
+  AWS STS calls, log publication, Colab WebSockets and EC2/Lambda host `curl`
+  calls require TLS 1.3. Vast now
   connects to `https://cloud.vast.ai/` for TLS 1.3 support. OpenSSL 3.5 offers
   the hybrid group `X25519MLKEM768` by default. The group the TLS handshake
   selects depends on what both peers support and prefer.
@@ -780,15 +823,15 @@ and print `server:` links.
   checkpoint reused its ordinal. The checkpoint list shows the latest save
   by wall time for each ordinal. Coverage credits the same sealed play as the
   report.
-- **Role-based extras.** `etude-sdk` base now includes DuckDB for evaluation
-  and `statsdb` queries. Install `etude-sdk[controller]` for launching and any
-  S3/R2 bucket access (including `storage_from_uri` and `etude sync`). Install
-  `etude-sdk[server]` on the server host
-  (Postgres and Alembic, with DuckDB from base). The old
+- **Role-based extras.** `etude-sdk` base now includes DuckDB and the S3/R2
+  storage client for evaluation, local reports, `storage_from_uri`, `etude sync`
+  and `etude report --source`. Install `etude-sdk[controller]` for the
+  controller role (adding Google Colab support). Install `etude-sdk[server]` on
+  the server host (Postgres and Alembic, with DuckDB and S3/R2 from base). The old
   `s3`, `eval`, `train` and `hanabi` extras are removed. Supply
   example libraries such as PyTorch and OpenSpiel in your project or via
   `uv run --with`.
-- **Etude Server replaces `etude view` and offline `etude report`.**
+- **Etude Server replaces `etude view`.**
   `uv add etude-sdk` gives terminal progress, local records and `etude.statsdb`
   queries. Start `etude server` and use `etude push run` (or
   `etude push run --root PATH_OR_URI`) to view runs that predate the server or
@@ -846,7 +889,7 @@ and print `server:` links.
 | Before | Now |
 | --- | --- |
 | `etude-sdk[eval]` | `etude-sdk` (DuckDB is in base) |
-| `etude-sdk[s3]` | `etude-sdk[controller]` (launcher + S3/R2 bucket access) |
+| `etude-sdk[s3]` | `etude-sdk` (S3/R2 bucket access is in base) |
 | `etude-sdk[train]`, `etude-sdk[hanabi]` | project dependencies or `uv run --with` |
 | `etude database status` / `etude database upgrade` | `etude controller` / `etude controller upgrade` (breaking rename; forwards to SSH controller) |
 | `etude server`, `server set`, `unset`, `run`, `ETUDE_SERVER_LOCAL` | `etude controller`, `controller set`, `unset`, `run`, `ETUDE_CONTROLLER_LOCAL` |
@@ -954,4 +997,5 @@ names what to use now.
 | `run.checkpoint_due(every)` | compare `run.at("running_hours")` with your own next mark |
 | `rent`, `terminate`, `availability`, `diagnostics` in `etude.launch.client` | the `etude rent`, `terminate` and `availability` commands; `logs(...).diagnostics` |
 | `Planned`, `PlannedPoint` report panels | removed; plot a schedule as a logged metric with `Series` |
-| `etude report ...`, `etude run --open` | `etude server run`, `etude push experiment FILE`, `etude push run [--root PATH_OR_URI]`; `etude.statsdb` and `etude.train.read` for direct offline reads |
+| `etude report FOLDER`, `etude report --watch`, `etude report --serve` | `etude server run` and `etude push experiment FILE` for live reports |
+| `etude run --open` | `etude run FILE`, then `etude report FILE --open` |

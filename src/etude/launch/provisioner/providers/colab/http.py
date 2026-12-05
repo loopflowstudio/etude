@@ -23,9 +23,9 @@ from etude.deadline import call, remaining
 from etude.errors import LauncherError
 from etude.launch.errors import ProviderUnavailable
 from etude.launch.provisioner.providers.http import MAX_REPLY_BYTES, send_to_provider
-from etude.launch.storage.transport import HTTPReply, Send
-from etude.launch.tls import describe_tls_error, tls_context
 from etude.spec import Record
+from etude.tls import describe_tls_error, tls_context
+from etude.transport import HTTPReply, Send
 
 if TYPE_CHECKING:
     from websockets.sync.client import ClientConnection

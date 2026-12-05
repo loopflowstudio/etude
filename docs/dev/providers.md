@@ -271,9 +271,12 @@ $ etude machines --all
 l4-41840a01c3b1  l4  deleted, g6.xlarge: L4 with at least 4 vCPUs, 16 GB, rented, ended 2026-11-17 19:31 UTC, ~$0.31
 ```
 
-EC2 uses the keys S3 storage already reads: `AWS_ACCESS_KEY_ID`,
-`AWS_SECRET_ACCESS_KEY` and, for a temporary role, `AWS_SESSION_TOKEN`. One
-identity then needs the bucket and these actions:
+EC2 uses the same [AWS credential resolver](../tracking.md#storage)
+(`etude.aws.Credentials`) that S3 storage reads: environment keys, active AWS
+profile, environment web identity, or EC2 IMDSv2.
+Etude reads static profile keys and runs `credential_process` directly.
+AWS CLI v2 supplies SSO, IAM role and web-identity credentials.
+One identity then needs the bucket and these actions:
 
 | Action | Used for |
 | --- | --- |
@@ -285,9 +288,10 @@ identity then needs the bucket and these actions:
 | `ec2:DescribeInstances`, `ec2:DescribeVolumes`, `ec2:TerminateInstances` | finding and deleting what was rented |
 
 EC2 uses the service-linked role `AWSServiceRoleForEC2Spot`. If the role
-is absent, the first spot request needs permission to create it. The bootstrap links are signed with the launcher's keys, so
-keys from a temporary role must outlive the rental: an SSO session that expires
-mid-rental breaks the machine's access to storage, though not its deletion.
+is absent, the first spot request needs permission to create it. Links and
+forms signed with temporary keys stop working when those keys expire, even if
+the launcher has since refreshed them. The launcher can still delete the
+machine with current credentials.
 
 `--gpu` is AWS's GPU name (`L4`, `A10G`, `T4`, `L40S`). You do not name an
 instance type: Etude rents the cheapest x86_64 type with exactly `--gpu-count`
@@ -625,10 +629,10 @@ Custom images need Python 3.12 on `PATH`. When `uv` is absent, boot fetches `uv`
 `741ff1f5742c5a4a25d2f829e8395355e43f7a5ae2ebc6368e9ae2df0efb69cf`
 before installing it. The guardian starts before either download.
 
-The launcher, its workers and guardians require TLS 1.3 for S3/R2 storage,
-provider APIs, log publication and Colab WebSockets (`etude.launch.tls`);
-`etude.storage` reads through boto3 keep its defaults. Host `curl` calls on EC2 and
-Lambda pass `--tlsv1.3`. OpenSSL 3.5 offers hybrid `X25519MLKEM768` by default,
+Every S3/R2 storage request (tracking, reports, sync, launcher, workers and
+guardians), Etude's AWS STS call, provider API, log publication and Colab WebSocket
+requires TLS 1.3 (`etude.tls`). Host `curl` calls on EC2 and Lambda pass
+`--tlsv1.3`. OpenSSL 3.5 offers hybrid `X25519MLKEM768` by default,
 and the group that the handshake selects depends on both peers. Etude uses
 the OpenSSL linked to the launcher or worker's Python.
 [OpenSSL 3.5 release notes](https://openssl-library.org/news/openssl-3.5-notes/)
@@ -725,8 +729,9 @@ through its inbox: its worker delivers its last files, the tail of its log and i
 receipt, then deletes the machine, and the launcher confirms the deletion once the receipt
 arrives, or at the rental's deadline. `etude wait` returns after that confirmation.
 
-The launcher needs its provider's keys and the storage's `AWS_ACCESS_KEY_ID` and
-`AWS_SECRET_ACCESS_KEY` from the configured secret manager. No secrets enter
+The launcher needs its provider's keys and the storage's credentials (from
+[AWS credential sources](../tracking.md#storage) or `R2_*` environment
+variables) from the configured secret manager. No secrets enter
 SQLite. An on-demand takes its provider's storage when added and keeps it. A storage
 cannot change; add another name. `ondemand image` affects future machines.
 

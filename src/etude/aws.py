@@ -1,0 +1,379 @@
+"""Resolve AWS credentials and sign requests with AWS Signature Version 4.
+
+Each Credentials instance owns one in-memory credential cache. Temporary
+credentials are renewed from their source under the caller's deadline.
+"""
+
+from __future__ import annotations
+
+import configparser
+import hashlib
+import hmac
+import math
+import os
+import re
+import shlex
+import subprocess
+import urllib.parse
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from threading import Lock
+from typing import Literal
+
+from pydantic import AliasChoices, AwareDatetime, Field
+
+from etude.deadline import limit_time, remaining
+from etude.errors import EtudeError
+from etude.spec import Record
+from etude.storage_timeout import StorageUnavailable
+from etude.transport import HTTPReply, Send, send_http
+
+_REFRESH_BEFORE = timedelta(minutes=5)
+_IMDS = "http://169.254.169.254/latest"
+_CONFIG = ("AWS_CONFIG_FILE", "~/.aws/config")
+_SHARED = ("AWS_SHARED_CREDENTIALS_FILE", "~/.aws/credentials")
+
+
+class Keys(Record):
+    access_key: str
+    secret_key: str = Field(repr=False)
+    session_token: str | None = Field(default=None, repr=False)
+
+
+def credentials_refused(reason: str) -> EtudeError:
+    return EtudeError(
+        "storage_credentials_refused",
+        401,
+        detail=reason,
+        fix=(
+            "refresh the bucket credentials (R2: R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY;"
+            " AWS: inject environment keys or run aws sso login)"
+        ),
+    )
+
+
+class Credentials:
+    """Lazily resolve keys, serializing renewal for concurrent readers."""
+
+    def __init__(self) -> None:
+        self._profile = _profile_name()
+        self._lock = Lock()
+        keys = _static_keys(
+            os.environ.get("AWS_ACCESS_KEY_ID"),
+            os.environ.get("AWS_SECRET_ACCESS_KEY"),
+            os.environ.get("AWS_SESSION_TOKEN"),
+        )
+        self._current = None if keys is None else _Lease(keys)
+
+    def keys(self) -> Keys:
+        current = self._current
+        if current is not None and current.fresh():
+            return current.keys
+        seconds = remaining()
+        if not self._lock.acquire(timeout=-1 if seconds is None else seconds):
+            raise TimeoutError("AWS credential resolution timed out")
+        try:
+            remaining()
+            current = self._current
+            if current is None or not current.fresh():
+                current = self._resolve()
+                if current.expires is not None and current.expires <= datetime.now(UTC):
+                    raise credentials_refused("AWS credential source returned expired keys")
+                self._current = current
+            return current.keys
+        finally:
+            self._lock.release()
+
+    def _resolve(self) -> _Lease:
+        fields = _profile_fields(self._profile)
+        keys = _static_keys(
+            fields.get("aws_access_key_id"),
+            fields.get("aws_secret_access_key"),
+            fields.get("aws_session_token"),
+        )
+        if keys is not None:
+            return _Lease(keys)
+        command = ["aws", "configure", "export-credentials", "--format", "process"]
+        cli_profile = f"AWS profile {self._profile!r} via AWS CLI v2"
+        if any(
+            field.startswith("sso_")
+            or field
+            in {"role_arn", "web_identity_token_file", "credential_source", "login_session"}
+            for field in fields
+        ):
+            return _credential_process(command + ["--profile", self._profile], cli_profile)
+        if process := fields.get("credential_process"):
+            return _profile_process(process)
+        if os.environ.get("AWS_WEB_IDENTITY_TOKEN_FILE") or os.environ.get("AWS_ROLE_ARN"):
+            # An explicit CLI --profile disables its environment web-identity source.
+            return _credential_process(command, cli_profile)
+        lease = _instance_role()
+        if lease is None:
+            raise credentials_refused("NoCredentialsError")
+        return lease
+
+
+@dataclass(frozen=True)
+class _Lease:
+    keys: Keys
+    expires: datetime | None = None
+
+    def fresh(self) -> bool:
+        return self.expires is None or self.expires > datetime.now(UTC) + _REFRESH_BEFORE
+
+
+class _CredentialReply(Record):
+    access_key: str = Field(alias="AccessKeyId", min_length=1)
+    secret_key: str = Field(alias="SecretAccessKey", min_length=1, repr=False)
+    session_token: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("SessionToken", "Token"),
+        min_length=1,
+        repr=False,
+    )
+    expires: AwareDatetime | None = Field(default=None, alias="Expiration")
+
+    def lease(self, source: str, *, temporary: bool = True) -> _Lease:
+        if temporary and (self.session_token is None or self.expires is None):
+            raise credentials_refused(f"{source}: incomplete temporary credentials")
+        return _Lease(
+            checked_keys(self.access_key, self.secret_key, self.session_token),
+            self.expires,
+        )
+
+
+def _static_keys(access: str | None, secret: str | None, token: str | None) -> Keys | None:
+    if access and secret:
+        return checked_keys(access, secret, token or None)
+    if access or secret or token:
+        raise credentials_refused("PartialCredentialsError")
+    return None
+
+
+def checked_keys(access: str, secret: str, token: str | None) -> Keys:
+    # HTTP header errors can include the rejected value. Validate before signing.
+    if not all(value.isascii() and value.isprintable() for value in (access, token) if value):
+        raise credentials_refused("invalid access key ID or session token")
+    return Keys(access_key=access, secret_key=secret, session_token=token)
+
+
+def _profile_name() -> str:
+    return os.environ.get("AWS_PROFILE") or os.environ.get("AWS_DEFAULT_PROFILE") or "default"
+
+
+def aws_region(explicit: str | None = None) -> str:
+    region = explicit or os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION")
+    if not region:
+        settings = _config_profile(_read_config(*_CONFIG), _profile_name())
+        region = settings.get("region") or "us-east-1"
+    if not re.fullmatch(r"[a-z0-9-]+", region):
+        raise EtudeError("invalid_aws_region", 422)
+    return region
+
+
+def _read_config(variable: str, default: str) -> configparser.ConfigParser:
+    config = configparser.ConfigParser(interpolation=None)
+    try:
+        with Path(os.environ.get(variable) or default).expanduser().open() as stream:
+            config.read_file(stream)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, RuntimeError, configparser.Error):
+        raise credentials_refused(f"cannot read {variable}") from None
+    return config
+
+
+def _profile_fields(name: str) -> dict[str, str]:
+    fields = dict(_config_profile(_read_config(*_CONFIG), name))
+    shared = _read_config(*_SHARED)
+    if name in shared:
+        section = shared[name]
+        # Keep a partial shared-file key pair from borrowing a config secret.
+        if any(field in section for field in ("aws_access_key_id", "aws_secret_access_key")):
+            for field in ("aws_access_key_id", "aws_secret_access_key", "aws_session_token"):
+                fields.pop(field, None)
+        fields.update(section)
+    return fields
+
+
+def _config_profile(config: configparser.ConfigParser, name: str) -> Mapping[str, str]:
+    sections = (
+        ("default",)
+        if name == "default"
+        else (f"profile {name}", f'profile "{name}"', f"profile '{name}'")
+    )
+    for section in sections:
+        if section in config:
+            return config[section]
+    return {}
+
+
+class _ProcessReply(_CredentialReply):
+    version: Literal[1] = Field(alias="Version")
+
+
+def _profile_process(command: str) -> _Lease:
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        raise credentials_refused("invalid AWS credential_process command") from None
+    return _credential_process(argv, "AWS credential_process")
+
+
+def _credential_process(argv: list[str], source: str) -> _Lease:
+    timeout = remaining()
+    try:
+        result = subprocess.run(
+            argv,
+            check=True,
+            shell=False,
+            timeout=timeout,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+        )
+        parsed = _ProcessReply.model_validate_json(result.stdout)
+    except subprocess.TimeoutExpired:
+        raise TimeoutError(f"{source} timed out") from None
+    except (OSError, ValueError, IndexError, subprocess.CalledProcessError):
+        raise credentials_refused(f"{source} failed or returned invalid credentials") from None
+    return parsed.lease(source, temporary=parsed.expires is not None)
+
+
+def sts_request(
+    region: str, form: dict[str, str], keys: Keys, stamp: str, transmit: Send
+) -> HTTPReply:
+    host = f"sts.{region}.amazonaws.com"
+    body = urllib.parse.urlencode({"Version": "2011-06-15", **form}).encode()
+    headers = {"content-type": "application/x-www-form-urlencoded"}
+    signed = Signer(keys, region).request("POST", host, "/", stamp, "sts", body, None, headers)
+    return transmit("POST", signed.url, body, signed.headers)
+
+
+def _imds_send(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
+    # Never send a metadata token through a configured HTTP proxy or redirect.
+    return send_http(method, url, body, headers, proxy=False)
+
+
+def _instance_role() -> _Lease | None:
+    if os.environ.get("AWS_EC2_METADATA_DISABLED", "").lower() == "true":
+        return None
+    source = "EC2 IMDSv2"
+    try:
+        timeout = float(os.environ.get("AWS_METADATA_SERVICE_TIMEOUT", "1"))
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError
+    except ValueError:
+        raise credentials_refused(
+            "AWS_METADATA_SERVICE_TIMEOUT must be positive and finite"
+        ) from None
+    with limit_time(timeout):
+        try:
+            reply = _imds_send(
+                "PUT",
+                f"{_IMDS}/api/token",
+                b"",
+                {"X-aws-ec2-metadata-token-ttl-seconds": "60"},
+            )
+        except (OSError, StorageUnavailable):
+            return None
+        if reply.status != 200:
+            return None
+        try:
+            token = reply.body.decode("ascii").strip()
+            if not token or not token.isprintable():
+                raise ValueError
+            headers = {"X-aws-ec2-metadata-token": token}
+            url = f"{_IMDS}/meta-data/iam/security-credentials/"
+            role = _imds_send("GET", url, None, headers)
+            if role.status == 404:
+                return None
+            name = role.body.decode("ascii").strip()
+            if role.status != 200 or not re.fullmatch(r"[A-Za-z0-9_+=,.@-]+", name):
+                raise credentials_refused(f"{source}: unusable instance role")
+            reply = _imds_send("GET", url + urllib.parse.quote(name, safe=""), None, headers)
+            if reply.status != 200:
+                raise credentials_refused(f"{source}: HTTP {reply.status}")
+            return _CredentialReply.model_validate_json(reply.body).lease(source)
+        except TimeoutError:
+            raise
+        except (OSError, StorageUnavailable):
+            raise credentials_refused(f"{source}: no usable reply") from None
+        except ValueError:
+            raise credentials_refused(f"{source}: invalid credentials reply") from None
+
+
+def _hash(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def canonical_query(fields: dict[str, str]) -> str:
+    """SigV4 sorts the encoded fields and represents spaces as %20."""
+    encoded = sorted(
+        (urllib.parse.quote(name, safe=""), urllib.parse.quote(value, safe=""))
+        for name, value in fields.items()
+    )
+    return "&".join(f"{name}={value}" for name, value in encoded)
+
+
+class SignedRequest(Record):
+    url: str
+    headers: dict[str, str] = Field(repr=False)
+
+
+class Signer:
+    def __init__(self, keys: Keys, region: str) -> None:
+        self.keys, self.region = keys, region
+
+    def signing_key(self, day: str, service: str = "s3") -> bytes:
+        key = ("AWS4" + self.keys.secret_key).encode()
+        for part in (day, self.region, service, "aws4_request"):
+            key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+        return key
+
+    def signature(self, stamp: str, canonical_request: str, service: str = "s3") -> str:
+        scope = f"{stamp[:8]}/{self.region}/{service}/aws4_request"
+        to_sign = "\n".join(("AWS4-HMAC-SHA256", stamp, scope, _hash(canonical_request.encode())))
+        key = self.signing_key(stamp[:8], service)
+        return hmac.new(key, to_sign.encode(), hashlib.sha256).hexdigest()
+
+    def credential(self, stamp: str, service: str = "s3") -> str:
+        return f"{self.keys.access_key}/{stamp[:8]}/{self.region}/{service}/aws4_request"
+
+    def request(
+        self,
+        method: str,
+        host: str,
+        path: str,
+        stamp: str,
+        service: str,
+        body: bytes,
+        query: dict[str, str] | None,
+        extra: dict[str, str] | None,
+    ) -> SignedRequest:
+        headers = {"host": host, "x-amz-content-sha256": _hash(body), "x-amz-date": stamp}
+        if self.keys.session_token:
+            headers["x-amz-security-token"] = self.keys.session_token
+        headers.update({name.lower(): value for name, value in (extra or {}).items()})
+        names = sorted(headers)
+        text_query = canonical_query(query or {})
+        canonical = "\n".join(
+            (
+                method,
+                path,
+                text_query,
+                "".join(f"{name}:{headers[name].strip()}\n" for name in names),
+                ";".join(names),
+                headers["x-amz-content-sha256"],
+            )
+        )
+        headers["authorization"] = (
+            f"AWS4-HMAC-SHA256 Credential={self.credential(stamp, service)}, "
+            f"SignedHeaders={';'.join(names)}, "
+            f"Signature={self.signature(stamp, canonical, service)}"
+        )
+        url = f"https://{host}{path}" + (f"?{text_query}" if query else "")
+        del headers["host"]
+        return SignedRequest(url=url, headers=headers)

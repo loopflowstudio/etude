@@ -13,17 +13,17 @@ from pathlib import Path
 
 import pytest
 
+from etude.aws import Keys
 from etude.deadline import limit_time, remaining
-from etude.launch.aws import Keys
 from etude.launch.records import Output
 from etude.launch.records import Storage as Place
 from etude.launch.schemas import AttemptRecord, Finished, Packet, Work
 from etude.launch.storage.bucket import BucketJournal
-from etude.launch.storage.s3 import Bucket, Grant, PostForm
-from etude.launch.storage.transport import HTTPReply, attribute, emit, observe
 from etude.launch.worker import courier as delivery
 from etude.launch.worker.courier import Courier
+from etude.s3 import Bucket, Grant, PostForm
 from etude.storage_timeout import StorageUnavailable
+from etude.transport import HTTPReply, attribute, emit, observe
 from tests.launch.fake import open_database
 from tests.launch.test_runpod_machines import Storage
 

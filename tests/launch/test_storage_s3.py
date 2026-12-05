@@ -3,21 +3,27 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
-from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from etude.launch.aws import Keys
+from etude.aws import Keys
+from etude.cache import Cache
+from etude.errors import EtudeError
 from etude.launch.records import Storage as Place
 from etude.launch.schemas import Work
 from etude.launch.storage.bucket import BucketJournal
-from etude.launch.storage.s3 import AlreadyThere, Bucket, Denied, open_bucket, post
-from etude.launch.storage.transport import HTTPReply
+from etude.launch.worker.courier import _Folder
+from etude.s3 import AlreadyThere, Bucket, Denied, Grant, open_bucket, post
 from etude.spec import Input
+from etude.storage import S3Storage, store_identity
 from etude.storage_timeout import StorageUnavailable
+from etude.transport import HTTPReply
+from tests.run.storage import MemoryBucket
 
 # From "Signature Calculations for the Authorization Header" in the S3 API reference.
 KEYS = Keys(
@@ -97,6 +103,65 @@ def test_a_reading_link_is_signed_as_amazon_documents() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("name", "endpoint"),
+    [
+        ("examplebucket", "https://examplebucket.s3.{region}.amazonaws.com"),
+        ("trial.data", "https://s3.{region}.amazonaws.com/trial.data"),
+    ],
+)
+def test_bucket_resigns_for_aws_region_hint(name: str, endpoint: str) -> None:
+    storage = Storage(
+        [
+            HTTPReply(status=301, body=b"", headers={"x-amz-bucket-region": "us-west-2"}),
+            HTTPReply(status=200, body=b"weights"),
+            HTTPReply(status=200, body=b"weights"),
+        ]
+    )
+    held = Bucket(name, "us-east-1", KEYS, storage, clock=lambda: WHEN)
+    assert held.get("model%?#") == held.get("model%?#") == b"weights"
+    assert [url for _, url, _, _ in storage.asked] == [
+        endpoint.format(region=region) + "/model%25%3F%23"
+        for region in ("us-east-1", "us-west-2", "us-west-2")
+    ]
+    assert "/us-west-2/s3/aws4_request" in storage.asked[1][3]["authorization"]
+
+
+def test_dotted_bucket_address_survives_links_forms_and_courier_grants(tmp_path: Path) -> None:
+    memory = MemoryBucket("trial.data", "us-west-2")
+    urls: list[str] = []
+
+    def send(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
+        urls.append(url)
+        if url == "https://sts.us-west-2.amazonaws.com/":
+            return HTTPReply(200, GRANTED)
+        return memory(method, url, body, headers)
+
+    held = Bucket("trial.data", "us-west-2", KEYS, send, clock=lambda: WHEN)
+    endpoint = "https://s3.us-west-2.amazonaws.com/trial.data"
+    until = WHEN + timedelta(hours=1)
+    grant = Grant.model_validate_json(held.grant("runs/", until, "trial").model_dump_json())
+    assert grant.form is not None and grant.form.url == endpoint
+    assert grant.bucket is not None and grant.bucket.host == "s3.us-west-2.amazonaws.com"
+    key = "model%?#.pt"
+    target = endpoint + "/runs/model%25%3F%23.pt"
+    _Folder(grant, send).write(key, io.BytesIO(b"weights"))
+    assert held.url("runs/" + key) == target
+    assert held.get_url("runs/" + key, until).partition("?")[0] == target
+    assert held.put_url("runs/" + key, until).partition("?")[0] == target
+    storage = S3Storage(held, "runs", cache=Cache(tmp_path / "cache"))
+    assert store_identity(storage) == endpoint + "/runs/"
+    assert storage.get(key) == b"weights"
+    assert storage.keys("") == [key]
+    assert urls[:-1] == ["https://sts.us-west-2.amazonaws.com/", target, target]
+    assert urls[-1].partition("?")[0] == endpoint
+
+
+def test_bucket_name_outside_one_dns_label_is_encoded_as_a_path_segment() -> None:
+    held = Bucket("name/with space", "us-west-2", KEYS)
+    assert held.url("model") == "https://s3.us-west-2.amazonaws.com/name%2Fwith%20space/model"
+
+
 def test_put_once_get_and_absence_mean_what_they_say() -> None:
     storage = Storage(
         replies=[HTTPReply(status=s, body=b"") for s in (200, 412, 404, 503, 503, 503)]
@@ -134,13 +199,23 @@ GRANTED = (
 )
 
 
-def test_an_s3_grant_bounds_sts_access_even_for_a_short_window() -> None:
+@pytest.mark.parametrize(
+    ("prefix", "resource"),
+    [
+        ("etude/r1/out/", "arn:aws:s3:::examplebucket/etude/r1/out/*"),
+        (
+            "etude/literal%?#*/${name}/",
+            "arn:aws:s3:::examplebucket/etude/literal%${?}#${*}/${$}{name}/*",
+        ),
+    ],
+)
+def test_an_s3_grant_bounds_sts_access_even_for_a_short_window(prefix: str, resource: str) -> None:
     storage = Storage([HTTPReply(status=200, body=GRANTED)])
     until = WHEN + timedelta(minutes=10)
-    grant = bucket(storage).grant("etude/r1/out/", until, "r1/with spaces")
+    grant = bucket(storage).grant(prefix, until, "r1/with spaces")
     assert grant.bucket is not None and grant.form is not None
     assert grant.bucket.keys == Keys(access_key="ASIA", secret_key="secret", session_token="token")
-    assert (grant.prefix, grant.bucket.host) == ("etude/r1/out/", "examplebucket.s3.amazonaws.com")
+    assert (grant.prefix, grant.bucket.host) == (prefix, "examplebucket.s3.amazonaws.com")
     ((method, url, body, headers),) = storage.asked
     assert (method, url) == ("POST", "https://sts.us-east-1.amazonaws.com/")
     assert "/us-east-1/sts/aws4_request" in headers["authorization"]
@@ -148,7 +223,7 @@ def test_an_s3_grant_bounds_sts_access_even_for_a_short_window() -> None:
     assert form["Action"] == "GetFederationToken" and form["DurationSeconds"] == "900"
     assert form["Name"] == "etude-r1withspaces"
     statement, cutoff = json.loads(form["Policy"])["Statement"]
-    assert statement["Resource"] == "arn:aws:s3:::examplebucket/etude/r1/out/*"
+    assert statement["Resource"] == resource
     assert "s3:DeleteObject" in statement["Action"] and "s3:GetObject" not in statement["Action"]
     assert cutoff == {
         "Effect": "Deny",
@@ -160,6 +235,7 @@ def test_an_s3_grant_bounds_sts_access_even_for_a_short_window() -> None:
     }
     policy = json.loads(base64.b64decode(grant.form.fields["policy"]))
     assert datetime.fromisoformat(policy["expiration"]) == until
+    assert ["starts-with", "$key", prefix] in policy["conditions"]
 
 
 def test_signed_link_expiry_is_relative_to_the_encoded_stamp() -> None:
@@ -207,7 +283,14 @@ def test_an_s3_grant_is_a_form_alone_when_sts_refuses_or_the_caller_holds_tempor
 
 def r2(storage: Storage, token: str | None = "cloudflare-token") -> Bucket:
     return Bucket(
-        "manabot", "auto", KEYS, storage, clock=lambda: WHEN, account="0123abcd", token=token
+        "manabot",
+        "auto",
+        KEYS,
+        storage,
+        clock=lambda: WHEN,
+        account="0123abcd",
+        token=token,
+        provider="r2",
     )
 
 
@@ -237,9 +320,8 @@ def test_an_r2_grant_is_cloudflare_keys_for_one_folder_and_no_form(seconds: int,
     }
     # The machine's bucket signs for R2's region at R2's host.
     held = Storage([HTTPReply(status=200, body=b"")])
-    Bucket(
-        grant.bucket.name, grant.bucket.region, grant.bucket.keys, held, host=grant.bucket.host
-    ).put("launch/run1/x", b"x")
+    received = Grant.model_validate_json(grant.model_dump_json())
+    _Folder(received, held).write("x", io.BytesIO(b"x"))
     assert held.asked[0][1] == "https://manabot.0123abcd.r2.cloudflarestorage.com/launch/run1/x"
     assert "/auto/s3/aws4_request" in held.asked[0][3]["authorization"]
 
@@ -255,9 +337,12 @@ def test_an_r2_grant_that_cannot_be_issued_fails_rather_than_degrading() -> None
         )
 
 
-def test_one_chunk_is_one_put_and_several_are_a_multipart_upload() -> None:
+def test_one_chunk_is_one_put_and_several_are_a_multipart_upload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("etude.s3.PART_BYTES", 5)
     single = Storage([HTTPReply(status=200, body=b"")])
-    bucket(single).put_parts("a", [b"small"])
+    bucket(single).put_file("a", io.BytesIO(b"small"))
     assert [(method, body) for method, _, body, _ in single.asked] == [("PUT", b"small")]
 
     started = (
@@ -271,7 +356,7 @@ def test_one_chunk_is_one_put_and_several_are_a_multipart_upload() -> None:
             HTTPReply(status=200, body=b"<Done/>"),
         ]
     )
-    bucket(storage).put_parts("big", [b"first", b"second"])
+    bucket(storage).put_file("big", io.BytesIO(b"firstlast"))
     assert len(storage.asked) == 4  # Start, two acknowledged parts, complete; no listing.
     asked = [(method, url.partition("/big")[2]) for method, url, _, _ in storage.asked]
     assert asked == [
@@ -286,18 +371,21 @@ def test_one_chunk_is_one_put_and_several_are_a_multipart_upload() -> None:
     assert finish.index('<ETag>"t1"</ETag>') < finish.index('<ETag>"t2"</ETag>')
 
 
-def test_a_failed_part_abandons_the_upload_and_refused_keys_are_told_apart() -> None:
+def test_a_failed_part_abandons_the_upload_and_refused_keys_are_told_apart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("etude.s3.PART_BYTES", 5)
     started = b"<R><UploadId>u1</UploadId></R>"
     storage = Storage(
         [
             HTTPReply(status=200, body=started),
             HTTPReply(status=200, body=b"", headers={"etag": '"t1"'}),
-            HTTPReply(status=500, body=b""),
+            HTTPReply(status=400, body=b""),
             HTTPReply(status=204, body=b""),
         ]
     )
     with pytest.raises(StorageUnavailable):
-        bucket(storage).put_parts("big", [b"first", b"second"])
+        bucket(storage).put_file("big", io.BytesIO(b"firstlast"))
     assert (storage.asked[-1][0], storage.asked[-1][1].partition("/big")[2]) == (
         "DELETE",
         "?uploadId=u1",
@@ -308,29 +396,26 @@ def test_a_failed_part_abandons_the_upload_and_refused_keys_are_told_apart() -> 
         held.delete("kept")
 
 
-def test_multipart_failure_does_not_read_the_remaining_checkpoint() -> None:
-    read = 0
-
-    def chunks() -> Iterator[bytes]:
-        nonlocal read
-        for _ in range(100):
-            read += 1
-            yield b"chunk"
-
+def test_multipart_failure_does_not_read_the_remaining_checkpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("etude.s3.PART_BYTES", 5)
+    stream = io.BytesIO(b"chunk" * 100)
     storage = Storage(
         [
             HTTPReply(status=200, body=b"<R><UploadId>u1</UploadId></R>"),
-            HTTPReply(status=500, body=b""),
+            HTTPReply(status=400, body=b""),
             HTTPReply(status=204, body=b""),
         ]
     )
     with pytest.raises(StorageUnavailable):
-        bucket(storage).put_parts("checkpoint", chunks())
-    assert read == 2  # The one-chunk lookahead chooses PUT versus multipart.
+        bucket(storage).put_file("checkpoint", stream)
+    assert stream.tell() == 5  # Only the failed first part was read.
     assert len(storage.asked) == 3  # Start, failed first part, abandon.
 
 
-def test_missing_part_etag_abandons_upload() -> None:
+def test_missing_part_etag_abandons_upload(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("etude.s3.PART_BYTES", 5)
     storage = Storage(
         [
             HTTPReply(status=200, body=b"<R><UploadId>u1</UploadId></R>"),
@@ -339,7 +424,7 @@ def test_missing_part_etag_abandons_upload() -> None:
         ]
     )
     with pytest.raises(StorageUnavailable, match="missing ETag"):
-        bucket(storage).put_parts("big", [b"first", b"second"])
+        bucket(storage).put_file("big", io.BytesIO(b"firstlast"))
     assert storage.asked[-1][0] == "DELETE"
 
 
@@ -367,15 +452,16 @@ def test_a_storage_opens_its_providers_bucket_with_keys_from_the_environment(
     for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
         monkeypatch.setenv(name, "fixture")
     monkeypatch.delenv("AWS_SESSION_TOKEN", raising=False)
-    r2 = open_bucket(Place(name="r", bucket="manabot", prefix="launch", provider="r2"))
-    s3 = open_bucket(
-        Place(name="s", bucket="runs", prefix="launch", provider="s3", region="us-west-2")
-    )
-    assert (r2.host, r2.region) == ("manabot.fixture.r2.cloudflarestorage.com", "auto")
-    assert (s3.host, s3.region) == ("runs.s3.us-west-2.amazonaws.com", "us-west-2")
+    r2 = open_bucket("manabot", "r2")
+    s3 = open_bucket("runs", "s3", region="us-west-2")
+    assert (r2.region, s3.region) == ("auto", "us-west-2")
+    assert r2.url("key") == "https://manabot.fixture.r2.cloudflarestorage.com/key"
+    assert s3.url("key") == "https://runs.s3.us-west-2.amazonaws.com/key"
+    with pytest.raises(EtudeError, match="invalid_r2_bucket_name"):
+        open_bucket("trial.data", "r2")
     monkeypatch.delenv("R2_ACCOUNT_ID")
-    with pytest.raises(StorageUnavailable, match="R2_ACCOUNT_ID"):
-        open_bucket(Place(name="r", bucket="manabot", prefix="launch", provider="r2"))
+    with pytest.raises(EtudeError, match="R2_ACCOUNT_ID"):
+        open_bucket("manabot", "r2")
     with pytest.raises(ValueError, match="region"):
         Place(name="r", bucket="manabot", prefix="launch", provider="r2", region="us-west-2")
 
@@ -445,3 +531,15 @@ def test_input_links_keep_literal_keys_in_unsigned_source_locators(scheme: str) 
     assert urlsplit(download.url).path == "/etude/physical/r/out/model%2520weights%3F%23.bin"
     assert (download.sha256, download.size_bytes) == ("a" * 64, 7)
     assert len(transport.asked) == 0
+
+
+def test_storage_errors_name_what_the_bucket_said() -> None:
+    def refusal(code: str, status: int) -> HTTPReply:
+        return HTTPReply(status=status, body=f"<Error><Code>{code}</Code></Error>".encode())
+
+    rejected = S3Storage(bucket(Storage([refusal("InvalidToken", 400)])), "runs")
+    with pytest.raises(EtudeError, match="storage_credentials_refused: InvalidToken"):
+        rejected.keys("")
+    absent = S3Storage(bucket(Storage([refusal("NoSuchBucket", 404)])), "runs")
+    with pytest.raises(StorageUnavailable, match="status 404 NoSuchBucket"):
+        absent.keys("")

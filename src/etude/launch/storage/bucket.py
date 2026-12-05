@@ -11,6 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Concatenate
 
+from etude.cache import Fetched
 from etude.carriage import (
     CHECKPOINTS,
     checkpoint_file,
@@ -44,16 +45,24 @@ from etude.launch.schemas import (
 from etude.launch.source import source_archive
 from etude.launch.storage.download import Download, download
 from etude.launch.storage.files import select_output
-from etude.launch.storage.s3 import Bucket, Grant, Version
-from etude.launch.storage.transport import attribute
 from etude.launch.usage import Transfer
 from etude.out import MEMBERSHIP, OutFiles, recovery
 from etude.push import ServerGrantTarget
+from etude.s3 import GRANT_LIMIT, WEEK, Bucket, Grant
 from etude.storage_timeout import StorageUnavailable
+from etude.transport import attribute
 
 # Sessions whose last-read versions stay in memory. Logs are the bulk; one
 # beyond this is read again, once, when it is next asked about.
 _SESSIONS_KEPT = 64
+
+
+def longest_grant(storage: Storage) -> int:
+    """Seconds a machine's grant on this storage can last, and so the longest rental it serves.
+
+    R2 issues temporary keys for up to a week; AWS federation keys last 36 hours.
+    """
+    return WEEK if storage.provider == "r2" else GRANT_LIMIT
 
 
 def _grant_expiry(deadline: datetime | None = None) -> datetime:
@@ -99,7 +108,7 @@ class BucketJournal:
         self._prefix, self._bucket = storage.prefix, bucket
         self._kept: dict[str, bytes] = {}
         # The version last read of each object, by session, most recent last.
-        self._versions: OrderedDict[str, dict[str, Version]] = OrderedDict()
+        self._versions: OrderedDict[str, dict[str, Fetched]] = OrderedDict()
         self._finished: dict[str, Progress] = {}
         # Staged archives by repository and commit: their key, digest and size.
         self._sources: dict[tuple[str, str], tuple[str, str, int]] = {}
@@ -331,7 +340,7 @@ class BucketJournal:
     def hold(self, run: str, files: dict[str, bytes]) -> None:
         """Nothing to keep: a machine of this journal restores the run from storage."""
 
-    def _session_versions(self, session_id: str) -> dict[str, Version]:
+    def _session_versions(self, session_id: str) -> dict[str, Fetched]:
         """What is kept of one session's objects, now its most recently asked about."""
         versions = self._versions.setdefault(session_id, {})
         self._versions.move_to_end(session_id)
@@ -342,7 +351,7 @@ class BucketJournal:
     def _current(self, session_id: str, key: str) -> bytes | None:
         """A changing object's bytes; storage sends none while they are those last read."""
         versions = self._session_versions(session_id)
-        found = self._bucket.get_version(key, versions.get(key))
+        found = self._bucket.get_object(key, kept=versions.get(key))
         if found is None:
             versions.pop(key, None)
             return None
@@ -363,7 +372,7 @@ class BucketJournal:
         versions = self._session_versions(session_id)
         for key in keys:
             if key not in versions:
-                found = self._bucket.get_version(key)
+                found = self._bucket.get_object(key)
                 if found is None:
                     raise LauncherError(f"log piece {key} is named by its record but missing")
                 versions[key] = found

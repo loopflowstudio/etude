@@ -8,14 +8,14 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from etude.launch.aws import Keys
+from etude.aws import Keys
 from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.provisioner.machines import MachineRequest
 from etude.launch.provisioner.providers.lambda_cloud.api import LambdaAPI
 from etude.launch.provisioner.providers.lambda_cloud.machines import LambdaMachines
 from etude.launch.records import BootstrapLinks, MachineTemplate
-from etude.launch.storage.s3 import Bucket
-from etude.launch.storage.transport import HTTPReply
+from etude.s3 import Bucket
+from etude.transport import HTTPReply
 from tests.launch.test_runpod_machines import Storage
 
 

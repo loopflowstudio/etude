@@ -10,22 +10,22 @@ from pathlib import Path
 
 import pytest
 
+from etude.aws import Keys
 from etude.carriage import put_back, restore_set
 from etude.errors import LauncherError
 from etude.jobs import continue_from
-from etude.launch.aws import Keys
 from etude.launch.records import Storage as Place
 from etude.launch.schemas import Delivery, Inbox, Work
 from etude.launch.storage.bucket import BucketJournal
-from etude.launch.storage.s3 import Bucket
-from etude.launch.storage.transport import HTTPReply
 from etude.launch.worker.courier import Courier
 from etude.out import MEMBERSHIP, OutFile, OutFiles
 from etude.records import Clock
+from etude.s3 import Bucket
 from etude.spec import Input, Job
 from etude.storage import DirectoryStorage
 from etude.storage_timeout import StorageUnavailable
 from etude.train.read import read
+from etude.transport import HTTPReply
 from tests.launch.test_runpod_machines import BucketObjects, Observed, Storage, machine
 from tests.launch.test_worker_attempts import local
 from tests.run.storage import MeasuredStorage

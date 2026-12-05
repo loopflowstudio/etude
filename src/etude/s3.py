@@ -1,11 +1,9 @@
 """An S3 or R2 bucket through plain HTTPS, signed with AWS Signature Version 4.
 
-Plain urllib, no AWS SDK. It does what a session's records need and no more:
-put, get and list objects; make a link that reads one object for a while; and
-`grant` a machine what it may write under one folder for a while. Links and
+Bucket reads, writes and lists objects for tracking and launching. It also
+signs links and grants capabilities for workers. Links and
 grants carry no long-lived keys, so a machine can be handed them and nothing else.
 
-`open_bucket` reaches a launcher `Storage` with keys from the environment.
 Cloudflare R2 speaks the same signed requests at its own host, in region
 `auto`. Checked against a real R2 bucket on 2026-10-24: it refuses a body whose
 signed `x-amz-content-sha256` differs (400), honours `If-None-Match: *` (412)
@@ -21,46 +19,51 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
-from itertools import chain
+from email.utils import parsedate_to_datetime
+from threading import Lock
+from typing import IO, Literal
 
 from pydantic import model_validator
 
+from etude.aws import (
+    Credentials,
+    Keys,
+    Signer,
+    aws_region,
+    canonical_query,
+    checked_keys,
+    sts_request,
+)
+from etude.cache import Fetched
 from etude.deadline import remaining
-from etude.launch.aws import Keys, Signer, require_environment, uri_encode
-from etude.launch.logging import write_log
-from etude.launch.records import Storage
-from etude.launch.storage.transport import HTTPReply, Send, attribute, request
+from etude.errors import EtudeError
 from etude.spec import Record
 from etude.storage_timeout import StorageUnavailable
+from etude.transport import HTTPReply, Send, attribute, diagnose, send_http
+
+type BucketProvider = Literal["s3", "r2"]
 
 
-class Version(Record):
-    """An object's bytes as this process last read them, and the ETag storage gave them.
-
-    Asking again with the ETag (`If-None-Match`) costs no body while the object is
-    unchanged: storage answers 304 and the reader keeps these bytes.
-    """
-
-    body: bytes
-    etag: str | None = None
-
-
-def _version(reply: HTTPReply, kept: Version | None, what: str) -> Version | None:
+def _version(
+    reply: HTTPReply, kept: Fetched | None, what: str, *, expected: int = 200
+) -> Fetched | None:
     if reply.status == 304 and kept is not None:
         return kept
-    if reply.status == 404:
+    if reply.status == expected:
+        return Fetched(body=reply.body, etag=reply.headers.get("etag"))
+    code = _xml_text(reply.body, "Code")
+    if code == "NoSuchKey" or (reply.status == 404 and code in (None, "404")):
         return None
-    if reply.status != 200:
-        raise _failed(what, reply.status)
-    return Version(body=reply.body, etag=reply.headers.get("etag"))
+    raise _failed(what, reply)
 
 
-def _unless(kept: Version | None) -> dict[str, str]:
+def _unless(kept: Fetched | None) -> dict[str, str]:
     return {"If-None-Match": kept.etag} if kept is not None and kept.etag else {}
 
 
@@ -80,23 +83,26 @@ def _expiration(now: datetime, until: datetime) -> datetime:
     return min(max(until, earliest), latest).astimezone(UTC)
 
 
-def longest_grant(storage: Storage) -> int:
-    """Seconds a machine's grant on this storage can last, and so the longest rental it serves.
-
-    R2 issues temporary keys for up to a week; AWS federation keys last 36 hours.
-    """
-    return WEEK if storage.provider == "r2" else GRANT_LIMIT
-
-
 TRANSIENT_STATUSES = frozenset({429, 500, 502, 503, 504})
+CREDENTIAL_ERRORS = frozenset(
+    {"AccessDenied", "ExpiredToken", "InvalidAccessKeyId", "InvalidToken", "SignatureDoesNotMatch"}
+)
 
 
 class Denied(StorageUnavailable):
     """Storage refused the keys: they have expired or may not do this."""
 
+    def __init__(self, message: str, *, code: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
 
-def _failed(what: str, status: int) -> StorageUnavailable:
-    return (Denied if status == 403 else StorageUnavailable)(f"{what}: status {status}")
+
+def _failed(what: str, reply: HTTPReply) -> StorageUnavailable:
+    code = _xml_text(reply.body, "Code")
+    message = f"{what}: status {reply.status}" + (f" {code}" if code else "")
+    if reply.status == 403 or code in CREDENTIAL_ERRORS:
+        return Denied(message, code=code)
+    return StorageUnavailable(message)
 
 
 class AlreadyThere(Exception):
@@ -142,51 +148,143 @@ class Grant(Record):
         return self
 
 
-def _send(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
-    chunks: list[bytes] = []
-    metadata: dict[str, str] = {}
-
-    def accept(status: int, fields: Mapping[str, str]) -> None:
-        metadata.update(fields)
-        requested = headers.get("Range", headers.get("range"))
-        if requested is not None and status == 403:
-            raise Denied("download refused (status 403)")
-        # Transient error bodies are observed before the caller decides to retry.
-        if requested is not None and status not in TRANSIENT_STATUSES:
-            start, end = map(int, requested.removeprefix("bytes=").split("-"))
-            if status != 206 or fields.get("content-length") != str(end - start + 1):
-                raise StorageUnavailable(f"range request refused or wrong length (status {status})")
-            if headers.get("If-Match") is not None and fields.get("etag") != headers["If-Match"]:
-                raise StorageUnavailable("download source identity changed")
-
-    status = request(method, url, body, headers, chunks.append, accept)
-    return HTTPReply(status=status, body=b"".join(chunks), headers=metadata)
-
-
-def _get(url: str, headers: dict[str, str], send: Send) -> HTTPReply:
-    """Three transient read attempts share one allowance, including backoff."""
-    for attempt in range(1, 4):
+def _retry(method: str, attempt_request: Callable[[], HTTPReply], *, once: bool) -> HTTPReply:
+    """Transient attempts share one allowance, including backoff."""
+    attempts = 1 if once else 3
+    for attempt in range(1, attempts + 1):
         remaining()
         try:
-            reply = send("GET", url, None, headers)
+            reply = attempt_request()
         except OSError as error:
-            if attempt == 3:
+            # A timed-out write may already have succeeded.
+            if attempt == attempts or (method != "GET" and isinstance(error, TimeoutError)):
                 raise
             reason = type(error).__name__
         else:
-            if reply.status not in TRANSIENT_STATUSES or attempt == 3:
+            if reply.status not in TRANSIENT_STATUSES or attempt == attempts:
                 return reply
             reason = f"HTTP {reply.status}"
-        # Neither signed URLs, object keys nor transport exception text belong here.
-        write_log("storage.read", f"attempt {attempt}/3 failed ({reason}); retrying")
-        pause = 0.1 * 2 ** (attempt - 1)
-        left = remaining()
-        time.sleep(pause if left is None else min(pause, left))
-    raise AssertionError("read retry loop exhausted without a result")
+        diagnose(
+            "storage.read" if method == "GET" else "storage.write",
+            f"attempt {attempt}/{attempts} failed ({reason}); retrying",
+        )
+        pause = remaining(0.1 * 2 ** (attempt - 1))
+        assert pause is not None
+        time.sleep(pause)
+    raise AssertionError("storage retry loop exhausted without a result")
+
+
+class ListedObject(Record):
+    key: str
+    etag: str | None
+    size: int | None
+    modified: datetime | None
+
+
+class ListPage(Record):
+    objects: tuple[ListedObject, ...]
+    prefixes: tuple[str, ...]
+    next_token: str | None
+
+    @classmethod
+    def parse(cls, body: bytes, prefix: str, previous: str | None) -> ListPage:
+        try:
+            page = ET.fromstring(body)  # noqa: S314
+            namespace = _NS if page.tag.startswith(_NS) else ""
+            if page.tag != namespace + "ListBucketResult":
+                raise ValueError("unexpected listing document")
+            encoded = page.findtext(namespace + "EncodingType") == "url"
+
+            def name(node: ET.Element, field: str) -> str:
+                value = node.findtext(namespace + field)
+                if value is None:
+                    raise ValueError(f"listing lacks {field}")
+                return urllib.parse.unquote(value) if encoded else value
+
+            objects = tuple(
+                ListedObject(
+                    key=name(node, "Key"),
+                    etag=node.findtext(namespace + "ETag"),
+                    size=int(size) if (size := node.findtext(namespace + "Size")) else None,
+                    modified=_modified(node.findtext(namespace + "LastModified")),
+                )
+                for node in page.iter(namespace + "Contents")
+            )
+            prefixes = tuple(
+                name(node, "Prefix") for node in page.iter(namespace + "CommonPrefixes")
+            )
+            next_token = page.findtext(namespace + "NextContinuationToken")
+            if page.findtext(namespace + "IsTruncated") == "true":
+                if not next_token or next_token == previous:
+                    raise ValueError("listing did not advance")
+            else:
+                next_token = None
+        except (ET.ParseError, ValueError):
+            raise StorageUnavailable(f"list {prefix}: unreadable or incomplete reply") from None
+        return cls(objects=objects, prefixes=prefixes, next_token=next_token)
+
+
+_DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_IAM_LITERALS = str.maketrans({"*": "${*}", "?": "${?}", "$": "${$}"})
+
+
+def open_bucket(
+    name: str, provider: BucketProvider, *, region: str | None = None, send: Send = send_http
+) -> Bucket:
+    """Open tracking or launcher storage without contacting the provider."""
+    if provider == "r2":
+        account = _require_r2_environment("R2_ACCOUNT_ID")
+        if not _DNS_LABEL.fullmatch(account):
+            raise EtudeError("invalid_r2_account_id", 422)
+        if len(name) < 3 or not _DNS_LABEL.fullmatch(name):
+            raise EtudeError("invalid_r2_bucket_name", 422)
+        keys = checked_keys(
+            _require_r2_environment("R2_ACCESS_KEY_ID"),
+            _require_r2_environment("R2_SECRET_ACCESS_KEY"),
+            None,
+        )
+        return Bucket(
+            name,
+            "auto",
+            keys,
+            send,
+            account=account,
+            token=os.environ.get("R2_API_TOKEN"),
+            provider=provider,
+        )
+    for variable in ("AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL"):
+        if os.environ.get(variable):
+            raise EtudeError("custom_s3_endpoint_unsupported", 422, detail=variable)
+    return Bucket(name, aws_region(region), Credentials(), send)
+
+
+def open_granted(access: BucketAccess, send: Send = send_http) -> Bucket:
+    """Open the bucket described by a serialized worker grant."""
+    return Bucket(
+        access.name,
+        access.region,
+        access.keys,
+        send,
+        host=access.host,
+        provider="r2" if access.region == "auto" else "s3",
+    )
+
+
+def _require_r2_environment(name: str) -> str:
+    value = os.environ.get(name)
+    if not value:
+        raise EtudeError(f"r2_requires_{name.lower()}", 422, detail=f"{name} is not set")
+    return value
+
+
+def require_grant_credentials(provider: BucketProvider) -> None:
+    """Check the extra credential needed to grant temporary access to R2."""
+    if provider == "r2":
+        _require_r2_token(os.environ.get("R2_API_TOKEN"))
 
 
 class Bucket:
-    """One bucket on S3, or on R2 when `account` names the Cloudflare account that holds it.
+    """One bucket on S3 or R2.
 
     `token`, a Cloudflare API token, is needed only to `grant` on R2.
     """
@@ -195,24 +293,50 @@ class Bucket:
         self,
         name: str,
         region: str,
-        keys: Keys,
-        send: Send = _send,
+        keys: Keys | Credentials,
+        send: Send = send_http,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         host: str | None = None,
         *,
         account: str | None = None,
         token: str | None = None,
+        provider: BucketProvider = "s3",
     ) -> None:
-        self.name, self.region, self._keys = name, region, keys
-        self._signer = Signer(keys, region)
+        self.name, self._credentials = name, keys
+        self._region = region
+        self._host = host
+        self._region_lock = Lock()
         self.send, self._clock = send, clock
         self.account, self._token = account, token
-        default = (
-            f"{name}.s3.{region}.amazonaws.com"
-            if account is None
-            else f"{name}.{account}.r2.cloudflarestorage.com"
+        self.provider = provider
+
+    @property
+    def _keys(self) -> Keys:
+        return (
+            self._credentials.keys()
+            if isinstance(self._credentials, Credentials)
+            else self._credentials
         )
-        self.host = host or default
+
+    @property
+    def region(self) -> str:
+        return self._region
+
+    def _address(self, key: str, region: str) -> tuple[str, str]:
+        path = "/" + urllib.parse.quote(key)
+        if self.provider == "r2":
+            return self._host or f"{self.name}.{self.account}.r2.cloudflarestorage.com", path
+        regional = f"s3.{region}.amazonaws.com"
+        if _DNS_LABEL.fullmatch(self.name):
+            return self._host or f"{self.name}.{regional}", path
+        # AWS's wildcard certificate covers only one label before the endpoint.
+        bucket_path = "/" + urllib.parse.quote(self.name, safe="")
+        return self._host or regional, bucket_path + (path if key else "")
+
+    def url(self, key: str) -> str:
+        """The unsigned HTTPS address used by both cache locators and signed requests."""
+        host, path = self._address(key, self.region)
+        return f"https://{host}{path}"
 
     def _ask(
         self,
@@ -222,18 +346,39 @@ class Bucket:
         query: dict[str, str] | None = None,
         body: bytes = b"",
         extra: dict[str, str] | None = None,
-        service: str = "s3",
+        once: bool = False,
     ) -> HTTPReply:
-        """One signed request, to the bucket or, with `service`, to another AWS service."""
-        host = self.host if service == "s3" else f"{service}.{self.region}.amazonaws.com"
-        stamp = _stamp(self._clock().astimezone(UTC))
-        signed = self._signer.request(method, host, key, stamp, service, body, query, extra)
-        try:
-            if method == "GET":
-                return _get(signed.url, signed.headers, self.send)
-            return self.send(
-                method, signed.url, body if method in ("PUT", "POST") else None, signed.headers
+        """Sign for one region, then follow an AWS region hint once when necessary."""
+
+        def ask(region: str) -> HTTPReply:
+            host, path = self._address(key, region)
+            stamp = _stamp(self._clock().astimezone(UTC))
+            signed = Signer(self._keys, region).request(
+                method, host, path, stamp, "s3", body, query, extra
             )
+            outgoing = body if method in ("PUT", "POST") else None
+            return _retry(
+                method,
+                lambda: self.send(method, signed.url, outgoing, signed.headers),
+                once=once or method not in ("GET", "PUT"),
+            )
+
+        try:
+            region = self.region
+            reply = ask(region)
+            hint = reply.headers.get("x-amz-bucket-region", "")
+            if (
+                self.provider == "s3"
+                and self._host is None
+                and reply.status in (301, 400)
+                and hint != region
+                and re.fullmatch(r"[a-z0-9-]+", hint)
+            ):
+                with self._region_lock:
+                    if self._region == region:
+                        self._region = hint
+                return ask(self.region)
+            return reply
         except TimeoutError:
             raise StorageUnavailable(
                 f"{method} {key or '(list)'}: storage request timed out"
@@ -247,43 +392,40 @@ class Bucket:
         The request signs the body's SHA256, so storage itself refuses bytes that
         changed on the way; nothing reads an upload back to check it.
         """
-        reply = self._ask("PUT", key, body=body, extra={"if-none-match": "*"} if once else None)
+        reply = self._ask(
+            "PUT", key, body=body, extra={"if-none-match": "*"} if once else None, once=once
+        )
         if once and reply.status == 412:
             raise AlreadyThere(key)
         if reply.status != 200:
-            raise _failed(f"PUT {key}", reply.status)
+            raise _failed(f"PUT {key}", reply)
 
     def delete(self, key: str) -> None:
         """Remove an object. Removing one that is not there succeeds, as S3 defines it."""
         reply = self._ask("DELETE", key)
         if reply.status not in (200, 204):
-            raise _failed(f"DELETE {key}", reply.status)
+            raise _failed(f"DELETE {key}", reply)
 
-    def put_parts(self, key: str, chunks: Iterable[bytes]) -> None:
-        """Write chunks without reading the whole file into memory.
-
-        One chunk is an ordinary put. More are sent as the parts of a multipart
-        upload, so every chunk but the last must be at least 5 MiB. A failed
-        upload is abandoned, which frees the parts already stored.
-        """
-        waiting: Iterator[bytes] = iter(chunks)
-        first = next(waiting, b"")
-        second = next(waiting, None)
-        if second is None:
-            self.put(key, first)
+    def put_file(self, key: str, stream: IO[bytes]) -> None:
+        """Upload a seekable file from its start, one part per request above 64 MiB."""
+        size = stream.seek(0, os.SEEK_END)
+        stream.seek(0)
+        if size <= PART_BYTES:
+            self.put(key, stream.read(size))
             return
         reply = self._ask("POST", key, query={"uploads": ""})
         upload = _xml_text(reply.body, "UploadId") if reply.status == 200 else None
         if upload is None:
-            raise _failed(f"start upload of {key}", reply.status)
+            raise _failed(f"start upload of {key}", reply)
         try:
             parts: list[str] = []
-            for number, chunk in enumerate(chain((first, second), waiting), start=1):
+            chunks = iter(lambda: stream.read(PART_BYTES), b"")
+            for number, chunk in enumerate(chunks, start=1):
                 reply = self._ask(
                     "PUT", key, query={"partNumber": str(number), "uploadId": upload}, body=chunk
                 )
                 if reply.status != 200:
-                    raise _failed(f"PUT {key} part {number}", reply.status)
+                    raise _failed(f"PUT {key} part {number}", reply)
                 tag = reply.headers.get("etag")
                 if not tag:
                     raise StorageUnavailable(f"PUT {key} part {number}: missing ETag")
@@ -299,9 +441,9 @@ class Bucket:
                 extra={"content-type": "application/xml"},
             )
             # S3 can answer 200 and report the failure in the body.
-            if reply.status != 200 or b"<Error>" in reply.body:
+            if reply.status != 200 or _xml_text(reply.body, "Code") is not None:
                 raise StorageUnavailable(f"finish upload of {key}: status {reply.status}")
-        except StorageUnavailable:
+        except (StorageUnavailable, OSError):
             try:
                 self._ask("DELETE", key, query={"uploadId": upload})
             except StorageUnavailable:
@@ -319,7 +461,7 @@ class Bucket:
         now = self._clock().astimezone(UTC)
         expires = _expiration(now, until)
         seconds = int((expires - now).total_seconds())
-        if self.account is not None:
+        if self.provider == "r2":
             return Grant(prefix=prefix, bucket=self._bucket_access(self._r2_keys(prefix, seconds)))
         keys = self._federation_keys(prefix, expires, seconds, name)
         return Grant(
@@ -329,7 +471,9 @@ class Bucket:
         )
 
     def _bucket_access(self, keys: Keys) -> BucketAccess:
-        return BucketAccess(name=self.name, region=self.region, host=self.host, keys=keys)
+        region = self.region
+        host, _ = self._address("", region)
+        return BucketAccess(name=self.name, region=region, host=host, keys=keys)
 
     def _r2_keys(self, prefix: str, seconds: int) -> Keys:
         """Temporary R2 keys that read and write objects under `prefix` only.
@@ -337,7 +481,7 @@ class Bucket:
         Cloudflare's `temp-access-credentials` call; the keys inherit no more
         than the parent access key the bucket was opened with.
         """
-        token = _r2_token(self._token)
+        token = _require_r2_token(self._token)
         body = {
             "bucket": self.name,
             "parentAccessKeyId": self._keys.access_key,
@@ -356,7 +500,7 @@ class Bucket:
         except OSError:
             raise StorageUnavailable("R2 grant: no reply") from None
         if reply.status != 200:
-            raise _failed("R2 grant", reply.status)
+            raise _failed("R2 grant", reply)
         try:
             result = json.loads(reply.body)["result"]
             return Keys(
@@ -376,7 +520,8 @@ class Bucket:
         that are themselves temporary cannot ask), or lacks
         `sts:GetFederationToken`.
         """
-        if self._keys.session_token:
+        keys = self._keys
+        if keys.session_token:
             return None
         policy = {
             "Version": "2012-10-17",
@@ -388,7 +533,8 @@ class Bucket:
                         "s3:DeleteObject",
                         "s3:AbortMultipartUpload",
                     ],
-                    "Resource": f"arn:aws:s3:::{self.name}/{prefix}*",
+                    # Only the final wildcard may expand beyond the literal prefix.
+                    "Resource": f"arn:aws:s3:::{self.name}/{prefix.translate(_IAM_LITERALS)}*",
                 },
                 # STS credentials last at least 15 minutes. This deny also
                 # applies if a bucket grants access directly to the session.
@@ -406,20 +552,16 @@ class Bucket:
         }
         form = {
             "Action": "GetFederationToken",
-            "Version": "2011-06-15",
             "Name": ("etude-" + "".join(c for c in name if c.isalnum() or c in "=,.@-"))[:32],
             "DurationSeconds": str(max(900, min(seconds, GRANT_LIMIT))),
             "Policy": json.dumps(policy, separators=(",", ":")),
         }
         try:
-            reply = self._ask(
-                "POST",
-                "",
-                body=urllib.parse.urlencode(form).encode(),
-                extra={"content-type": "application/x-www-form-urlencoded"},
-                service="sts",
+            remaining()
+            reply = sts_request(
+                self.region, form, keys, _stamp(self._clock().astimezone(UTC)), self.send
             )
-        except StorageUnavailable:
+        except (OSError, StorageUnavailable):
             return None  # the form does not depend on STS answering
         if reply.status != 200:
             return None
@@ -433,35 +575,50 @@ class Bucket:
 
     def get(self, key: str) -> bytes | None:
         """An object's bytes, or None when storage says it does not exist."""
-        found = self.get_version(key)
+        found = self.get_object(key)
         return None if found is None else found.body
 
-    def get_version(self, key: str, kept: Version | None = None) -> Version | None:
-        """An object's current version; `kept` itself when it is unchanged, sent without a body."""
-        return _version(self._ask("GET", key, extra=_unless(kept)), kept, f"GET {key}")
+    def get_object(
+        self,
+        key: str,
+        *,
+        start: int = 0,
+        end: int | None = None,
+        if_match: str | None = None,
+        kept: Fetched | None = None,
+    ) -> Fetched | None:
+        """Read an object or range. Return None if absent or `kept` if unchanged."""
+        extra = _unless(kept)
+        ranged = start != 0 or end is not None
+        if ranged:
+            extra["Range"] = f"bytes={start}-{'' if end is None else end}"
+        if if_match is not None:
+            extra["If-Match"] = if_match
+        return _version(
+            self._ask("GET", key, extra=extra), kept, f"GET {key}", expected=206 if ranged else 200
+        )
+
+    def list_pages(
+        self, prefix: str, *, after: str | None = None, delimiter: str | None = None
+    ) -> Iterator[ListPage]:
+        query = {"list-type": "2", "prefix": prefix, "encoding-type": "url"}
+        if after is not None:
+            query["start-after"] = after
+        if delimiter is not None:
+            query["delimiter"] = delimiter
+        while True:
+            reply = self._ask("GET", "", query=query)
+            if reply.status != 200:
+                raise _failed(f"list {prefix}", reply)
+            page = ListPage.parse(reply.body, prefix, query.get("continuation-token"))
+            yield page
+            if page.next_token is None:
+                return
+            query["continuation-token"] = page.next_token
 
     def list(self, prefix: str) -> list[str]:
         """Every key under a prefix, in order, from one paginated listing."""
-        keys: list[str] = []
-        query = {"list-type": "2", "prefix": prefix}
-        for _ in range(1000):
-            reply = self._ask("GET", "", query=query)
-            if reply.status != 200:
-                raise StorageUnavailable(f"list {prefix}: status {reply.status}")
-            try:
-                page = ET.fromstring(reply.body)
-                for node in page.iter(f"{_NS}Contents"):
-                    key = node.findtext(f"{_NS}Key")
-                    if key is None:
-                        raise ValueError("object without key")
-                    keys.append(key)
-            except (ET.ParseError, ValueError):
-                raise StorageUnavailable(f"list {prefix}: unreadable reply") from None
-            more = page.findtext(f"{_NS}NextContinuationToken")
-            if page.findtext(f"{_NS}IsTruncated") != "true" or not more:
-                return keys
-            query["continuation-token"] = more
-        raise StorageUnavailable(f"list {prefix}: did not end")
+        return [item.key for page in self.list_pages(prefix) for item in page.objects]
 
     def put_url(self, key: str, until: datetime) -> str:
         """Write-only capability for exactly one object, without a prefix grant."""
@@ -478,31 +635,36 @@ class Bucket:
         signed_at = now.replace(microsecond=0)
         stamp = _stamp(signed_at)
         seconds = int((expires - signed_at).total_seconds())
+        region = self.region
+        host, path = self._address(key, region)
+        signer = Signer(self._keys, region)
         query = {
             "X-Amz-Algorithm": "AWS4-HMAC-SHA256",
-            "X-Amz-Credential": self._signer.credential(stamp),
+            "X-Amz-Credential": signer.credential(stamp),
             "X-Amz-Date": stamp,
             "X-Amz-Expires": str(seconds),
             "X-Amz-SignedHeaders": "host",
         }
-        if self._keys.session_token:
-            query["X-Amz-Security-Token"] = self._keys.session_token
-        text_query = "&".join(f"{uri_encode(n)}={uri_encode(v)}" for n, v in sorted(query.items()))
-        path = "/" + uri_encode(key, safe="/")
+        if signer.keys.session_token:
+            query["X-Amz-Security-Token"] = signer.keys.session_token
+        text_query = canonical_query(query)
         canonical = "\n".join(
-            (method, path, text_query, f"host:{self.host}\n", "host", "UNSIGNED-PAYLOAD")
+            (method, path, text_query, f"host:{host}\n", "host", "UNSIGNED-PAYLOAD")
         )
-        signature = self._signer.signature(stamp, canonical)
-        return f"https://{self.host}{path}?{text_query}&X-Amz-Signature={signature}"
+        signature = signer.signature(stamp, canonical)
+        return f"https://{host}{path}?{text_query}&X-Amz-Signature={signature}"
 
     def _post_form(self, prefix: str, expires: datetime, stamp: str) -> PostForm:
+        region = self.region
+        host, path = self._address("", region)
+        signer = Signer(self._keys, region)
         fields = {
             "x-amz-algorithm": "AWS4-HMAC-SHA256",
-            "x-amz-credential": self._signer.credential(stamp),
+            "x-amz-credential": signer.credential(stamp),
             "x-amz-date": stamp,
         }
-        if self._keys.session_token:
-            fields["x-amz-security-token"] = self._keys.session_token
+        if signer.keys.session_token:
+            fields["x-amz-security-token"] = signer.keys.session_token
         policy = {
             "expiration": expires.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "conditions": [
@@ -514,45 +676,28 @@ class Bucket:
         }
         encoded = base64.b64encode(json.dumps(policy).encode()).decode()
         signature = hmac.new(
-            self._signer.signing_key(stamp[:8]), encoded.encode(), hashlib.sha256
+            signer.signing_key(stamp[:8]), encoded.encode(), hashlib.sha256
         ).hexdigest()
         return PostForm(
-            url=f"https://{self.host}/",
+            url=f"https://{host}{path}",
             fields={**fields, "policy": encoded, "x-amz-signature": signature},
         )
 
 
-def _r2_token(token: str | None) -> str:
+def _require_r2_token(token: str | None) -> str:
     if not token:
         raise StorageUnavailable("R2_API_TOKEN is not set; R2 grants need a Cloudflare token")
     return token
 
 
-def require_grant_credentials(storage: Storage) -> None:
-    """Check for the separate credential needed to grant temporary access."""
-    if storage.provider == "r2":
-        _r2_token(os.environ.get("R2_API_TOKEN"))
-
-
-def open_bucket(storage: Storage, send: Send = _send) -> Bucket:
-    """The storage's bucket, with the launcher's keys from the environment.
-
-    S3 reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`;
-    R2 reads `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` and, to
-    grant machines their keys, `R2_API_TOKEN`.
-    """
-    keys = Keys.from_environment(storage.provider)
-    if storage.provider == "r2":
-        return Bucket(
-            storage.bucket,
-            "auto",  # R2 signs every request for this region
-            keys,
-            send,
-            account=require_environment("R2_ACCOUNT_ID"),
-            token=os.environ.get("R2_API_TOKEN") or None,
-        )
-    assert storage.region is not None  # `Storage` requires one for S3
-    return Bucket(storage.bucket, storage.region, keys, send)
+def _modified(value: str | None) -> datetime | None:
+    if value is None:
+        return None
+    try:
+        stamp = datetime.fromisoformat(value)
+    except ValueError:
+        stamp = parsedate_to_datetime(value)
+    return stamp.astimezone(UTC) if stamp.tzinfo is not None else stamp.replace(tzinfo=UTC)
 
 
 def _xml_text(body: bytes, name: str) -> str | None:
@@ -567,7 +712,7 @@ def _xml_text(body: bytes, name: str) -> str | None:
     return None
 
 
-def post(form: PostForm, key: str, body: bytes, send: Send = _send) -> None:
+def post(form: PostForm, key: str, body: bytes, send: Send = send_http) -> None:
     """Write one object with a form. Storage refuses a key outside the form's prefix."""
     boundary = "etude" + hashlib.sha256(key.encode()).hexdigest()[:24]
     parts: list[bytes] = []
@@ -594,16 +739,16 @@ def post(form: PostForm, key: str, body: bytes, send: Send = _send) -> None:
         raise StorageUnavailable(f"POST {key}: status {status}")
 
 
-def read(url: str, send: Send = _send) -> bytes | None:
+def read(url: str, send: Send = send_http) -> bytes | None:
     """Follow a reading link. None when storage says the object does not exist."""
     found = read_version(url, None, send)
     return None if found is None else found.body
 
 
-def read_version(url: str, kept: Version | None, send: Send = _send) -> Version | None:
+def read_version(url: str, kept: Fetched | None, send: Send = send_http) -> Fetched | None:
     """Follow a reading link for the object's current version; `kept` when unchanged."""
     try:
-        reply = _get(url, _unless(kept), send)
+        reply = _retry("GET", lambda: send("GET", url, None, _unless(kept)), once=False)
     except TimeoutError:
         raise StorageUnavailable("GET by link: storage request timed out") from None
     except OSError:
