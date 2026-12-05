@@ -25,7 +25,7 @@ from etude.call import validation_message
 from etude.deadline import limit_time, remaining
 from etude.errors import EtudeError, LauncherError, explain, sanitize
 from etude.identity import SAFE_NAME
-from etude.launch.records import ExperimentCeiling, OnDemand, Pool, Provider, Storage
+from etude.launch.records import ExperimentCeiling, OnDemand, Pool, Provider, Storage, Target
 from etude.launch.schemas import MachineHeartbeat
 from etude.push import (
     MACHINE_JOIN_ROUTE,
@@ -66,6 +66,13 @@ _TERMINATE_ROUTE = re.compile(r"/machines/([^/]+)/terminate")
 _TURN_ROUTE = re.compile(r"/machines/([^/]+)/(off|on)")
 _CONFIG_ROUTE = re.compile(r"/api/(storages|providers|ondemands|limits|pools)/([^/]+)")
 _MACHINE_NAME = TypeAdapter(MachineName)
+# Each read answers one request from one snapshot; its query names its filters.
+_READS = {
+    "/api/status": frozenset(),
+    "/api/runs": frozenset({"experiment", "job", "run", "done"}),
+    "/api/logs": frozenset({"run", "machine"}),
+    "/api/usage": frozenset({"run", "machine"}),
+}
 type _GrantKind = type[AttemptGrant] | type[ExperimentGrant] | type[MachineGrant]
 _EVIDENCE_ROUTES: dict[str, tuple[str, int, _GrantKind]] = {
     "/api/experiments": ("experiment", MAX_FILE_BYTES, ExperimentGrant),
@@ -86,6 +93,24 @@ def _security_headers(
     if https:
         return (*headers, ("Strict-Transport-Security", "max-age=31536000; includeSubDomains"))
     return headers
+
+
+def _query(target: str) -> dict[str, list[str]]:
+    url = urlsplit(target)
+    query = parse_qs(url.query, keep_blank_values=True, strict_parsing=bool(url.query))
+    unknown = set(query) - _READS.get(url.path, frozenset())
+    if unknown:
+        raise ValueError(f"unknown query fields: {', '.join(sorted(unknown))}")
+    return query
+
+
+def _one(query: dict[str, list[str]], name: str) -> str | None:
+    values = query.get(name)
+    if values is None:
+        return None
+    if len(values) != 1 or not values[0]:
+        raise ValueError(f"name {name} once")
+    return values[0]
 
 
 class EtudeServer(ThreadingHTTPServer):
@@ -192,8 +217,8 @@ class _ServerHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         path = urlsplit(self.path).path
-        if path == "/api/status":
-            return self._operator("GET", "status")
+        if path in _READS:
+            return self._operator("GET", path.removeprefix("/api/"))
         if path == "/favicon.ico":
             self.send_response(204)
             self.end_headers()
@@ -371,8 +396,16 @@ class _ServerHandler(BaseHTTPRequestHandler):
             return self._reply(404)
         self._write(*route)
 
+    def do_DELETE(self) -> None:  # noqa: N802
+        match = _CONFIG_ROUTE.fullmatch(urlsplit(self.path).path)
+        if match is None or match[1] != "limits":
+            return self._reply(404)
+        self._operator("DELETE", "unset_limit", unquote(match[2]))
+
     def do_PUT(self) -> None:  # noqa: N802
         path = urlsplit(self.path).path
+        if path == "/api/default":
+            return self._operator("PUT", "default", limit=MAX_MACHINE_REQUEST_BYTES)
         if match := _CONFIG_ROUTE.fullmatch(path):
             return self._operator(
                 "PUT", match[1], unquote(match[2]), limit=MAX_MACHINE_REQUEST_BYTES
@@ -460,7 +493,8 @@ class _ServerHandler(BaseHTTPRequestHandler):
                     raise EtudeError("incomplete_server_request", 422)
                 if sha256(data).hexdigest() != grant.sha256:
                     raise EtudeError("server_grant_refused", 403)
-                with store.control(grant=grant, read=action in ("status", "quote")) as control:
+                reads = ("status", "runs", "logs", "usage", "quote")
+                with store.control(grant=grant, read=action in reads) as control:
                     if limit and self.headers.get_content_type() != "application/json":
                         raise EtudeError("expected_json", 415)
                     result = self._control(control, action, name, data)
@@ -507,9 +541,29 @@ class _ServerHandler(BaseHTTPRequestHandler):
         self, control: PostgresLauncherStore, action: str, name: str, data: bytes
     ) -> Record | None:
         now = datetime.now(UTC)
+        query = _query(self.path)
         match action:
             case "status":
                 return control.control_status(now)
+            case "runs":
+                return control.standings(
+                    now,
+                    experiment=_one(query, "experiment"),
+                    job=_one(query, "job"),
+                    runs=tuple(query.get("run", ())),
+                    done=_one(query, "done") == "1",
+                )
+            case "logs":
+                return control.run_logs(now, run=_one(query, "run"), machine=_one(query, "machine"))
+            case "usage":
+                return control.usage(run=_one(query, "run"), machine=_one(query, "machine"))
+            case "unset_limit":
+                control.unset_limit(name)
+                return None
+            case "default":
+                target = Target.model_validate_json(data)
+                control.set_default_target(target)
+                return target
             case "cancel":
                 if not SAFE_NAME.fullmatch(name):
                     raise ValueError("invalid run UID")

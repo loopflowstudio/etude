@@ -1002,6 +1002,13 @@ class Standing(Record):
         return "queued" if self.status.phase in {"queued", "renting"} else "running"
 
 
+class RunStandings(Record):
+    """Runs as the database holds them, read once and stamped with when."""
+
+    observed_at: datetime
+    runs: tuple[Standing, ...]
+
+
 class RunObservation(Record):
     """Standings and requested console updates from one database snapshot."""
 

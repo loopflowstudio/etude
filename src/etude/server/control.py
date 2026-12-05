@@ -36,6 +36,7 @@ from etude.launch.records import (
     Hardware,
     Launch,
     LaunchRequest,
+    LogSnapshot,
     LogStream,
     Machine,
     Offer,
@@ -50,8 +51,10 @@ from etude.launch.records import (
     RentalSupply,
     RentalTerms,
     RunAttempt,
+    RunStandings,
     Session,
     Stale,
+    Standing,
     Storage,
     Supply,
     Target,
@@ -63,7 +66,7 @@ from etude.launch.scheduler.placement import validate_rental_job
 from etude.launch.source import address_runs, resubmitted_run, submitted_run, validate_commit
 from etude.launch.storage.bucket import longest_grant
 from etude.launch.store import LauncherStore
-from etude.launch.usage import Transfer
+from etude.launch.usage import Transfer, Usage
 from etude.push import ExperimentCapture
 from etude.records import Cause, Outcome, RunRecord, RunWriter, Tally
 from etude.server.billing import billing_hours
@@ -784,7 +787,11 @@ class PostgresLauncherStore(LauncherStore):
             if not self._db.execute(
                 "DELETE FROM limits WHERE experiment=%s", (experiment,)
             ).rowcount:
-                raise LauncherError(f"experiment {experiment!r} has no spending limit")
+                raise EtudeError(
+                    "limit_not_found",
+                    404,
+                    detail=f"experiment {experiment!r} has no spending limit",
+                )
 
     def limit(self, experiment: str) -> ExperimentCeiling | None:
         return self._record(
@@ -1016,6 +1023,44 @@ class PostgresLauncherStore(LauncherStore):
             rentals=rentals,
             diagnostics=self.diagnostics(recent=20),
         )
+
+    def standings(
+        self,
+        at: datetime,
+        *,
+        experiment: str | None = None,
+        job: str | None = None,
+        runs: Sequence[str] = (),
+        done: bool = False,
+    ) -> RunStandings:
+        """Named runs, or an experiment's; finished ones only when named or with `done`."""
+        reader = Scheduler(self, {}, clock=lambda: at)
+        if runs:
+            for id in runs:
+                if self._record(RunRecord, f"{_RUNS} WHERE r.id=%s", id) is None:
+                    raise EtudeError("run_not_found", 404, detail=f"no run named {id!r}")
+            found = tuple(Standing(record=self.run(id), status=reader.read(id)) for id in runs)
+        else:
+            found = tuple(
+                standing
+                for standing in reader.standing(experiment, job=job)
+                if done or not standing.status.done
+            )
+        return RunStandings(observed_at=at, runs=found)
+
+    def run_logs(self, at: datetime, *, run: str | None, machine: str | None) -> LogSnapshot:
+        """Retained evidence only: Web reaches no machine or bucket to refresh it."""
+        if run is not None and self._record(RunRecord, f"{_RUNS} WHERE r.id=%s", run) is None:
+            raise EtudeError("run_not_found", 404, detail=f"no run named {run!r}")
+        if (
+            machine is not None
+            and self._record(Machine, f"{_MACHINES} WHERE m.name=%s", machine) is None
+        ):
+            raise EtudeError("machine_not_found", 404, detail=f"no machine named {machine!r}")
+        return Scheduler(self, {}, clock=lambda: at).logs(run=run, machine=machine)
+
+    def usage(self, *, run: str | None, machine: str | None) -> Usage:
+        return Scheduler(self, {}).usage(run=run, machine=machine)
 
     def provisioner_status(self, at: datetime, *, work_waiting: bool | None) -> ProvisionerStatus:
         # An unscoped page probes the queue only when the heartbeat is stale.

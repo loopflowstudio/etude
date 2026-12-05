@@ -429,6 +429,11 @@ def test_operator_grants_bind_each_request_and_require_an_active_operator(
         )
     routes: tuple[tuple[OperatorMethod, str], ...] = (
         ("GET", "/api/status"),
+        ("GET", "/api/runs?experiment=demo"),
+        ("GET", "/api/logs?run=demo"),
+        ("GET", "/api/usage"),
+        ("PUT", "/api/default"),
+        ("DELETE", "/api/limits/demo"),
         ("POST", "/api/quote"),
         ("POST", "/api/launch"),
         ("POST", "/api/runs/id/cancel"),

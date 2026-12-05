@@ -673,18 +673,18 @@ def machine_add(
 @kind(Kind.ask)
 def machine_off(name: str) -> None:
     """Send a joined machine no new work. What it holds finishes."""
-    from etude.launch.client import turn_machine
+    from etude.launch.client import server
 
-    turn_machine(name, off=True)
+    server().turn_machine(name, off=True)
 
 
 @machine_app.command("on")
 @kind(Kind.ask)
 def machine_on(name: str) -> None:
     """Send a joined machine new work again."""
-    from etude.launch.client import turn_machine
+    from etude.launch.client import server
 
-    turn_machine(name, off=False)
+    server().turn_machine(name, off=False)
 
 
 @machine_app.command("join")

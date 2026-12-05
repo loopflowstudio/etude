@@ -16,16 +16,17 @@ import time
 from base64 import b64encode
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256, sha384
 from html import escape
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPResponse
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from urllib.parse import quote, urlsplit
 
 import psycopg
@@ -35,17 +36,17 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from sqlalchemy import create_engine
 from sqlalchemy.engine import make_url
 
-from etude import hardware, join
+from etude import hardware, join, push
 from etude.aws import Keys
 from etude.cli import main
 from etude.errors import EtudeError, LauncherError
 from etude.experiment_declaration import ExperimentDeclaration
 from etude.home import CONTROLLER_FILE, home
-from etude.launch import remote_controller
+from etude.launch import client, remote_controller
 from etude.launch.executor import Executor, ProviderService
 from etude.launch.logging import log_to
 from etude.launch.provisioner.machines import OwnedMachine, Safeguards
-from etude.launch.records import OnDemand, Pool, Provider, Storage
+from etude.launch.records import OnDemand, Pool, Provider, Storage, Target
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import MachineHeartbeat, MachineReply
 from etude.launch.worker import courier
@@ -62,6 +63,7 @@ from etude.push import (
     MachineGrant,
     MachineHardware,
     MachineJoinRequest,
+    OperatorMethod,
     ServerSigner,
     decode_base64url,
     operator_request,
@@ -1289,3 +1291,63 @@ def test_operators_quote_launch_and_resume_pool_runs_over_http(
 def test_join_token_binds_only_an_existing_pool(postgres: str) -> None:
     with pytest.raises(LauncherError, match="no pool named 'missing'"):
         create_join_token(postgres, owner="fixture", machine_name=None, pool="missing", hours=1)
+
+
+def test_thin_client_reads_each_answer_with_one_request(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        signer = ServerSigner.configured()
+        assert signer is not None
+        job = Job(command="echo hello", max_hours=1, experiment="demo", name="greet")
+        order = LaunchOrder(experiment="demo", pool="mini", runs=(RunRequest(job=job),))
+        (admitted,) = LaunchAdmission.model_validate(
+            operator_request(signer, "POST", "/api/launch", body=order)
+        ).runs
+        run = admitted.address
+        _until(pool.step, lambda: pool.scheduler.read(run).done)
+
+        requests: list[str] = []
+        exchange = push._response
+
+        def counted(
+            method: OperatorMethod, origin: str, token: str, route: str, *rest: Any
+        ) -> AbstractContextManager[HTTPResponse]:
+            requests.append(f"{method} {route}")
+            return exchange(method, origin, token, route, *rest)
+
+        monkeypatch.setattr(push, "_response", counted)
+        assert [s.record.id for s in client.standing("demo", job="greet")] == [run]
+        assert client.status(run).outcome == "succeeded"
+        assert client.logs(run=run).settled
+        assert all(event.run == run for event in client.usage(run=run).events)
+        assert client.standing("other") == ()
+        assert requests == [
+            "GET /api/runs?experiment=demo&job=greet&done=1",
+            f"GET /api/runs?run={quote(run, safe='')}",
+            f"GET /api/logs?run={quote(run, safe='')}",
+            f"GET /api/usage?run={quote(run, safe='')}",
+            "GET /api/runs?experiment=other&done=1",
+        ]
+
+        with pytest.raises(EtudeError) as absent:
+            client.status("demo/missing@0")
+        assert (absent.value.status, absent.value.code) == (404, "run_not_found")
+        # A signed query is exact: another filter under the same grant is refused.
+        token = signer.operator_grant("GET", "/api/runs?experiment=demo")
+        origin = urlsplit(pool.url)
+        assert origin.hostname is not None
+        with closing(HTTPConnection(origin.hostname, origin.port)) as http:
+            http.request(
+                "GET", "/api/runs?experiment=other", headers={"Authorization": f"Bearer {token}"}
+            )
+            assert http.getresponse().status == 403
+
+        server = client.server()
+        server.set_default(Target(pool="mini"))
+        assert pool.scheduler.target(None, None) == Target(pool="mini")
+        operator_request(signer, "PUT", "/api/limits/demo", body={"max_usd": "2"})
+        server.unset_limit("demo")
+        with pytest.raises(EtudeError) as missing:
+            server.unset_limit("demo")
+        assert (missing.value.status, missing.value.code) == (404, "limit_not_found")

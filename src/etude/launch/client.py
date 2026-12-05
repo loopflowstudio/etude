@@ -25,6 +25,7 @@ from functools import cache, partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import quote as quote_path
+from urllib.parse import urlencode
 
 from etude.aws import Credentials
 from etude.errors import LauncherError
@@ -55,9 +56,11 @@ from etude.launch.records import (
     Provider,
     Quote,
     RunObservation,
+    RunStandings,
     Standing,
     Status,
     Storage,
+    Target,
 )
 from etude.launch.remote_controller import (
     LimitsRequest,
@@ -310,6 +313,54 @@ def writable() -> Scheduler:
     return default()
 
 
+@dataclass(frozen=True)
+class ServerClient:
+    """Signed calls to Etude Server. Each read is one request answered from one snapshot."""
+
+    signer: ServerSigner
+
+    @classmethod
+    def configured(cls) -> ServerClient | None:
+        signer = ServerSigner.configured()
+        return None if signer is None else cls(signer)
+
+    def _read(self, route: str, **query: str | Sequence[str] | None) -> dict[str, object]:
+        fields = [
+            (name, value)
+            for name, values in query.items()
+            if values is not None
+            for value in ((values,) if isinstance(values, str) else values)
+        ]
+        path = f"/api/{route}" + (f"?{urlencode(fields)}" if fields else "")
+        return operator_request(self.signer, "GET", path)
+
+    def standing(
+        self, experiment: str | None = None, *, job: str | None = None
+    ) -> tuple[Standing, ...]:
+        reply = self._read("runs", experiment=experiment, job=job, done="1")
+        return RunStandings.model_validate(reply).runs
+
+    def status(self, run: str) -> Status:
+        (standing,) = RunStandings.model_validate(self._read("runs", run=run)).runs
+        return standing.status
+
+    def logs(self, *, run: str | None = None, machine: str | None = None) -> LogSnapshot:
+        return LogSnapshot.model_validate(self._read("logs", run=run, machine=machine))
+
+    def usage(self, *, run: str | None = None, machine: str | None = None) -> Usage:
+        return Usage.model_validate(self._read("usage", run=run, machine=machine))
+
+    def set_default(self, target: Target) -> None:
+        operator_request(self.signer, "PUT", "/api/default", body=target)
+
+    def unset_limit(self, experiment: str) -> None:
+        operator_request(self.signer, "DELETE", f"/api/limits/{quote_path(experiment, safe='')}")
+
+    def turn_machine(self, name: str, *, off: bool) -> None:
+        path = f"/api/machines/{quote_path(name, safe='')}/{'off' if off else 'on'}"
+        operator_request(self.signer, "POST", path)
+
+
 def _client() -> Scheduler | PythonClient:
     address = selected()
     return PythonClient(address) if address else default()
@@ -347,6 +398,8 @@ def quote(
 
 
 def status(run: str) -> Status:
+    if server := ServerClient.configured():
+        return server.status(run)
     return _client().status(run)
 
 
@@ -366,6 +419,12 @@ def logs(
     timeout: float | None = None,
 ) -> LogSnapshot:
     """Retained evidence; `refresh` first collects from machines within `timeout`."""
+    if server := ServerClient.configured():
+        if refresh or timeout is not None:
+            raise LauncherError(
+                "Etude Server's provisioner collects logs; read them without --refresh"
+            )
+        return server.logs(run=run, machine=machine)
     return _client().logs(run=run, machine=machine, refresh=refresh, timeout=timeout)
 
 
@@ -375,6 +434,8 @@ def fetch(run: str, name: str, destination: Path) -> Path:
 
 def usage(*, run: str | None = None, machine: str | None = None) -> Usage:
     """Read retained transfer usage without polling machines or storage."""
+    if server := ServerClient.configured():
+        return server.usage(run=run, machine=machine)
     return _client().usage(run=run, machine=machine)
 
 
@@ -382,6 +443,8 @@ def standing(
     experiment: str | None = None, *, local: bool = False, job: str | None = None
 ) -> tuple[Standing, ...]:
     """Retained runs and statuses; a page can explicitly read only this computer."""
+    if not local and (server := ServerClient.configured()):
+        return server.standing(experiment, job=job)
     address = None if local else selected()
     if address:
         return PythonClient(address).standing(experiment, job=job)
@@ -415,17 +478,11 @@ def limits() -> tuple[ExperimentLimit, ...]:
     return LimitsRequest().read()
 
 
-def _server() -> ServerSigner:
-    signer = ServerSigner.configured()
-    if signer is None:
-        raise LauncherError(
-            "this command asks Etude Server; ETUDE_SERVER_URL is not set",
-            fix="set ETUDE_SERVER_URL and ETUDE_SERVER_KEY, or start one with etude server run",
-        )
-    return signer
-
-
-def turn_machine(name: str, *, off: bool) -> None:
-    """Keep new work off a joined machine, or let it take work again. What it holds finishes."""
-    path = f"/api/machines/{quote_path(name, safe='')}/{'off' if off else 'on'}"
-    operator_request(_server(), "POST", path)
+def server() -> ServerClient:
+    """The configured Etude Server, or guidance to configure one."""
+    if client := ServerClient.configured():
+        return client
+    raise LauncherError(
+        "this command asks Etude Server; ETUDE_SERVER_URL is not set",
+        fix="set ETUDE_SERVER_URL and ETUDE_SERVER_KEY, or start one with etude server run",
+    )

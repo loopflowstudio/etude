@@ -243,12 +243,15 @@ class ExperimentGrant(_Grant):
     sha256: Digest
 
 
-type OperatorMethod = Literal["GET", "POST", "PUT"]
+type OperatorMethod = Literal["GET", "POST", "PUT", "DELETE"]
+
+_ENCODED = r"(?:[A-Za-z0-9._~!$&'()*+,;=:@/-]|%[0-9A-F]{2})"
 
 
 def _operator_path(path: str) -> str:
-    if not re.fullmatch(r"/api/(?:[A-Za-z0-9._~!$&'()*+,;=:@/-]|%[0-9A-F]{2})+", path):
-        raise ValueError("expected an encoded API path without a query or fragment")
+    # The grant signs the exact request target, so a read's filters are part of what it allows.
+    if not re.fullmatch(rf"/api/{_ENCODED}+(?:\?(?:{_ENCODED}|\?)*)?", path):
+        raise ValueError("expected an encoded API path and query without a fragment")
     return path
 
 
@@ -656,8 +659,10 @@ def operator_request(
         data = json.dumps(dict(body), allow_nan=False).encode()
     else:
         data = b""
-    if method == "GET" and data:
-        raise ValueError("GET takes no request body")
+    if method in ("GET", "DELETE") and data:
+        raise ValueError(f"{method} takes no request body")
+    if method != "GET" and "?" in path:
+        raise ValueError("only reads take a query")
     limit = {
         "/api/launch": MAX_LAUNCH_REQUEST_BYTES,
         "/api/quote": MAX_QUOTE_REQUEST_BYTES,

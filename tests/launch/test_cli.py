@@ -20,7 +20,6 @@ from etude.experiment import observe
 from etude.launch.client import default
 from etude.launch.database import launcher_file, upgrade
 from etude.launch.schemas import Packet
-from etude.push import IssuerKey
 from etude.reconciler.declarations import read_training_jobs
 from etude.reconciler.local import train
 from etude.spec import Runtime
@@ -268,18 +267,11 @@ from etude.spec import Job, RunRequest
 def training_jobs(): return TrainingJob(train=train_command, runtime=RUNTIME, config=Command(command="echo hi"), max_hours=0.01, max_usd=1, name="base", repo=None)
 """
     )
-    with monkeypatch.context() as env:
-        env.setenv("ETUDE_SERVER_URL", "http://localhost:1")
-        env.setenv("ETUDE_SERVER_KEY", IssuerKey.generate().text())
-        line, link = run(capsys, "launch", str(path))
-        assert "new, running" in line
-        run_id = line.split()[0]
-        assert link == f"server: http://localhost:1/runs/{default().record(run_id).uid}"
-        assert "succeeded" in run(capsys, "wait", run_id)[0]
-        shown = run(capsys, "status", run_id)
-        assert "1 of 3 attempts used" in shown[0] and link in shown
-        assert link in run(capsys, "queue", str(path))
-    assert link not in run(capsys, "status", run_id)
+    line = run(capsys, "launch", str(path))[0]
+    assert "new, running" in line
+    run_id = line.split()[0]
+    assert "succeeded" in run(capsys, "wait", run_id)[0]
+    assert "1 of 3 attempts used" in run(capsys, "status", run_id)[0]
     assert run(capsys, "machines") == [  # no session
         "local  local  available, owned (this computer), $0.00 committed, never expires"
     ]
