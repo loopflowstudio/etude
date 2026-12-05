@@ -24,9 +24,9 @@ owned machines, while keeping each rental's independent standard-library
 deadline guardian.
 
 - **Renting now requires a rental-reachable `ETUDE_SERVER_URL`.**
-  `etude server provisioner` refuses acquisition if `ETUDE_SERVER_URL` is
-  unset, and rented cloud machines must be able to reach
-  that HTTPS origin to exchange their one-time session join token. A loopback
+  `etude server provisioner` refuses new cloud acquisition if `ETUDE_SERVER_URL`
+  is unset or points to loopback. Rentals must be able to reach that HTTPS
+  origin to exchange their one-time session join token. A loopback
   server (`http://127.0.0.1:8765`) continues to work for local runs and
   same-host pools.
 - **Ephemeral rental join (`--ephemeral`).** Rental bootstrap runs
@@ -36,8 +36,9 @@ deadline guardian.
   `$ETUDE_HOME/machine.json`). The server refuses mismatched token/flag
   combinations (`403`) without burning the token. Rentals retry transport
   failures and HTTP 5xx until the startup deadline, but do not retry a refused
-  token. The provisioner revokes the ephemeral key when the rental ends or is
-  refused.
+  token. A boot retry cannot replace an admitted rental's key. Web stops
+  accepting the key at the paid deadline and the provisioner revokes it on
+  confirmed deletion or refusal.
 - **Bucket `bootstrap.json` and `inbox.json` retired.** S3/R2 buckets now carry
   the data plane only (client package, `bootstrap.log`, sources, checkpoints,
   `out/`, `outputs/`, attempt receipts and provider reconciliation receipts).

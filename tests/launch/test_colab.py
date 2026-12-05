@@ -542,6 +542,27 @@ def test_create_lost_reply_recovers_via_deterministic_nbh_rate_and_bootstraps_on
     assert colab.counts["WS /api/kernels/channels"] == 1
 
 
+def test_colab_recovers_an_admitted_boot_after_its_reply_was_lost() -> None:
+    bucket = _bucket(Storage())
+    colab = FakeColab(burn_rate=1.94)
+
+    def execute(url: str, token: str, kernel_id: str, code: str) -> None:
+        colab.execute(url, token, kernel_id, code)
+        raise ProviderUnavailable("fixture lost the kernel's execute reply")
+
+    api = ColabAPI(_credentials(), send=colab, execute=execute)
+    machines = ColabMachines(TEMPLATE, api, bucket, "etude", issue_join=fixture_join)
+    with pytest.raises(ProviderUnavailable, match="lost the kernel's execute reply"):
+        machines.create(_request())
+
+    recovered = ColabMachines(TEMPLATE, api, bucket, "etude", issue_join=lambda *_: None)
+    allocation = recovered.allocation("s1")
+    assert allocation is not None and allocation.id == ENDPOINT
+    assert colab.counts["POST /tun/m/assign"] == 1
+    assert colab.counts["POST /api/kernels"] == 1
+    assert len(colab.executed) == 1
+
+
 def test_lost_assignment_reply_checks_recovered_rate_before_bootstrap() -> None:
     colab = FakeColab(burn_rate=2.0)
     colab.lost_create_reply = True

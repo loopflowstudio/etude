@@ -27,7 +27,7 @@ from etude.launch.provisioner.machines import (
     check_creation,
 )
 from etude.launch.provisioner.providers.lium.api import Create, LiumAPI, LiumOffer, Pod
-from etude.launch.provisioner.providers.startup import Boot, Startup
+from etude.launch.provisioner.providers.startup import Boot, RentalAdmitted, Startup
 from etude.launch.records import STOCK_IMAGE, MachineTemplate, Offer, RentalTerms, Session
 from etude.s3 import Bucket
 from etude.spec import Record
@@ -218,12 +218,14 @@ class LiumMachines:
                 if pod.price > intent.offer.price:
                     self._api.delete(pod.id)
                     raise ProviderUnavailable("Lium allocated above the admitted hourly price")
-                with limit_time((cutoff - datetime.now(UTC)).total_seconds()):
-                    _start(
-                        request.session,
-                        pod,
-                        self._startup.prepare(request, self._template.image or STOCK_IMAGE),
-                    )
+                try:
+                    with limit_time((cutoff - datetime.now(UTC)).total_seconds()):
+                        boot = self._startup.prepare(request, self._template.image or STOCK_IMAGE)
+                        _start(request.session, pod, boot)
+                except RentalAdmitted:
+                    pass  # Web confirmed the boot even though the SSH reply was lost.
+                except Refused as error:
+                    raise ProviderUnavailable(str(error)) from error  # The pod already exists.
                 self._bucket.put(self._key(request.session, "booted"), b"true")
         return self._allocation(intent, pod)
 

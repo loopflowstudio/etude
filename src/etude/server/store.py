@@ -549,14 +549,18 @@ class ServerStore:
     def _authorize(self, db: Connection, kid: str, *, machine: str | None = None) -> str:
         # The cached scope was authenticated when unwrapped. Check revocation on every write.
         issuer = self._keys.active.get(kid)
-        if (
-            issuer is None
-            or db.execute(
-                """SELECT 1 FROM issuer_keys WHERE key_id=%s AND revoked_at IS NULL""",
-                (kid,),
-            ).fetchone()
-            is None
-        ):
+        if issuer is None:
+            raise EtudeError("server_key_revoked", 401)
+        authority = db.execute(
+            """SELECT CASE WHEN k.role='machine' THEN EXISTS (
+                          SELECT FROM machines m LEFT JOIN rentals r ON r.machine=m.name
+                          WHERE m.name=k.machine_name AND m.kind='rented'
+                            AND (r.deadline>clock_timestamp()) IS NOT TRUE
+                      ) ELSE false END
+               FROM issuer_keys k WHERE k.key_id=%s AND k.revoked_at IS NULL""",
+            (kid,),
+        ).fetchone()
+        if authority is None:
             raise EtudeError("server_key_revoked", 401)
         if issuer.role == "operator":
             return issuer.owner
@@ -564,6 +568,8 @@ class ServerStore:
             raise EtudeError("server_key_role_refused", 403)
         if machine != issuer.machine_name:
             raise EtudeError("server_machine_scope_refused", 403)
+        if authority[0]:
+            raise EtudeError("server_rental_expired", 401)
         return issuer.owner
 
     @contextmanager

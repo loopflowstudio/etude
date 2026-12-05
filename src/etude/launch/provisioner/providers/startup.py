@@ -11,7 +11,7 @@ import hashlib
 
 from pydantic import Field
 
-from etude.launch.errors import Refused
+from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.provisioner.machines import JoinIssuer, MachineRequest
 from etude.launch.provisioner.providers.package import (
     GuardianModule,
@@ -29,6 +29,10 @@ class Boot(Record):
 
     env: dict[str, str] = Field(repr=False)
     code: str
+
+
+class RentalAdmitted(ProviderUnavailable):
+    """The rental joined even though the provider's boot reply was not retained."""
 
 
 class Startup:
@@ -53,6 +57,9 @@ class Startup:
         """Prepare this rental's environment and guardian entrypoint."""
         issue = self.join_issuer()
         assert request.deadline is not None
+        join = issue(request.session, request.rental_startup_deadline)
+        if join is None:
+            raise RentalAdmitted(f"rental session {request.session!r} already joined")
         timeouts = storage_environment()
         if self._digest is None:
             code = program_archive()
@@ -61,7 +68,6 @@ class Startup:
             if self._bucket.get(key) is None:
                 self._bucket.put(key, code, once=True)
             self._digest = digest
-        join = issue(request.session, request.rental_startup_deadline)
         env = {
             **timeouts,
             "ETUDE_LOG_SECONDS": "" if request.log_seconds is None else str(request.log_seconds),

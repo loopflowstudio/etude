@@ -686,9 +686,17 @@ def test_join_token_states_and_atomic_exchange(
         pytest.fail("token list exposed credential material")
 
 
-@pytest.mark.parametrize("refused", [False, True])
+def _rent_gpu(db: psycopg.Connection, deadline: datetime) -> None:
+    db.execute(
+        """INSERT INTO rentals(machine,usd_per_hour,cap_usd,deadline,kept,billed_usd,unit,usd_per_unit)
+           VALUES ('gpu',1,1,%s,false,0,'usd',1)""",
+        (deadline,),
+    )
+
+
+@pytest.mark.parametrize("end", ["refused", "finished", "expired"])
 def test_rental_join_is_scoped_to_its_open_session(
-    postgres: str, refused: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    postgres: str, end: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     now = datetime.now(UTC)
     request = MachineJoinRequest(name="hostname", ephemeral=True)
@@ -717,6 +725,7 @@ def test_rental_join_is_scoped_to_its_open_session(
             (now,),
         )
         deadline = now + timedelta(hours=1)
+        _rent_gpu(db, deadline)
         work = Work(
             run="lab/train@0",
             attempt="resume",
@@ -746,6 +755,7 @@ def test_rental_join_is_scoped_to_its_open_session(
         assert not journal.observe("rental").start_unknown
         token = create_rental_join_token(db, "rental", deadline)
         retry = create_rental_join_token(db, "rental", deadline)
+        assert token is not None and retry is not None
         bearer = "Bearer " + token
         owned_token = "Bearer " + create_join_token(
             postgres, owner="alice", machine_name="gpu", pool=None, hours=1
@@ -772,6 +782,10 @@ def test_rental_join_is_scoped_to_its_open_session(
         assert membership.name == "gpu"
         key = IssuerKey.parse(membership.key)
         grant = signed("gpu", key)
+        assert create_rental_join_token(db, "rental", deadline) is None
+        assert db.execute("SELECT count(*) FROM join_tokens WHERE session='rental'").fetchone() == (
+            2,
+        )
         assert _join_request(url, bearer, request) == (401, "join_token_used")
         assert _join_request(url, "Bearer " + retry, request) == (401, "join_token_used")
         status, reply = _put(url, "gpu", grant, body, length=size)
@@ -809,9 +823,43 @@ def test_rental_join_is_scoped_to_its_open_session(
             "SELECT kind,ondemand,pool,labels FROM machines WHERE name='gpu'"
         ).fetchone() == ("rented", "l4", None, ["rental"])
 
-        unused = create_rental_join_token(db, "rental", deadline)
         session = store.session("rental")
-        if refused:
+        if end == "expired":
+
+            def source() -> tuple[int, bytes]:
+                parts = urlsplit(url)
+                assert parts.hostname is not None
+                with closing(HTTPConnection(parts.hostname, parts.port, timeout=5)) as client:
+                    client.request(
+                        "GET",
+                        "/api/machines/gpu/sources/" + "0" * 64,
+                        headers={"Authorization": "Bearer " + signed("gpu", key)},
+                    )
+                    with client.getresponse() as response:
+                        return response.status, response.read()
+
+            assert source() == (404, b"source_not_found")
+            before_expiry = db.execute(
+                "SELECT report,reported_at FROM sessions WHERE id='rental'"
+            ).fetchone()
+            db.execute(
+                "UPDATE rentals SET deadline=now() - interval '1 second' WHERE machine='gpu'"
+            )
+            assert _put(url, "gpu", signed("gpu", key), sent, length=str(len(sent))) == (
+                401,
+                "server_rental_expired",
+            )
+            assert source() == (401, b"server_rental_expired")
+            assert (
+                db.execute("SELECT report,reported_at FROM sessions WHERE id='rental'").fetchone()
+                == before_expiry
+            )
+            assert db.execute(
+                "SELECT revoked_at FROM issuer_keys WHERE key_id=%s", (key.kid,)
+            ).fetchone() == (None,)
+            assert store.session("rental").ended_at is None
+            store.confirm_ended(session, datetime.now(UTC))
+        elif end == "refused":
             store.record_refusal(session, datetime.now(UTC), "rental refused")
         else:
             # A local end frees the host to publish bootstrap diagnostics and
@@ -857,12 +905,12 @@ def test_rental_join_is_scoped_to_its_open_session(
             assert db.execute(
                 "SELECT ended_at IS NOT NULL FROM machines WHERE name='gpu'"
             ).fetchone() == (True,)
-            assert _join_request(url, "Bearer " + unused, request) == (401, "join_token_expired")
+            assert create_rental_join_token(db, "rental", deadline) is None
             store.confirm_ended(session, datetime.now(UTC))
         assert _put(url, "gpu", grant, body, length=size) == (401, "server_key_revoked")
-        assert _join_request(url, "Bearer " + unused, request) == (401, "join_token_used")
+        assert _join_request(url, "Bearer " + retry, request) == (401, "join_token_used")
     dump = _dump_postgres(postgres)
-    if any(value.encode() in dump for value in (retry, token, unused, membership.key)):
+    if any(value.encode() in dump for value in (retry, token, membership.key)):
         pytest.fail("Postgres retained raw rental credentials")
 
 
@@ -1110,11 +1158,13 @@ def test_ephemeral_join_retries_an_unreachable_server_and_503_but_not_a_used_tok
         deadline = datetime.now(UTC) + timedelta(seconds=30)
         monkeypatch.setenv("ETUDE_STARTUP_DEADLINE", deadline.isoformat())
         db.execute("INSERT INTO machines(name,kind) VALUES ('gpu','rented')")
+        _rent_gpu(db, deadline)
         db.execute(
             """INSERT INTO sessions(id,machine,planned_at,autorun)
                VALUES ('rental','gpu',now(),false)"""
         )
         token = create_rental_join_token(db, "rental", deadline)
+        assert token is not None
         command = ["machine", "join", "--ephemeral", "--token", token]
         assert main(command) == 0
         joined = capsys.readouterr()
@@ -1157,11 +1207,14 @@ def test_ephemeral_machine_join_never_uses_owned_membership(
 
     with psycopg.connect(postgres, autocommit=True) as db, live_server(postgres) as url:
         db.execute("INSERT INTO machines(name,kind) VALUES ('gpu','rented')")
+        deadline = datetime.now(UTC) + timedelta(hours=1)
+        _rent_gpu(db, deadline)
         db.execute(
             """INSERT INTO sessions(id,machine,planned_at,autorun)
                VALUES ('rental','gpu',now(),false)"""
         )
-        token = create_rental_join_token(db, "rental", datetime.now(UTC) + timedelta(hours=1))
+        token = create_rental_join_token(db, "rental", deadline)
+        assert token is not None
         result = subprocess.run(
             [sys.executable, "-m", "etude", "machine", "join", "--ephemeral", "--label", "fixture"],
             env={**os.environ, "ETUDE_JOIN_TOKEN": token, "ETUDE_SERVER_URL": url},

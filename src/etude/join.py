@@ -583,7 +583,7 @@ def join_machine(
             print("Etude Server: invalid heartbeat reply", file=sys.stderr, flush=True)
             return False
         except OSError as error:
-            if ephemeral and isinstance(error, KeyRefused) and error.revoked:
+            if ephemeral and isinstance(error, KeyRefused) and error.permanent:
                 closed = True
                 return False
             if report_failure:

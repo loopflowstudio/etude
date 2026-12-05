@@ -316,11 +316,12 @@ uv run etude run experiment.py --gpu L4
 Cloud rentals boot into `etude machine join --ephemeral` and connect outbound
 over HTTPS to `ETUDE_SERVER_URL` to pull work and stream live progress and job
 console, while using their configured S3/R2 bucket for checkpoints, outputs and
-`bootstrap.log`. `etude server provisioner` requires `ETUDE_SERVER_URL` to be
-set before renting any cloud machine; a loopback origin
-(`http://127.0.0.1:8765`) works for local runs and same-host pools, not remote
-cloud rentals. A rental retries a temporary server outage until its startup
-deadline. If it cannot join, look for the cause in `etude logs --run RUN`.
+`bootstrap.log`. The provisioner refuses cloud acquisition without a
+non-loopback HTTPS origin. A loopback origin such as `http://127.0.0.1:8765`
+still works for local runs and same-host pools. A rental retries a temporary
+server outage until its startup deadline. If it cannot join, look for the cause
+in `etude logs --run RUN`. Web stops accepting rental heartbeats and source
+requests at the paid deadline, even if provider deletion is still pending.
 
 - **Canonical GPU names.** `--gpu` accepts `T4`, `L4`, `A10`, `3090`, `4090`,
   `5090`, `L40S`, `A100` and `H100` (matched case-insensitively, ignoring `RTX`,

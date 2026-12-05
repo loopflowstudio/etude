@@ -558,14 +558,18 @@ stdlib deadline guardians. It uses supply placement `locks` and versioned
     `BucketStorage.record(run, attempt)` and adopts an `exited` + `delivered`
     record as final progress.
   - Only `Scheduler._record` settles `launcher_attempts` outcomes.
-- **Rental join admission & revocation**: `Startup.prepare()` requires
-  `ETUDE_SERVER_URL` (refusing before any provider call if unset), mints a
+- **Rental join admission & revocation**: The provisioner requires a non-loopback
+  HTTPS `ETUDE_SERVER_URL` before requesting a new cloud offer or acquisition.
+  `Startup.prepare()` mints a
   single-use session join token expiring at `rental_startup_deadline`, and
   passes `ETUDE_SERVER_URL`, `ETUDE_JOIN_TOKEN`, `ETUDE_GUARDIAN`,
-  `ETUDE_PACKAGE_URL` and `ETUDE_BOOTSTRAP_LOG_URL` into `Boot.env`. On `confirm_ended`
-  or `record_refusal` for a rented session, the provisioner revokes all active
-  `role='machine'` keys for `session.machine` and marks any unused session
-  `join_tokens` used in the same transaction.
+  `ETUDE_PACKAGE_URL` and `ETUDE_BOOTSTRAP_LOG_URL` into `Boot.env`. Web sets
+  `sessions.admitted_at` in the same transaction that burns the tokens and
+  creates the pinned key. Later boot retries recover the allocation without
+  issuing another token. Web rejects machine requests at `rentals.deadline`
+  without recording provider deletion. A final heartbeat closes dispatch,
+  and `confirm_ended` or `record_refusal` revokes the key and burns any unused
+  tokens in the same transaction.
 - **Source archive staging** stages bounded source archives in Postgres
   (`source_archives`). For rentals and storage-backed pools, the provisioner
   uploads the archive to the target bucket before starting; runs sharing it

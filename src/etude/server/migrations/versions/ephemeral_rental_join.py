@@ -8,7 +8,8 @@ down_revision = "owned_machine_dispatch"
 
 def upgrade() -> None:
     op.execute("""
-        ALTER TABLE sessions ADD COLUMN outbox_sha256 text,
+        ALTER TABLE sessions ADD COLUMN admitted_at timestamptz,
+            ADD COLUMN outbox_sha256 text,
             ADD COLUMN outbox_sent_at timestamptz;
         CREATE FUNCTION digest_session_outbox() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN

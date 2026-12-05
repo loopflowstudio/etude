@@ -134,15 +134,22 @@ class Journal(Protocol):
 
 
 class Executor:
-    def __init__(self, machines: Machines, journal: Journal) -> None:
+    def __init__(
+        self, machines: Machines, journal: Journal, *, acquisition_refusal: str | None = None
+    ) -> None:
         self.machines, self.journal = machines, journal
+        self._acquisition_refusal = acquisition_refusal
 
     def offer(self) -> Offer:
+        if self._acquisition_refusal is not None:
+            return Offer.unavailable(self._acquisition_refusal)
         return self.machines.offer()
 
     def create(
         self, packet: Packet, server_grants: dict[str, ServerGrantTarget] | None = None
     ) -> str:
+        if self._acquisition_refusal is not None:
+            raise Refused(self._acquisition_refusal)
         try:
             self.journal.prepare(packet, server_grants=server_grants)
         except StorageUnavailable as error:

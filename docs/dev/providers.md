@@ -681,11 +681,12 @@ session logs under it. On versioned S3 buckets, expire noncurrent versions as we
 [R2 lifecycle rules](https://developers.cloudflare.com/r2/buckets/object-lifecycles/),
 [R2 temporary credentials](https://developers.cloudflare.com/api/resources/r2/subresources/temporary_credentials/methods/create/)
 
-Before calling any provider API, the provisioner requires `ETUDE_SERVER_URL` to
-be set (refusing cleanly before renting if unset), stages `StorageDelivery` and
-seals the session's `Outbox` into Postgres `sessions.outbox` (refusing dispatches
-whose heartbeat reply would exceed 4 MiB), and calls the provider's
-`Startup.prepare()`.
+Before getting an offer or acquiring a machine, the provisioner requires a
+non-loopback HTTPS `ETUDE_SERVER_URL` reachable by the rental. This does not
+prevent reconciliation or deletion of existing rentals. To dispatch work, it
+stages `StorageDelivery`, seals the `Outbox` into Postgres `sessions.outbox`
+(refusing heartbeat replies that would exceed 4 MiB), and starts the provider's
+boot path.
 `Startup.prepare()` stores the private client package in the on-demand's
 storage under `PREFIX/programs/DIGEST.zip` once per digest, signs
 `ETUDE_PACKAGE_URL` and `ETUDE_BOOTSTRAP_LOG_URL`
@@ -696,8 +697,9 @@ session-scoped join token expiring at `rental_startup_deadline`, and places
 environment stays under Vast's 32,000-byte `env` limit and 4,048-byte `onstart`
 limit even when both signed URLs carry ~2 KB AWS session tokens.
 A retry leaves earlier tokens valid in case the first bootstrap already
-started. The first successful exchange consumes all outstanding tokens for
-that session.
+started. The first successful exchange records admission and consumes all
+outstanding tokens for that session. Lium and Colab then recover a lost boot
+reply without minting another token or starting the bootstrap again.
 
 Stdlib-only `bootstrap.py` starts the independent deadline guardian (waiting
 for its handshake marker), starts key-only OpenSSH on RunPod, ensures `uv`,
@@ -721,9 +723,9 @@ captures the rental courier's diagnostics with the join console. When
 `bootstrap.log` (`CLOSED`). RunPod and Vast then request self-deletion.
 The provisioner gives the bootstrap log a bounded chance to arrive before
 requesting normal deletion. Explicit termination and the rental deadline do
-not wait for logs. On `confirm_ended` or `record_refusal`, the provisioner revokes all active
-`role='machine'` keys for that rental and marks any unused session join tokens
-used in the same transaction.
+not wait for logs. Web stops accepting the rental's machine key at the paid
+deadline. On `confirm_ended` or `record_refusal`, the provisioner revokes the key
+and consumes any unused session join tokens in the same transaction.
 
 An on-demand's `--image` or `etude ondemand image` selects a user's own pinned image for
 training dependencies installed ahead of time. It must meet the same Python

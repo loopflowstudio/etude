@@ -267,6 +267,47 @@ def _order(*, source: bool = True) -> dict[str, object]:
     }
 
 
+def test_provisioner_refuses_a_loopback_origin_before_contacting_cloud(
+    postgres_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert main(["server", "upgrade"]) == 0
+    objects = BucketFixture()
+    bucket = Bucket(
+        "example", "us-east-1", Keys(access_key="fixture", secret_key="fixture"), objects
+    )
+    requests: list[str] = []
+
+    def provider(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
+        requests.append(method)
+        return HTTPReply(status=503, body=b"")
+
+    monkeypatch.setattr(provisioner, "RunPodAPI", lambda key: RunPodAPI(key, provider))
+    monkeypatch.setattr(provisioner, "open_bucket", lambda *args, **kwargs: bucket)
+    monkeypatch.setenv("RUNPOD_API_KEY", "fixture-account-key")
+    key = IssuerKey.generate()
+    create_key(postgres_database, key, owner="alice")
+    with live_server(postgres_database) as origin:
+        monkeypatch.setenv("ETUDE_SERVER_URL", origin)
+        signer = ServerSigner(origin, key)
+        _configure(signer)
+        operator_request(signer, "POST", "/api/launch", body=_order(source=False))
+        run_provisioner(postgres_database, once=True)
+        status = ControlStatus.model_validate(operator_request(signer, "GET", "/api/status"))
+        wait = status.ondemands[0].wait
+        assert wait is not None and "non-loopback HTTPS origin" in wait
+        with psycopg.connect(postgres_database) as db:
+            assert db.execute("SELECT count(*) FROM join_tokens").fetchone() == (0,)
+            assert db.execute("SELECT count(*) FROM rentals").fetchone() == (0,)
+    assert requests == [] and objects.asked == []
+
+
+@pytest.mark.parametrize(
+    "origin", ["https://local.localhost.", "https://127.1", "https://[::ffff:127.0.0.2]"]
+)
+def test_rental_origin_refuses_alternate_loopback_spellings(origin: str) -> None:
+    assert provisioner._rental_origin(origin) is None
+
+
 def test_ephemeral_rental_boots_through_machine_join_and_exits_cleanly(
     postgres_database: str, tmp_path: Path, command_python: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -341,6 +382,9 @@ def test_ephemeral_rental_boots_through_machine_join_and_exits_cleanly(
             ):
                 origin = web.enter_context(live_server(postgres_database))
                 store = PostgresLauncherStore(db)
+                # The fixture's provider and Web are on the same host. Treat its
+                # listener as the rental-reachable ingress for this boot test.
+                monkeypatch.setattr(provisioner, "_rental_origin", lambda value: value)
                 monkeypatch.setenv("ETUDE_SERVER_URL", origin)
                 monkeypatch.setenv("ETUDE_SERVER_KEY", key.text())
                 signer = ServerSigner(origin, key)
@@ -529,7 +573,9 @@ def test_dead_rental_recovers_its_delivered_exit_without_polling_bucket_receipts
         psycopg.connect(postgres_database, autocommit=True) as db,
     ):
         store = PostgresLauncherStore(db)
-        monkeypatch.setenv("ETUDE_SERVER_URL", origin)
+        # No host joins in this fixture. The provisioner advertises the remote
+        # ingress while the operator makes its requests on the loopback socket.
+        monkeypatch.setenv("ETUDE_SERVER_URL", "https://etude.example")
         signer = ServerSigner(origin, key)
         _configure(signer, L4.model_copy(update={"data_center": "EU-RO-1"}))
         (run,) = LaunchAdmission.model_validate(

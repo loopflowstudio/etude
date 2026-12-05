@@ -21,7 +21,7 @@ from etude.errors import EtudeError, LauncherError
 from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.executor import Executor, ProviderService
 from etude.launch.listing import show_machines
-from etude.launch.provisioner.machines import MachineRequest
+from etude.launch.provisioner.machines import JoinBootstrap, JoinIssuer, MachineRequest
 from etude.launch.provisioner.providers import bootstrap as bootstrap_module
 from etude.launch.provisioner.providers.bootstrap import guard
 from etude.launch.provisioner.providers.lium.api import Create, LiumAPI, Pod
@@ -167,12 +167,14 @@ class Marketplace:
         return HTTPReply(200, json.dumps(reply).encode())
 
 
-def machines(market: Marketplace, storage: Storage) -> LiumMachines:
+def machines(
+    market: Marketplace, storage: Storage, *, issue_join: JoinIssuer = fixture_join
+) -> LiumMachines:
     bucket = Bucket(
         "journal", "us-west-2", Keys(access_key="fixture", secret_key="fixture"), storage
     )
     return LiumMachines(
-        TEMPLATE, LiumAPI("fixture-account-key", market), bucket, "test", issue_join=fixture_join
+        TEMPLATE, LiumAPI("fixture-account-key", market), bucket, "test", issue_join=issue_join
     )
 
 
@@ -852,26 +854,34 @@ def test_local_watchdog_stops_work_without_provider_credentials(
     assert terminated == [4321] and seconds[0] == 3
 
 
+@pytest.mark.parametrize("admitted", [False, True])
 def test_failed_ssh_reply_can_recover_without_renting_again(
     monkeypatch: pytest.MonkeyPatch,
+    admitted: bool,
 ) -> None:
     market, storage = Marketplace(), Storage()
-    machine = machines(market, storage)
+    attempts = 0
+
+    def issue_join(session: str, expires_at: datetime) -> JoinBootstrap | None:
+        return None if admitted and attempts else fixture_join(session, expires_at)
+
+    machine = machines(market, storage, issue_join=issue_join)
     machine.create(request())
     assert market.pod is not None
     market.pod.update(status="RUNNING", ssh_connect_cmd="ssh -p 2200 root@192.0.2.1")
-    attempts = [0]
 
     def start(session: str, pod: Pod, boot: Boot) -> None:
-        attempts[0] += 1
-        if attempts[0] == 1:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
             raise ProviderUnavailable("fixture lost SSH reply")
 
     monkeypatch.setattr("etude.launch.provisioner.providers.lium.machines._start", start)
     with pytest.raises(ProviderUnavailable):
         machine.allocation("session")
-    assert machines(market, storage).allocation("session") is not None
-    assert attempts[0] == 2 and market.counts[f"POST executors/{NODE}/rent"] == 1
+    assert machines(market, storage, issue_join=issue_join).allocation("session") is not None
+    assert attempts == (1 if admitted else 2)
+    assert market.counts[f"POST executors/{NODE}/rent"] == 1
     assert market.counts[f"POST pods/{POD}/schedule-removal"] == 1
 
 

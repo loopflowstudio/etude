@@ -476,11 +476,11 @@ class EvidenceRefused(ValueError):
 
 
 class KeyRefused(OSError):
-    """The server does not accept the signing issuer key: revoked, or unknown to it."""
+    """The issuer is unknown, revoked or past its rental deadline."""
 
-    def __init__(self, message: str, *, revoked: bool = False) -> None:
+    def __init__(self, message: str, *, permanent: bool = False) -> None:
         super().__init__(message)
-        self.revoked = revoked
+        self.permanent = permanent
 
 
 def post_file(
@@ -721,11 +721,13 @@ def _exchange(
         if response.status == 200:
             return response.read(MAX_MACHINE_REPLY_BYTES)
         if response.status == 401:
-            revoked = response.read(128) == b"server_key_revoked"
+            refusal = response.read(128)
+            if refusal == b"server_rental_expired":
+                raise KeyRefused("Etude Server: the rental deadline passed", permanent=True)
             raise KeyRefused(
                 f"Etude Server rejected the grant for {route} (HTTP 401). "
                 "Check that ETUDE_SERVER_KEY names an active issuer key.",
-                revoked=revoked,
+                permanent=refusal == b"server_key_revoked",
             )
         if method == "PUT":
             if response.status == 403:

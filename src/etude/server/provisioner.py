@@ -4,12 +4,15 @@
 module that imports the cloud drivers, so neither Web nor the CLI holds them.
 """
 
+import socket
 from collections.abc import Callable, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import cache, partial
+from ipaddress import IPv6Address, ip_address
 from time import sleep
+from urllib.parse import urlsplit
 
 import psycopg
 from psycopg import Connection
@@ -63,6 +66,7 @@ _VAST_KEY = "VAST_API_KEY"
 _LIUM_KEY = "LIUM_API_KEY"
 _LAMBDA_KEY = "LAMBDA_API_KEY"
 _LAMBDA_TERMINATE = "LAMBDA_TERMINATE_KEY"
+_RENTAL_ORIGIN_NEEDED = "set ETUDE_SERVER_URL to a non-loopback HTTPS origin reachable by rentals"
 
 
 def _key(read: Callable[[str], str | None], name: str) -> str:
@@ -205,6 +209,28 @@ def _bucket_storage(
     )
 
 
+def _rental_origin(origin: str | None) -> str | None:
+    if origin is None:
+        return None
+    url = urlsplit(origin)
+    if url.scheme != "https" or url.hostname is None:
+        return None
+    host = url.hostname.rstrip(".")
+    if host == "localhost" or host.endswith(".localhost"):
+        return None
+    try:
+        address = ip_address(host)
+    except ValueError:
+        # Some resolvers recognize abbreviated or integer IPv4 literals.
+        try:
+            address = ip_address(socket.inet_aton(host))
+        except OSError:
+            return origin
+    if isinstance(address, IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return None if address.is_loopback else origin
+
+
 def rental_services(
     store: PostgresLauncherStore,
     db: Connection[TupleRow],
@@ -217,9 +243,12 @@ def rental_services(
 ) -> dict[str, ProviderService]:
     """Compose each provider kind's rental service over the stored providers and storages."""
 
-    def issue_join(session: str, expires_at: datetime) -> JoinBootstrap:
-        assert origin is not None
-        return JoinBootstrap(origin=origin, token=create_rental_join_token(db, session, expires_at))
+    rental_origin = _rental_origin(origin)
+
+    def issue_join(session: str, expires_at: datetime) -> JoinBootstrap | None:
+        assert rental_origin is not None
+        token = create_rental_join_token(db, session, expires_at)
+        return None if token is None else JoinBootstrap(origin=rental_origin, token=token)
 
     def for_provider(kind: ProviderKind, service: RentalProvider) -> ProviderService:
         machines = (
@@ -253,9 +282,12 @@ def rental_services(
                     storage,
                     send,
                     read,
-                    None if origin is None else issue_join,
+                    None if rental_origin is None else issue_join,
                 ),
                 PostgresJournal(db, keyring, data, owned=False),
+                # A broken enrollment origin must not stop finding or deleting
+                # machines that were already rented.
+                acquisition_refusal=_RENTAL_ORIGIN_NEEDED if rental_origin is None else None,
             )
 
         return ProviderService(

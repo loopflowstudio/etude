@@ -68,7 +68,7 @@ class JoinBootstrap(Record):
     token: str = Field(repr=False)
 
 
-type JoinIssuer = Callable[[str, datetime], JoinBootstrap]
+type JoinIssuer = Callable[[str, datetime], JoinBootstrap | None]
 
 
 class MachineRequest(Record):

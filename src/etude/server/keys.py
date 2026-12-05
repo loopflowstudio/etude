@@ -289,20 +289,26 @@ def _insert_join_token(
     return token
 
 
-def create_rental_join_token(db: Connection[TupleRow], session: str, expires_at: datetime) -> str:
-    """Issue a startup token without stranding a boot whose acknowledgement was lost."""
+def create_rental_join_token(
+    db: Connection[TupleRow], session: str, expires_at: datetime
+) -> str | None:
+    """Offer admission, or return None if this rental already joined."""
     with db.transaction():
         row = db.execute(
-            """SELECT s.machine FROM sessions s JOIN machines m ON s.machine=m.name
-               WHERE s.id=%s AND s.ended_at IS NULL AND s.refused_at IS NULL
-                 AND s.report ->> 'ended_at' IS NULL
-                 AND m.kind='rented' AND %s>clock_timestamp()
-               FOR NO KEY UPDATE OF s""",
-            (session, expires_at),
+            """WITH locked AS MATERIALIZED (
+                   SELECT s.machine, s.admitted_at, LEAST(%s,s.startup_deadline,r.deadline) cutoff
+                   FROM sessions s JOIN rentals r USING (machine)
+                   WHERE s.id=%s AND s.ended_at IS NULL AND s.refused_at IS NULL
+                   FOR NO KEY UPDATE OF s
+               ) SELECT machine, admitted_at IS NOT NULL,
+                        CASE WHEN cutoff>clock_timestamp() THEN cutoff END FROM locked""",
+            (expires_at, session),
         ).fetchone()
-        if row is None:
+        if row is not None and row[1]:
+            return None
+        if row is None or row[2] is None:
             raise Refused(f"rental session {session!r} is closed or past its startup deadline")
-        return _insert_join_token(db, "provisioner", row[0], None, expires_at, session=session)
+        return _insert_join_token(db, "provisioner", row[0], None, row[2], session=session)
 
 
 def retire_rental_join(db: Connection[TupleRow], session: str, machine: str) -> None:
@@ -387,7 +393,7 @@ def redeem_join_token(
         # claimed startup, but before it finishes installing and joins. Leave
         # earlier offers usable until one wins under the session lock.
         _burn_rental_tokens(db, row.session)
-    if row.machine_name is not None:
+    if row.session is None and row.machine_name is not None:
         _revoke_machine_keys(db, machine)
     issuer = Issuer(key=IssuerKey.generate(), owner=row.owner, role="machine", machine_name=machine)
     _insert_issuer(db, issuer, keyring)
@@ -395,8 +401,8 @@ def redeem_join_token(
 
 
 def _bind_rental(db: Connection[TupleRow], session: str, machine: str) -> None:
-    # Heartbeats take the machine lock before writing a report. Retirement and
-    # token issuance lock the session before touching its tokens or keys.
+    # Heartbeats take the machine lock before touching the session. The session
+    # write fences both redemption and issuance, even across provisioner retries.
     bound = db.execute(
         """UPDATE machines SET joined_at=statement_timestamp(), seen_at=statement_timestamp()
            WHERE name=%s AND kind='rented'""",
@@ -405,9 +411,12 @@ def _bind_rental(db: Connection[TupleRow], session: str, machine: str) -> None:
     if (
         bound.rowcount != 1
         or db.execute(
-            """SELECT FROM sessions WHERE id=%s AND machine=%s
-           AND ended_at IS NULL AND refused_at IS NULL AND report ->> 'ended_at' IS NULL
-           FOR NO KEY UPDATE""",
+            """UPDATE sessions s SET admitted_at=clock_timestamp() FROM rentals r
+               WHERE s.id=%s AND s.machine=%s AND r.machine=s.machine
+                 AND s.admitted_at IS NULL AND s.ended_at IS NULL AND s.refused_at IS NULL
+                 AND s.report ->> 'ended_at' IS NULL
+                 AND LEAST(r.deadline,s.startup_deadline)>clock_timestamp()
+               RETURNING s.id""",
             (session, machine),
         ).fetchone()
         is None

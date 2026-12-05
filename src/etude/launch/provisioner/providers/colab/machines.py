@@ -33,7 +33,7 @@ from etude.launch.provisioner.providers.colab.api import (
     RuntimeProxyInfo,
     resolve_template,
 )
-from etude.launch.provisioner.providers.startup import Boot, Startup
+from etude.launch.provisioner.providers.startup import Boot, RentalAdmitted, Startup
 from etude.launch.records import (
     MachineTemplate,
     Offer,
@@ -269,12 +269,19 @@ class ColabMachines(Machines):
             if proxy is None:
                 proxy = self._proxy_for(receipt.endpoint)
             if proxy is not None:
-                code = _kernel_bootstrap_code(self._startup.prepare(bounded_request))
-                with limit_time((cutoff - datetime.now(UTC)).total_seconds()):
-                    kernel_id = self._api.execute(proxy, code)
+                try:
+                    code = _kernel_bootstrap_code(self._startup.prepare(bounded_request))
+                except RentalAdmitted:
+                    kernel_id = None  # alive() reattaches to the kernel that already joined.
+                except Refused as error:
+                    raise ProviderUnavailable(str(error)) from error  # The assignment exists.
+                else:
+                    with limit_time((cutoff - datetime.now(UTC)).total_seconds()):
+                        kernel_id = self._api.execute(proxy, code)
                 self._bucket.put(self._key(request.session, "booted"), b"true")
                 self._kernels.booted.add(request.session)
-                self._kernels.attach(receipt.endpoint, self._api, proxy, kernel_id)
+                if kernel_id is not None:
+                    self._kernels.attach(receipt.endpoint, self._api, proxy, kernel_id)
         return Allocation(
             id=receipt.endpoint,
             address=None,
