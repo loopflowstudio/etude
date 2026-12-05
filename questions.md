@@ -94,3 +94,8 @@ Assumed: with the scheduler inside the provisioner, the exit relay (`post_exit` 
 
 ## 48. `etude launch` is the one ask; `etude queue` goes (concept review, built pass 1)
 Assumed: since #19 both submit identically, so one name survives. Kept `launch` because it carries `--quote` and every doc example; `queue` is the truer word and a person may prefer it. Removes a released CLI command and `etude.launch.client.queue`; either name can return. (Passed over: keeping both and giving `launch` a real place-now-or-refuse check, which is new behavior.)
+
+The in-process `Scheduler.queue` and `Scheduler.launch` still differ: the
+former records work, the latter prepares and places a first wave. This pass
+removed only the identical HTTP-facing CLI/Python names and their switch.
+The direct scheduler paths continue to serve provider and placement fixtures.

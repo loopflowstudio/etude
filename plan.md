@@ -8,7 +8,7 @@ Slice 4 of the Server-as-Control-Plane architecture. Turns `etude` into a statel
 
 **User-visible outcome:**
 1. Owned hosts (such as a Mac Mini behind NAT) enroll via one-time token (`etude server token create --pool NAME` + `etude machine join --token ...`), poll outbound over HTTPS, receive the work the scheduler placed on them (by pool, labels, and hardware), run jobs in an isolated child process with `ETUDE_SERVER_*` stripped, stream live console/metrics/inline eval Parquet to Etude Server, and obey the stop and finish notes of the `Inbox` returned on heartbeats — zero SSH required.
-2. Remote and pool CLI commands (`launch`, `queue`, `run --pool/--rent/--gpu`, `status`, `runs`, `wait`, `cancel`, `logs`, `machines`, `machine off|on`, `terminate`, `limits`, `limit set|unset`, `pools`, `pool add|on|off|startup`, `ondemands`, `ondemand add|max|startup|image`, `providers`, `provider set`, `storages`, `storage add`, `default`, `rent`, `availability`, `usage`, `source`, `fetch`) are thin `OperatorGrant`-authenticated HTTP calls to `ETUDE_SERVER_URL`. When `ETUDE_SERVER_URL` is unset, remote commands guide cleanly to the local embedded-Postgres `etude server`. Standalone local `etude train`, `etude eval`, `etude smoke`, `etude check`, `etude report`, and `etude guide` work with zero server and zero database.
+2. Remote and pool CLI commands (`launch`, `run --pool/--rent/--gpu`, `status`, `runs`, `wait`, `cancel`, `logs`, `machines`, `machine off|on`, `terminate`, `limits`, `limit set|unset`, `pools`, `pool add|on|off|startup`, `ondemands`, `ondemand add|max|startup|image`, `providers`, `provider set`, `storages`, `storage add`, `default`, `rent`, `availability`, `usage`, `source`, `fetch`) are thin `OperatorGrant`-authenticated HTTP calls to `ETUDE_SERVER_URL`. When `ETUDE_SERVER_URL` is unset, remote commands guide cleanly to the local embedded-Postgres `etude server`. Standalone local `etude train`, `etude eval`, `etude smoke`, `etude check`, `etude report`, and `etude guide` work with zero server and zero database.
 3. The dual-controller stack (`launcher.sqlite`, `etude controller`, `[controller]` extra, SSH host launching, `DirectoryJournal`, `etude.recovery`) is deleted whole. Only base `etude-sdk` and `etude-sdk[server]` remain.
 
 **Concrete headless acceptance check (end-to-end demo):**
@@ -81,7 +81,7 @@ env -u ETUDE_SERVER_URL -u ETUDE_SERVER_KEY uv run etude smoke examples/prototyp
 | `GET /api/machines` | `OperatorGrant` | Full machine status list (`all=0\|1`) covering joined hosts and active/ended rentals. |
 
 **Key consumers & behavior when server is absent:**
-- `etude.launch.client`: Thin `ServerClient` + module functions (`queue`, `launch`, `quote`, `status`, `wait`, `cancel`, `logs`, `fetch`, `usage`, `standing`, `limit`, `limits`, `default`). `standing()` returns `()` only when no server is configured (`ETUDE_SERVER_URL` unset); a URL without a key, or an unreachable server, raises. That keeps `etude.experiment.observe()` working offline without disguising a failure as an empty result. Every read command is exactly one request and prints the server's `observed_at`. `etude availability` is a read of the on-demand's cached offer with `offer_observed_at`: nothing the laptop reaches holds a provider key. All other remote client calls raise a `LauncherError` with a tailored `fix=` pointing to local embedded Postgres (`etude server upgrade` / `run` / `provisioner`, inspecting whether `$ETUDE_HOME/postgres` exists) or a hosted `ETUDE_SERVER_URL`.
+- `etude.launch.client`: Thin `ServerClient` + module functions (`launch`, `quote`, `status`, `wait`, `cancel`, `logs`, `fetch`, `usage`, `standing`, `limit`, `limits`, `default`). `standing()` returns `()` only when no server is configured (`ETUDE_SERVER_URL` unset); a URL without a key, or an unreachable server, raises. That keeps `etude.experiment.observe()` working offline without disguising a failure as an empty result. Every read command is exactly one request and prints the server's `observed_at`. `etude availability` is a read of the on-demand's cached offer with `offer_observed_at`: nothing the laptop reaches holds a provider key. All other remote client calls raise a `LauncherError` with a tailored `fix=` pointing to local embedded Postgres (`etude server upgrade` / `run` / `provisioner`, inspecting whether `$ETUDE_HOME/postgres` exists) or a hosted `ETUDE_SERVER_URL`.
 - `etude.launch.rental`: `AutomaticRental` (`etude run --gpu MODEL`) matches against the server's configured `ondemands` and cached offers via `GET /api/status` (using `canonical_gpu`/`gpu_for`), auto-registering an on-demand via `PUT /api/ondemands/{name}` when a matching provider exists, with zero direct cloud API calls from the laptop.
 - `etude.launch.smoke`: `smoke_train()` runs `etude.launch.worker.attempts.run()` directly in a temporary session directory inside `smoke_home`, with zero database and zero server.
 - `etude.reconciler.*` (`advance.py`, `complete.py`, `declarations.py`, `source.py`): Submit declarations via `POST /api/experiments` (or inline in `/api/launch`), poll `GET /api/runs` + `GET /api/logs` during `etude run`, resolve bare `--source NAME` via server only when `ETUDE_SERVER_URL` is configured.
@@ -220,33 +220,15 @@ Deletes all replaced SQLite, SSH, `DirectoryJournal`, `[controller]`, and `recov
 
 ## Review targets
 
-From the built concept review, pass 1 (`.lf/scratch/concept-review.html`). The eight
-plan-stage targets all hold (one placement owner, one wire vocabulary, one ledger
-writer, outage at exit, off/on, one pool binding, specified thin commands, the
-AGENTS.md read rule); their tests in `tests/test_machines.py` stay as the pins.
-Two remain, each a checkable behavior.
+Built concept-review pass 1 confirmed the eight plan-stage targets in
+`tests/test_machines.py`. Both follow-ups are closed.
 
-1. **One record of how an attempt ended.** The scheduler shares Etude Server's
-   database, so `PostgresLauncherStore.finish` writes the ledger row and the run's
-   exit (`attempts.controller_exit`, `runs.attempt_state`, what
-   `ServerStore.accept_exit` writes today) in one transaction through one shared
-   function, as `store_declaration` already does for declarations (questions #30),
-   and Web redraws after commit. `Scheduler._finish_attempt`
-   (`src/etude/launch/scheduler/loop.py:3202`) makes no HTTP request. Delete
-   `push.post_exit`, `POST /api/attempts/exit` (`src/etude/server/http.py:92`), the
-   `repair` claim on `AttemptGrant` with its fencing branch
-   (`src/etude/server/store.py:319`), and their rows in `docs/dev/server.md`
-   (`:190`, `:202`, `:519`). Test: settle a bucket-backed attempt while Web is
-   stopped; once Web starts, the run page state and `etude status` agree with no
-   further action, and the settle made zero HTTP requests. (questions #47)
-2. **One ask for running a file's work.** `etude launch` and `client.launch` are
-   the only submission; `etude queue`, `client.queue` and the `queued` parameter
-   (`src/etude/cli.py`, `src/etude/reconciler/advance.py`,
-   `src/etude/reconciler/complete.py`, `src/etude/launch/target.py`) are deleted.
-   `launch` is `Kind.ask`; its help says the runs are queued for the provisioner.
-   `src/etude/guide.md:36`, `docs/launcher.md` (the `:419` refusal transcript now
-   belongs to `etude status`), `README.md`, `release/UNRELEASED.md` and
-   `tests/test_public.py` say the same. (questions #48)
+- **Settlement (5d6c1ae):** `PostgresLauncherStore.finish` commits the allocation, bill, and run page exit together. Removed the repair grant and HTTP relay. Offline bucket delivery, zero settlement HTTP, late console and superseded attempt fencing, the indexed run lock, and cross-bucket resume are pinned in `tests/test_server.py`.
+- **Submission (b867654):** `etude launch` and `etude.launch.client.launch` are the one ask, returned before placement. Removed the duplicate public command and reconciler switch, moved the capacity refusal example to `etude status`, and migrated docs and client tests.
+
+This pass finished with 53 focused tests passing with outside networking
+denied. Touched-file mypy and Ruff passed. Full pytest and the isolated wheel
+build remain the CI gate. Deferred findings below go to ship-review.
 
 ## Deferred findings
 
@@ -259,8 +241,7 @@ For `ship-review`; none blocks the outcome.
   is accepted and ignored.
 - **Stale prose.** `docs/dev/launcher.md:348` and `:968` ("launcher database");
   module notes in `src/etude/cli.py:3`, `src/etude/launch/listing.py:1`,
-  `src/etude/run.py:413`, `src/etude/launch/schemas.py:240`, `src/etude/push.py:432`
-  still say controller.
+  and `src/etude/run.py:413` still say controller.
 - **Separate outcomes, one Task each:** replay a worker's unpushed metrics and
   console after an outage; one command for a local server, provisioner and joined
   machine on loopback.
