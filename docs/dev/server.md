@@ -446,13 +446,13 @@ Hosted reports stage Parquet from Postgres for sandboxed DuckDB reads.
 | `pools` | Owned-machine pool definitions (`slots`, `off`, timing allowances) |
 | `ondemands` | Cloud rental templates, machine/hourly limits and provisioner-cached `offer` / `offer_observed_at` / `offer_requested_at` |
 | `limits` | Shared per-experiment dollar ceilings (`max_usd`) |
-| `source_archives` | Bounded launch source archives staged by Web (`POST /api/launch`) and uploaded to the bucket by the provisioner |
-| `launcher_runs` | Scheduler `RunRecord` rows linked 1:1 to `runs(uid)`, carrying owner, target supply, `source_archive_sha256` and `cancel_requested_at` |
+| `source_archives`, `source_uploads` | Bounded launch archives keyed by SHA256, with upload receipts per storage and object key |
+| `launcher_runs` | Scheduler submissions linked 1:1 to the owner and identity in `runs(uid)`, with a target supply, optional staged archive and cancellation time |
 | `sessions` | Internal per-start execution sessions with provider IDs, claim/start/refusal/end timestamps and `terminate_requested_at` |
-| `rentals` | Paid cloud rental windows keyed by `machine` (hourly rate, cap, deadline, billed totals and spot flag) |
+| `rentals` | Paid cloud rental windows keyed by `machine`, with the rate, dollar cap, deadline and billed totals |
 | `launcher_attempts` | Scheduler `RunAttempt` lifecycle, separate from evidence ingest in `attempts` |
 | `billing_hours` | Per-rental, per-hour, per-experiment attributed spend (`rate` or `provider_bill`) |
-| `cohorts`, `locks`, `launches`, `launcher_settings`, `diagnostics`, `log_streams`, `transfers`, `launcher_experiment_declarations` | Scheduler placement locks, launch records, provisioner pass heartbeat (`provisioner_last_pass_at`) and retained launcher evidence |
+| `locks`, `launches`, `launcher_settings`, `diagnostics`, `log_streams`, `transfers`, `launcher_experiment_declarations` | Scheduler placement locks, launch records, provisioner pass heartbeat (`provisioner_last_pass_at`) and retained launcher evidence |
 
 `http.py` owns the routes, `control.py` owns `PostgresLauncherStore` (the
 Postgres implementation of `LauncherStore` from `etude.launch.store`), frozen

@@ -32,7 +32,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import get_args
+from typing import TYPE_CHECKING, get_args
 from uuid import uuid4
 
 from etude.carriage import RecordMismatch
@@ -41,7 +41,6 @@ from etude.errors import LauncherError, explain, sanitize
 from etude.identity import SAFE_NAME, resume_conflicts, run_address
 from etude.launch import source
 from etude.launch.commands import ProviderKind
-from etude.launch.database import Database, RentalSupply
 from etude.launch.errors import LaunchError, ProviderRejected, ProviderUnavailable, Refused
 from etude.launch.executor import Execution, ProviderService
 from etude.launch.logging import bounded
@@ -78,6 +77,7 @@ from etude.launch.records import (
     Quote,
     Rental,
     RentalCost,
+    RentalSupply,
     RunAttempt,
     RunConsole,
     RunObservation,
@@ -135,6 +135,9 @@ from etude.records import Cause, Outcome, RunRecord, RunSubmission
 from etude.spec import Job, Record, RunRequest, expand_runs, job_id
 from etude.storage_timeout import StorageUnavailable
 from etude.transport import attribute, observe
+
+if TYPE_CHECKING:
+    from etude.launch.store import LauncherStore
 
 Clock = Callable[[], datetime]
 # How the scheduler reaches a machine you own, or the provider behind an on-demand.
@@ -305,7 +308,7 @@ class LogSelection(Record):
 class Scheduler:
     def __init__(
         self,
-        store: Database,
+        store: LauncherStore,
         services: Mapping[str, Reach],
         clock: Clock = _utcnow,
         sleep: Callable[[float], None] = time.sleep,
@@ -383,7 +386,7 @@ class Scheduler:
     def add_ondemand(self, ondemand: OnDemand) -> None:
         """Make an on-demand available to rent from. Its provider's service must be held here."""
         account = self._store.find_provider(ondemand.template.provider)
-        # Not yet stored, so its provider kind is resolved as `Database.rental_supply` would.
+        # Not yet stored, so its provider kind is resolved as `rental_supply` would.
         kind = account.kind if account else ondemand.template.provider
         self._validate_template(RentalSupply(ondemand=ondemand, provider_kind=kind))
         # Fixed here, so changing the provider later cannot move a live rental's records.
@@ -1854,9 +1857,7 @@ class Scheduler:
         self._store.mark_experiment_pushed(declaration, self._clock())
 
     def _tick_supply(self, supply: Supply, now: datetime) -> None:
-        for session in self._store.unsettled_sessions():
-            if session.supply != supply.name:
-                continue
+        for session in self._store.unsettled_sessions(supply=supply.name):
             self._store.check_lock(supply.name)
             if (
                 session.ended_at is None
@@ -1910,12 +1911,8 @@ class Scheduler:
         attempted: set[str] = set()
         while True:
             refused = False
-            for session in self._store.unsettled_sessions():
-                if (
-                    session.supply == supply.name
-                    and session.claimed_at is None
-                    and session.id not in attempted
-                ):
+            for session in self._store.unsettled_sessions(supply=supply.name):
+                if session.claimed_at is None and session.id not in attempted:
                     attempted.add(session.id)
                     refused |= self._create(session, now)
             if not (isinstance(supply, Pool) and refused):
@@ -2164,7 +2161,7 @@ class Scheduler:
         machines and falls back to a recently refused one instead of pausing it.
         Its cost is already committed, so it never limits placement.
         """
-        busy = {s.machine for s in self._store.unsettled_sessions() if s.supply == pool.name}
+        busy = {session.machine for session in self._store.unsettled_sessions(supply=pool.name)}
         busy |= excluded or set()
         refused: dict[str, Session] = {}
         for session in self._store.recent_refusals(pool.name, now - timedelta(seconds=60)):
@@ -2267,7 +2264,7 @@ class Scheduler:
 
     def _in_use(self, ondemand: OnDemand) -> int:
         """The on-demand's machines renting or rented now."""
-        return sum(s.supply == ondemand.name for s in self._store.unsettled_sessions())
+        return len(self._store.unsettled_sessions(supply=ondemand.name))
 
     def _make_rental(
         self,
@@ -2359,10 +2356,9 @@ class Scheduler:
     def _open_sessions(self, supply: Supply, now: datetime) -> list[tuple[Session, int]]:
         """Sessions that may be given work, each with its free slots: up, and not told to finish."""
         opened = []
-        for session in self._store.unsettled_sessions():
+        for session in self._store.unsettled_sessions(supply=supply.name):
             if (
-                session.supply != supply.name
-                or session.provider_id is None
+                session.provider_id is None
                 or session.finish_requested_at is not None
                 or not self._live(session, now)
             ):

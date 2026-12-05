@@ -328,6 +328,12 @@ class OnDemand(Record):
         return self.startup_seconds or provider_seconds
 
 
+@dataclass(frozen=True)
+class RentalSupply:
+    ondemand: OnDemand
+    provider_kind: str
+
+
 # Where machines come from: owned ones in a pool, or rented ones from an on-demand.
 Supply = Pool | OnDemand
 
@@ -525,6 +531,7 @@ class Session(Record):
     ended_at: datetime | None
     # When it was told no more work will come; it is given none after.
     finish_requested_at: datetime | None = None
+    terminate_requested_at: datetime | None = None
     version: int
     autorun: bool = False
     hardware: Hardware | None = None
@@ -575,6 +582,11 @@ class RunAttempt(Record):
     tally: Tally | None = None  # where the job last said its counted work stood
     # Tracking and eval contexts this allocation ran; they add no attempt or cost.
     writers: tuple[RunWriter, ...] = ()
+
+    def merge_writers(self, reported: tuple[RunWriter, ...]) -> tuple[RunWriter, ...]:
+        """Keep the latest report from each writer in first-seen order."""
+        merged = {writer.writer: writer for writer in (*self.writers, *reported)}
+        return tuple(merged.values())
 
 
 def _format_usd(amount: Decimal, *, estimated: bool = False) -> str:

@@ -23,7 +23,6 @@ import tempfile
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from functools import cache, partial
@@ -55,6 +54,7 @@ from etude.launch.records import (
     Prepared,
     Provider,
     Rental,
+    RentalSupply,
     RunAttempt,
     Session,
     Stale,
@@ -73,12 +73,6 @@ __all__ = ("Database", "inspect", "upgrade", "Schema", "Upgrade")
 
 Fact = str | int | float | None
 _LEASE = timedelta(minutes=5)
-
-
-@dataclass(frozen=True)
-class RentalSupply:
-    ondemand: OnDemand
-    provider_kind: str
 
 
 # The schema is the packaged migrations, applied in order and recorded in this ledger.
@@ -415,8 +409,9 @@ def _hardware(row: sqlite3.Row) -> object:  # validated by the record holding it
 
 def _writers_json(attempt: RunAttempt, reported: tuple[RunWriter, ...]) -> str:
     """The allocation's writers with the latest report of each, in first-seen order."""
-    merged = {writer.writer: writer for writer in (*attempt.writers, *reported)}
-    return json.dumps([writer.model_dump(mode="json") for writer in merged.values()])
+    return json.dumps(
+        [writer.model_dump(mode="json") for writer in attempt.merge_writers(reported)]
+    )
 
 
 def _attempt_from_row(row: sqlite3.Row) -> RunAttempt:
@@ -1305,7 +1300,7 @@ class Database:
                 self._keep_launch(self._launch_in_state(launch, "admitting"), now)
             if self.machine_busy(session.machine):
                 raise Stale(f"machine {session.machine!r} still has a run on it")
-            live = [w for w in self.unsettled_sessions() if w.supply == session.supply]
+            live = self.unsettled_sessions(supply=session.supply)
             if rented is None:
                 if self.pool(session.supply).off:
                     raise Stale(f"pool {session.supply!r} is turned off")
@@ -1557,16 +1552,19 @@ class Database:
             raise LauncherError(f"no session {id!r}")
         return _session_from_row(row)
 
-    def unsettled_sessions(self) -> tuple[Session, ...]:
+    def unsettled_sessions(self, *, supply: str | None = None) -> tuple[Session, ...]:
         """Sessions not refused and either still running or with attempts not yet settled.
 
         A session confirmed ended whose final read failed still has open
         attempts; it stays here until they are settled.
         """
+        selection = "" if supply is None else " AND (m.pool = ? OR m.ondemand = ?)"
+        params = () if supply is None else (supply, supply)
         rows = self._db.execute(
             f"""{_SESSIONS} WHERE w.refused_at IS NULL AND (w.ended_at IS NULL OR EXISTS
                (SELECT 1 FROM attempts a WHERE a.session = w.id AND a.outcome IS NULL))
-               ORDER BY w.seq"""
+               {selection} ORDER BY w.seq""",
+            params,
         )
         return tuple(_session_from_row(row) for row in rows)
 

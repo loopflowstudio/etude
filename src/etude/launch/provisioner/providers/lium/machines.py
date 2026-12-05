@@ -109,9 +109,16 @@ class LiumMachines:
     owned = False
 
     def __init__(
-        self, template: MachineTemplate, api: LiumAPI, bucket: Bucket, prefix: str
+        self,
+        template: MachineTemplate,
+        api: LiumAPI,
+        bucket: Bucket,
+        prefix: str,
+        *,
+        public_key: str | None = None,
     ) -> None:
         self._template, self._api, self._bucket, self._prefix = template, api, bucket, prefix
+        self._public_key = public_key
         self._startup = Startup(bucket, prefix)
 
     def offer(self) -> Offer:
@@ -145,7 +152,11 @@ class LiumMachines:
             if found is None:
                 raise ProviderUnavailable("Lium accepted creation; pod not yet visible")
             return found
-        public_key = os.environ.get("LIUM_SSH_PUBLIC_KEY", "").strip()
+        public_key = (
+            self._public_key
+            if self._public_key is not None
+            else os.environ.get("LIUM_SSH_PUBLIC_KEY", "")
+        ).strip()
         if not public_key.startswith(("ssh-ed25519 ", "ecdsa-sha2-")) or "\n" in public_key:
             raise Refused(
                 "LIUM_SSH_PUBLIC_KEY must be one ssh-ed25519 or ecdsa-sha2 public key; "

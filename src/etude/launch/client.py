@@ -23,6 +23,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from etude.aws import Credentials
 from etude.errors import LauncherError
@@ -73,6 +74,9 @@ from etude.s3 import Bucket, open_bucket
 from etude.spec import Job, RunRequest
 from etude.transport import HTTPReply, Send, observe, send_http
 
+if TYPE_CHECKING:
+    from etude.launch.store import LauncherStore
+
 __all__ = (
     "queue",
     "launch",
@@ -97,15 +101,17 @@ _LAMBDA_KEY = "LAMBDA_API_KEY"
 _LAMBDA_TERMINATE = "LAMBDA_TERMINATE_KEY"
 
 
-def _key(name: str) -> str:
-    if key := os.environ.get(name):
+def _key(read: Callable[[str], str | None], name: str) -> str:
+    if key := read(name):
         return key
     raise LauncherError(f"{name} is not set")
 
 
 @dataclass(frozen=True)
 class RentalProvider:
-    machines: Callable[[Provider, MachineTemplate, Bucket, Storage, Send], Machines]
+    machines: Callable[
+        [Provider, MachineTemplate, Bucket, Storage, Send, Callable[[str], str | None]], Machines
+    ]
     safeguards: Safeguards
     startup_seconds: int
     required: tuple[str, ...] = ()
@@ -119,12 +125,17 @@ class RentalProvider:
 
 
 def _ec2(
-    account: Provider, template: MachineTemplate, bucket: Bucket, storage: Storage, send: Send
+    account: Provider,
+    template: MachineTemplate,
+    bucket: Bucket,
+    storage: Storage,
+    send: Send,
+    read: Callable[[str], str | None],
 ) -> Machines:
     region, zone = location(template, storage.region)
     return EC2Machines(
         template,
-        EC2API(Credentials(), region, send),
+        EC2API(Credentials(read), region, send),
         zone,
         bucket,
         storage.prefix,
@@ -133,16 +144,16 @@ def _ec2(
 
 RENTAL_PROVIDERS: dict[ProviderKind, RentalProvider] = {
     "runpod": RentalProvider(
-        lambda account, template, bucket, storage, _: RunPodMachines(
-            account, template, RunPodAPI(_key(_RUNPOD_KEY)), bucket, storage.prefix
+        lambda account, template, bucket, storage, send, read: RunPodMachines(
+            account, template, RunPodAPI(_key(read, _RUNPOD_KEY)), bucket, storage.prefix
         ),
         RunPodMachines.safeguards,
         RunPodMachines.startup_seconds,
         (_RUNPOD_KEY,),
     ),
     "vast": RentalProvider(
-        lambda _, template, bucket, storage, send: VastMachines(
-            template, VastAPI(_key(_VAST_KEY)), bucket, storage.prefix
+        lambda _, template, bucket, storage, send, read: VastMachines(
+            template, VastAPI(_key(read, _VAST_KEY)), bucket, storage.prefix
         ),
         VastMachines.safeguards,
         VastMachines.startup_seconds,
@@ -150,8 +161,12 @@ RENTAL_PROVIDERS: dict[ProviderKind, RentalProvider] = {
         spot=True,
     ),
     "lium": RentalProvider(
-        lambda _, template, bucket, storage, send: LiumMachines(
-            template, LiumAPI(_key(_LIUM_KEY)), bucket, storage.prefix
+        lambda _, template, bucket, storage, send, read: LiumMachines(
+            template,
+            LiumAPI(_key(read, _LIUM_KEY)),
+            bucket,
+            storage.prefix,
+            public_key=read("LIUM_SSH_PUBLIC_KEY") or "",
         ),
         LiumMachines.safeguards,
         LiumMachines.startup_seconds,
@@ -159,12 +174,13 @@ RENTAL_PROVIDERS: dict[ProviderKind, RentalProvider] = {
         spot=True,
     ),
     "lambda": RentalProvider(
-        lambda _, template, bucket, storage, send: LambdaMachines(
+        lambda _, template, bucket, storage, send, read: LambdaMachines(
             template,
-            LambdaAPI(_key(_LAMBDA_KEY)),
-            os.environ.get(_LAMBDA_TERMINATE),
+            LambdaAPI(_key(read, _LAMBDA_KEY)),
+            read(_LAMBDA_TERMINATE),
             bucket,
             storage.prefix,
+            ssh_key_name=read("LAMBDA_SSH_KEY_NAME") or "",
         ),
         LambdaMachines.safeguards,
         LambdaMachines.startup_seconds,
@@ -172,8 +188,8 @@ RENTAL_PROVIDERS: dict[ProviderKind, RentalProvider] = {
     ),
     "ec2": RentalProvider(_ec2, EC2Machines.safeguards, EC2Machines.startup_seconds, spot=True),
     "colab": RentalProvider(
-        lambda _, template, bucket, storage, send: ColabMachines(
-            template, ColabAPI(load_credentials()), bucket, storage.prefix
+        lambda _, template, bucket, storage, send, read: ColabMachines(
+            template, ColabAPI(load_credentials(read)), bucket, storage.prefix
         ),
         ColabMachines.safeguards,
         ColabMachines.startup_seconds,
@@ -181,6 +197,43 @@ RENTAL_PROVIDERS: dict[ProviderKind, RentalProvider] = {
         validate=validate_template,
     ),
 }
+
+
+def rental_services(
+    store: LauncherStore,
+    *,
+    read: Callable[[str], str | None] = os.environ.get,
+    send: Send = send_http,
+) -> dict[str, ProviderService]:
+    """Compose the same cloud services for either launcher store."""
+
+    def for_provider(service: RentalProvider) -> ProviderService:
+        def rented(held: Machine | OnDemand) -> Execution:
+            if not isinstance(held, OnDemand) or held.storage is None:
+                raise LauncherError("rentals need an on-demand with storage")
+            name = held.template.provider
+            account = store.find_provider(name)
+            if account is None:
+                raise LauncherError(f"no provider named {name!r}")
+            storage = store.storage(held.storage)
+            bucket = open_bucket(
+                storage.bucket, storage.provider, region=storage.region, send=send, read=read
+            )
+            return Executor(
+                service.machines(account, held.template, bucket, storage, send, read),
+                None,
+                BucketJournal(storage, bucket),
+            )
+
+        return ProviderService(
+            rented,
+            service.safeguards,
+            stock_image=service.stock_image,
+            validate=service.validate,
+            startup_seconds=service.startup_seconds,
+        )
+
+    return {kind: for_provider(service) for kind, service in RENTAL_PROVIDERS.items()}
 
 
 @cache
@@ -196,27 +249,6 @@ def _open(home: Path) -> Scheduler:
             return send_http(method, url, body, headers)
         with observe(store.retain_transfer_json):
             return send_http(method, url, body, headers)
-
-    def provider(service: RentalProvider) -> ProviderService:
-        def rented(held: Machine | OnDemand) -> Execution:
-            if not isinstance(held, OnDemand) or held.storage is None:
-                raise LauncherError("rentals need an on-demand with storage")
-            account = store.provider(held.template.provider)
-            storage = store.storage(held.storage)
-            bucket = open_bucket(storage.bucket, storage.provider, region=storage.region, send=send)
-            return Executor(
-                service.machines(account, held.template, bucket, storage, send),
-                None,
-                BucketJournal(storage, bucket),
-            )
-
-        return ProviderService(
-            rented,
-            service.safeguards,
-            stock_image=service.stock_image,
-            validate=service.validate,
-            startup_seconds=service.startup_seconds,
-        )
 
     def ssh(machine: Machine | OnDemand) -> Execution:
         if not isinstance(machine, Machine) or machine.address is None:
@@ -239,7 +271,7 @@ def _open(home: Path) -> Scheduler:
         {
             "local": lambda machine: here,
             "ssh": ssh,
-            **{kind: provider(service) for kind, service in RENTAL_PROVIDERS.items()},
+            **rental_services(store, send=send),
         },
     )
     if os.environ.get("ETUDE_CONTROLLER_LOCAL"):

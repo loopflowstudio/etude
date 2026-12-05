@@ -129,6 +129,24 @@ def test_folder_rules() -> None:
             pending.extend(edges.get(name, ()))
         return seen
 
+    for module in (
+        "etude.server.http",
+        "etude.server.store",
+        "etude.server.pages",
+        "etude.server.machines",
+        "etude.server.control",
+    ):
+        assert not any(
+            name == forbidden or name.startswith(forbidden + ".")
+            for name in reachable(module)
+            for forbidden in (
+                "etude.server.secrets",
+                "etude.server.provisioner",
+                "etude.launch.provisioner.providers",
+                "websockets",
+            )
+        ), module
+
     forbidden = {"scheduler", "database", "client", "cli", "remote_controller"}
     for module in modules:
         if module.startswith("etude.launch.worker."):

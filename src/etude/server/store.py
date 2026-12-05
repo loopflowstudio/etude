@@ -598,14 +598,15 @@ class ServerStore:
     def record_heartbeat(self, grant: MachineGrant, heartbeat: MachineHeartbeat) -> None:
         with self.pool.connection() as db:
             self._authorize(db, grant.kid, machine=grant.name)
-            db.execute(
+            saved = db.execute(
                 """INSERT INTO machines (name, labels, hardware, ended_at)
                    VALUES (%s, %s, %s, CASE WHEN %s THEN now() END)
                    ON CONFLICT (name) DO UPDATE SET
                      labels=excluded.labels, hardware=excluded.hardware, seen_at=excluded.seen_at,
                      ended_at=excluded.ended_at,
                      joined_at=CASE WHEN machines.ended_at IS NOT NULL AND excluded.ended_at IS NULL
-                                    THEN excluded.joined_at ELSE machines.joined_at END""",
+                                    THEN excluded.joined_at ELSE machines.joined_at END
+                   WHERE machines.kind = 'joined'""",
                 (
                     grant.name,
                     list(heartbeat.labels),
@@ -613,6 +614,8 @@ class ServerStore:
                     heartbeat.ended,
                 ),
             )
+            if saved.rowcount != 1:
+                raise EtudeError("machine_name_in_use", 409)
 
     @contextmanager
     def _attempt(self, grant: AttemptGrant) -> Iterator[tuple[Connection, int, str | None]]:
