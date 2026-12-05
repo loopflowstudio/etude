@@ -660,8 +660,12 @@ def test_operator_quotes_and_admits_under_the_shared_ceiling(
         assert secret not in str(error.value) and encoded_archive not in str(error.value)
         log = tmp_path / "sql.log"
         mark = log.stat().st_size
-        with pytest.raises(EtudeError, match="ondemand_offer_unavailable"):
+        with pytest.raises(
+            EtudeError,
+            match="^ondemand_offer_unavailable: no cached offer for on-demand 'gpu' yet$",
+        ) as missing_offer:
             operator_request(signer, "POST", "/api/quote", body=quote_body)
+        assert missing_offer.value.status == 409
         missing_offer_sql = log.read_bytes()[mark:]
         assert all(
             verb not in missing_offer_sql
@@ -669,6 +673,29 @@ def test_operator_quotes_and_admits_under_the_shared_ceiling(
         )
         now = datetime.now(UTC)
         launcher = PostgresLauncherStore(db)
+        assert launcher.record_ondemand_offer(
+            launcher.ondemand("gpu"),
+            Offer.unavailable(
+                f"region is full\nProvider request https://provider.invalid/{secret} was refused"
+            ),
+            now - timedelta(seconds=1),
+        )
+        raw_quote = json.dumps(quote_body).encode()
+        quote_route = "/api/quote"
+        assert _operator_http(
+            origin,
+            "POST",
+            quote_route,
+            signer.operator_grant("POST", quote_route, raw_quote),
+            raw_quote,
+        ) == (
+            409,
+            {
+                "code": "quote_unavailable",
+                "message": "cannot launch on gpu: region is full Provider request [redacted URL] "
+                "was refused; etude queue would wait",
+            },
+        )
         assert launcher.record_ondemand_offer(
             launcher.ondemand("gpu"),
             Offer(available=True, hardware=None, usd_per_hour=Decimal(1)),

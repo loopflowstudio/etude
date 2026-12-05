@@ -678,10 +678,10 @@ class PostgresLauncherStore(LauncherStore):
         with self._db.transaction():
             self._lock_experiments((limit.experiment,))
             self._db.execute(
-                """INSERT INTO limits(experiment,max_usd,set_at,updated_by) VALUES (%s,%s,%s,%s)
+                """INSERT INTO limits(experiment,max_usd,set_at) VALUES (%s,%s,%s)
                    ON CONFLICT(experiment) DO UPDATE SET max_usd=excluded.max_usd,
-                   set_at=excluded.set_at, updated_by=excluded.updated_by""",
-                (limit.experiment, limit.max_usd, limit.set_at, self._owner),
+                   set_at=excluded.set_at""",
+                (limit.experiment, limit.max_usd, limit.set_at),
             )
 
     def unset_limit(self, experiment: str) -> None:
@@ -776,7 +776,17 @@ class PostgresLauncherStore(LauncherStore):
             raise RuntimeError("on-demand disappeared while quoting")
         offer, offer_at = row
         if offer is None:
-            raise EtudeError("ondemand_offer_unavailable", 409)
+            diagnostic = self._db.execute(
+                """SELECT body ->> 'message' FROM diagnostics
+                   WHERE (body ->> 'supply')=%s ORDER BY last_seen_at DESC,id DESC LIMIT 1""",
+                (demand.name,),
+            ).fetchone()
+            reason = (
+                diagnostic[0]
+                if diagnostic
+                else f"no cached offer for on-demand {demand.name!r} yet"
+            )
+            raise EtudeError("ondemand_offer_unavailable", 409, detail=reason)
         records = tuple(submitted_run(run, target, at) for run in runs)
         try:
             quote = Scheduler(self, {}, clock=lambda: at).preview(
@@ -785,8 +795,8 @@ class PostgresLauncherStore(LauncherStore):
                 offer=Offer.model_validate(offer).priced(account),
                 terms=RentalTerms.for_provider(account.kind),
             )
-        except LauncherError:
-            raise EtudeError("quote_unavailable", 409) from None
+        except LauncherError as error:
+            raise EtudeError("quote_unavailable", 409, detail=str(error)) from error
         return ControlQuote(
             machines=quote.machines,
             limit_usd=quote.limit_usd,

@@ -446,16 +446,12 @@ class _ServerHandler(BaseHTTPRequestHandler):
                 "application/json",
             )
         except EtudeError as error:
-            return self._reply(error.status, json.dumps({"code": error.code}), "application/json")
+            return self._operator_error(error.status, error.code, error.detail)
         except (DataError, CheckViolation):
             return self._reply(422, '{"code":"invalid_request"}', "application/json")
         except (ValueError, LauncherError) as error:
             detail = validation_message(error) if isinstance(error, ValidationError) else str(error)
-            # Bound the sanitized line to fit the client's 4 KiB error read, including escapes.
-            message = " ".join(sanitize(detail).split())[:300]
-            return self._reply(
-                422, json.dumps({"code": "invalid_request", "message": message}), "application/json"
-            )
+            return self._operator_error(422, "invalid_request", detail)
         except (TimeoutError, QueryCanceled):
             return self._reply(408, '{"code":"server_request_timeout"}', "application/json")
         except _DISCONNECTED:
@@ -466,6 +462,13 @@ class _ServerHandler(BaseHTTPRequestHandler):
         self._reply(
             200, result.model_dump_json() if result is not None else "{}", "application/json"
         )
+
+    def _operator_error(self, status: int, code: str, detail: str | None) -> None:
+        body = {"code": code}
+        if detail is not None:
+            # Bound the sanitized line to fit the client's 4 KiB error read, including escapes.
+            body["message"] = " ".join(sanitize(detail).split())[:300]
+        self._reply(status, json.dumps(body), "application/json")
 
     def _control(
         self, control: PostgresLauncherStore, action: str, name: str, data: bytes

@@ -71,6 +71,7 @@ class EtudeError(_DiagnosticError):
     ) -> None:
         self.code = code
         self.status = status
+        self.detail = detail
         super().__init__(code if detail is None else f"{code}: {detail}", fix=fix, at=at)
 
 

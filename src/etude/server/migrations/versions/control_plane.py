@@ -58,8 +58,7 @@ def upgrade() -> None:
         CREATE TABLE limits (
             experiment text PRIMARY KEY,
             max_usd numeric NOT NULL CHECK (max_usd >= 0),
-            set_at timestamptz NOT NULL,
-            updated_by text
+            set_at timestamptz NOT NULL
         );
         CREATE TABLE launcher_settings (name text PRIMARY KEY, value text NOT NULL);
         CREATE TABLE locks (

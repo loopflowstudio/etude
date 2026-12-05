@@ -103,6 +103,16 @@ def test_queued_run_explains_a_missing_secret_and_quotes_only_read_cached_offers
 
         operator_request(signer, "POST", f"/api/runs/{run.uid}/cancel")
         assert missing not in _get(origin + path)
+        mark = log.stat().st_size
+        with pytest.raises(
+            EtudeError, match=r"ondemand_offer_unavailable: gpu: offer pending.*" + missing
+        ) as unavailable:
+            operator_request(signer, "POST", "/api/quote", body=order)
+        assert unavailable.value.status == 409
+        assert unavailable.value.detail == " ".join(repeated.message.split())[:300]
+        assert log.read_bytes()[mark:].count(b"FROM diagnostics") == 1
+        assert cloud.offers == cloud.creates == 0
+
         secret.write_text("fixture-key")
         run_provisioner(postgres_database, once=True, clock=clock)
         assert cloud.offers == 1
@@ -262,7 +272,7 @@ def test_provisioner_delivers_source_retries_and_settles_browser_requests(
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
         signer = ServerSigner(origin, key)
         _configure(signer)
-        with pytest.raises(EtudeError, match="ondemand_offer_unavailable"):
+        with pytest.raises(EtudeError, match="no cached offer for on-demand 'gpu' yet"):
             operator_request(signer, "POST", "/api/quote", body=_order())
         store = PostgresLauncherStore(db)
         run_provisioner(postgres_database, once=True, clock=clock)
