@@ -380,14 +380,12 @@ class Courier:
             raise ValueError("courier outbox has no storage delivery")
         for attempt in outbox.stop:
             (self._home / "stop" / attempt).touch()
-        works = (
-            *(outbox.packet.work if initial else ()),
-            *(
-                work
-                for work in outbox.work
-                if not (self._home / "work" / f"{work.attempt}.json").exists()
-            ),
+        added = tuple(
+            work
+            for work in outbox.work
+            if not (self._home / "work" / f"{work.attempt}.json").exists()
         )
+        works = outbox.packet.work + added if initial else added
         if works:
             for work in works:
                 grant = storage.runs[work.run]
@@ -412,13 +410,12 @@ class Courier:
                         ),
                     )
                 )
-            self.restore(storage.restore, works, known=(*outbox.packet.work, *outbox.work))
+            self.restore(storage.restore, works, known=outbox.all_work)
             for work in works:
                 self.prepare_work(work)
-            for work in outbox.work:
-                if work in works:
-                    work.place(self._home, outbox.grants.get(work.attempt))
-                    self.start_publication(work.attempt, work.run)
+            for work in added:
+                work.place(self._home, outbox.grants.get(work.attempt))
+                self.start_publication(work.attempt, work.run)
         if outbox.finish:
             (self._home / "finish").touch()
 
@@ -783,14 +780,7 @@ def _serve(
         if stopping():
             return
         write_log("source fetch", "completed")
-        packet.place(
-            home,
-            {
-                w.attempt: outbox.grants[w.attempt]
-                for w in packet.work
-                if w.attempt in outbox.grants
-            },
-        )
+        packet.place(home, outbox.grants)
         with (home / "session.log").open("wb") as log:
             process = subprocess.Popen(
                 [sys.executable, "-m", "etude", "worker", str(home)],

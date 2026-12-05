@@ -149,7 +149,7 @@ class ColabMachines(Machines):
         bucket: Bucket,
         prefix: str,
         *,
-        issue_join: JoinIssuer | None,
+        issue_join: JoinIssuer,
         kernels: ColabKernels | None = None,
     ) -> None:
         self._spec = resolve_template(template)
@@ -222,7 +222,6 @@ class ColabMachines(Machines):
         )
 
     def create(self, request: MachineRequest) -> Allocation:
-        self._startup.join_issuer()  # boot may follow acquisition
         if request.deadline is None:
             raise Refused("Colab rentals need a deadline")
         receipt = self._read(request.session, "receipt", Receipt)

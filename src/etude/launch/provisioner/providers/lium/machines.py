@@ -116,7 +116,7 @@ class LiumMachines:
         bucket: Bucket,
         prefix: str,
         *,
-        issue_join: JoinIssuer | None,
+        issue_join: JoinIssuer,
         public_key: str | None = None,
     ) -> None:
         self._template, self._api, self._bucket, self._prefix = template, api, bucket, prefix
@@ -147,7 +147,6 @@ class LiumMachines:
         self._bucket.put(self._key(session, "receipt"), receipt.model_dump_json().encode())
 
     def create(self, request: MachineRequest) -> Allocation:
-        self._startup.join_issuer()  # refuse before acquisition, even when boot is deferred
         if request.deadline is None:
             raise Refused("Lium rentals need a deadline")
         if self._receipt(request.session) is not None:

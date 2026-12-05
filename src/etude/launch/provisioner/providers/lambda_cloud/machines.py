@@ -75,7 +75,7 @@ class LambdaMachines(Machines):
         bucket: Bucket,
         prefix: str,
         *,
-        issue_join: JoinIssuer | None,
+        issue_join: JoinIssuer,
         ssh_key_name: str | None = None,
     ) -> None:
         self.template, self.api, self.key = template, api, key
@@ -159,7 +159,6 @@ class LambdaMachines(Machines):
         return intent, launch
 
     def create(self, request: MachineRequest) -> Allocation:
-        self._startup.join_issuer()
         prior = self.allocation(request.session)
         if prior:
             return prior

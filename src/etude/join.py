@@ -403,8 +403,7 @@ class _Host:
             session.mkdir(parents=True, mode=0o700, exist_ok=True)
             for work in packet.work:
                 self._place_source(session, work)
-            attempts = {work.attempt for work in packet.work}
-            packet.place(session, {a: g for a, g in outbox.grants.items() if a in attempts})
+            packet.place(session, outbox.grants)
             try:
                 self._start_worker(session, packet)
             except OSError as error:

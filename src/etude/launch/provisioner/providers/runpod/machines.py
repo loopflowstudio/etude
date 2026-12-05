@@ -50,7 +50,7 @@ class RunPodMachines:
         bucket: Bucket,
         prefix: str,
         *,
-        issue_join: JoinIssuer | None,
+        issue_join: JoinIssuer,
     ) -> None:
         self._provider, self._template, self._api = provider, template, api
         self._bucket, self._prefix = bucket, prefix
@@ -92,7 +92,6 @@ class RunPodMachines:
         return pod
 
     def create(self, request: MachineRequest) -> Allocation:
-        self._startup.join_issuer()
         assert request.deadline is not None
         template = self._template
         offer = self.offer()

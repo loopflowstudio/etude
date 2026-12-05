@@ -134,8 +134,9 @@ class Packet(Record):
 
     def place(self, session: Path, grants: dict[str, ServerGrantTarget]) -> None:
         """Make the packet executable after installing its grants outside the packet."""
-        for attempt, grant in grants.items():
-            grant.place(session, attempt)
+        for work in self.work:
+            if grant := grants.get(work.attempt):
+                grant.place(session, work.attempt)
         write(session / "packet.json", self.model_dump_json())
 
 
@@ -378,6 +379,10 @@ class Outbox(Record):
     stop: tuple[str, ...] = ()
     finish: bool = False  # no more work will come
     end: bool = False  # stop the worker now
+
+    @property
+    def all_work(self) -> tuple[Work, ...]:
+        return self.packet.work + self.work
 
 
 class SessionReport(Record):

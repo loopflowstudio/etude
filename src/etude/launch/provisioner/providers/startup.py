@@ -11,7 +11,7 @@ import hashlib
 
 from pydantic import Field
 
-from etude.launch.errors import ProviderUnavailable, Refused
+from etude.launch.errors import ProviderUnavailable
 from etude.launch.provisioner.machines import JoinIssuer, MachineRequest
 from etude.launch.provisioner.providers.package import (
     GuardianModule,
@@ -41,23 +41,17 @@ class Startup:
         bucket: Bucket,
         prefix: str,
         *,
-        issue_join: JoinIssuer | None,
+        issue_join: JoinIssuer,
         guardian: GuardianModule = "watchdog",
     ) -> None:
         self._bucket, self._prefix = bucket, prefix
         self._guardian, self._issue_join = guardian, issue_join
         self._digest: str | None = None
 
-    def join_issuer(self) -> JoinIssuer:
-        if self._issue_join is None:
-            raise Refused("set ETUDE_SERVER_URL to rent cloud machines")
-        return self._issue_join
-
     def prepare(self, request: MachineRequest, image: Image | None = None) -> Boot:
         """Prepare this rental's environment and guardian entrypoint."""
-        issue = self.join_issuer()
         assert request.deadline is not None
-        join = issue(request.session, request.rental_startup_deadline)
+        join = self._issue_join(request.session, request.rental_startup_deadline)
         if join is None:
             raise RentalAdmitted(f"rental session {request.session!r} already joined")
         timeouts = storage_environment()

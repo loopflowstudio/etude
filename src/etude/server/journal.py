@@ -33,14 +33,10 @@ from etude.storage_timeout import StorageUnavailable
 _QUIET = "interval '120 seconds'"
 
 
-def _works(outbox: Outbox) -> tuple[Work, ...]:
-    return (*outbox.packet.work, *outbox.work)
-
-
 def _encode_outbox(outbox: Outbox, runs: str) -> bytes:
     # Reserve space to stop every placed attempt, even if the outbox is full.
     stopped = outbox.model_copy(
-        update={"stop": tuple(dict.fromkeys((*outbox.stop, *(w.attempt for w in _works(outbox)))))}
+        update={"stop": tuple(dict.fromkeys((*outbox.stop, *(w.attempt for w in outbox.all_work))))}
     )
     reply = MachineReply(sessions=(stopped,), digest="0" * 64, usage_accepted=outbox.packet.session)
     if len(reply.model_dump_json().encode()) > MAX_MACHINE_REPLY_BYTES:
@@ -155,20 +151,21 @@ class PostgresJournal:
         *,
         finish: bool = False,
     ) -> None:
-        name, sealed, closed = self._outbox_row(session_id)
-        if sealed is None or closed:
-            return
-        original = open_outbox(self._keyring(), session_id, name, sealed)
         delivery = None
-        if self._storage is not None and all(w.attempt != work.attempt for w in _works(original)):
-            try:
-                delivery = self._storage.prepare(session_id, (work,), original.packet.deadline)
-            except StorageUnavailable as error:
-                raise DispatchRefused(f"storage could not prepare the work: {error}") from error
+        if self._storage is not None:
+            name, sealed, closed = self._outbox_row(session_id)
+            if sealed is None or closed:
+                return
+            original = open_outbox(self._keyring(), session_id, name, sealed)
+            if all(w.attempt != work.attempt for w in original.all_work):
+                try:
+                    delivery = self._storage.prepare(session_id, (work,), original.packet.deadline)
+                except StorageUnavailable as error:
+                    raise DispatchRefused(f"storage could not prepare the work: {error}") from error
 
         def add(outbox: Outbox) -> Outbox:
             update: dict[str, object] = {"finish": outbox.finish or finish}
-            if all(w.attempt != work.attempt for w in _works(outbox)):
+            if all(w.attempt != work.attempt for w in outbox.all_work):
                 update["work"] = (*outbox.work, work)
                 if server_grant is not None:
                     update["grants"] = {**outbox.grants, work.attempt: server_grant}
@@ -199,7 +196,7 @@ class PostgresJournal:
             session_id,
             lambda outbox: (
                 outbox
-                if attempt in outbox.stop or all(w.attempt != attempt for w in _works(outbox))
+                if attempt in outbox.stop or all(w.attempt != attempt for w in outbox.all_work)
                 else outbox.model_copy(update={"stop": (*outbox.stop, attempt)})
             ),
         )

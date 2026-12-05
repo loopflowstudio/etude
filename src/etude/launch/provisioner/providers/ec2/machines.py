@@ -64,7 +64,7 @@ class EC2Machines(Machines):
         bucket: Bucket,
         prefix: str,
         *,
-        issue_join: JoinIssuer | None,
+        issue_join: JoinIssuer,
     ) -> None:
         self.template, self.api, self.zone = template, api, zone
         self.bucket, self.prefix = bucket, prefix
@@ -173,7 +173,6 @@ class EC2Machines(Machines):
         return intent.allocation(self.api.launch(fields))
 
     def create(self, request: MachineRequest) -> Allocation:
-        self._startup.join_issuer()
         prior = self.allocation(request.session)
         if prior is not None:
             return prior

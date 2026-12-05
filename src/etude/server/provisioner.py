@@ -21,6 +21,7 @@ from psycopg.rows import TupleRow
 from etude.aws import Credentials
 from etude.errors import LauncherError, sanitize
 from etude.launch.commands import ProviderKind
+from etude.launch.errors import Refused
 from etude.launch.executor import Execution, Executor, ProviderService
 from etude.launch.pacing import Pacer
 from etude.launch.provisioner.machines import (
@@ -85,7 +86,7 @@ class RentalProvider:
             Storage,
             Send,
             Callable[[str], str | None],
-            JoinIssuer | None,
+            JoinIssuer,
         ],
         Machines,
     ]
@@ -101,7 +102,7 @@ def _ec2(
     storage: Storage,
     send: Send,
     read: Callable[[str], str | None],
-    issue_join: JoinIssuer | None,
+    issue_join: JoinIssuer,
 ) -> Machines:
     region, zone = location(template, storage.region)
     return EC2Machines(
@@ -121,7 +122,7 @@ def _colab(
     storage: Storage,
     send: Send,
     read: Callable[[str], str | None],
-    issue_join: JoinIssuer | None,
+    issue_join: JoinIssuer,
     *,
     kernels: ColabKernels | None = None,
 ) -> Machines:
@@ -246,7 +247,9 @@ def rental_services(
     rental_origin = _rental_origin(origin)
 
     def issue_join(session: str, expires_at: datetime) -> JoinBootstrap | None:
-        assert rental_origin is not None
+        if rental_origin is None:
+            # Reconciliation can resume a boot acquired before the origin changed.
+            raise Refused(_RENTAL_ORIGIN_NEEDED)
         token = create_rental_join_token(db, session, expires_at)
         return None if token is None else JoinBootstrap(origin=rental_origin, token=token)
 
@@ -275,15 +278,7 @@ def rental_services(
                 input_storage=store.input_storage,
             )
             return Executor(
-                machines(
-                    account,
-                    held.template,
-                    bucket,
-                    storage,
-                    send,
-                    read,
-                    None if rental_origin is None else issue_join,
-                ),
+                machines(account, held.template, bucket, storage, send, read, issue_join),
                 PostgresJournal(db, keyring, data, owned=False),
                 # A broken enrollment origin must not stop finding or deleting
                 # machines that were already rented.

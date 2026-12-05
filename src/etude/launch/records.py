@@ -609,7 +609,7 @@ class Session(Record):
     version: int
     autorun: bool = False
     hardware: Hardware | None = None
-    # A joined session without a bucket journal publishes its job console directly.
+    # New sessions push the job console. Older sessions may have bucket logs.
     pushed_console: bool = False
 
 

@@ -67,7 +67,7 @@ class VastMachines(Machines):
         bucket: Bucket,
         prefix: str,
         *,
-        issue_join: JoinIssuer | None,
+        issue_join: JoinIssuer,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._template, self._api, self._bucket, self._prefix = template, api, bucket, prefix
@@ -102,7 +102,6 @@ class VastMachines(Machines):
         self._bucket.put(self._key(session, "receipt"), instance.model_dump_json().encode())
 
     def create(self, request: MachineRequest) -> Allocation:
-        self._startup.join_issuer()
         if request.deadline is None:
             raise Refused("Vast rentals need a deadline")
         if self._bucket.get(self._key(request.session, "offer")) is not None:

@@ -2,68 +2,37 @@
 
 These notes help existing Etude users upgrade their experiments to the next release.
 
-## Unified outbound `etude machine join --ephemeral` for cloud rentals
+## Cloud rentals join Etude Server over HTTPS
 
 ```sh
-# Server and provisioner must share an HTTPS origin reachable from rented GPUs
+# Set this on Web and the provisioner. The rental must be able to reach it.
 export ETUDE_SERVER_URL="https://etude.example.com"
-uv run --extra server etude server upgrade
-uv run --extra server etude server run &
-uv run --extra server etude server provisioner &
-
-# Rent and stream live output over outbound HTTPS (no bucket bootstrap.json or inbox.json)
-export ETUDE_SERVER_KEY="etudekey_...:..."
-uv run etude limit set experiment --max-usd 2
-uv run etude run experiment.py --gpu L4
 ```
 
-All six cloud GPU providers (RunPod, Vast, Lambda, Lium, EC2 and Google Colab)
-and storage-backed owned pools now use the same outbound HTTPS pull-dispatch
-protocol (`etude machine join`, with `--ephemeral` on rentals) as storage-less
-owned machines, while keeping each rental's independent standard-library
-deadline guardian.
+**Before upgrading, let cloud rentals and storage-backed pool sessions finish.**
+Their workers poll the retired bucket `inbox.json` for work, stop and finish
+requests. An active rental can run to its deadline. Its delivered attempts
+remain recoverable from the bucket.
 
-- **Renting now requires a rental-reachable `ETUDE_SERVER_URL`.**
-  `etude server provisioner` refuses new cloud acquisition if `ETUDE_SERVER_URL`
-  is unset or points to loopback. Rentals must be able to reach that HTTPS
-  origin to exchange their one-time session join token. A loopback
-  server (`http://127.0.0.1:8765`) continues to work for local runs and
-  same-host pools.
-- **Ephemeral rental join (`--ephemeral`).** Rental bootstrap runs
-  `etude machine join --ephemeral` with a provisioner-minted single-use session
-  token passed in `ETUDE_JOIN_TOKEN` (never in argv), keeping its machine-scoped
-  HMAC-SHA384 key in memory only (never reading or writing
-  `$ETUDE_HOME/machine.json`). The server refuses mismatched token/flag
-  combinations (`403`) without burning the token. Rentals retry transport
-  failures and HTTP 5xx until the startup deadline, but do not retry a refused
-  token. A boot retry cannot replace an admitted rental's key. Web stops
-  accepting the key at the paid deadline and the provisioner revokes it on
-  confirmed deletion or refusal.
-- **Bucket `bootstrap.json` and `inbox.json` retired.** S3/R2 buckets now carry
-  the data plane only (client package, `bootstrap.log`, sources, checkpoints,
-  `out/`, `outputs/`, attempt receipts and provider reconciliation receipts).
-  Outboxes travel once per change over `PUT /api/machines/{name}` (deduplicated
-  by SHA256 digest and capped at 4 MiB). Every new session streams live job
-  console directly to Etude Server (`POST /api/attempts`), and dead-rental exits
-  that completed during a Web outage recover from
-  `<run>/attempts/<attempt>.json`.
-- **Single worker invocation.** `etude worker DIRECTORY` is now the only worker
-  mode; `--bootstrap`, `--root` and `--cleanup` are removed.
+1. Run `uv run --extra server etude server upgrade` before restarting Web and
+   the provisioner.
+2. Start the upgraded Web server before the join clients so it can acknowledge
+   their transfer batches. Upgrade storage-backed pool hosts before assigning
+   them more work.
 
-### Upgrade
+All six cloud providers start `etude machine join --ephemeral` under their
+existing deadline guardian. A rental exchanges a single-use session token for
+a machine key held in memory. Enrollment retries connection failures and HTTP
+5xx through the startup deadline. The provisioner refuses new rentals with a
+missing, loopback or non-HTTPS origin. Local runs and same-host pools can still
+use loopback.
 
-1. **Let running cloud rentals and storage-backed pool sessions finish before
-   upgrading.** The previous release polls `inbox.json`, which the new
-   provisioner no longer writes. Those workers will receive no `finish`,
-   `stop` or new work. Rentals can still run to their deadline, and their
-   delivered exits remain recoverable from bucket attempt records.
-2. Run `uv run --extra server etude server upgrade` to apply the Postgres
-   migration before starting `etude server run` and `etude server provisioner`.
-3. Start the upgraded Web server before upgrading `etude machine join`
-   clients so it can acknowledge their transfer batches. Upgrade the clients
-   on storage-backed pool machines before giving them new work.
-4. Ensure `ETUDE_SERVER_URL` is set on both `etude server run` and
-   `etude server provisioner` to an HTTPS origin reachable from rented GPUs.
+Owned and rented hosts pull changed outboxes from Web (4 MiB per reply) and
+push live job console to Web. S3/R2 still carries packages, bootstrap logs,
+sources, outputs, checkpoints and receipts. After a Web outage the provisioner
+can recover a deleted rental's delivered exit from its attempt receipt.
+`etude worker DIRECTORY` replaces the former `--bootstrap`, `--root` and
+`--cleanup` options.
 
 See [Running on machines](../docs/launcher.md),
 [Etude Server](../docs/dev/server.md) and

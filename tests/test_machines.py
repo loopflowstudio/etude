@@ -969,7 +969,10 @@ def test_heartbeat_repeats_a_dispatch_only_until_applied(
         report = pool.joined.host.reports()["change"]
         assert report.outbox == decoded.digest
         assert report.outbox is not None
+        log = tmp_path / "sql.log"
+        mark = log.stat().st_size
         journal.add("change", work)
+        assert log.read_bytes()[mark:].count(b"SELECT machine, outbox,") == 1
         sent = beat.model_copy(update={"sessions": {"change": report}})
         updated = poll(sent)
         again = poll(sent)
@@ -984,7 +987,6 @@ def test_heartbeat_repeats_a_dispatch_only_until_applied(
         assert Work.model_validate_json((root / "work/next.json").read_bytes()) == work
         (root / "ended").write_text(now.isoformat())
         ack = beat.model_copy(update={"sessions": pool.joined.host.reports()})
-        log = tmp_path / "sql.log"
         mark = log.stat().st_size
         unchanged = poll(ack)
         statements = log.read_bytes()[mark:]
