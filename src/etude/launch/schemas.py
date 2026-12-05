@@ -22,13 +22,23 @@ from etude.identity import SAFE_NAME
 from etude.launch.logging import LIMIT, TRUNCATED, Console
 from etude.launch.records import (
     BootstrapLinks,
+    Diagnostic,
     ExperimentLimit,
+    ExperimentSpend,
     Limit,
+    MachineStatus,
+    Offer,
+    OnDemand,
     Output,
+    Pool,
     Prepared,
+    Provider,
     Quote,
+    Rental,
     RunAttempt,
     Session,
+    Storage,
+    Target,
 )
 from etude.launch.storage.download import Download
 from etude.launch.storage.files import write
@@ -521,6 +531,60 @@ class Limits(Record):
 
     observed_at: datetime
     limits: tuple[ExperimentLimit, ...]
+
+
+class ControlRental(Rental):
+    ondemand: str
+    session: str
+    terminate_requested_at: datetime | None
+
+
+class TerminationRequest(Record):
+    cancel_requested_runs: tuple[str, ...]
+
+
+class ControlOnDemand(OnDemand):
+    offer: Offer | None
+    offer_observed_at: datetime | None
+    wait: str | None
+
+
+class ControlSpend(ExperimentSpend):
+    experiment: str
+    max_usd: Decimal | None
+    set_at: datetime | None
+
+    def format_committed(self) -> str:
+        total = self.format_commitment(self.max_usd)
+        return total + ", no limit" if self.max_usd is None else total
+
+
+class ControlStatus(Record):
+    observed_at: datetime
+    provisioner_last_pass_at: datetime | None
+    warning: str | None
+    storages: tuple[Storage, ...]
+    providers: tuple[Provider, ...]
+    ondemands: tuple[ControlOnDemand, ...]
+    spending: tuple[ControlSpend, ...]
+    runs: tuple[ControlRun, ...]
+    rentals: tuple[ControlRental, ...]
+    diagnostics: tuple[Diagnostic, ...]
+    default_target: Target
+    pools: tuple[Pool, ...]
+    machines: tuple[MachineStatus, ...]  # held machines; `GET /api/machines?all=1` adds ended ones
+
+
+class MachineStatuses(Record):
+    observed_at: datetime
+    machines: tuple[MachineStatus, ...]
+
+
+class ObservationRequest(Record):
+    """Watched stream offsets by run; `None` watches each unfinished run from its start."""
+
+    experiment: str
+    positions: dict[str, dict[str, int]] | None = None
 
 
 class LaunchAdmission(Record):

@@ -32,7 +32,6 @@ from etude.launch.records import (
     Diagnostic,
     ExperimentCeiling,
     ExperimentLimit,
-    ExperimentSpend,
     Hardware,
     Launch,
     LaunchRequest,
@@ -50,6 +49,7 @@ from etude.launch.records import (
     RentalSupply,
     RentalTerms,
     RunAttempt,
+    RunObservation,
     RunStandings,
     Session,
     Stale,
@@ -63,12 +63,19 @@ from etude.launch.scheduler.costs import Place
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.scheduler.placement import validate_rental_job
 from etude.launch.schemas import (
+    ControlOnDemand,
     ControlQuote,
+    ControlRental,
     ControlRun,
+    ControlSpend,
+    ControlStatus,
     LaunchAdmission,
     LaunchOrder,
     Limits,
+    MachineStatuses,
+    ObservationRequest,
     QuoteRequest,
+    TerminationRequest,
 )
 from etude.launch.source import address_runs, resubmitted_run, submitted_run, validate_commit
 from etude.launch.storage.bucket import longest_grant
@@ -160,45 +167,6 @@ _HAS_RENTAL = f"""EXISTS (SELECT FROM launch_sessions s
 
 _Name = Annotated[str, Field(pattern=SAFE_NAME.pattern)]
 _PASS_STALE = timedelta(seconds=30)
-
-
-class ControlRental(Rental):
-    ondemand: str
-    session: str
-    terminate_requested_at: datetime | None
-
-
-class TerminationRequest(Record):
-    cancel_requested_runs: tuple[str, ...]
-
-
-class ControlOnDemand(OnDemand):
-    offer: Offer | None
-    offer_observed_at: datetime | None
-    wait: str | None
-
-
-class ControlSpend(ExperimentSpend):
-    experiment: str
-    max_usd: Decimal | None
-    set_at: datetime | None
-
-    def format_committed(self) -> str:
-        total = self.format_commitment(self.max_usd)
-        return total + ", no limit" if self.max_usd is None else total
-
-
-class ControlStatus(Record):
-    observed_at: datetime
-    provisioner_last_pass_at: datetime | None
-    warning: str | None
-    storages: tuple[Storage, ...]
-    providers: tuple[Provider, ...]
-    ondemands: tuple[ControlOnDemand, ...]
-    spending: tuple[ControlSpend, ...]
-    runs: tuple[ControlRun, ...]
-    rentals: tuple[ControlRental, ...]
-    diagnostics: tuple[Diagnostic, ...]
 
 
 class ProvisionerStatus(Record):
@@ -980,6 +948,7 @@ class PostgresLauncherStore(LauncherStore):
             )
         )
         provisioner = self.provisioner_status(at, work_waiting=bool(runs or rentals))
+        reader = Scheduler(self, {}, clock=lambda: at)
         return ControlStatus(
             observed_at=at,
             provisioner_last_pass_at=provisioner.last_pass_at,
@@ -991,7 +960,19 @@ class PostgresLauncherStore(LauncherStore):
             runs=runs,
             rentals=rentals,
             diagnostics=self.diagnostics(recent=20),
+            default_target=self.default_target(),
+            pools=self.pools(),
+            machines=reader.machine_statuses(),
         )
+
+    def machine_statuses(self, at: datetime, *, ended: bool) -> MachineStatuses:
+        reader = Scheduler(self, {}, clock=lambda: at)
+        return MachineStatuses(observed_at=at, machines=reader.machine_statuses(ended=ended))
+
+    def observe(self, at: datetime, request: ObservationRequest) -> RunObservation:
+        """Standings and watched consoles as retained; the provisioner advances them."""
+        reader = Scheduler(self, {}, clock=lambda: at)
+        return reader.observe_runs(request.experiment, request.positions, refresh=False)
 
     def standings(
         self,

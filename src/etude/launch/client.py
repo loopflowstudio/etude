@@ -74,9 +74,12 @@ from etude.launch.remote_controller import (
 from etude.launch.scheduler.loop import Pacer, Scheduler, pace_state
 from etude.launch.schemas import (
     ControlQuote,
+    ControlStatus,
     LaunchAdmission,
     LaunchOrder,
     Limits,
+    MachineStatuses,
+    ObservationRequest,
     QuoteRequest,
 )
 from etude.launch.source import freeze, source_archive
@@ -354,6 +357,20 @@ class ServerClient:
         (standing,) = RunStandings.model_validate(self._read("runs", run=run)).runs
         return standing.status
 
+    def overview(self) -> ControlStatus:
+        """Configuration, held machines, unfinished runs and spending in one snapshot."""
+        return ControlStatus.model_validate(self._read("status"))
+
+    def machines(self, *, ended: bool = False) -> MachineStatuses:
+        return MachineStatuses.model_validate(self._read("machines", all="1" if ended else None))
+
+    def observe_runs(
+        self, experiment: str, positions: dict[str, dict[str, int]] | None = None
+    ) -> RunObservation:
+        request = ObservationRequest(experiment=experiment, positions=positions)
+        reply = operator_request(self.signer, "POST", "/api/observation", body=request)
+        return RunObservation.model_validate(reply)
+
     def logs(self, *, run: str | None = None, machine: str | None = None) -> LogSnapshot:
         return LogSnapshot.model_validate(self._read("logs", run=run, machine=machine))
 
@@ -550,7 +567,12 @@ def standing(
 def observe_runs(
     experiment: str, positions: dict[str, dict[str, int]] | None = None, *, refresh: bool = False
 ) -> RunObservation:
-    """Read the experiment's standing and watched consoles, optionally after a tick."""
+    """Read the experiment's standing and watched consoles, optionally after a tick.
+
+    Etude Server's provisioner advances runs on its own, so `refresh` only reads.
+    """
+    if server := ServerClient.configured():
+        return server.observe_runs(experiment, positions)
     if address := selected():
         return PythonClient(address).observe_runs(experiment, positions, refresh=refresh)
     if refresh:

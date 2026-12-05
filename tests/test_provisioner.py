@@ -33,14 +33,14 @@ from etude.launch.records import (
     Session,
     Storage,
 )
-from etude.launch.schemas import Bootstrap, LaunchAdmission, Packet
+from etude.launch.schemas import Bootstrap, ControlStatus, LaunchAdmission, Packet
 from etude.launch.storage.bucket import BucketJournal
 from etude.launch.store import LauncherStore
 from etude.launch.worker.attempts import _lay_out
 from etude.push import AttemptGrant, IssuerKey, ServerGrantTarget, ServerSigner, operator_request
 from etude.s3 import Bucket
 from etude.server import provisioner
-from etude.server.control import ControlStatus, PostgresLauncherStore
+from etude.server.control import PostgresLauncherStore
 from etude.server.keys import create_key, revoke_key
 from etude.server.provisioner import run_provisioner
 from etude.server.secrets import read_secret

@@ -1228,17 +1228,6 @@ def test_a_pool_with_storage_runs_its_work_through_a_courier(
             run_provisioner(postgres, once=True)
             pool.heartbeat()
 
-        for _ in range(4):
-            step()
-        print(
-            "DBG",
-            scheduler.read(run),
-            scheduler.attempts(run),
-            [n.message for n in PostgresLauncherStore(pool.db).diagnostics()],
-            pool.host.reports(),
-            pool.db.execute("select report, reported_at, ended_at from sessions").fetchall(),
-            file=sys.stderr,
-        )
         _until(step, lambda: scheduler.read(run).done)
         assert scheduler.read(run).outcome == "succeeded"
         assert [a.machine for a in scheduler.attempts(run)] == ["mini-host"]
@@ -1324,12 +1313,23 @@ def test_thin_client_reads_each_answer_with_one_request(
         assert client.logs(run=run).settled
         assert all(event.run == run for event in client.usage(run=run).events)
         assert client.standing("other") == ()
+        observed = client.observe_runs("demo", {run: {}}, refresh=True)
+        assert [s.record.id for s in observed.runs] == [run] and observed.consoles[run].settled
+        overview = client.server().overview()
+        assert [p.name for p in overview.pools] == ["mini"]
+        assert [m.machine.name for m in overview.machines] == ["mini-host"]
+        assert overview.default_target == Target()
+        (held,) = client.server().machines(ended=True).machines
+        assert held.machine.pool == "mini" and held.state == "available"
         assert requests == [
             "GET /api/runs?experiment=demo&job=greet&done=1",
             f"GET /api/runs?run={quote(run, safe='')}",
             f"GET /api/logs?run={quote(run, safe='')}",
             f"GET /api/usage?run={quote(run, safe='')}",
             "GET /api/runs?experiment=other&done=1",
+            "POST /api/observation",
+            "GET /api/status",
+            "GET /api/machines?all=1",
         ]
 
         with pytest.raises(EtudeError) as absent:

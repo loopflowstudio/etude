@@ -26,7 +26,7 @@ from etude.deadline import limit_time, remaining
 from etude.errors import EtudeError, LauncherError, explain, sanitize
 from etude.identity import SAFE_NAME
 from etude.launch.records import ExperimentCeiling, OnDemand, Pool, Provider, Storage, Target
-from etude.launch.schemas import LaunchOrder, MachineHeartbeat, QuoteRequest
+from etude.launch.schemas import LaunchOrder, MachineHeartbeat, ObservationRequest, QuoteRequest
 from etude.push import (
     MACHINE_JOIN_ROUTE,
     MAX_FILE_BYTES,
@@ -73,6 +73,7 @@ _READS = {
     "/api/logs": ("logs", frozenset({"run", "machine"})),
     "/api/usage": ("usage", frozenset({"run", "machine"})),
     "/api/limits": ("measured_limits", frozenset({"experiment"})),
+    "/api/machines": ("machines", frozenset({"all"})),
 }
 type _GrantKind = type[AttemptGrant] | type[ExperimentGrant] | type[MachineGrant]
 _EVIDENCE_ROUTES: dict[str, tuple[str, int, _GrantKind]] = {
@@ -370,6 +371,8 @@ class _ServerHandler(BaseHTTPRequestHandler):
             return self._operator("POST", "quote", limit=MAX_QUOTE_REQUEST_BYTES)
         if path == "/api/launch":
             return self._operator("POST", "launch", limit=MAX_LAUNCH_REQUEST_BYTES)
+        if path == "/api/observation":
+            return self._operator("POST", "observe", limit=MAX_QUOTE_REQUEST_BYTES)
         control_path = path.removeprefix("/api")
         if match := _CANCEL_ROUTE.fullmatch(control_path):
             uid = unquote(match[1])
@@ -494,7 +497,8 @@ class _ServerHandler(BaseHTTPRequestHandler):
                     raise EtudeError("incomplete_server_request", 422)
                 if sha256(data).hexdigest() != grant.sha256:
                     raise EtudeError("server_grant_refused", 403)
-                read = method == "GET" or action == "quote"
+                # Quotes and observations carry structured questions, so they POST a read.
+                read = method == "GET" or action in ("quote", "observe")
                 with store.control(grant=grant, read=read) as control:
                     if limit and self.headers.get_content_type() != "application/json":
                         raise EtudeError("expected_json", 415)
@@ -560,6 +564,10 @@ class _ServerHandler(BaseHTTPRequestHandler):
                 return control.usage(run=_one(query, "run"), machine=_one(query, "machine"))
             case "measured_limits":
                 return control.measured_limits(now, _one(query, "experiment"))
+            case "machines":
+                return control.machine_statuses(now, ended=_one(query, "all") == "1")
+            case "observe":
+                return control.observe(now, ObservationRequest.model_validate_json(data))
             case "unset_limit":
                 control.unset_limit(name)
                 return None
