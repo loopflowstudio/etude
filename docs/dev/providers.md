@@ -712,7 +712,8 @@ process with `ETUDE_SERVER_*`, `ETUDE_JOIN_TOKEN`, `ETUDE_GUARDIAN`,
 `ETUDE_PACKAGE_URL` and `ETUDE_BOOTSTRAP_LOG_URL` stripped. The client and each
 job use separate environments. RunPod/Vast start commands, Lium's SSH start and
 the EC2/Lambda host script carry or fetch the same small standard-library
-bootstrap; no Etude files need to be present in the image. When
+bootstrap; no Etude files need to be present in the image. The bootstrap log
+captures the rental courier's diagnostics with the join console. When
 `etude machine join --ephemeral` exits, `bootstrap.py` publishes final
 `bootstrap.log` (`CLOSED`). RunPod and Vast then request self-deletion.
 The provisioner gives the bootstrap log a bounded chance to arrive before

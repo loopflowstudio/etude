@@ -1,19 +1,22 @@
 """Exercise the headless process against the operator API and bounded cloud fixtures."""
 
 import os
+import signal
 import subprocess
 import sys
 import tarfile
 import threading
-import time
 from base64 import b64encode
 from collections.abc import Callable
+from contextlib import ExitStack, suppress
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
+from shlex import join as shell_join
+from shlex import quote as shell_quote
 from typing import Literal
 from urllib.parse import quote as quote_path
 from urllib.parse import urlsplit
@@ -27,6 +30,7 @@ from etude.errors import EtudeError, LauncherError
 from etude.launch import client
 from etude.launch.commands import ProviderKind
 from etude.launch.executor import Executor, ProviderService
+from etude.launch.logging import CLOSED
 from etude.launch.provisioner.machines import Bill, Safeguards
 from etude.launch.provisioner.providers.colab.machines import ColabKernels
 from etude.launch.provisioner.providers.runpod.api import RunPodAPI
@@ -39,7 +43,14 @@ from etude.launch.records import (
     Session,
     Storage,
 )
-from etude.launch.schemas import AttemptRecord, ControlStatus, Finished, LaunchAdmission, Packet
+from etude.launch.schemas import (
+    AttemptRecord,
+    ControlStatus,
+    Finished,
+    LaunchAdmission,
+    Packet,
+    SessionReport,
+)
 from etude.launch.storage.bucket import BucketStorage
 from etude.launch.store import LauncherStore
 from etude.launch.worker.attempts import _lay_out
@@ -63,7 +74,7 @@ from tests.launch.test_runpod_machines import Storage as BucketFixture
 from tests.run.storage import MemoryBucket
 from tests.served import live_server
 from tests.test_control_plane import _browser_ask
-from tests.test_server import _dump_postgres, _get
+from tests.test_server import _dump_postgres, _get, _wait_for
 from tests.test_server import postgres_database as postgres_database
 
 
@@ -257,7 +268,7 @@ def _order(*, source: bool = True) -> dict[str, object]:
 
 
 def test_ephemeral_rental_boots_through_machine_join_and_exits_cleanly(
-    postgres_database: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    postgres_database: str, tmp_path: Path, command_python: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert main(["server", "upgrade"]) == 0
     objects = BucketFixture()
@@ -266,6 +277,8 @@ def test_ephemeral_rental_boots_through_machine_join_and_exits_cleanly(
     monkeypatch.setenv("RUNPOD_API_KEY", "fixture-account-key")
     key = IssuerKey.generate()
     create_key(postgres_database, key, owner="alice")
+    final_log = threading.Event()
+    release_log = threading.Event()
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -274,9 +287,22 @@ def test_ephemeral_rental_boots_through_machine_join_and_exits_cleanly(
         def do_POST(self) -> None:
             self.respond("POST")
 
+        def do_PUT(self) -> None:
+            self.respond("PUT")
+
         def respond(self, method: str) -> None:
             size = int(self.headers.get("Content-Length", "0"))
-            reply = objects(method, self.path, self.rfile.read(size), dict(self.headers.items()))
+            body = self.rfile.read(size)
+            if (
+                method == "PUT"
+                and self.path.endswith("/bootstrap.log")
+                and body.endswith(f" bootstrap: {CLOSED}\n".encode())
+            ):
+                final_log.set()
+                if not release_log.wait(15):
+                    self.send_error(503)
+                    return
+            reply = objects(method, self.path, body, dict(self.headers.items()))
             self.send_response(reply.status)
             for name, value in reply.headers.items():
                 self.send_header(name, value)
@@ -297,6 +323,9 @@ def test_ephemeral_rental_boots_through_machine_join_and_exits_cleanly(
             def get_url(self, key: str, until: datetime) -> str:
                 return f"{bucket_origin}/{quote_path(key)}"
 
+            def put_url(self, key: str, until: datetime) -> str:
+                return self.get_url(key, until)
+
             def grant(self, prefix: str, until: datetime, name: str) -> Grant:
                 return Grant(prefix=prefix, form=PostForm(url=bucket_origin + "/", fields={}))
 
@@ -307,14 +336,32 @@ def test_ephemeral_rental_boots_through_machine_join_and_exits_cleanly(
         monkeypatch.setattr(client, "open_bucket", lambda *args, **kwargs: bucket)
         try:
             with (
-                live_server(postgres_database) as origin,
+                ExitStack() as web,
                 psycopg.connect(postgres_database, autocommit=True) as db,
             ):
+                origin = web.enter_context(live_server(postgres_database))
                 store = PostgresLauncherStore(db)
                 monkeypatch.setenv("ETUDE_SERVER_URL", origin)
                 monkeypatch.setenv("ETUDE_SERVER_KEY", key.text())
                 signer = ServerSigner(origin, key)
-                _configure(signer, L4.model_copy(update={"data_center": "EU-RO-1"}))
+                _configure(signer, L4.model_copy(update={"data_center": "EU-RO-1"}), slots=2)
+                resume_training = tmp_path / "resume-training"
+                recipe = tmp_path / "rental_eval.py"
+                recipe.write_text("""
+import os
+from pathlib import Path
+
+from etude.eval.match import environment
+from etude.eval.records import Match
+from etude.eval.tournament import evaluating
+from tests.eval.games import play_with_evidence
+from tests.eval.test_blocks import pair
+
+match = Match(players=pair(Path.cwd()), config={"deal": 0}, games=2)
+with evaluating(environment("duel"), matches=[match], run=os.environ["ETUDE_RUN"]) as run:
+    run.play(play_with_evidence)
+(Path(os.environ["ETUDE_OUTPUT_DIR"]) / "eval.txt").write_text("played")
+""")
                 order = {
                     "experiment": "demo",
                     "rent": "gpu",
@@ -326,8 +373,20 @@ def test_ephemeral_rental_boots_through_machine_join_and_exits_cleanly(
                                 experiment="demo",
                                 max_hours=0.05,
                                 max_usd=Decimal(1),
-                                command='printf "kept" > "$ETUDE_OUTPUT_DIR/weights.bin"; '
-                                'test -z "$ETUDE_JOIN_TOKEN$ETUDE_SERVER_KEY" && echo rental-console',
+                                command='test -z "$ETUDE_JOIN_TOKEN$ETUDE_SERVER_KEY" || exit 1\n'
+                                "echo rental-console\n"
+                                f"while [ ! -f {shell_quote(str(resume_training))} ]; do sleep 0.1; done\n"
+                                'printf "kept" > "$ETUDE_OUTPUT_DIR/weights.bin"',
+                            ),
+                        ).model_dump(mode="json"),
+                        RunRequest(
+                            id="eval@0",
+                            seed=0,
+                            job=Job(
+                                experiment="demo",
+                                max_hours=0.05,
+                                max_usd=Decimal(1),
+                                command=shell_join([command_python, str(recipe)]),
                             ),
                         ).model_dump(mode="json"),
                     ],
@@ -335,53 +394,111 @@ def test_ephemeral_rental_boots_through_machine_join_and_exits_cleanly(
                 admission = LaunchAdmission.model_validate(
                     operator_request(signer, "POST", "/api/launch", body=order)
                 )
-                (run,) = admission.runs
+                runs = {run.address: run for run in admission.runs}
+                train, evaluation = runs["demo/train@0"], runs["demo/eval@0"]
                 run_provisioner(postgres_database, once=True)
                 (env,) = provider.envs
                 session = env["ETUDE_SESSION"]
                 root = tmp_path / "rental"
+                root.mkdir()
+                (root / ".venv").symlink_to(Path(sys.executable).parent.parent)
                 assert env["ETUDE_SERVER_URL"] == origin
                 assert env["ETUDE_JOIN_TOKEN"].startswith("etudejoin_")
-                log = tmp_path / "join.log"
-                with (
-                    log.open("wb") as output,
-                    subprocess.Popen(
-                        [sys.executable, "-m", "etude", "machine", "join", "--ephemeral"],
-                        env={**os.environ, **env, "ETUDE_HOME": str(root)},
-                        stdout=output,
-                        stderr=subprocess.STDOUT,
-                    ) as joined,
-                ):
+                log = root / "sessions" / session / "bootstrap.log"
+                (training_attempt,) = store.attempts(run=train.address)
+                receipt = f"runs/{train.address}/attempts/{training_attempt.id}.json"
+
+                def has_console() -> bool:
+                    return any(
+                        stream.producer == "job" and "rental-console" in stream.text
+                        for stream in client.logs(run=train.address).streams
+                    )
+
+                def has_parquet() -> bool:
+                    return db.execute(
+                        "SELECT 1 FROM run_files WHERE run_uid=%s AND key LIKE %s",
+                        (evaluation.uid, "%/games.parquet"),
+                    ).fetchone() == (1,)
+
+                def delivered_training() -> bool:
+                    with objects.lock:
+                        body = objects.objects.get(receipt)
+                    return body is not None and AttemptRecord.model_validate_json(body).delivered
+
+                with subprocess.Popen(
+                    [sys.executable, "-m", "tests.launch.rental_boot"],
+                    env={**os.environ, **env, "ETUDE_HOME": str(root)},
+                    start_new_session=True,
+                ) as booted:
                     try:
-                        until = time.monotonic() + 25
-                        while joined.poll() is None and time.monotonic() < until:
+                        _wait_for(has_console)
+                        _wait_for(has_parquet)
+                        assert booted.poll() is None and not delivered_training()
+                        port = urlsplit(origin).port
+                        assert port is not None
+                        web.close()
+                        _wait_for(
+                            lambda: (
+                                "worker console: Etude Server: cannot reach Etude Server"
+                                in log.read_text()
+                            )
+                        )
+                        resume_training.touch()
+                        _wait_for(delivered_training)
+                        run_provisioner(postgres_database, once=True)
+                        assert provider.pods and store.session(session).ended_at is None
+                        assert (
+                            web.enter_context(live_server(postgres_database, port=port)) == origin
+                        )
+
+                        def finish_rental() -> bool:
+                            assert booted.poll() is None, log.read_text()
                             run_provisioner(postgres_database, once=True)
-                            time.sleep(0.05)
-                        assert joined.poll() == 0, log.read_text()
+                            return final_log.wait(0.25)
+
+                        _wait_for(finish_rental)
+                        row = db.execute(
+                            "SELECT report FROM sessions WHERE id=%s", (session,)
+                        ).fetchone()
+                        assert row is not None
+                        report = SessionReport.model_validate(row[0])
+                        assert report.ended_at is not None and not report.observation.alive
+                        run_provisioner(postgres_database, once=True)
+                        assert store.session(session).ended_at is None
+                        assert provider.pods, "a final heartbeat alone is not permission to delete"
+                        release_log.set()
+                        assert booted.wait(timeout=10) == 0, log.read_text()
                     finally:
-                        if joined.poll() is None:
-                            joined.terminate()
+                        resume_training.touch()
+                        release_log.set()
+                        if booted.poll() is None:
+                            with suppress(ProcessLookupError):
+                                os.killpg(booted.pid, signal.SIGTERM)
                             try:
-                                joined.wait(timeout=6)
+                                booted.wait(timeout=6)
                             except subprocess.TimeoutExpired:
-                                joined.kill()
+                                with suppress(ProcessLookupError):
+                                    os.killpg(booted.pid, signal.SIGKILL)
                 assert not (root / "machine.json").exists()
-                assert store.session(session).ended_at is None
-                assert provider.pods, "a final heartbeat alone is not permission to delete"
-                run_provisioner(postgres_database, once=True)
-                assert provider.pods
-                log_key = f"runs/sessions/{session}/out/bootstrap.log"
-                objects.objects[log_key] = (
-                    f"{datetime.now(UTC).isoformat()} bootstrap: [producer closed]\n".encode()
-                )
                 run_provisioner(postgres_database, once=True)
                 assert not provider.pods and store.session(session).ended_at is not None
-                (attempt,) = store.attempts(run=run.address)
-                assert attempt.outcome == "succeeded"
-                assert client.fetch(run.address, "weights.bin", tmp_path).read_bytes() == b"kept"
-                streams = client.logs(run=run.address).streams
+                assert provider.creates == 1
+                for run, name, expected in (
+                    (train, "weights.bin", b"kept"),
+                    (evaluation, "eval.txt", b"played"),
+                ):
+                    (attempt,) = store.attempts(run=run.address)
+                    assert attempt.outcome == "succeeded"
+                    assert client.fetch(run.address, name, tmp_path).read_bytes() == expected
+                streams = client.logs(run=train.address).streams
                 assert any(s.producer == "job" and "rental-console" in s.text for s in streams)
-                assert any(s.producer == "bootstrap" and s.complete for s in streams)
+                (boot_log,) = [s for s in streams if s.producer == "bootstrap"]
+                assert boot_log.complete
+                assert "guardian: ready" in boot_log.text
+                assert "worker exit: exit status 0" in boot_log.text
+                status_page = _get(origin + "/experiments/demo/status")
+                assert all(f"?run={run.uid}" in status_page for run in (train, evaluation))
+                assert "of $15.00 committed" in status_page
                 assert not any(
                     k.endswith(("bootstrap.json", "inbox.json")) for k in objects.objects
                 )

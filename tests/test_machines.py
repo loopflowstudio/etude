@@ -74,6 +74,7 @@ from etude.launch.schemas import (
     StorageDelivery,
     Work,
 )
+from etude.launch.storage.bucket import BucketStorage
 from etude.launch.usage import Transfer
 from etude.launch.worker import courier
 from etude.push import (
@@ -704,9 +705,9 @@ def test_rental_join_is_scoped_to_its_open_session(
             return _grant(name, key=key).model_copy(update={"origin": url}).sign(key)
 
         store = PostgresLauncherStore(db, owner="fixture")
-        store.add_storage(
-            Storage(name="bucket", provider="s3", bucket="b", prefix="p", region="us-west-2")
-        )
+        region = "us-west-2"
+        storage = Storage(name="bucket", provider="s3", bucket="bucket", prefix="p", region=region)
+        store.add_storage(storage)
         store.set_provider(Provider(name="fake", kind="runpod", registry="", storage="bucket"))
         store.set_ondemand(OnDemand(name="l4", template=L4, max_machines=1))
         db.execute("INSERT INTO machines(name,kind,ondemand) VALUES ('gpu','rented','l4')")
@@ -716,9 +717,31 @@ def test_rental_join_is_scoped_to_its_open_session(
             (now,),
         )
         deadline = now + timedelta(hours=1)
-        packet = Packet(session="rental", deadline=deadline, work=(), kept=True)
+        work = Work(
+            run="lab/train@0",
+            attempt="resume",
+            command="true",
+            limit_seconds=60,
+            limit_kind="out_of_time",
+            seed=0,
+            until=None,
+            config=None,
+            repo=None,
+            commit=None,
+            resumes=True,
+        )
+        packet = Packet(session="rental", deadline=deadline, work=(work,), kept=True)
+        objects = BucketFixture()
+        restored = {f"{work.run}/out/state/step-{step}.bin" for step in range(12)}
+        objects.objects.update({f"p/{name}": b"state" for name in restored})
+        bucket = Bucket(
+            storage.bucket,
+            region,
+            Keys(access_key="fixture", secret_key="fixture"),
+            objects,
+        )
         keyring = configured_encryption_keyring(postgres)
-        journal = PostgresJournal(db, lambda: keyring, owned=False)
+        journal = PostgresJournal(db, lambda: keyring, BucketStorage(storage, bucket), owned=False)
         journal.prepare(packet)
         assert not journal.observe("rental").start_unknown
         token = create_rental_join_token(db, "rental", deadline)
@@ -753,13 +776,26 @@ def test_rental_join_is_scoped_to_its_open_session(
         assert _join_request(url, "Bearer " + retry, request) == (401, "join_token_used")
         status, reply = _put(url, "gpu", grant, body, length=size)
         assert status == 200
-        (outbox,) = MachineReply.model_validate_json(reply).sessions
-        assert outbox == Outbox(packet=packet)
+        initial = MachineReply.model_validate_json(reply)
+        (outbox,) = initial.sessions
+        assert outbox.packet == packet and outbox.storage is not None
+        assert set(outbox.storage.restore) == restored
+        assert initial.digest is not None
         assert journal.observe("rental").start_unknown
-        report = SessionReport(observation=Observation(alive=True, progress=()), started=True)
+        report = SessionReport(
+            observation=Observation(alive=True, progress=()), started=True, outbox=initial.digest
+        )
         report_body = heartbeat.model_copy(update={"sessions": {"rental": report}})
         sent = report_body.model_dump_json().encode()
-        assert _put(url, "gpu", grant, sent, length=str(len(sent)))[0] == 200
+        log = tmp_path / "sql.log"
+        mark = log.stat().st_size
+        status, echoed = _put(url, "gpu", grant, sent, length=str(len(sent)))
+        statements = log.read_bytes()[mark:]
+        assert status == 200 and MachineReply.model_validate_json(echoed) == MachineReply(
+            unchanged=("rental",)
+        )
+        assert len(echoed) * 50 < len(reply)
+        assert statements.count(b"FROM sessions WHERE machine=") == 1
         assert journal.started("rental")
         db.execute("UPDATE sessions SET reported_at=now() - interval '3 minutes' WHERE id='rental'")
         assert journal.observe(
@@ -782,10 +818,10 @@ def test_rental_join_is_scoped_to_its_open_session(
             # delete itself. It does not certify the provider's deletion.
             root = tmp_path / "sessions" / packet.session
             root.mkdir(parents=True)
-            packet.place(root, {})
+            (root / "start-claim").touch()  # The fixture supplies the courier's final journal.
             (root / "pid").touch()
             host = join._Host(ServerSigner(url, key), "gpu", tmp_path, ephemeral=True)
-            host.apply(MachineReply(sessions=(outbox,)))
+            host.apply(initial)
             finished = datetime.now(UTC)
             (root / "ended").write_text(finished.isoformat())
             transfer = Transfer(
