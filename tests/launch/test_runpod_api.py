@@ -6,7 +6,6 @@ import base64
 import io
 import json
 import urllib.error
-from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from email.message import Message
@@ -17,7 +16,6 @@ import pytest
 
 from etude.aws import Keys
 from etude.errors import LauncherError
-from etude.launch.database import launcher_file
 from etude.launch.errors import ProviderRejected, ProviderUnavailable, Refused
 from etude.launch.listing import show_machines
 from etude.launch.provisioner.machines import MachineRequest
@@ -29,7 +27,7 @@ from etude.launch.records import Provider as Account
 from etude.s3 import Bucket
 from etude.transport import HTTPReply
 from tests.launch.counting import Counting, Counts
-from tests.launch.fake import bench, claimed_session, open_database
+from tests.launch.fake import bench, claimed_session, open_store
 from tests.launch.test_runpod_machines import RunPod, Storage, signed_url_expiry
 
 POD = {
@@ -286,13 +284,13 @@ def test_runpod_billing_reads_no_receipt_and_stops_at_an_interior_gap(tmp_path: 
     retained = claimed_session("session", "abc123", at)
     first = at.replace(hour=13, minute=0)
     now = first + timedelta(hours=12)  # An old gap is still open without a recorded end.
-    with closing(open_database(launcher_file(tmp_path))) as store:
-        counted = Counting(store)
-        machines = _billing_machines(counted, _ledger("abc123", first, first + timedelta(hours=2)))
-        bill = machines.bill(retained, now)
-        assert bill is not None
-        assert (bill.usd, bill.through) == (Decimal("0.49"), first + timedelta(hours=1))
-        assert counted.snapshot() == Counts(provider=1)
+    store = open_store()
+    counted = Counting(store)
+    machines = _billing_machines(counted, _ledger("abc123", first, first + timedelta(hours=2)))
+    bill = machines.bill(retained, now)
+    assert bill is not None
+    assert (bill.usd, bill.through) == (Decimal("0.49"), first + timedelta(hours=1))
+    assert counted.snapshot() == Counts(provider=1)
 
 
 @pytest.mark.parametrize(
@@ -313,49 +311,46 @@ def test_deleted_runpod_bill_settles_and_stops_polling(
     poll_hours: tuple[int, ...],
     through_hour: int,
 ) -> None:
-    b = bench(tmp_path)
-    with closing(b.store):
-        day = b.clock().replace(hour=0)
-        b.clock.now = day.replace(hour=10, minute=30)
-        name = b.scheduler.rent("l4", hours=2)
-        session = b.store.rented_session(name)
-        b.store.confirm_ended(session, day + timedelta(hours=ended_hour))
-        assert session.provider_id is not None
-        ledger = _ledger(session.provider_id, *(day + timedelta(hours=h) for h in billed_hours))
-        counted = Counting(b.store)
-        machines = _billing_machines(counted, ledger)
-        monkeypatch.setattr(b.service, "bill", machines.bill)
+    b = bench()
+    day = b.clock().replace(hour=0)
+    b.clock.now = day.replace(hour=10, minute=30)
+    name = b.scheduler.rent("l4", hours=2)
+    session = b.store.rented_session(name)
+    b.store.confirm_ended(session, day + timedelta(hours=ended_hour))
+    assert session.provider_id is not None
+    ledger = _ledger(session.provider_id, *(day + timedelta(hours=h) for h in billed_hours))
+    counted = Counting(b.store)
+    machines = _billing_machines(counted, ledger)
+    monkeypatch.setattr(b.service, "bill", machines.bill)
 
-        for hour in poll_hours[:-1]:
-            b.clock.now = day + timedelta(hours=hour)
-            b.scheduler.bill()
-            show_machines(b.scheduler, ended=True)
-            assert "~" in capsys.readouterr().out
-            assert counted.snapshot() == Counts(provider=1)
-            counted.reset()
-
-        b.clock.now = day + timedelta(hours=poll_hours[-1])
+    for hour in poll_hours[:-1]:
+        b.clock.now = day + timedelta(hours=hour)
         b.scheduler.bill()
-        usd = Decimal("0.49") * len(billed_hours)
-        (cost,) = b.scheduler.rentals()
-        assert cost.usd == cost.rental.billed_usd == usd
-        assert cost.rental.billed_through == day + timedelta(hours=through_hour)
-        assert not cost.estimated
-        show_machines(b.scheduler, ended=True)
-        assert capsys.readouterr().out.rstrip().endswith(f"${usd:.4f} billed")
+        show_machines(b.scheduler.machine_statuses(ended=True))
+        assert "~" in capsys.readouterr().out
         assert counted.snapshot() == Counts(provider=1)
-
         counted.reset()
-        b.clock.advance(3600)
-        b.scheduler.bill()
-        assert counted.snapshot() == Counts()
+
+    b.clock.now = day + timedelta(hours=poll_hours[-1])
+    b.scheduler.bill()
+    usd = Decimal("0.49") * len(billed_hours)
+    (cost,) = b.scheduler.rentals()
+    assert cost.usd == cost.rental.billed_usd == usd
+    assert cost.rental.billed_through == day + timedelta(hours=through_hour)
+    assert not cost.estimated
+    show_machines(b.scheduler.machine_statuses(ended=True))
+    assert capsys.readouterr().out.rstrip().endswith(f"${usd:.4f} billed")
+    assert counted.snapshot() == Counts(provider=1)
+
+    counted.reset()
+    b.clock.advance(3600)
+    b.scheduler.bill()
+    assert counted.snapshot() == Counts()
 
 
 def test_stock_create_counts_package_reuse_without_waiting_for_ssh(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Installed programs carry fixed provenance; counts must not depend on local Git history.
-    monkeypatch.setattr("etude.launch.provisioner.providers.package.frontier", lambda root: b"{}")
     storage = Storage()
     provider = Provider(
         replies={
@@ -363,7 +358,7 @@ def test_stock_create_counts_package_reuse_without_waiting_for_ssh(
             "POST pods": (200, POD),
         }
     )
-    counting = Counting(open_database(launcher_file(tmp_path)))
+    counting = Counting(open_store())
     bucket = Bucket(
         "journal",
         "us-west-2",
@@ -450,7 +445,7 @@ def test_unreadable_inventory_facts_do_not_block_owned_pod_deletion(
         "foreign": {"id": "foreign", "name": "another-session"},
         "abc123": {"id": "abc123", "name": "etude-7f3a", "createdAt": "invalid"},
     }
-    counts = Counting(open_database(launcher_file(tmp_path)))
+    counts = Counting(open_store())
     machines = RunPodMachines(
         Account(name="runpod", kind="runpod", registry="", storage="west"),
         MachineTemplate(provider="runpod", gpu="NVIDIA L4"),
@@ -488,8 +483,6 @@ def test_unreadable_inventory_facts_do_not_block_owned_pod_deletion(
 def test_one_cpu_rental_quotes_creates_and_deletes_with_pinned_provider_calls(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Installed programs carry fixed provenance; counts must not depend on local Git history.
-    monkeypatch.setattr("etude.launch.provisioner.providers.package.frontier", lambda root: b"{}")
     cpu_pod = {**POD, "cost": 0.24}
     provider = Provider(
         replies={
@@ -502,7 +495,7 @@ def test_one_cpu_rental_quotes_creates_and_deletes_with_pinned_provider_calls(
             "DELETE pods/abc123": (200, None),
         }
     )
-    counting = Counting(open_database(launcher_file(tmp_path)))
+    counting = Counting(open_store())
     bucket = Bucket(
         "journal",
         "us-west-2",

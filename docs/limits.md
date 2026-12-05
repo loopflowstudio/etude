@@ -46,9 +46,11 @@ failure recovery requires.
   `RetryRequested` interrupts the group and leaves unfinished matches eligible
   for automatic retry. Tournaments that already finished or failed keep their
   status.
-- Logs, status and the Etude Server show retained or pushed evidence, not live
-  remote probes. Reads show freshness. Only explicit waits collect remote facts;
-  expiry of a wait does not prove remote work was cancelled.
+- Logs, status, availability and the Etude Server show retained or pushed
+  evidence, not live remote probes. Each read is one HTTP request to Etude
+  Server with no provider or bucket call behind it and says how fresh its answer
+  is. Only explicit waits watch remote work or fetch from buckets; expiry of a
+  wait does not prove remote work was cancelled.
 - The Etude Server (`etude server run`) requires Postgres and an encryption key
   (`ETUDE_SERVER_ENCRYPTION_KEY`, which accepts one 256-bit key or a
   comma-separated `NEW,OLD` keyring during rotation). With Python 3.12 on
@@ -58,21 +60,22 @@ failure recovery requires.
   without the bundled database.
   The UI has no login. Its default bind address is `127.0.0.1`. Put
   authentication or a private network in front of it when exposing it further.
-  `uv add etude-sdk` gives terminal progress, local records and single-file
-  HTML exports with `etude report`. Live browser curves and reports use the
+  `uv add etude-sdk` gives terminal progress, local records, single-file HTML
+  exports with `etude report`, and a stateless HTTP CLI for remote targets.
+  Live browser curves, reports, owned-pool dispatch and cloud rentals use the
   [Etude Server](tracking.md#etude-server) (`etude-sdk[server]`).
   When `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` are set, both local CLI runs
   (`etude run`, `etude train`, `etude eval`) and launched workers push
   best-effort HTTP observations authenticated by attempt-scoped tokens. The
-  controller numbers launched attempts. Postgres numbers local CLI attempts
-  on first contact. The greatest accepted number owns the live stream, and
-  the server rejects pushes from earlier attempts.
+  scheduler numbers launched attempts. Postgres numbers local CLI attempts on
+  first contact. The greatest accepted number owns the live stream, and the
+  server rejects pushes from earlier attempts.
   Job child processes never receive `ETUDE_SERVER_*` and publishers refuse
   HTTP redirects. Pushed files are capped at 32 MiB and exclude weights, `out/`
   and `blobs.zip`. Evaluation `*.parquet` tables push before their `block.json`
   index and are staged from Postgres for sandboxed DuckDB reports (oversized
   files are skipped with a diagnostic and stay in the portable bucket or run
-  directory). Install `etude-sdk[server]` on the web server host;
+  directory). Install `etude-sdk[server]` on the server and provisioner hosts;
   `etude server run` needs only `ETUDE_SERVER_DATABASE_URL` and
   `ETUDE_SERVER_ENCRYPTION_KEY`, holding zero cloud provider or bucket
   credentials. The bucket courier publishes attempt state, console, sealed
@@ -80,45 +83,44 @@ failure recovery requires.
   outcomes follow successful bucket delivery, with a 5-second closing retry
   within the delivery allowance.
   Local CLI runs write their console to the terminal. Launched runs stream
-  retained console tails. The scheduler posts each settled attempt's exit once
-  with a one-second wait allowance. Server outages never block training or
-  bucket delivery. `etude push run` (or `etude push run --root PATH_OR_URI`)
-  can recover missed pushes from a retained run directory or bucket into a
-  running server. Hosted workers' pushes missed while Web is unreachable are
-  not replayed yet, though the provisioner still settles their run state.
+  retained console tails. The provisioner records each settled exit and its
+  billing in one Postgres transaction. A Web outage does not block settlement,
+  training or bucket delivery. Joined machines keep their session folder on disk and report
+  the real job exit on the next heartbeat once the server returns, though
+  evidence pushes missed while Web was unreachable are not replayed yet.
   Files over 32 MiB stay in the retained records and are absent
   from hosted reports. Use `etude report`, `etude.statsdb` or `etude.train.read`
   to read directly from the retained records.
 
-  `etude server run` never reads `launcher.sqlite`; local or SSH controller
-  runs keep their rental management and spending totals in `launcher.sqlite`
-  (`etude machines`, `etude limits`). Server-managed spending limits, queued
-  runs and cloud rentals live in Postgres and are executed by the separate
-  headless `etude server provisioner` process (`etude-sdk[server]`, plus
-  `etude-sdk[controller]` for Google Colab), which reads cloud and bucket
+  Spending limits, owned pools, queued runs and cloud rentals live in Postgres
+  and are driven by the separate headless `etude server provisioner` process
+  (`etude-sdk[server]`, including Google Colab), which reads cloud and bucket
   credentials fresh on each client build from secret files, environment
   variables or `etude.aws` credential sources and never writes them to
   Postgres. Bounded launch source archives (up to 32 MiB per `POST /api/launch`
-  request) are staged in Postgres and uploaded to the target bucket by the
-  provisioner before renting, so neither laptops nor `etude server run` need
-  bucket write keys. When `ETUDE_SERVER_URL` is configured, dispatch fails
-  before creating a rental if the run owner has no active operator key.
-  Browser **Cancel** and **Terminate** buttons on
+  request) are staged in Postgres: the provisioner uploads them to the target
+  bucket before renting, or serves them to the assigned joined machine over
+  authenticated HTTP, so neither laptops nor `etude server run` need bucket
+  write keys. When `ETUDE_SERVER_URL` is configured, dispatch fails before
+  starting work if the run owner has no active operator key.
+  Browser **Cancel**, **Terminate**, **Off** and **On** buttons on
   `/experiments/NAME`, `/runs/UID` and `/machines` check same-origin headers.
-  On a shared deployment, anyone who passes the authentication proxy can
-  cancel runs and terminate rentals from the UI. Control-plane API routes
-  require an `operator` issuer key. Live CPU, GPU and memory utilization
-  samples are unavailable.
+  On a shared deployment, anyone who passes the authentication proxy can use
+  them from the UI. Control-plane API routes require an `operator` issuer key.
+  Live CPU, GPU and memory utilization samples are unavailable.
   `/machines` shows static hardware detected by `etude machine join`, live
-  heartbeat/run status and active cloud rentals (plus hosts seen only through
-  active runs); joining does not dispatch work from the server yet, and a
-  joined machine killed without `SIGINT`/`SIGTERM` stays `stale` after 120
-  seconds without a heartbeat (or `busy` while a run still pushes from it).
+  heartbeat/run status, `off` state, pool assignment and active cloud rentals
+  (plus hosts seen only through active runs). A joined machine killed without
+  `SIGINT`/`SIGTERM` reads `stale` after 120 seconds without a heartbeat (or
+  `busy` while a run still pushes from it) and receives no new placement.
   `etude machine join --token` saves one membership record per host at
   `$ETUDE_HOME/machine.json` (mode `0600`) with a `machine`-scoped key limited
-  to heartbeating its pinned name; re-joining mints a new key without
-  automatically revoking earlier keys for the same name, and local `etude run`
-  still reads `ETUDE_MACHINE` or the hostname rather than `machine.json`.
+  to its pinned name; re-joining mints a new key without automatically revoking
+  earlier keys for the same name, and local `etude run` still reads
+  `ETUDE_MACHINE` or the hostname rather than `machine.json`. On a storage-less
+  owned pool, outputs stay on the joined machine's disk: `etude fetch` names
+  that machine rather than transferring bytes, and retries or
+  continuations needing that run folder wait for that machine.
   After the first tracking progress report or initial match tally, 10 minutes
   with unchanged clocks or tally while heartbeats continue reads **stalled**
   (console output does not count as progress, and a job that seals less often
@@ -129,44 +131,39 @@ failure recovery requires.
   An EC2 machine reading or writing a bucket outside its AWS region (any R2
   bucket) pays AWS for that transfer, outside the quote.
   An experiment spending limit (`etude limit set`) bounds paid runs under that
-  label within one launcher database (this computer, or clients sharing one
-  `etude controller`). Owned-pool launches add no commitment. Unlabelled runs,
-  idle time on hand-rented machines (`etude rent`), and runs in other databases
-  fall outside the limit. A limit spanning separate machines, or one an agent
-  sharing the same shell cannot raise, uses the hosted
-  [Etude Server control plane](tracking.md#control-plane).
+  label across all clients sharing one Etude Server. Owned-pool launches add no
+  commitment. Unlabelled runs, idle time on hand-rented machines (`etude rent`),
+  and runs on other servers fall outside the limit.
   Rental windows cannot outlast scoped storage grants (7 days on R2, 36 hours
   on S3).
-  Queues and detached or interrupted `etude run` invocations require a
-  scheduling loop (`etude run`, `etude wait`, `etude controller run`, or
-  `etude server provisioner` for the Postgres control plane) to keep advancing;
-  otherwise a rented machine runs to its deadline guardian.
+  Owned-pool work, cloud queues and detached or interrupted `etude run`
+  invocations require `etude server provisioner` to keep advancing; otherwise a
+  rented machine runs to its deadline guardian.
   On the hosted Status tab, `committed` includes hourly ledger spend and the
   unspent caps of unfinished rental runs. `in flight` shows the part still
   reserved. Cancel and Terminate record requests for the provisioner to settle.
 - Etude requires TLS 1.3 for all S3/R2 storage traffic (tracking, reports,
-  `etude sync`, `etude push run`, the launcher, workers and guardians),
+  `etude sync`, `etude fetch`, the provisioner, workers and guardians),
   Etude's STS calls, provider APIs, log publication and Colab WebSockets. The TLS
   handshake selects the key exchange group from those supported by both peers.
-  Signed storage links and grants given to a rented machine end at its deadline.
-  See [rental startup](dev/providers.md#rental-startup) for expiry and bucket
-  retention.
-- Provider bills are fetched only by a running scheduling loop (`etude wait`,
-  `etude controller run`, or `etude server provisioner`), at most once an hour
-  per process. An estimated (`~`)
+  Signed storage links and grants given to a rented or storage-backed machine
+  end at its deadline. See [rental startup](dev/providers.md#rental-startup) for
+  expiry and bucket retention.
+- Provider bills are fetched only by `etude server provisioner`, at most once an
+  hour per process. An estimated (`~`)
   RunPod bill for a deleted rental closes on a sweep at least six hours after
   the later of the recorded session end and the end of the last published
   billing hour. Settlement stops billing polls for that rental, so rows
   published after settlement are omitted.
-- `etude launch` targeting an on-demand renews its five-minute reservation
-  before each source archive upload. If one upload outlasts the lease, the
-  launch fails before renting, even for a label with no spending limit.
-- `availability` and `--quote` report a provider's stock signal, not a
-  reservation. A provider can call hardware `rentable now` and refuse the
-  create seconds later; the launch then fails with the provider's reason and
-  rents nothing. Queued refusals retry once a minute without an attempt limit,
-  retaining one machine, rental, session and attempt record per refusal
-  (up to 1,440 asks and 5,760 records per on-demand per day).
+- `etude launch` against Etude Server caps requests at 32 MiB (including base64
+  source archives) and rejects submissions exceeding the experiment spending
+  limit atomically before queuing.
+- `availability` and `--quote` report cached offers refreshed by
+  `etude server provisioner`, not a reservation. A provider can call hardware
+  `rentable now` and refuse the create seconds later; the refusal records the
+  provider's reason and rents nothing. Queued refusals retry once a minute
+  without an attempt limit, retaining one machine, rental, session and attempt
+  record per refusal (up to 1,440 asks and 5,760 records per on-demand per day).
 - Logging uses a bounded queue. Check incomplete-row counters and warnings.
   Reports reading a bucket see only delivered files, and list the bucket on
   every build: a report from `--source s3://...` or `r2://...` needs the

@@ -217,6 +217,7 @@ form.control button:disabled { opacity: .6; cursor: wait; }
 .machines a { color: inherit; text-underline-offset: 2px; }
 .machines .state-dot[data-state=busy] { color: var(--j1); background: currentColor; }
 .machines .state-dot[data-state=stale] { color: var(--warn); }
+.machines .state-dot[data-state=off] { color: var(--muted); }
 .machines .state-dot:is([data-state=starting], [data-state=terminating]) { color: var(--warn); background: currentColor; }
 .run-dots { display: flex; flex-wrap: wrap; margin-top: 8px; }
 .run-dot { display: grid; place-items: center; width: 24px; height: 24px; color: var(--ink-2); }

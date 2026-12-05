@@ -11,15 +11,22 @@ import ssl
 import stat
 import subprocess
 import sys
+import tarfile
 import time
+from base64 import b64encode
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from hashlib import sha384
+from decimal import Decimal
+from hashlib import sha256, sha384
 from html import escape
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPResponse
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from urllib.parse import quote, urlsplit
 
 import psycopg
@@ -29,48 +36,94 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from sqlalchemy import create_engine
 from sqlalchemy.engine import make_url
 
-from etude import hardware, join
+from etude import hardware, join, push
+from etude.aws import Keys
 from etude.cli import main
+from etude.errors import EtudeError, LauncherError
 from etude.experiment_declaration import ExperimentDeclaration
-from etude.home import CONTROLLER_FILE, home
-from etude.launch import remote_controller
+from etude.home import home
+from etude.launch import client
+from etude.launch.executor import Executor, ProviderService
+from etude.launch.logging import log_to
+from etude.launch.logs import LogCursor
+from etude.launch.provisioner.machines import OwnedMachine, Safeguards
+from etude.launch.records import (
+    BootstrapLinks,
+    LogStream,
+    Offer,
+    OnDemand,
+    Pool,
+    Provider,
+    Storage,
+    Target,
+)
+from etude.launch.rental import AutomaticRental
+from etude.launch.scheduler.loop import Scheduler
+from etude.launch.schemas import (
+    ConsoleTail,
+    ControlQuote,
+    LaunchAdmission,
+    LaunchOrder,
+    MachineHeartbeat,
+    MachineReply,
+    Outbox,
+    Packet,
+    QuoteRequest,
+)
+from etude.launch.worker import courier
 from etude.push import (
     MACHINE_JOIN_ROUTE,
     MAX_MACHINE_REQUEST_BYTES,
     AttemptContext,
-    AttemptExit,
     AttemptObservation,
+    ConsoleObservation,
     IssuerKey,
     MachineCredential,
-    MachineGPU,
     MachineGrant,
     MachineHardware,
-    MachineHeartbeat,
     MachineJoinRequest,
+    OperatorMethod,
+    ServerGrantTarget,
     ServerSigner,
     decode_base64url,
+    operator_request,
+    post_observation,
     put_heartbeat,
 )
-from etude.server.keys import generate_encryption_key
+from etude.records import Clock as RecordClock
+from etude.s3 import Bucket
+from etude.server import provisioner
+from etude.server.control import PostgresLauncherStore
+from etude.server.journal import PostgresJournal
+from etude.server.keys import (
+    configured_encryption_keyring,
+    create_join_token,
+    generate_encryption_key,
+    run_issuer,
+)
+from etude.server.provisioner import rent_requested, run_provisioner
 from etude.server.schema import _migrations, head
+from etude.spec import Job, RunRequest, Runtime, Until
+from tests.launch.counting import query_plan
+from tests.launch.fake import L4, Clock, FakeService, set_ceiling, submit
+from tests.launch.test_runpod_machines import Storage as BucketFixture
+from tests.served import HARDWARE, KEY, JoinedHost, join_host, live_server
+from tests.test_control_plane import _browser_ask
 from tests.test_server import (
     _DECLARATION,
-    KEY,
     _claims,
     _dump_postgres,
     _experiment_token,
     _get,
-    _live_server,
     _post,
     _wait_for,
 )
 from tests.test_server import postgres as postgres
 from tests.test_server import postgres_database as postgres_database
+from tests.train.tracking import open_run
 
 _ORIGIN = "https://etude.example"
-_HARDWARE = MachineHardware(
-    cpus=16, memory_gb=128, accelerator="metal", gpus=(MachineGPU(name="Apple M4 Max"),)
-)
+_IDLE = MachineReply().model_dump_json()  # the reply to a machine holding no session
 
 
 def _grant(name: str, *, key: IssuerKey = KEY) -> MachineGrant:
@@ -105,7 +158,7 @@ def _put(
 
 
 def _send_heartbeat(url: str, name: str, heartbeat: MachineHeartbeat) -> None:
-    put_heartbeat(ServerSigner(url, KEY), name, heartbeat, seconds=5)
+    put_heartbeat(ServerSigner(url, KEY), name, heartbeat.model_dump_json().encode(), seconds=5)
 
 
 def _machine_row(html: str, name: str) -> str:
@@ -121,8 +174,8 @@ def _stop_process(process: subprocess.Popen[str]) -> None:
 def test_machines_page_joins_inventory_and_active_runs(postgres: str, tmp_path: Path) -> None:
     sql_log = tmp_path / "sql.log"
     name = "mini <home>"
-    heartbeat = MachineHeartbeat(labels=("apple-silicon", "<test>"), hardware=_HARDWARE)
-    with _live_server(postgres) as url:
+    heartbeat = MachineHeartbeat(labels=("apple-silicon", "<test>"), hardware=HARDWARE)
+    with live_server(postgres) as url:
         page = url + "/machines"
         assert "No machines yet." in _get(page)
         assert '<a href="/machines">Machines</a>' in _get(url + "/")
@@ -297,14 +350,14 @@ def test_machines_upgrade_preserves_existing_evidence_and_key(
 
     new = generate_encryption_key()
     monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", f"{new},{old}")
-    with _live_server(postgres_database) as url:
+    with live_server(postgres_database) as url:
         token = _claims(url).sign(KEY)
         assert _post(url, token, "run.json", _DECLARATION.encode()) == 200
         assert main(["server", "encryption-key", "rewrap"]) == 0
         assert _post(url, token, "run.json", _DECLARATION.encode()) == 200
 
     monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", new)
-    with _live_server(postgres_database) as url:
+    with live_server(postgres_database) as url:
         assert _post(url, _claims(url).sign(KEY), "run.json", _DECLARATION.encode()) == 200
 
 
@@ -312,7 +365,7 @@ def test_machine_upsert_replaces_the_heartbeat_and_recovers_after_deletion(
     postgres: str, tmp_path: Path
 ) -> None:
     name = "mini at home"
-    heartbeat = MachineHeartbeat(labels=("apple", "owned"), hardware=_HARDWARE)
+    heartbeat = MachineHeartbeat(labels=("apple", "owned"), hardware=HARDWARE)
     ended = MachineHeartbeat(hardware=MachineHardware(), ended=True)
 
     def times(db: psycopg.Connection) -> list[tuple[bool, bool, bool | None]]:
@@ -322,7 +375,7 @@ def test_machine_upsert_replaces_the_heartbeat_and_recovers_after_deletion(
         return rows.fetchall()
 
     first = datetime(2000, 1, 1, tzinfo=UTC)
-    with _live_server(postgres) as url:
+    with live_server(postgres) as url:
         _send_heartbeat(url, name, heartbeat)
         with psycopg.connect(postgres) as db:
             assert db.execute("SELECT name,labels,hardware,ended_at FROM machines").fetchall() == [
@@ -358,7 +411,7 @@ def test_machine_write_rejects_invalid_grants_and_bodies(postgres: str) -> None:
     size = str(len(body))
     token = grant.sign(KEY)
     unknown = IssuerKey.generate()
-    with _live_server(postgres, audience=_ORIGIN) as url:
+    with live_server(postgres, audience=_ORIGIN) as url:
         for signed, machine, expected in (
             (None, "mini", (401, "missing_server_grant")),
             (
@@ -434,9 +487,11 @@ def test_machine_key_only_accepts_heartbeats_for_its_pin(
     assert f"{key.kid}  alice  machine  mini  active" in listed and key.text() not in listed
 
     now = datetime.now(UTC)
-    heartbeat = MachineHeartbeat(hardware=_HARDWARE).model_dump_json().encode()
+    heartbeat = MachineHeartbeat(hardware=HARDWARE).model_dump_json().encode()
     experiment = ExperimentDeclaration(experiment="lab", declared_at=now).model_dump_json().encode()
-    exited = AttemptExit(
+    observation = AttemptObservation(
+        phase="done",
+        producer_seq=1,
         started_at=now,
         finished_at=now,
         outcome="succeeded",
@@ -449,23 +504,18 @@ def test_machine_key_only_accepts_heartbeats_for_its_pin(
         ),
         console=None,
     )
-    observation = AttemptObservation.model_validate(exited.model_dump() | {"producer_seq": 1})
     pinned = _grant("mini", key=key).sign(key)
     other = _grant("other", key=key).sign(key)
-    with _live_server(postgres, audience=_ORIGIN) as url:
-        assert _put(url, "mini", pinned, heartbeat, length=str(len(heartbeat))) == (200, "")
+    with live_server(postgres, audience=_ORIGIN) as url:
+        assert _put(url, "mini", pinned, heartbeat, length=str(len(heartbeat))) == (200, _IDLE)
         assert _put(url, "other", other, heartbeat, length=str(len(heartbeat))) == (
             403,
             "server_machine_scope_refused",
         )
 
-        grant = _claims(_ORIGIN, key=key, repair=True).sign(key)
+        grant = _claims(_ORIGIN, key=key).sign(key)
         assert _post(url, grant, "run.json", _DECLARATION.encode()) == 403
         assert _post(url, grant, None, observation.model_dump_json().encode()) == 403
-        assert (
-            _post(url, grant, None, exited.model_dump_json().encode(), route="/api/attempts/exit")
-            == 403
-        )
         assert (
             _post(
                 url,
@@ -482,8 +532,8 @@ def test_machine_key_only_accepts_heartbeats_for_its_pin(
     monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", f"{new},{old}")
     assert main(["server", "encryption-key", "rewrap"]) == 0
     monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", new)
-    with _live_server(postgres, audience=_ORIGIN) as url:
-        assert _put(url, "mini", pinned, heartbeat, length=str(len(heartbeat))) == (200, "")
+    with live_server(postgres, audience=_ORIGIN) as url:
+        assert _put(url, "mini", pinned, heartbeat, length=str(len(heartbeat))) == (200, _IDLE)
         assert main(["server", "key", "revoke", key.kid]) == 0
         assert _put(url, "other", other, heartbeat, length=str(len(heartbeat))) == (
             401,
@@ -537,6 +587,8 @@ def test_join_token_states_and_atomic_exchange(
     before = datetime.now(UTC)
     expired = _create_join_token(capsys, "--hours", "2")
     after = datetime.now(UTC)
+    with psycopg.connect(postgres, autocommit=True) as db:
+        PostgresLauncherStore(db, owner="alice").add_pool(Pool(name="owned"))
     token = _create_join_token(capsys, "--machine", "mini", "--pool", "owned")
     digest = "sha384:" + sha384(token.encode()).hexdigest()
     expired_digest = "sha384:" + sha384(expired.encode()).hexdigest()
@@ -551,7 +603,7 @@ def test_join_token_states_and_atomic_exchange(
     bearer = "Bearer " + token
     # A newly exchanged key must work before an issuer cache refresh is possible.
     monkeypatch.setattr("etude.server.store._KEY_REFRESH_SECONDS", float("inf"))
-    with _live_server(postgres, audience=_ORIGIN) as url:
+    with live_server(postgres, audience=_ORIGIN) as url:
         for authorization, code in (
             (None, "missing_join_token"),
             ("Basic data", "missing_join_token"),
@@ -584,9 +636,9 @@ def test_join_token_states_and_atomic_exchange(
         membership = MachineCredential.model_validate_json(accepted[1])
         assert membership.name == "mini"
         key = IssuerKey.parse(membership.key)
-        heartbeat = MachineHeartbeat(hardware=_HARDWARE).model_dump_json().encode()
+        heartbeat = MachineHeartbeat(hardware=HARDWARE).model_dump_json().encode()
         grant = _grant("mini", key=key).sign(key)
-        assert _put(url, "mini", grant, heartbeat, length=str(len(heartbeat))) == (200, "")
+        assert _put(url, "mini", grant, heartbeat, length=str(len(heartbeat))) == (200, _IDLE)
         grant = _grant("other", key=key).sign(key)
         assert _put(url, "other", grant, heartbeat, length=str(len(heartbeat))) == (
             403,
@@ -605,6 +657,10 @@ def test_join_token_states_and_atomic_exchange(
         assert db.execute(
             "SELECT key_id,owner,machine_name FROM issuer_keys WHERE role='machine'"
         ).fetchall() == [(key.kid, "alice", "mini")]
+        # The token, not the host, put the machine in its pool.
+        assert db.execute("SELECT name,kind,pool FROM machines").fetchall() == [
+            ("mini", "joined", "owned")
+        ]
     dumped = _dump_postgres(postgres).decode()
     assert "sha384:" in dumped
     if token in dumped or expired in dumped or membership.key in dumped:
@@ -627,14 +683,14 @@ def test_machine_join_saves_restarts_and_replaces_membership(
     replacement = _create_join_token(capsys)
     monkeypatch.setenv("ETUDE_SERVER_URL", _ORIGIN)
     monkeypatch.setenv("ETUDE_MACHINE", "different-hostname")
-    monkeypatch.setattr(join, "_probe_hardware", lambda: _HARDWARE)
+    monkeypatch.setattr(join, "_probe_hardware", lambda: HARDWARE)
     path = home() / "machine.json"
 
     def stop_after_heartbeat(*args: object) -> None:
         signal.raise_signal(signal.SIGTERM)
 
     monkeypatch.setattr(join, "select", stop_after_heartbeat)
-    with _live_server(postgres, audience=_ORIGIN) as url:
+    with live_server(postgres, audience=_ORIGIN) as url:
         address = urlsplit(url)
         assert address.hostname is not None
         loopback = address.hostname
@@ -719,7 +775,7 @@ def test_machine_join_override_heartbeats_through_restart_and_ends_on_term(
                 FOR EACH ROW EXECUTE FUNCTION record_machine_change();
             """)
         server = scope.enter_context(ExitStack())
-        url = server.enter_context(_live_server(postgres))
+        url = server.enter_context(live_server(postgres))
         process = scope.enter_context(
             subprocess.Popen(
                 [
@@ -769,7 +825,7 @@ def test_machine_join_override_heartbeats_through_restart_and_ends_on_term(
         db.execute("DELETE FROM machines WHERE name = %s", (name,))
         port = urlsplit(url).port
         assert port is not None
-        with _live_server(postgres, port=port) as restarted:
+        with live_server(postgres, port=port) as restarted:
             assert restarted == url
 
             def recovered() -> bool:
@@ -799,7 +855,7 @@ def test_machine_join_and_local_run_share_one_machine(
     recipe = tmp_path / "machine_inventory_run.py"
     source = tmp_path / "track"
     source.mkdir()
-    with _live_server(postgres) as url, ExitStack() as scope:
+    with live_server(postgres) as url, ExitStack() as scope:
         monkeypatch.setenv("ETUDE_SERVER_URL", url)
         monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
         if configured_name is not None:
@@ -844,25 +900,29 @@ def test_machine_join_rejects_an_oversized_live_heartbeat(
 ) -> None:
     monkeypatch.setenv("ETUDE_SERVER_URL", _ORIGIN)
     monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
-    monkeypatch.setattr(join, "_probe_hardware", lambda: _HARDWARE)
+    monkeypatch.setattr(join, "_probe_hardware", lambda: HARDWARE)
     monkeypatch.setattr("etude.push._exchange", lambda *args: pytest.fail("unexpected push"))
     # JSON false takes one more byte than true. Only the clean stop fits.
-    sample = MachineHeartbeat(labels=("x",), hardware=_HARDWARE, ended=True)
+    sample = MachineHeartbeat(labels=("x",), hardware=HARDWARE, ended=True)
     label = "x" * (MAX_MACHINE_REQUEST_BYTES - len(sample.model_dump_json().encode()) + 1)
     assert main(["machine", "join", "mini", "--label", label]) == 1
     assert "machine heartbeat exceeds 64 KiB" in capsys.readouterr().err
 
 
-def test_machine_join_uses_local_server_configuration_with_a_remote_controller(
+def test_machine_join_without_a_server_says_how_to_configure_one(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    (home() / CONTROLLER_FILE).write_text("user@controller")
-    monkeypatch.delenv("ETUDE_CONTROLLER_LOCAL", raising=False)
-    monkeypatch.setattr(remote_controller, "forward", lambda address, argv: 0)
     monkeypatch.delenv("ETUDE_SERVER_URL", raising=False)
     monkeypatch.delenv("ETUDE_SERVER_KEY", raising=False)
     assert main(["machine", "join", "mini"]) == 1
     assert "set ETUDE_SERVER_URL and ETUDE_SERVER_KEY" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="uses the macOS hardware probe")
+def test_join_reports_memory_with_a_minimal_service_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    memory_gb = join._probe_hardware().memory_gb
+    assert memory_gb is not None and memory_gb > 0
 
 
 def test_shared_hardware_probe_reports_cuda_inventory(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -883,3 +943,1036 @@ def test_shared_hardware_probe_reports_cuda_inventory(monkeypatch: pytest.Monkey
     )
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "-1")
     assert hardware.detect_accelerator() == "CUDA_VISIBLE_DEVICES hides GPUs"
+
+
+@dataclass(frozen=True)
+class _JoinedPool:
+    """One pool's scheduler, its host, a rental service it may also use, and the database."""
+
+    scheduler: Scheduler
+    joined: JoinedHost
+    rentals: FakeService
+    db: psycopg.Connection
+    url: str
+
+    def step(self) -> None:
+        """One scheduler pass, as `etude server provisioner` runs it, and one heartbeat."""
+        self.scheduler.tick()
+        self.joined.heartbeat()
+
+
+@contextmanager
+def _joined_pool(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[_JoinedPool]:
+    """A one-machine pool whose host joined with a token, seen once before anything is queued."""
+    with live_server(postgres) as url, psycopg.connect(postgres, autocommit=True) as db:
+        # The joined host strips this before running work.
+        monkeypatch.setenv("ETUDE_SERVER_URL", url)
+        monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
+        keyring = configured_encryption_keyring(postgres)
+        journal = PostgresJournal(db, lambda: keyring)
+        rentals = FakeService(Clock())
+        scheduler = Scheduler(
+            PostgresLauncherStore(db, owner="fixture"),
+            {
+                "joined": ProviderService(
+                    lambda machine: Executor(OwnedMachine(), journal, journal),
+                    startup_seconds=0,
+                ),
+                "runpod": ProviderService(lambda demand: rentals, Safeguards(), startup_seconds=0),
+            },
+            sign_run=lambda run: ServerSigner(url, run_issuer(db, keyring, str(run.uid))),
+        )
+        scheduler.add_pool(Pool(name="mini", slots=1))
+        joined = join_host(postgres, url, "mini", tmp_path / "machine")
+        try:
+            yield _JoinedPool(scheduler, joined, rentals, db, url)
+        finally:
+            joined.close()
+
+
+def _until(step: Callable[[], None], done: Callable[[], bool]) -> None:
+    deadline = time.monotonic() + 60
+    while not done():
+        assert time.monotonic() < deadline
+        step()
+        time.sleep(0.1)
+
+
+def test_joined_machine_runs_pool_work_without_server_credentials(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        scheduler, step, db = pool.scheduler, pool.step, pool.db
+        command = 'test -z "$ETUDE_SERVER_URL" && echo clean'
+        (run,) = submit(scheduler, Job(command=command, max_hours=1, experiment="demo"), "mini")
+        _until(step, lambda: scheduler.read(run).done)
+        assert scheduler.read(run).outcome == "succeeded"
+        (attempt,) = scheduler.attempts(run)
+        assert attempt.machine == "mini-host"
+        session = tmp_path / "machine/sessions" / attempt.session
+        grant = session / ".server" / f"{attempt.id}.json"
+        assert stat.S_IMODE(grant.stat().st_mode) == 0o600
+        token = ServerGrantTarget.model_validate_json(grant.read_bytes()).token
+        grant_is_private = token not in (session / "packet.json").read_text()
+        assert grant_is_private
+        log = session / "attempts" / attempt.id / "log"
+        assert "clean" in log.read_text()
+        # The provisioner wrote the outbox sealed; Web is the only reader that opens it.
+        (sealed,) = db.execute("SELECT outbox FROM sessions").fetchone() or ()
+        assert b"mini-host" not in bytes(sealed) and command.encode() not in bytes(sealed)
+
+
+def test_joined_console_follows_retained_positions_and_only_closes_on_final_output(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        (run,) = submit(pool.scheduler, Job(command="true", max_hours=1, experiment="demo"), "mini")
+        pool.scheduler.tick()
+        beat = MachineHeartbeat(hardware=HARDWARE).model_dump_json().encode()
+        reply = put_heartbeat(pool.joined.signer, "mini-host", beat, seconds=5)
+        (outbox,) = MachineReply.model_validate_json(reply).sessions
+        (target,) = outbox.grants.values()
+        (attempt,) = pool.scheduler.attempts(run)
+        cursor = LogCursor()
+        started_at = datetime.now(UTC)
+
+        def publish(sequence: int, console: ConsoleObservation, *, done: bool = False) -> None:
+            observation = AttemptObservation(
+                producer_seq=sequence,
+                phase="done" if done else "running",
+                started_at=started_at,
+                finished_at=datetime.now(UTC) if done else None,
+                outcome="succeeded" if done else None,
+                cause=None,
+                exit_code=0 if done else None,
+                clocks={},
+                tally=None,
+                context=target.context,
+                console=console,
+            )
+            post_observation(target, observation, seconds=5)
+
+        def read_job() -> LogStream:
+            (stream,) = (s for s in client.logs(run=run).streams if s.producer == "job")
+            return stream
+
+        assert not read_job().received
+        tail = ConsoleTail(max_bytes=46)
+        publish(1, tail.observation(complete=False))
+        silent = read_job()
+        assert silent.received and silent.text == "" and not silent.complete
+        assert silent.observed_at is not None
+
+        tail.write("café\ntoken=fixture-value-to-omit\n".encode())
+        publish(2, tail.observation(complete=False))
+        assert "".join(cursor.changes(read_job())) == "café\ntoken=[redacted]\n"
+        tail.write("new: 雪\nlast complete line\n".encode())
+        publish(3, tail.observation(complete=False), done=True)
+        exited = read_job()
+        assert exited.truncated and not exited.complete
+        assert "".join(cursor.changes(exited)) == "new: 雪\nlast complete line\n"
+        publish(4, tail.observation(complete=True), done=True)
+        closed = read_job()
+        assert closed.complete and "".join(cursor.changes(closed)) == ""
+        assert closed.id == f"{attempt.session}/{attempt.id}"
+
+        # Read just the selected allocation and its one evidence row out of attempt history.
+        store = PostgresLauncherStore(pool.db)
+        plan = query_plan(store, lambda: store.pushed_logs([attempt]))
+        assert any("Index Scan using launcher_attempts_pkey" in row for row in plan), "\n".join(
+            plan
+        )
+        assert any(
+            "Index Cond:" in row
+            and "run_uid = r.run_uid" in row
+            and ("attempt_id = t.id" in row or "number = t.number" in row)
+            for row in plan
+        ), "\n".join(plan)
+
+
+def test_cancelling_a_joined_run_stops_its_worker(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        scheduler, step = pool.scheduler, pool.step
+        (run,) = submit(scheduler, Job(command="sleep 60", max_hours=1, experiment="demo"), "mini")
+        _until(step, lambda: scheduler.read(run).phase == "running")
+        scheduler.cancel(run)
+        _until(step, lambda: scheduler.read(run).done)
+        assert scheduler.read(run).outcome == "cancelled"
+
+
+def test_joined_host_retries_a_stop_note_on_the_next_heartbeat(
+    postgres: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        scheduler = pool.scheduler
+        (run,) = submit(scheduler, Job(command="sleep 30", max_hours=1, experiment="demo"), "mini")
+        _until(pool.step, lambda: scheduler.read(run).phase == "running")
+        (attempt,) = scheduler.attempts(run)
+        stop = tmp_path / "machine" / "sessions" / attempt.session / "stop" / attempt.id
+        scheduler.cancel(run)
+        scheduler.tick()
+        touch = Path.touch
+
+        def refused(path: Path, mode: int = 0o666, exist_ok: bool = True) -> None:
+            if path == stop:
+                raise PermissionError("stop file temporarily unavailable")
+            touch(path, mode, exist_ok)
+
+        with monkeypatch.context() as disk:
+            disk.setattr(Path, "touch", refused)
+            pool.joined.heartbeat()
+            assert not stop.exists()
+            assert "stop file temporarily unavailable" in capsys.readouterr().err
+
+        # No new command or scheduler pass is needed to receive the same stop.
+        pool.joined.heartbeat()
+        assert stop.exists()
+        _until(pool.step, lambda: scheduler.read(run).done)
+        assert scheduler.read(run).outcome == "cancelled"
+        assert len(scheduler.attempts(run)) == 1
+
+
+def test_joined_host_does_not_end_a_session_while_its_courier_delivers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = join._Host(ServerSigner("http://127.0.0.1:8765", KEY), "mini", tmp_path)
+    session = tmp_path / "sessions" / "held"
+    outbox = Outbox(
+        packet=Packet(session="held", slots=1, deadline=None, work=()),
+        bootstrap=BootstrapLinks(
+            url="https://bucket.example/bootstrap",
+            log_url="https://bucket.example/boot-log",
+            worker_log_url="https://bucket.example/worker-log",
+        ),
+    )
+    # Hold the courier at its final delivery boundary without reaching a bucket.
+    with subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as courier:
+        assert courier.stdin is not None
+        with courier.stdin:
+            monkeypatch.setattr(join, "Popen", lambda *args, **kwargs: courier)
+            host.apply(MachineReply(sessions=(outbox,)))
+            (session / "ended").write_text(datetime.now(UTC).isoformat())
+            end = MachineReply(sessions=(outbox.model_copy(update={"end": True}),))
+            host.apply(end)
+            report = host.reports()["held"]
+            assert report.observation.alive and report.ended_at is None
+        assert courier.wait(timeout=5) == 0
+        host.apply(end)
+        report = host.reports()["held"]
+        assert not report.observation.alive and report.ended_at is not None
+
+
+def test_a_machine_turned_off_or_gone_quiet_takes_no_work(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        scheduler, step, db = pool.scheduler, pool.step, pool.db
+        db.execute("UPDATE machines SET off=true")
+        (run,) = submit(scheduler, Job(command="true", max_hours=1, experiment="demo"), "mini")
+        step()
+        assert scheduler.read(run).phase == "queued"
+        db.execute("UPDATE machines SET off=false, seen_at=now() - interval '3 minutes'")
+        scheduler.tick()
+        assert scheduler.read(run).phase == "queued"
+        _until(step, lambda: scheduler.read(run).done)
+        assert scheduler.read(run).outcome == "succeeded"
+
+
+def test_a_run_that_may_rent_takes_a_free_joined_machine_first(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        scheduler = pool.scheduler
+        scheduler.add_storage(
+            Storage(name="bucket", provider="s3", bucket="b", prefix="p", region="us-west-2")
+        )
+        scheduler.set_provider(Provider(name="fake", kind="runpod", registry="", storage="bucket"))
+        scheduler.add_ondemand(OnDemand(name="l4", template=L4, max_machines=1))
+        job = Job(command="true", max_hours=1, max_usd=Decimal(5), experiment="demo")
+        (run,) = submit(scheduler, job, "mini", rent="l4")
+        _until(pool.step, lambda: scheduler.read(run).done)
+        assert scheduler.read(run).outcome == "succeeded"
+        assert [a.machine for a in scheduler.attempts(run)] == ["mini-host"]
+        assert pool.rentals.creates == 0 and pool.rentals.offers == 0
+
+
+def test_a_cuda_job_waits_for_a_joined_machine_that_reported_cuda(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        scheduler = pool.scheduler
+        cuda = Job(
+            command="true",
+            max_hours=1,
+            experiment="demo",
+            runtime=Runtime(python="python3", cuda="12.4"),
+        )
+        (run,) = submit(scheduler, cuda, "mini")
+        scheduler.tick()
+        assert scheduler.read(run).reason == "waiting for mini: no free machine with CUDA"
+        pool.db.execute("""UPDATE machines SET hardware = hardware || '{"accelerator": "cuda"}'""")
+        scheduler.tick()
+        assert [a.machine for a in scheduler.attempts(run)] == ["mini-host"]
+
+
+def test_a_cancelled_run_whose_host_goes_silent_settles_cancelled(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        scheduler = pool.scheduler
+        # Short enough that the orphaned worker ends with the test.
+        job = Job(command="sleep 3", max_hours=1, experiment="demo")
+        (run,) = submit(scheduler, job, "mini")
+        _until(pool.step, lambda: scheduler.read(run).phase == "running")
+        scheduler.cancel(run)
+        pool.db.execute("UPDATE sessions SET reported_at=now() - interval '3 minutes'")
+        _until(scheduler.tick, lambda: scheduler.read(run).done)
+        assert scheduler.read(run).outcome == "cancelled"
+
+
+def test_a_job_that_ends_while_the_server_is_unreachable_reports_its_exit(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        scheduler = pool.scheduler
+        (run,) = submit(scheduler, Job(command="sleep 1", max_hours=1, experiment="demo"), "mini")
+        _until(pool.step, lambda: scheduler.read(run).phase == "running")
+
+        def exited() -> bool:
+            reports = pool.joined.host.reports().values()
+            return any(p.outcome for r in reports for p in r.observation.progress)
+
+        # No heartbeat reaches the server; the provisioner keeps passing.
+        _until(scheduler.tick, exited)
+        assert not scheduler.read(run).done
+        _until(pool.step, lambda: scheduler.read(run).done)
+        assert scheduler.read(run).outcome == "succeeded"
+        assert len(scheduler.attempts(run)) == 1
+
+
+def test_machine_off_keeps_new_work_away_until_it_is_on(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        scheduler = pool.scheduler
+        assert main(["machine", "off", "mini-host"]) == 0
+        (run,) = submit(scheduler, Job(command="true", max_hours=1, experiment="demo"), "mini")
+        pool.step()
+        assert scheduler.read(run).phase == "queued"
+        page = _get(pool.url + "/machines")
+        assert ">off</span>" in page and 'action="/machines/mini-host/on"' in page
+
+        assert _browser_ask(pool.url, "/machines/mini-host/on") == (303, "/machines", "")
+        _until(pool.step, lambda: scheduler.read(run).done)
+        assert scheduler.read(run).outcome == "succeeded"
+        assert 'action="/machines/mini-host/off"' in _get(pool.url + "/machines")
+
+        signer = ServerSigner.configured()
+        assert signer is not None
+        with pytest.raises(EtudeError) as missing:
+            operator_request(signer, "POST", "/api/machines/nowhere/off")
+        assert (missing.value.status, missing.value.code) == (404, "machine_not_found")
+
+
+def test_operators_create_and_change_pools_over_http(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        signer = ServerSigner.configured()
+        assert signer is not None
+        assert operator_request(signer, "PUT", "/api/pools/mini", body={"slots": 2}) == {
+            **Pool(name="mini", slots=2).model_dump(mode="json")
+        }
+        operator_request(signer, "PUT", "/api/pools/spare", body={"off": True})
+        assert {p.name: (p.slots, p.off) for p in pool.scheduler.pools()} == {
+            "mini": (2, False),
+            "spare": (1, True),
+        }
+        with pytest.raises(EtudeError) as unknown:
+            operator_request(signer, "PUT", "/api/pools/mini", body={"storage": "nowhere"})
+        assert (unknown.value.status, unknown.value.code) == (404, "storage_not_found")
+
+
+def test_a_pool_with_storage_runs_its_work_through_a_courier(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    storage = Storage(name="bucket", provider="s3", bucket="b", prefix="p", region="us-east-1")
+    objects = BucketFixture()
+    bucket = Bucket(storage.bucket, "us-east-1", Keys(access_key="a", secret_key="s"), objects)
+    monkeypatch.setattr(provisioner, "open_bucket", lambda *args, **kwargs: bucket)
+    archive = BytesIO()
+    with tarfile.open(fileobj=archive, mode="w") as tar:
+        member = tarfile.TarInfo("train.txt")
+        tar.addfile(member, BytesIO(b""))
+    digest = sha256(archive.getvalue()).hexdigest()
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        signer = ServerSigner.configured()
+        assert signer is not None
+        operator_request(signer, "PUT", "/api/storages/bucket", body=storage.model_dump())
+        set_pool = {"slots": 1, "storage": "bucket"}
+        assert operator_request(signer, "PUT", "/api/pools/mini", body=set_pool) == {
+            **Pool(name="mini", storage="bucket").model_dump(mode="json")
+        }
+        job = Job(
+            command='test -f "$ETUDE_SOURCE_DIR/train.txt" '
+            '&& echo kept > "$ETUDE_OUTPUT_DIR/r.txt" && echo bucket-console',
+            max_hours=1,
+            max_attempts=1,
+            experiment="demo",
+            repo="opaque repository",
+            revision="ab123",
+        )
+        order = LaunchOrder(
+            experiment="demo",
+            pool="mini",
+            runs=(RunRequest(job=job),),
+            source_archive=b64encode(archive.getvalue()).decode(),
+        )
+        (admitted,) = LaunchAdmission.model_validate(
+            operator_request(signer, "POST", "/api/launch", body=order)
+        ).runs
+        run_provisioner(postgres, once=True)
+        assert [k for k in objects.objects if "/sources/" in k] == [storage.source_key(digest)]
+
+        def reply() -> MachineReply:
+            beat = MachineHeartbeat(hardware=HARDWARE).model_dump_json().encode()
+            return MachineReply.model_validate_json(
+                put_heartbeat(pool.joined.signer, "mini-host", beat, seconds=5)
+            )
+
+        # The host is handed links to storage; the work itself waits there.
+        (outbox,) = reply().sessions
+        assert outbox.bootstrap is not None and not outbox.grants and not outbox.work
+        with pytest.raises(EtudeError) as busy:
+            operator_request(signer, "PUT", "/api/pools/mini", body={"slots": 1})
+        assert (busy.value.status, busy.value.code) == (409, "pool_in_use")
+
+        # The courier `_start_courier` spawns runs here instead, against the fixture bucket.
+        root = tmp_path / "machine/sessions"
+        (root / outbox.packet.session).mkdir(parents=True)
+        (root / outbox.packet.session / "start-claim").touch()
+        with log_to(tmp_path / "courier.log"):
+            courier._serve(
+                outbox.bootstrap.url, root, objects, lambda _: None, 0.01, root / "log", ""
+            )
+        run, scheduler = admitted.address, pool.scheduler
+
+        def step() -> None:
+            run_provisioner(postgres, once=True)
+            pool.joined.heartbeat()
+
+        _until(step, lambda: scheduler.read(run).done)
+        assert scheduler.read(run).outcome == "succeeded"
+        assert [a.machine for a in scheduler.attempts(run)] == ["mini-host"]
+        (stream,) = (s for s in client.logs(run=run).streams if s.producer == "job")
+        assert "bucket-console\n" in stream.text
+
+        # Etude Server names where the files are; this computer's own keys read them.
+        monkeypatch.setattr(client, "open_bucket", lambda *args, **kwargs: bucket)
+        requests: list[str] = []
+        exchange = push._response
+
+        def counted(
+            method: OperatorMethod, origin: str, token: str, route: str, *rest: Any
+        ) -> AbstractContextManager[HTTPResponse]:
+            requests.append(f"{method} {route}")
+            return exchange(method, origin, token, route, *rest)
+
+        monkeypatch.setattr(push, "_response", counted)
+        assert client.fetch(run, "r.txt", tmp_path / "fetched").read_text() == "kept\n"
+        assert requests == [f"GET /api/outputs?run={quote(run, safe='')}"]
+
+
+def test_operators_quote_launch_and_resume_pool_runs_over_http(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        scheduler = pool.scheduler
+        signer = ServerSigner.configured()
+        assert signer is not None
+        failing = Job(command="exit 3", max_hours=1, max_attempts=1, experiment="demo")
+        order = QuoteRequest(experiment="demo", pool="mini", runs=(RunRequest(job=failing),))
+        quote = ControlQuote.model_validate(
+            operator_request(signer, "POST", "/api/quote", body=order)
+        )
+        assert [m.machine for m in quote.machines] == ["mini-host"]
+        assert quote.ask_usd == 0 and quote.offer_observed_at is None
+        unbounded = RunRequest(job=Job(command="true", experiment="demo"))
+        with pytest.raises(EtudeError, match="needs max_hours"):
+            operator_request(
+                signer, "POST", "/api/quote", body=order.model_copy(update={"runs": (unbounded,)})
+            )
+
+        declared = ExperimentDeclaration(experiment="demo", declared_at=datetime.now(UTC))
+        launch = LaunchOrder(**dict(order), declaration=declared.capture())
+        (admitted,) = LaunchAdmission.model_validate(
+            operator_request(signer, "POST", "/api/launch", body=launch)
+        ).runs
+        assert (admitted.pool, admitted.rent, admitted.state) == ("mini", None, "queued")
+        run = admitted.address
+        _until(pool.step, lambda: scheduler.read(run).done)
+        assert scheduler.read(run).outcome == "failed"
+        stored = pool.db.execute("SELECT experiment,owner FROM experiments")
+        assert stored.fetchall() == [("demo", "fixture")]
+
+        fixed = Job(command="true", max_hours=1, max_attempts=2, experiment="demo")
+        resume = RunRequest(job=fixed, id=run, resume=True)
+        (again,) = LaunchAdmission.model_validate(
+            operator_request(
+                signer, "POST", "/api/launch", body=order.model_copy(update={"runs": (resume,)})
+            )
+        ).runs
+        assert again.uid == admitted.uid
+        _until(pool.step, lambda: scheduler.read(run).done)
+        assert scheduler.read(run).outcome == "succeeded"
+        assert len(scheduler.attempts(run)) == 2
+
+
+def test_join_token_binds_only_an_existing_pool(postgres: str) -> None:
+    with pytest.raises(LauncherError, match="no pool named 'missing'"):
+        create_join_token(postgres, owner="fixture", machine_name=None, pool="missing", hours=1)
+
+
+def test_only_a_pinned_join_can_replace_a_machine_with_open_work(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        submit(pool.scheduler, Job(command="true", max_hours=1, experiment="demo"), "mini")
+        pool.scheduler.tick()
+        name = "mini-host"
+        heartbeat = MachineHeartbeat(hardware=HARDWARE).model_dump_json().encode()
+        prior = push._machine_grant(pool.joined.signer, name)
+        status, original = _put(pool.url, name, prior, heartbeat, length=str(len(heartbeat)))
+        assert status == 200 and len(MachineReply.model_validate_json(original).sessions) == 1
+        original_digest = sha256(original.encode()).digest()
+
+        request = MachineJoinRequest(name=name)
+        unpinned = create_join_token(
+            postgres, owner="fixture", machine_name=None, pool=None, hours=1
+        )
+        assert _join_request(pool.url, f"Bearer {unpinned}", request) == (
+            409,
+            "machine_name_in_use",
+        )
+        status, retained = _put(pool.url, name, prior, heartbeat, length=str(len(heartbeat)))
+        assert status == 200 and sha256(retained.encode()).digest() == original_digest
+
+        # A rejected collision does not consume an otherwise valid enrollment.
+        another = MachineJoinRequest(name="unused-name")
+        assert _join_request(pool.url, f"Bearer {unpinned}", another)[0] == 200
+        pinned = create_join_token(
+            postgres, owner="fixture", machine_name=name, pool="mini", hours=1
+        )
+        credentials = push.post_machine_join(pool.url, pinned, request, seconds=5)
+        assert _put(pool.url, name, prior, heartbeat, length=str(len(heartbeat))) == (
+            401,
+            "server_key_revoked",
+        )
+        replacement = ServerSigner(pool.url, IssuerKey.parse(credentials.key))
+        assert sha256(put_heartbeat(replacement, name, heartbeat, seconds=5)).digest() == (
+            original_digest
+        )
+
+
+def test_active_joined_dispatch_survives_encryption_key_rotation(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        (run,) = submit(pool.scheduler, Job(command="true", max_hours=1, experiment="demo"), "mini")
+        pool.scheduler.tick()
+        (attempt,) = pool.scheduler.attempts(run)
+        identity = pool.joined.signer.key
+        old = os.environ["ETUDE_SERVER_ENCRYPTION_KEY"]
+        new = generate_encryption_key()
+        monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", f"{new},{old}")
+        assert main(["server", "encryption-key", "rewrap"]) == 0
+
+    monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", new)
+    with live_server(postgres) as origin:
+        heartbeat = MachineHeartbeat(hardware=HARDWARE).model_dump_json().encode()
+        reply = put_heartbeat(ServerSigner(origin, identity), "mini-host", heartbeat, seconds=5)
+        (outbox,) = MachineReply.model_validate_json(reply).sessions
+        assert outbox.packet.session == attempt.session
+        assert tuple(outbox.grants) == (attempt.id,)
+
+
+def test_thin_client_reads_each_answer_with_one_request(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        signer = ServerSigner.configured()
+        assert signer is not None
+        job = Job(command="echo hello", max_hours=1, experiment="demo", name="greet")
+        order = LaunchOrder(experiment="demo", pool="mini", runs=(RunRequest(job=job),))
+        (admitted,) = LaunchAdmission.model_validate(
+            operator_request(signer, "POST", "/api/launch", body=order)
+        ).runs
+        run = admitted.address
+        # The run finishes before its session ends and the logs settle.
+        _until(pool.step, lambda: client.logs(run=run).settled)
+
+        requests: list[str] = []
+        exchange = push._response
+
+        def counted(
+            method: OperatorMethod, origin: str, token: str, route: str, *rest: Any
+        ) -> AbstractContextManager[HTTPResponse]:
+            requests.append(f"{method} {route}")
+            return exchange(method, origin, token, route, *rest)
+
+        monkeypatch.setattr(push, "_response", counted)
+        assert [s.record.id for s in client.standing("demo", job="greet")] == [run]
+        assert client.status(run).outcome == "succeeded"
+        assert client.logs(run=run).settled
+        assert all(event.run == run for event in client.usage(run=run).events)
+        assert client.standing("other") == ()
+        observed = client.observe_runs("demo", {run: {}})
+        assert [s.record.id for s in observed.runs] == [run] and observed.consoles[run].settled
+        overview = client.server().overview()
+        assert [p.name for p in overview.pools] == ["mini"]
+        assert [m.machine.name for m in overview.machines] == ["mini-host"]
+        assert overview.default_target == Target()
+        (held,) = client.server().machines(ended=True).machines
+        assert held.machine.pool == "mini" and held.state == "available"
+        assert requests == [
+            "GET /api/runs?experiment=demo&job=greet&done=1",
+            f"GET /api/runs?run={quote(run, safe='')}",
+            f"GET /api/logs?run={quote(run, safe='')}",
+            f"GET /api/usage?run={quote(run, safe='')}",
+            "GET /api/runs?experiment=other&done=1",
+            "POST /api/observation",
+            "GET /api/status",
+            "GET /api/machines?all=1",
+        ]
+
+        with pytest.raises(EtudeError) as absent:
+            client.status("demo/missing@0")
+        assert (absent.value.status, absent.value.code) == (404, "run_not_found")
+        # A signed query is exact: another filter under the same grant is refused.
+        token = signer.operator_grant("GET", "/api/runs?experiment=demo")
+        origin = urlsplit(pool.url)
+        assert origin.hostname is not None
+        with closing(HTTPConnection(origin.hostname, origin.port)) as http:
+            http.request(
+                "GET", "/api/runs?experiment=other", headers={"Authorization": f"Bearer {token}"}
+            )
+            assert http.getresponse().status == 403
+
+        server = client.server()
+        server.set_default(Target(pool="mini"))
+        assert pool.scheduler.target(None, None) == Target(pool="mini")
+        operator_request(signer, "PUT", "/api/limits/demo", body={"max_usd": "2"})
+        server.unset_limit("demo")
+        with pytest.raises(EtudeError) as missing:
+            server.unset_limit("demo")
+        assert (missing.value.status, missing.value.code) == (404, "limit_not_found")
+
+
+def test_thin_client_launches_cancels_waits_and_reads_limits(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        signer = ServerSigner.configured()
+        assert signer is not None
+        operator_request(signer, "PUT", "/api/limits/demo", body={"max_usd": "2"})
+        greet = Job(command="echo hello", max_hours=1, experiment="demo", name="greet")
+        idle = Job(command="sleep 60", max_hours=1, experiment="demo", name="idle")
+
+        requests: list[str] = []
+        exchange = push._response
+
+        def counted(
+            method: OperatorMethod, origin: str, token: str, route: str, *rest: Any
+        ) -> AbstractContextManager[HTTPResponse]:
+            requests.append(f"{method} {route.partition('?')[0]}")
+            return exchange(method, origin, token, route, *rest)
+
+        monkeypatch.setattr(push, "_response", counted)
+        priced = client.server().quote([RunRequest(job=greet)], "mini")
+        assert priced.experiment == "demo" and priced.offer_observed_at is None
+        (placed,) = client.quote([RunRequest(job=greet)], "mini").machines
+        assert placed.machine == "mini-host"
+        (run,) = client.launch(greet, "mini")
+        (waiting,) = client.launch(idle, "mini")
+        assert client.cancel(waiting).outcome == "cancelled"
+        (limit,) = client.limits()
+        assert limit.experiment == "demo" and limit.max_usd == 2
+        assert client.limit("other") is None
+        cancelled = quote(waiting, safe="")
+        assert requests == [
+            "POST /api/quote",
+            "POST /api/quote",
+            "POST /api/launch",
+            "POST /api/launch",
+            f"POST /api/runs/{cancelled}/cancel",
+            "GET /api/limits",
+            "GET /api/limits",
+        ]
+
+        _until(
+            pool.step,
+            lambda: (
+                pool.scheduler.read(run).done and not pool.scheduler._store.unsettled_sessions()
+            ),
+        )
+        requests.clear()
+        assert [status.outcome for status in client.wait(run, waiting, timeout=0)] == [
+            "succeeded",
+            "cancelled",
+        ]
+        assert client.wait(timeout=0) == [] and requests == ["GET /api/runs", "GET /api/runs"]
+        with pytest.raises(TimeoutError, match="runs still running"):
+            (later,) = client.launch(greet.model_copy(update={"name": "again"}), "mini")
+            client.wait(later, timeout=0)
+        with pytest.raises(LauncherError, match="one experiment"):
+            client.launch([greet, greet.model_copy(update={"experiment": "other"})], "mini")
+
+
+def test_thin_cli_configures_and_lists_through_etude_server(
+    postgres: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        requests: list[str] = []
+        exchange = push._response
+
+        def counted(
+            method: OperatorMethod, origin: str, token: str, route: str, *rest: Any
+        ) -> AbstractContextManager[HTTPResponse]:
+            requests.append(f"{method} {route}")
+            return exchange(method, origin, token, route, *rest)
+
+        monkeypatch.setattr(push, "_response", counted)
+        storage = ["--bucket", "b", "--prefix", "p", "--provider", "r2"]
+        assert main(["storage", "add", "records", *storage]) == 0
+        assert main(["provider", "set", "rp", "--kind", "runpod", "--storage", "records"]) == 0
+        assert main(["ondemand", "add", "l4", "--provider", "rp", "--gpu", "L4"]) == 0
+        assert main(["ondemand", "max", "l4", "3"]) == 0
+        assert main(["pool", "startup", "mini", "--seconds", "30"]) == 0
+        assert main(["pool", "off", "mini"]) == 0
+        assert main(["default", "--pool", "mini"]) == 0
+        assert main(["limit", "set", "demo", "--max-usd", "2"]) == 0
+        assert main(["limits"]) == 0
+        assert main(["machines"]) == 0
+        out = capsys.readouterr().out
+        assert "records  r2://b/p  -" in out
+        assert "l4  L4 on rp; up to 3 at once; records in records\n" in out
+        assert "mini  mini-host; files stay on each machine (off)\n" in out
+        assert "default: pool mini, rent none\n" in out
+        assert "demo  limited to $2.00" in out
+        assert "demo  $0.00 of $2.00 committed\nread at " in out
+        assert (
+            "mini-host  mini  unavailable, owned, $0.00 committed, never expires\nread at " in out
+        )
+
+        (stored,) = pool.scheduler.pools()
+        assert (stored.off, stored.startup_seconds) == (True, 30)
+        assert pool.scheduler.ondemands()[0].max_machines == 3
+        status = "GET /api/status"
+        assert requests == [
+            "PUT /api/storages/records",
+            status,
+            "PUT /api/providers/rp",
+            status,
+            "PUT /api/ondemands/l4",
+            status,
+            status,
+            "PUT /api/ondemands/l4",
+            status,
+            status,
+            "PUT /api/pools/mini",
+            status,
+            status,
+            "PUT /api/pools/mini",
+            status,
+            "PUT /api/default",
+            status,
+            "PUT /api/limits/demo",
+            "GET /api/limits?experiment=demo",
+            "GET /api/limits",
+            "GET /api/machines",
+        ]
+
+
+def test_thin_cli_reads_and_asks_about_runs_through_etude_server(
+    postgres: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        greet = Job(command="echo hello", max_hours=1, experiment="demo", name="greet")
+        (run,) = client.launch(greet, "mini")
+        _until(pool.step, lambda: client.logs(run=run).settled)
+        (waiting,) = client.launch(greet.model_copy(update={"name": "idle"}), "mini")
+        pool.scheduler.add_storage(
+            Storage(name="bucket", provider="s3", bucket="b", prefix="p", region="us-west-2")
+        )
+        pool.scheduler.set_provider(
+            Provider(name="fake", kind="runpod", registry="", storage="bucket")
+        )
+        pool.scheduler.add_ondemand(OnDemand(name="l4", template=L4, max_machines=2))
+        (demand,) = pool.scheduler.ondemands()
+        offer = Offer(available=True, hardware=None, usd_per_hour=Decimal("0.5"))
+        store = PostgresLauncherStore(pool.db, owner="fixture")
+        assert store.record_ondemand_offer(demand, offer, datetime.now(UTC))
+        store.set_pool(Pool(name="mini", storage="bucket"))
+        capsys.readouterr()
+
+        requests: list[str] = []
+        exchange = push._response
+
+        def counted(
+            method: OperatorMethod, origin: str, token: str, route: str, *rest: Any
+        ) -> AbstractContextManager[HTTPResponse]:
+            requests.append(f"{method} {route}")
+            return exchange(method, origin, token, route, *rest)
+
+        monkeypatch.setattr(push, "_response", counted)
+        assert main(["status"]) == 0
+        assert main(["status", run]) == 0
+        assert main(["runs", "--experiment", "demo"]) == 0
+        assert main(["logs", "--run", run, "--job-only"]) == 0
+        assert main(["availability", "l4"]) == 0
+        assert main(["cancel", waiting]) == 0
+        assert main(["wait", "--experiment", "demo"]) == 0
+        assert main(["fetch", run, "anything"]) == 1
+        out, err = capsys.readouterr()
+        assert "without bucket storage; its files stay on that machine" in err
+        lines = out.splitlines()
+        assert lines[0].startswith(f"{waiting}  idle@0  queued")
+        assert f"{run}  greet@0  done: succeeded" in lines[2]
+        assert (
+            "l4  a machine at $0.5/hour (no ceiling)  available  0 of 2 in use  rentable now" in out
+        )
+        assert f"{waiting}  idle@0  done: cancelled" in out
+        assert sum(line.startswith("read at ") for line in lines) == 5
+
+        named = quote(run, safe="")
+        assert requests == [
+            "GET /api/runs",
+            f"GET /api/runs?run={named}",
+            "GET /api/runs?experiment=demo&done=1",
+            f"GET /api/logs?run={named}",
+            "GET /api/status",
+            f"POST /api/runs/{quote(waiting, safe='')}/cancel",
+            f"GET /api/runs?run={quote(waiting, safe='')}",
+            "GET /api/runs?experiment=demo&done=1",
+            f"GET /api/runs?run={named}&run={quote(waiting, safe='')}&finishing=1",
+            f"GET /api/runs?run={named}&run={quote(waiting, safe='')}",
+            f"GET /api/outputs?run={named}",
+        ]
+
+
+def test_filtered_logs_read_finished_joined_runs_and_share_launch_evidence(
+    postgres: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        job = Job(command="echo selected", max_hours=1, experiment="study", name="base")
+        selected = client.launch(job.runs(0, 1), "mini")
+        other = Job(command="echo unrelated", max_hours=1, experiment="study", name="other")
+        (unselected,) = client.launch(other, "mini")
+        _until(
+            pool.step, lambda: all(client.logs(run=run).settled for run in (*selected, unselected))
+        )
+        capsys.readouterr()
+
+        assert main(["logs", "--experiment", "study", "--job", "base"]) == 0
+        out = capsys.readouterr().out
+        assert out.count("\nselected\n") == 2 and "\nunrelated\n" not in out
+        assert out.count("\n[snapshot ") == 1 and "; observed=" in out
+        assert sum(line.startswith("launch ") for line in out.splitlines()) == 1
+        follow = ["logs", "--experiment", "study", "--job", "base", "--job-only", "--follow"]
+        assert main([*follow, "--timeout", "5"]) == 0
+        out = capsys.readouterr().out
+        assert out.count("\nselected\n") == 2 and "\nunrelated\n" not in out
+        assert out.splitlines()[-1].startswith("read at ")
+        assert "log time limit reached" not in out
+
+
+def test_thin_rent_is_an_ask_the_provisioner_settles_once(
+    postgres: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        pool.scheduler.add_storage(
+            Storage(name="bucket", provider="s3", bucket="b", prefix="p", region="us-west-2")
+        )
+        pool.scheduler.set_provider(
+            Provider(name="fake", kind="runpod", registry="", storage="bucket")
+        )
+        pool.scheduler.add_ondemand(OnDemand(name="l4", template=L4, max_machines=1))
+        store = PostgresLauncherStore(pool.db, owner="fixture")
+
+        def provisioner_pass() -> None:
+            rent_requested(store, pool.scheduler, lambda: datetime.now(UTC))
+
+        requests: list[str] = []
+        exchange = push._response
+
+        def counted(
+            method: OperatorMethod, origin: str, token: str, route: str, *rest: Any
+        ) -> AbstractContextManager[HTTPResponse]:
+            requests.append(f"{method} {route}")
+            return exchange(method, origin, token, route, *rest)
+
+        monkeypatch.setattr(push, "_response", counted)
+        capsys.readouterr()
+        # Web holds no provider key: the ask returns before anything is rented.
+        assert main(["rent", "l4", "--hours", "2"]) == 0
+        assert main(["ondemands"]) == 0
+        out = capsys.readouterr().out
+        assert out.startswith("asked to rent from l4 for 2 hours: ")
+        assert "rent 2 hours asked" in out
+        assert pool.rentals.creates == 0
+
+        provisioner_pass()
+        assert pool.rentals.creates == 1
+        (machine,) = [
+            m.machine.name for m in pool.scheduler.machine_statuses() if m.machine.ondemand == "l4"
+        ]
+        assert main(["rent", "l4", "--hours", "1"]) == 0
+        provisioner_pass()
+        assert main(["ondemands"]) == 0
+        out = capsys.readouterr().out
+        assert f"rented: {machine}; rent 1 hours refused: " in out
+        assert "at its machine limit" in out and "rent 2 hours" not in out
+        assert pool.rentals.creates == 1
+
+        # A provisioner that stopped mid-rental may have rented: its request is never retried.
+        assert main(["rent", "l4", "--hours", "3"]) == 0
+        assert store.take_rental_request(datetime.now(UTC)) is not None
+        store.abandon_rental_requests(datetime.now(UTC))
+        provisioner_pass()
+        assert pool.rentals.creates == 1
+        assert main(["rent", "missing", "--hours", "1"]) == 1
+        assert "ondemand_not_found" in capsys.readouterr().err
+
+        rent = "POST /api/ondemands/l4/rent"
+        assert requests == [
+            rent,
+            "GET /api/status",
+            rent,
+            "GET /api/status",
+            rent,
+            "POST /api/ondemands/missing/rent",
+        ]
+
+
+def test_thin_continue_reads_its_parent_and_queues_its_child_through_etude_server(
+    postgres: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        steps = Until.parse("steps=3")
+        job = Job(command="true", max_hours=1, experiment="demo", name="grow", until=steps)
+        (parent,) = client.launch(job, "mini")
+        _until(pool.step, lambda: pool.scheduler.read(parent).done)
+        # What the parent recorded, as tracking keeps it in a runs directory.
+        weights = tmp_path / "weights.pt"
+        weights.write_bytes(b"weights")
+        tracked = open_run(
+            experiment="demo",
+            clocks=[RecordClock(name="steps", kind="step", meaning="steps")],
+            run=parent.rsplit("/", 1)[-1],
+            uid=pool.scheduler._store.run(parent).uid,
+            directory=tmp_path / "records",
+        )
+        tracked.checkpoint(weights, steps=3)
+        tracked.finish()
+        capsys.readouterr()
+
+        requests: list[str] = []
+        exchange = push._response
+
+        def counted(
+            method: OperatorMethod, origin: str, token: str, route: str, *rest: Any
+        ) -> AbstractContextManager[HTTPResponse]:
+            requests.append(f"{method} {route}")
+            return exchange(method, origin, token, route, *rest)
+
+        monkeypatch.setattr(push, "_response", counted)
+        source = str(tmp_path / "records")
+        argv = ["continue", "--run", parent, "--until", "steps=7", "--source", source]
+        assert main(argv) == 0
+        child = capsys.readouterr().out.split()[0]
+        record = pool.scheduler._store.run(child)
+        assert str(record.launch.spec.until) == "steps=7" and record.launch.pool == "mini"
+        named = quote(parent, safe="")
+        assert requests == [
+            f"GET /api/runs?run={named}",
+            "POST /api/launch",
+            f"GET /api/runs?run={quote(child, safe='')}",
+        ]
+
+
+def test_thin_gpu_launches_through_a_stored_ondemand_from_one_status_read(
+    postgres: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        pool.scheduler.add_storage(
+            Storage(name="bucket", provider="s3", bucket="b", prefix="p", region="us-west-2")
+        )
+        pool.scheduler.set_provider(
+            Provider(name="fake", kind="runpod", registry="", storage="bucket")
+        )
+        pool.scheduler.add_ondemand(OnDemand(name="l4", template=L4, max_machines=1))
+        (demand,) = pool.scheduler.ondemands()
+        offer = Offer(available=True, hardware=None, usd_per_hour=Decimal("0.5"))
+        store = PostgresLauncherStore(pool.db, owner="fixture")
+        assert store.record_ondemand_offer(demand, offer, datetime.now(UTC))
+        set_ceiling(pool.scheduler, "demo", Decimal("5"))
+        job = Job(command="true", max_hours=1, max_usd=Decimal(1), experiment="demo", name="g")
+        runs = [RunRequest(job=job, seed=0)]
+
+        requests: list[str] = []
+        exchange = push._response
+
+        def counted(
+            method: OperatorMethod, origin: str, token: str, route: str, *rest: Any
+        ) -> AbstractContextManager[HTTPResponse]:
+            requests.append(f"{method} {route}")
+            return exchange(method, origin, token, route, *rest)
+
+        monkeypatch.setattr(push, "_response", counted)
+        capsys.readouterr()
+        rental = AutomaticRental("l4", provider=None, spot=False, source=None)
+        assert rental.preview(runs).max_usd is not None
+        (run,) = rental.submit(runs)
+        assert "runpod  NVIDIA L4  $0.5/hour  rentable now" in capsys.readouterr().out
+        # The launch names the stored on-demand; the provisioner rents, never this computer.
+        assert pool.scheduler._store.run(run).launch.rent == "l4"
+        assert pool.rentals.creates == 0
+
+        # Nothing stored rents an H100: the one read is all it asks, and it says what to add.
+        with pytest.raises(LauncherError) as refused:
+            AutomaticRental("H100", provider=None, spot=True, source=None).preview(runs)
+        assert refused.value.fix == (
+            "etude ondemand add runpod-h100-spot --provider fake "
+            "--gpu 'NVIDIA H100 80GB HBM3' --spot --storage bucket"
+        )
+        assert requests == [
+            "GET /api/status",
+            "POST /api/quote",
+            "POST /api/launch",
+            "GET /api/status",
+        ]

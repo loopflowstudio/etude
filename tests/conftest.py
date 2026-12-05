@@ -4,11 +4,12 @@ import os
 import subprocess
 import sys
 import sysconfig
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
-from etude.launch.database import upgrade
+from tests.served import Served, served
 
 
 @pytest.fixture(autouse=True)
@@ -18,8 +19,13 @@ def _etude_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.Mo
         "PYTHONPATH", os.pathsep.join(filter(None, (root, os.environ.get("PYTHONPATH"))))
     )
     home = tmp_path_factory.mktemp("etude-home")
-    upgrade(home, development=True)
     monkeypatch.setenv("ETUDE_HOME", str(home))
+
+
+@pytest.fixture
+def joined_pool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Served]:
+    with served(tmp_path, monkeypatch) as running:
+        yield running
 
 
 @pytest.fixture(scope="session")

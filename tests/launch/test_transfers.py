@@ -28,14 +28,13 @@ import pytest
 from etude import cache as engine
 from etude.aws import Keys
 from etude.cache import Artifact, Cache, Content, Fetched
+from etude.cli import main
 from etude.deadline import limit_time, remaining
-from etude.errors import LauncherError
+from etude.errors import EtudeError, LauncherError
 from etude.launch import client
-from etude.launch.database import launcher_file
 from etude.launch.logging import log_to
 from etude.launch.provisioner.providers import bootstrap
 from etude.launch.records import Output, Storage
-from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import (
     WORKER_LOG,
     AttemptRecord,
@@ -49,7 +48,6 @@ from etude.launch.schemas import (
 )
 from etude.launch.storage import download as downloads
 from etude.launch.storage.bucket import BucketJournal
-from etude.launch.storage.disk import DirectoryJournal
 from etude.launch.storage.download import Download, download
 from etude.launch.storage.files import select_output
 from etude.launch.usage import Transfer, Usage
@@ -64,8 +62,9 @@ from etude.storage import S3Storage
 from etude.storage_timeout import StorageUnavailable, socket_timeout
 from etude.transport import HTTPReply, attribute, observe, send_http
 from tests.launch.counting import Counting, Counts, query_plan
-from tests.launch.fake import bench, open_database
+from tests.launch.fake import bench, submit
 from tests.run.storage import MemoryBucket
+from tests.served import operating
 
 
 class HTTP:
@@ -526,8 +525,10 @@ def test_runtime_bootstrap_failure_reaches_retained_session_usage(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    b = bench(tmp_path)
-    (run,) = b.scheduler.launch(Job(command="true", max_hours=1, max_usd=Decimal(1)), rent="l4")
+    b = bench()
+    (run,) = submit(
+        b.scheduler, Job(command="true", max_hours=1, max_usd=Decimal(1)), rent="l4", place=True
+    )
     session = b.scheduler.attempts(run)[0].session
     monkeypatch.setattr("shutil.which", lambda name: None)
     http.redirects["/release"] = "/payload"
@@ -542,22 +543,23 @@ def test_runtime_bootstrap_failure_reaches_retained_session_usage(
         Bucket("test", "r", Keys(access_key="a", secret_key="s"), http.send),
     )
     monkeypatch.setattr(b.service, "observe", journal.observe)
-    b.run(1)
-    report = b.scheduler.usage(run=run)
-    assert sum(e.received_bytes for e in report.shared_events if e.purpose == "runtime") == 12
-    assert len([e for e in b.store.transfers() if e.purpose == "runtime"]) == 1
-    b.run(1)
-    assert len([e for e in b.store.transfers() if e.purpose == "runtime"]) == 1
+    with operating(b.url, monkeypatch):
+        b.run(1)
+        report = client.usage(run=run)
+        (runtime,) = (e for e in report.shared_events if e.purpose == "runtime")
+        assert runtime.received_bytes == 12
+        b.run(1)
+        assert [e for e in client.usage().events if e.purpose == "runtime"] == [runtime]
 
 
-def test_completed_workload_before_and_after(
-    http: HTTP, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_usage_reports_collected_transfers_without_reaching_the_worker(
+    http: HTTP, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     # Real transport and publication; only provisioning and job execution are fake.
-    b = bench(tmp_path, max_machines=1)
+    b = bench(max_machines=1)
     b.scheduler.rent("l4", 1)
-    runs = b.scheduler.queue(
-        Job(command="true", max_hours=0.25, max_usd=Decimal(1)).runs(1, 2), rent="l4"
+    runs = submit(
+        b.scheduler, Job(command="true", max_hours=0.25, max_usd=Decimal(1)).runs(1, 2), rent="l4"
     )
     b.scheduler.tick()
     first = b.scheduler.attempts(runs[0])[0]
@@ -568,9 +570,9 @@ def test_completed_workload_before_and_after(
     root = f"p/sessions/{session}/"
     http.objects["/" + root + "packet.json"] = packet.model_dump_json().encode()
     http.objects["/" + root + "out/receipt"] = b"started"
-    http.objects["/source"] = b"source" * (1024**2 // 3)
-    http.objects["/checkpoint"] = b"c" * 1024**2
-    payload = b"x" * (24 * 1024**2)
+    source, input_bytes, payload = b"fixture source", b"fixture checkpoint", b"fixture result"
+    http.objects["/source"] = source
+    http.objects["/checkpoint"] = input_bytes
 
     # Exercise the stock-image runtime path without writing to /usr/local/bin.
     archive = io.BytesIO()
@@ -613,9 +615,8 @@ def test_completed_workload_before_and_after(
         Bucket("test", "r", Keys(access_key="a", secret_key="s"), http.send),
     )
     monkeypatch.setattr(b.service, "observe", journal.observe)
-    monkeypatch.setattr(b.service, "fetch", journal.fetch)
     b.run(1)
-    failed = b.scheduler.usage()
+    failed = b.store.usage()
     assert [(e.status, e.received_bytes) for e in failed.events if e.purpose == "source"] == [
         (403, 0)
     ]
@@ -674,9 +675,9 @@ def test_completed_workload_before_and_after(
     published = http.objects["/" + root + "out/usage.jsonl"]
     # Collection must cross the ordinary scheduler observation path, twice.
     b.run(1)
-    collected = b.scheduler.usage()
+    collected = b.store.usage()
     b.run(1)
-    replayed = b.scheduler.usage()
+    replayed = b.store.usage()
     assert len(replayed.events) == len({e.id for e in replayed.events})
     assert {e.id for e in collected.events} <= {e.id for e in replayed.events}
     collected_ids = {e.id for e in collected.events}
@@ -686,124 +687,65 @@ def test_completed_workload_before_and_after(
     assert {e.id for e in worker_events} <= {e.id for e in collected.events}
     assert all(e.machine == attempts[0].machine for e in collected.events)
 
-    # A different machine's cache cannot make the first server download warm.
-    monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "server-cache"))
-    for index, run in enumerate(runs):
-        assert (
-            b.scheduler.fetch(run, "checkpoint.pt", tmp_path / f"cold-{index}").read_bytes()
-            == payload
-        )
-    cold = b.scheduler.usage()
-    replayed_ids = {e.id for e in replayed.events}
-    cold_reads = Usage(
-        observed_at=cold.observed_at,
-        events=tuple(e for e in cold.events if e.id not in replayed_ids),
-    )
-    # The payload alone: the records fetch consults are already held, and unchanged.
-    assert (cold_reads.received_bytes, cold_reads.requests) == (len(payload), 6)
-    assert cold_reads.reused_bytes == len(payload)
-    for index, run in enumerate(runs):
-        assert (
-            b.scheduler.fetch(run, "checkpoint.pt", tmp_path / f"warm-{index}").read_bytes()
-            == payload
-        )
-    after = b.scheduler.usage()
-    cold_ids = {e.id for e in cold.events}
-    warm = Usage(
-        observed_at=after.observed_at,
-        events=tuple(e for e in after.events if e.id not in cold_ids),
-    )
+    # The worker no longer exists, but the operator can still read what was retained.
+    b.service.sessions.clear()
+    counting = Counting(b.store, b.service)
+    before = (http.requests, http.posts, http.received)
+    with operating(b.url, monkeypatch):
+        with counting.record():
+            assert main(["usage", "--run", runs[0]]) == 0
+            out, err = capsys.readouterr()
+        cli_counts = counting.snapshot()
+        with counting.record():
+            after = client.usage()
+            first_run = client.usage(run=runs[0])
+            second_run = client.usage(run=runs[1])
+            machine = client.usage(machine=first.machine)
+        api_counts = counting.snapshot()
+    assert cli_counts == Counts(http=1, database=4)
+    assert api_counts == Counts(http=4, database=16)
+    assert (http.requests, http.posts, http.received) == before
+    assert not err
+    assert Usage.model_validate_json(out.splitlines()[0]) == first_run
+    assert f"received_bytes={first_run.received_bytes}" in out
+    assert after == machine == replayed
+    assert after.observed_at == max(event.observed_at for event in after.events)
+    assert "unobserved" in " ".join(after.coverage)
+    assert "fixture-private-query" not in after.model_dump_json()
+
     bulk = Usage(
         observed_at=after.observed_at,
         events=tuple(e for e in after.events if e.purpose != "control"),
     )
-    control = Usage(
-        observed_at=after.observed_at,
-        events=tuple(e for e in after.events if e.purpose == "control"),
-    )
-    # Inbox + completion per run, each answered "not modified" without a body.
-    assert (warm.received_bytes, warm.requests) == (0, 4)
-    assert sum(e.received_bytes for e in warm.events if e.purpose == "result") == 0
     assert (bulk.received_bytes, bulk.reused_bytes) == (
-        len(archive.getvalue()) + len(http.objects["/source"]) + 1024**2 + len(payload),
-        len(http.objects["/source"]) + 1024**2 + 3 * len(payload),
+        len(archive.getvalue()) + len(source) + len(input_bytes),
+        len(source) + len(input_bytes),
     )
-    assert {e.purpose for e in after.events} >= {
-        "source",
-        "runtime",
-        "input",
-        "result",
-        "control",
-    }
+    assert {e.purpose for e in after.events} >= {"source", "runtime", "input", "result", "control"}
     assert sum(e.status == 403 for e in after.events) == 1
-    assert control.requests > 0 and control.supplied_bytes > 0
-    assert bulk.requests == 8  # runtime, failed source, source, input, 2 uploads, 2 parts
-    # Worker publication (each attempt says how it ended before its files), scheduler
-    # collection, a running log and public fetches; a start receipt is read once. Each
-    # observation of a run also asks, conditionally, whether its out membership changed
-    # (`BucketJournal._clear_state`): 8 of these.
-    assert control.requests == 50
-
+    assert bulk.requests == 6  # runtime, failed source, source, input and two output uploads
     assert sum(e.operation == "GET" for e in after.events) == http.requests
     assert after.received_bytes == http.received
-    # Usage journal deliveries are not journaled: each would change the journal.
+    # Usage-journal deliveries do not record themselves.
     assert http.posts - sum(e.operation == "POST" for e in after.events) == 5
-
-    # Measure the predecessor's repeated full payload reads. Preserve the same
-    # observed control/upload trace so the comparison changes only payload reuse.
-    baseline: list[Transfer] = []
-    with observe(lambda raw: baseline.append(Transfer.model_validate_json(raw))):
-        for path in ("/runtime", "/source", "/source", "/checkpoint", "/checkpoint"):
-            assert send_http("GET", http.url + path, None, {}).body == http.objects[path]
-        http.objects["/result"] = payload
-        for _ in range(4):
-            assert send_http("GET", http.url + "/result", None, {}).body == payload
-    unchanged = tuple(
-        e for e in after.events if e.operation != "GET" or e.purpose == "control" or e.status == 403
-    )
-    before = Usage(events=(*baseline, *unchanged), observed_at=after.observed_at)
-    assert before.received_bytes - after.received_bytes == len(
-        http.objects["/source"]
-    ) + 1024**2 + 3 * len(payload)
-    assert (before.requests, after.requests) == (62, 58)
-    assert after.requests == control.requests + bulk.requests
-    own = [b.scheduler.usage(run=run) for run in runs]
-    shared = {e.id: e for report in own for e in report.shared_events}
-    assert after.received_bytes == sum(report.received_bytes for report in own) + sum(
-        e.received_bytes for e in shared.values()
-    )
-    assert set(shared).isdisjoint(e.id for report in own for e in report.events)
-    assert len(shared) == len(own[0].shared_events) == len(own[1].shared_events)
-
-    # Delete the simulated worker and reopen the database: reports need only
-    # retained evidence, with no provider/SSH/git/artifact effects.
-    b.service.sessions.clear()
-    store = open_database(launcher_file(tmp_path))
-    counting = Counting(store, b.service)
-    restored = Scheduler(store, {})
-    requests_before = http.requests
-    with counting.record():
-        offline = restored.usage()
-        offline_run = restored.usage(run=runs[0])
-        offline_machine = restored.usage(machine=first.machine)
-    assert counting.snapshot() == Counts(database=7)
-    assert offline_run == own[0]
-    assert offline_machine == after
-    assert http.requests == requests_before
-    assert offline == after
-    assert "unobserved" in " ".join(offline.coverage)
-    assert "fixture-private-query" not in offline.model_dump_json()
+    assert first_run.shared_events == second_run.shared_events
+    shared = {e.id: e for e in first_run.shared_events}
+    own = {e.id: e for report in (first_run, second_run) for e in report.events}
+    assert shared.keys().isdisjoint(own)
+    assert after.received_bytes == sum(e.received_bytes for e in (*own.values(), *shared.values()))
 
 
-def test_the_launcher_fetches_a_multipart_output_and_retains_each_part(
-    http: HTTP, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_fetch_reads_the_bucket_on_the_client_and_verifies_outputs(
+    http: HTTP, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # The launcher a command opens, with its own bucket send and database; only
-    # provisioning, job execution and the bucket's host are fixtures.
     monkeypatch.setattr(downloads, "PART_BYTES", 16)
-    b = bench(tmp_path)
+    b = bench()
     b.scheduler.rent("l4", 1)
-    (run,) = b.scheduler.queue(Job(command="true", max_hours=0.25, max_usd=Decimal(1)), rent="l4")
+    (run,) = submit(b.scheduler, Job(command="true", max_hours=0.25, max_usd=Decimal(1)), rent="l4")
+    for address, expected in ((run, "run_not_started"), ("absent", "run_not_found")):
+        with pytest.raises(EtudeError) as refused:
+            b.store.run_files(b.clock(), address)
+        assert refused.value.code == expected
     b.scheduler.tick()
     attempt = b.scheduler.attempts(run)[0]
     session = attempt.session
@@ -840,49 +782,66 @@ def test_the_launcher_fetches_a_multipart_output_and_retains_each_part(
     )
     (outputs.parent / "finished.json").write_text(finished.model_dump_json())
     courier.carry_out()
-    journal = BucketJournal(
-        Storage(name="test", bucket="bucket", prefix="prefix", provider="s3", region="us-west-2"),
-        Bucket("bucket", "us-west-2", Keys(access_key="a", secret_key="s"), http.send),
-    )
+    bucket = Bucket("bucket", "us-west-2", Keys(access_key="a", secret_key="s"), http.send)
+    journal = BucketJournal(b.store.storage("test"), bucket)
     monkeypatch.setattr(b.service, "observe", journal.observe)
     b.run(1)
     assert b.scheduler.read(run).outcome == "succeeded"
 
-    monkeypatch.setenv("RUNPOD_API_KEY", "fixture")
-    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "a")
-    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "s")
-    monkeypatch.setattr(client, "send_http", http.send)
-    before = {e.id for e in b.store.transfers()}
-    fetched = client._open(tmp_path).fetch(run, "checkpoint.pt", tmp_path / "fetched")
-    assert fetched.read_bytes() == payload
-    parts = [e for e in b.store.transfers() if e.id not in before and e.purpose == "result"]
-    assert sorted(e.range_start or 0 for e in parts) == [0, 16, 32]
-    assert sum(e.received_bytes for e in parts) == len(payload)
-    assert {(e.run, e.attempt) for e in parts} == {(run, attempt.id)}
     out_payload = b"published checkpoint"
-    member = OutFile(
-        key="out/coin.json",
-        sha256=hashlib.sha256(out_payload).hexdigest(),
-        size_bytes=len(out_payload),
+    members = tuple(
+        OutFile(
+            key=f"out/{name}", sha256=Content.of(out_payload).sha256, size_bytes=len(out_payload)
+        )
+        for name in ("checkpoint.pt", "coin.json")
     )
-    http.objects[f"/prefix/{run}/out.json"] = OutFiles(files=(member,)).model_dump_json().encode()
-    http.objects[f"/prefix/{run}/out/coin.json"] = out_payload
-    monkeypatch.setattr(downloads, "PART_BYTES", 1024)
-    scheduler = client._open(tmp_path)
-    # Warm control records, then count just membership and file retrieval.
-    scheduler.fetch(run, "checkpoint.pt", tmp_path / "again")
-    before_requests = http.requests
-    assert scheduler.fetch(run, "coin.json", tmp_path / "out-member").read_bytes() == out_payload
-    # Two control freshness checks, one membership read and one object read.
-    assert http.requests - before_requests == 4
-    with pytest.raises(
-        LauncherError, match="has no output 'missing'; it has: checkpoint.pt, coin.json"
-    ):
-        scheduler.fetch(run, "missing", tmp_path / "missing")
-    http.objects[f"/prefix/{run}/out/coin.json"] = b"wrong"
-    monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "empty-cache"))
-    with pytest.raises(StorageUnavailable):
-        scheduler.fetch(run, "coin.json", tmp_path / "wrong")
+    folder = f"/prefix/{run}/"
+    http.objects[folder + "out.json"] = OutFiles(files=members).model_dump_json().encode()
+    for member in members:
+        http.objects[folder + member.key] = out_payload
+
+    # The laptop has bucket keys, and a different cache from the worker.
+    monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "laptop"))
+    monkeypatch.setattr(client, "open_bucket", lambda *args, **kwargs: bucket)
+    target = tmp_path / "fetched"
+    counting = Counting(b.store, b.service)
+    events: list[Transfer] = []
+    with operating(b.url, monkeypatch):
+        retained = client.usage(run=run)
+        before_requests = http.requests
+        with (
+            counting.record(),
+            observe(lambda raw: events.append(Transfer.model_validate_json(raw))),
+        ):
+            assert main(["fetch", run, "checkpoint.pt", str(target)]) == 0
+        assert (target / "checkpoint.pt").read_bytes() == payload  # preferred over out
+        assert capsys.readouterr().out.strip() == str(target / "checkpoint.pt")
+        bucket_requests = http.requests - before_requests
+        assert bucket_requests == 6  # three bucket records, three parts
+        assert counting.snapshot() == Counts(http=1 + bucket_requests, database=4)
+        parts = [e for e in events if e.purpose == "result"]
+        assert sorted(e.range_start or 0 for e in parts) == [0, 16, 32]
+        assert sum(e.received_bytes for e in parts) == len(payload)
+        assert {(e.run, e.attempt) for e in parts} == {(run, attempt.id)}
+
+        before = (http.requests, len(http.ranges))
+        assert client.fetch(run, "checkpoint.pt", tmp_path / "warm").read_bytes() == payload
+        assert (http.requests, len(http.ranges)) == (before[0] + 3, before[1])
+        assert client.usage(run=run) == retained  # laptop traffic is not provisioner evidence
+
+        monkeypatch.setattr(downloads, "PART_BYTES", 1024)
+        before_requests = http.requests
+        assert client.fetch(run, "coin.json", target).read_bytes() == out_payload
+        assert http.requests - before_requests == 5  # three records, membership, object
+        with pytest.raises(
+            LauncherError, match="has no output 'missing'; it has: checkpoint.pt, coin.json"
+        ):
+            client.fetch(run, "missing", target)
+        http.objects[folder + "out/coin.json"] = b"!" * len(out_payload)
+        monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "empty-cache"))
+        with pytest.raises(StorageUnavailable):
+            client.fetch(run, "coin.json", target)
+        assert (target / "coin.json").read_bytes() == out_payload
 
 
 def test_active_cache_capacity_streams_another_digest_without_overfilling(
@@ -1238,8 +1197,10 @@ def test_unchanged_inbox_polls_leave_no_log_lines_or_usage(http: HTTP, tmp_path:
 
 
 def test_polling_a_session_reads_each_version_of_its_files_once(http: HTTP, tmp_path: Path) -> None:
-    b = bench(tmp_path)
-    (run,) = b.scheduler.launch(Job(command="true", max_hours=1, max_usd=Decimal(1)), rent="l4")
+    b = bench()
+    (run,) = submit(
+        b.scheduler, Job(command="true", max_hours=1, max_usd=Decimal(1)), rent="l4", place=True
+    )
     attempt = b.scheduler.attempts(run)[0]
     b.scheduler.tick()
     fake = b.service.sessions[attempt.session]
@@ -1491,14 +1452,17 @@ def test_storage_socket_allowance_scales_whole_body_uploads(
                 socket_timeout()
 
 
-def test_status_delivery_age_uses_only_retained_successful_writes(tmp_path: Path) -> None:
-    b = bench(tmp_path)
-    (run,) = b.scheduler.queue(Job(command="train", max_hours=1, max_usd=Decimal(1)), rent="l4")
+def test_status_delivery_age_uses_only_retained_successful_writes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    b = bench()
+    (run,) = submit(b.scheduler, Job(command="train", max_hours=1, max_usd=Decimal(1)), rent="l4")
     b.scheduler.tick()
     attempt = b.scheduler.attempts(run)[0]
+    recent = datetime.now(UTC)
     good = Transfer(
         id="success",
-        observed_at=b.clock(),
+        observed_at=recent - timedelta(minutes=2),
         backend="fixture",
         key="run/metrics",
         operation="PUT",
@@ -1508,7 +1472,6 @@ def test_status_delivery_age_uses_only_retained_successful_writes(tmp_path: Path
         status=200,
     )
     b.store.retain_transfer(good)
-    b.clock.advance(120)
     for identity, fields in (
         ("failed", {"completed": False}),
         ("denied", {"status": 403}),
@@ -1516,64 +1479,30 @@ def test_status_delivery_age_uses_only_retained_successful_writes(tmp_path: Path
         ("different-attempt", {"attempt": "another"}),
     ):
         b.store.retain_transfer(
-            good.model_copy(update={"id": identity, "observed_at": b.clock(), **fields})
+            good.model_copy(update={"id": identity, "observed_at": recent, **fields})
         )
     counting = Counting(b.store, b.service)
-    with counting.record():
-        status = b.scheduler.read(run)
-    counts = counting.snapshot()
-    assert (counts.provider, counts.bucket, counts.ssh, counts.git) == (0, 0, 0, 0)
-    assert status.delivery_age_seconds == 120
-    assert "no delivery confirmed for 2.0 minutes" in str(status)
-    assert "collection may be stale" in str(status)
-    b.store.retain_transfer(good.model_copy(update={"id": "recovered", "observed_at": b.clock()}))
-    assert b.scheduler.read(run).delivery_age_seconds == 0
-    assert b.store.last_delivery(attempt.id) == b.clock()
+    with operating(b.url, monkeypatch):
+        with counting.record():
+            snapshot = client.server().runs(runs=(run,))
+        assert counting.snapshot() == Counts(http=1, database=18)
+        (standing,) = snapshot.runs
+        elapsed = (snapshot.observed_at - good.observed_at).total_seconds()
+        assert standing.status.delivery_age_seconds == elapsed
+        assert f"no delivery confirmed for {elapsed / 60:.1f} minutes" in str(standing.status)
+        assert "collection may be stale" in str(standing.status)
+
+        b.store.retain_transfer(good.model_copy(update={"id": "recovered", "observed_at": recent}))
+        snapshot = client.server().runs(runs=(run,))
+        (standing,) = snapshot.runs
+        assert (
+            standing.status.delivery_age_seconds == (snapshot.observed_at - recent).total_seconds()
+        )
     plan = query_plan(b.store, lambda: b.store.last_delivery(attempt.id))
-    assert any("USING INDEX transfers_delivery" in step for step in plan)
-    b.store.close()
+    assert any("successful_deliveries" in step for step in plan), plan
 
 
-def test_directory_fetch_verifies_out_members_and_prefers_attempt_outputs(tmp_path: Path) -> None:
-    journal = DirectoryJournal(tmp_path / "sessions")
-    attempt = tmp_path / "sessions/s/attempts/a"
-    outputs = attempt / "outputs"
-    outputs.mkdir(parents=True)
-    (attempt / "run").write_text("experiment/train@0")
-    output = Output(name="same.json", sha256=hashlib.sha256(b"attempt").hexdigest(), size_bytes=7)
-    (outputs / output.name).write_bytes(b"attempt")
-    (attempt / "finished.json").write_text(
-        Finished(
-            finished_at=datetime.now(UTC),
-            outcome="succeeded",
-            cause=None,
-            clocks={},
-            outputs=(output,),
-            exit_code=0,
-        ).model_dump_json()
-    )
-    folder = tmp_path / "track/experiment/train@0"
-    (folder / "out").mkdir(parents=True)
-    members = tuple(
-        OutFile(key=f"out/{name}", sha256=hashlib.sha256(b"out").hexdigest(), size_bytes=3)
-        for name in ("same.json", "coin.json")
-    )
-    for member in members:
-        (folder / member.key).write_bytes(b"out")
-    (folder / "out.json").write_text(OutFiles(files=members).model_dump_json())
-    assert journal.fetch("s", "a", "same.json", tmp_path / "fetched").read_bytes() == b"attempt"
-    assert journal.fetch("s", "a", "coin.json", tmp_path / "fetched").read_bytes() == b"out"
-    with pytest.raises(
-        LauncherError, match="has no output 'missing'; it has: same.json, coin.json"
-    ):
-        journal.fetch("s", "a", "missing", tmp_path / "fetched")
-    (folder / "out/coin.json").write_bytes(b"bad")
-    with pytest.raises(LauncherError, match="no longer matches"):
-        journal.fetch("s", "a", "coin.json", tmp_path / "corrupted")
-    assert not (tmp_path / "corrupted/coin.json").exists()
-
-
-def test_unknown_fetch_lists_at_most_twenty_names(tmp_path: Path) -> None:
+def test_unknown_fetch_lists_at_most_twenty_names() -> None:
     members = tuple(OutFile(key=f"out/file{i}", sha256="a" * 64, size_bytes=0) for i in range(23))
     with pytest.raises(LauncherError) as failure:
         select_output("run", "missing", (), lambda: OutFiles(files=members))

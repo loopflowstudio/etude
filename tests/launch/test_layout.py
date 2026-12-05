@@ -83,14 +83,7 @@ def test_folder_rules() -> None:
                 assert all(name.split(".")[0] in sys.stdlib_module_names for name in imports), path
             else:
                 assert path.read_bytes() == b"", path
-        if (
-            module.startswith("etude.launch.")
-            and ".providers." not in module
-            and module
-            not in {
-                "etude.launch.client",  # the only composition of provider implementations
-            }
-        ):
+        if module.startswith("etude.launch.") and ".providers." not in module:
             assert not any(f".{provider}" in name for name in imports for provider in providers), (
                 path
             )
@@ -147,7 +140,19 @@ def test_folder_rules() -> None:
             )
         ), module
 
-    forbidden = {"scheduler", "database", "client", "cli", "remote_controller"}
+    assert not any(
+        name == forbidden or name.startswith(forbidden + ".")
+        for name in reachable("etude.launch.client")
+        for forbidden in (
+            "etude.launch.scheduler",
+            "etude.launch.provisioner",
+            "etude.server",
+            "psycopg",
+            "sqlite3",
+            "websockets",
+        )
+    )
+    forbidden = {"scheduler", "client", "cli"}
     for module in modules:
         if module.startswith("etude.launch.worker."):
             assert not any(
@@ -156,11 +161,7 @@ def test_folder_rules() -> None:
                 for part in forbidden
             ), module
         if module.startswith("etude.launch.storage."):
-            assert not reachable(module) & {
-                "etude.launch.ssh",
-                "etude.launch.startup",
-                "etude.launch.provisioner.machines",
-            }, module
+            assert "etude.launch.provisioner.machines" not in reachable(module), module
     for provider in providers:
         for module in modules:
             if module.startswith(f"etude.launch.provisioner.providers.{provider}."):
@@ -176,7 +177,6 @@ def test_folder_rules() -> None:
         "etude.launch.provisioner.providers.bootstrap",
         "etude.launch.provisioner.providers.package",
         "etude.launch.environment",
-        "etude.launch.ssh_boot",
     ):
         for module in reachable(entry):
             assert module in modules or module.split(".")[0] in sys.stdlib_module_names, module
@@ -196,9 +196,7 @@ def test_launch_levels_import_only_downward() -> None:
     above_machines = {
         "scheduler",
         "executor",
-        "database",
         "client",
-        "remote_controller",
         "cli",
         "listing",
         "source",
@@ -227,14 +225,13 @@ def test_launch_levels_import_only_downward() -> None:
                     )
                 if scheduler:
                     assert module.split(".")[:3] not in [
-                        ["etude", "launch", name] for name in ("client", "remote_controller", "cli")
+                        ["etude", "launch", name] for name in ("client", "cli")
                     ], path
                     assert not module.startswith("etude.launch.provisioner.providers"), path
                     if path.stem in {"costs", "placement"}:
                         assert module.split(".")[:3] not in [
                             ["etude", "launch", name]
                             for name in (
-                                "database",
                                 "executor",
                                 "ssh",
                                 "startup",

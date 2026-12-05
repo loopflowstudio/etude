@@ -1,22 +1,27 @@
 # Etude
 
 Etude is for people building training and multi-agent evaluations: run your
-Python on local, SSH or rented machines, keep results in your own storage,
-and resume unfinished work. You own the learning algorithm and game rules.
+Python locally, on machines you own behind NAT, or on rented GPUs, keep results
+in your own storage, and resume unfinished work. You own the learning algorithm
+and game rules.
 
 Use these commands in your uv project with a declared experiment, such as the
-prototype in the getting-started guide. For rentals, add `training_jobs()`
-and job budgets as shown there, and supply provider and bucket credentials.
+prototype in the getting-started guide. Local commands need no server or
+database. For owned pools and rented GPUs, point `ETUDE_SERVER_URL` and
+`ETUDE_SERVER_KEY` at a local or team Etude Server.
 
 ```sh
 uv add etude-sdk                                       # Python 3.12, in your project
 uv run etude check experiment.py                       # validate declarations offline
 uv run etude run experiment.py                         # train and evaluate locally
 uv run etude report experiment.py --open               # export and open one HTML report
-export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo       # delivery bucket for --gpu
 uv run etude limit set experiment --max-usd 2          # set the experiment spending ceiling
-uv run etude run experiment.py --gpu L4                # same file on a rented GPU
+uv run etude run experiment.py --gpu L4                # same file on a rented GPU via Etude Server
 ```
+
+Use `etude launch experiment.py --rent NAME` to queue work on a configured
+on-demand without waiting for capacity. Use `etude wait` to wait for submitted
+runs.
 
 An experiment evaluates with synchronous `play(match)` or
 `play_batch(matches, emit)`.
@@ -46,15 +51,19 @@ supplies models and games. When a script owns its evaluation loop, open
 `evaluating(...)` from `etude.eval.tournament`; see
 [Owning the loop](docs/evaluation.md#owning-the-loop).
 
-Etude has three roles. The **controller** launches jobs from your laptop or an
-SSH host (`etude-sdk[controller]` adds Colab support; S3 and R2 bucket access
-are in the base install). **Workers** run those jobs on local or rented compute
-with the base install. The **server** uses `etude-sdk[server]` and Postgres to
-share live curves, consoles and reports, in the cloud or locally.
+Etude has two installable roles. The base `etude-sdk` install runs local
+experiments, executes jobs as **workers** on joined owned machines or rented
+compute, and acts as a stateless HTTP CLI against Etude Server (S3 and R2 bucket
+reads and syncs are in base too). The **server** (`etude-sdk[server]` and
+Postgres, local or external) runs as two processes: `etude server run` serves
+the browser UI, evidence ingest and API with zero cloud or bucket keys, and
+`etude server provisioner` runs the scheduler that dispatches work to joined
+owned machines and rented GPUs (including Google Colab).
 
-Run `etude server upgrade` and `etude server run` against Postgres, then set
-`ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` where you train or launch. Each run
-prints a `server:` link to its curves, config, checkpoints and report.
+Run `etude server upgrade`, `etude server run` and `etude server provisioner`
+against Postgres, then set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` where you
+train or launch. Each run prints a `server:` link to its curves, config,
+checkpoints and report.
 
 Start with [a complete runnable experiment](docs/getting-started.md). Continue
 with [training](docs/training.md), [evaluation](docs/evaluation.md),

@@ -18,7 +18,7 @@ SURFACE: dict[str, tuple[str, ...]] = {
         "Match Record Report Result RetryRequested RoundRobin Scenario Scenarios "
         "Score Seat Seating Stopped Tables TrainingJob TrainingRunSummary "
         "Until checkpoint_player compare compose continue_from environment push_experiment "
-        "push_run restore statsdb track".split()
+        "restore statsdb track".split()
     ),
     "etude.reconciler.declarations": ("push_experiment",),
     "etude.jobs": tuple(
@@ -53,16 +53,14 @@ SURFACE: dict[str, tuple[str, ...]] = {
         "Job RunRequest Until Input Variable Runtime Preparation SmokeForm".split()
     ),
     "etude.launch.client": tuple(
-        "queue launch quote status wait cancel logs fetch default usage standing limit limits".split()
+        "launch quote status wait cancel logs fetch usage standing limit limits".split()
     ),
     "etude.launch.records": tuple(
         "MachineTemplate OnDemand Provider Pool Storage Image GPU CPU Availability Offer Status "
         "Quote Diagnostic Machine MachineStatus RentalCost LogStream Standing ExperimentLimit".split()
     ),
-    "etude.launch.database": tuple("Database inspect upgrade Schema Upgrade".split()),
     "etude.launch.provisioner.images": ("resolve_image",),
     "etude.launch.usage": tuple("Usage Transfer".split()),
-    "etude.recovery": ("push_run",),
 }
 
 

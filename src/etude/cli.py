@@ -1,7 +1,6 @@
 """Register Etude's command groups and route commands to their Python operations.
 
-The entry point forwards launcher commands to the selected controller and
-turns expected failures into one line on stderr.
+Remote commands use Etude Server. Expected failures print one line on stderr.
 """
 
 from __future__ import annotations
@@ -193,65 +192,6 @@ def _reject_max_usd(file: Path | None, args: Sequence[str]) -> None:
         )
 
 
-def _submit(
-    ctx: typer.Context,
-    file: Path | None,
-    pool: str | None,
-    rent: str | None,
-    help: bool,
-    *,
-    queued: bool,
-    smoke: bool,
-    quote: bool = False,
-    experiment: str | None = None,
-    resume: bool = False,
-    job: str | None = None,
-    seed: int | None = None,
-    until: str | None = None,
-    source: str | None = None,
-    retry_failed: bool = False,
-) -> None:
-    _reject_max_usd(file, ctx.args)
-    file = _training_file(ctx, file, help)
-    # Entry points load only the command being run.
-    from etude.launch.target import ConfiguredTarget
-    from etude.reconciler.advance import advance
-    from etude.reconciler.declarations import require_training_options
-    from etude.reconciler.experiment import read_experiment, require_jobs
-    from etude.reconciler.source import open_source
-    from etude.spec import Until
-
-    definition = read_experiment(file, experiment=experiment)
-    require_training_options(ctx.args, definition)
-    require_jobs(definition)
-    if until is not None and not resume:
-        raise LauncherError("--until needs --resume")
-    if resume and quote:
-        raise LauncherError("--resume cannot be combined with --quote")
-    target = ConfiguredTarget(pool=pool, rent=rent)
-    storage = open_source(source, target=target)
-    try:
-        result = advance(
-            definition,
-            source=storage,
-            target=target,
-            queued=queued,
-            quote=quote,
-            smoke_file_first=smoke,
-            given=ctx.args,
-            job=job,
-            seed=seed,
-            resume=resume,
-            until=None if until is None else Until.parse(until),
-            retry_failed=retry_failed,
-            scoped=source is None,
-        )
-        if not quote:
-            result.require_eval_delivery()
-    except KeyboardInterrupt:
-        return
-
-
 FileArgument = Annotated[
     Path | None,
     typer.Argument(help="a Python experiment file defining training_jobs() or eval_jobs(state)"),
@@ -270,7 +210,6 @@ SmokeOption = Annotated[
         help="smoke the file here first, as etude smoke does, and submit nothing if it fails"
     ),
 ]
-# `launch` and `queue` take the same experiment options.
 JobOption = Annotated[str | None, typer.Option(help="select a declared job")]
 SeedOption = Annotated[int | None, typer.Option(help="select a declared seed")]
 ResumeOption = Annotated[bool, typer.Option(help="resume the selected run on current source")]
@@ -342,7 +281,7 @@ def run_experiment(
     context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
     add_help_option=False,
 )
-@kind(Kind.wait)
+@kind(Kind.ask)
 def launch(
     ctx: typer.Context,
     file: FileArgument = None,
@@ -361,63 +300,45 @@ def launch(
     source: SourceOption = None,
     retry_failed: RetryFailedOption = False,
 ) -> None:
-    """Queue a file's runs and get the machines to start them now, or fail and queue nothing."""
-    _submit(
-        ctx,
-        file,
-        pool,
-        rent,
-        help,
-        queued=False,
-        smoke=smoke,
-        quote=quote,
-        experiment=experiment,
-        job=job,
-        seed=seed,
-        resume=resume,
-        until=until,
-        source=source,
-        retry_failed=retry_failed,
-    )
+    """Queue a file's runs for the provisioner and return without waiting for capacity."""
+    _reject_max_usd(file, ctx.args)
+    file = _training_file(ctx, file, help)
+    # Entry points load only the command being run.
+    from etude.launch.target import ConfiguredTarget
+    from etude.reconciler.advance import advance
+    from etude.reconciler.declarations import require_training_options
+    from etude.reconciler.experiment import read_experiment, require_jobs
+    from etude.reconciler.source import open_source
+    from etude.spec import Until
 
-
-@app.command(
-    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
-    add_help_option=False,
-)
-@kind(Kind.ask)
-def queue(
-    ctx: typer.Context,
-    file: FileArgument = None,
-    pool: PoolOption = None,
-    rent: RentOption = None,
-    smoke: SmokeOption = False,
-    help: FileHelp = False,
-    experiment: ExperimentOption = None,
-    job: JobOption = None,
-    seed: SeedOption = None,
-    resume: ResumeOption = False,
-    until: UntilOption = None,
-    source: SourceOption = None,
-    retry_failed: RetryFailedOption = False,
-) -> None:
-    """Add a file's runs to the queue. They start when a machine has room or can be rented."""
-    _submit(
-        ctx,
-        file,
-        pool,
-        rent,
-        help,
-        queued=True,
-        smoke=smoke,
-        experiment=experiment,
-        job=job,
-        seed=seed,
-        resume=resume,
-        until=until,
-        source=source,
-        retry_failed=retry_failed,
-    )
+    definition = read_experiment(file, experiment=experiment)
+    require_training_options(ctx.args, definition)
+    require_jobs(definition)
+    if until is not None and not resume:
+        raise LauncherError("--until needs --resume")
+    if resume and quote:
+        raise LauncherError("--resume cannot be combined with --quote")
+    target = ConfiguredTarget(pool=pool, rent=rent)
+    storage = open_source(source, target=target)
+    try:
+        result = advance(
+            definition,
+            source=storage,
+            target=target,
+            quote=quote,
+            smoke_file_first=smoke,
+            given=ctx.args,
+            job=job,
+            seed=seed,
+            resume=resume,
+            until=None if until is None else Until.parse(until),
+            retry_failed=retry_failed,
+            scoped=source is None,
+        )
+        if not quote:
+            result.require_eval_delivery()
+    except KeyboardInterrupt:
+        return
 
 
 @app.command(
@@ -540,7 +461,7 @@ def server_upgrade(
         print(f"created local Postgres at {database.path}")
 
 
-push_app = launch_cli._app(help="Send an experiment declaration or recover one run's evidence.")
+push_app = launch_cli._app(help="Send an experiment declaration to Etude Server.")
 app.add_typer(push_app, name="push")
 
 
@@ -558,24 +479,6 @@ def push_experiment(
 
     experiment = send(file, name=name, source=source, timeout=timeout)
     print(f"{experiment}  pushed")
-
-
-@push_app.command("run")
-@kind(Kind.wait)
-def push_run(
-    run: Annotated[
-        str | None, typer.Argument(help="run address in this controller's database")
-    ] = None,
-    root: Annotated[str | None, typer.Option(help="one run's directory or bucket URI")] = None,
-    timeout: Annotated[float | None, typer.Option(min=0, help="wait allowance in seconds")] = None,
-) -> None:
-    """Recover one run's retained evidence from this controller or storage."""
-    # Entry points load only the command being run.
-    from etude.push import configured_origin, print_server
-    from etude.recovery import push_run as send
-
-    uid = send(run, root=root, timeout=timeout)
-    print_server(uid, origin=configured_origin())
 
 
 encryption_key_app = launch_cli._app(help="Generate or rotate the server's encryption key.")
@@ -597,12 +500,13 @@ def encryption_key_generate() -> None:
 def encryption_key_rewrap(
     database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
 ) -> None:
-    """Re-encrypt active issuer keys with the first configured encryption key."""
+    """Re-encrypt active issuer keys and open outboxes with the first configured key."""
     # Entry points load only the command being run.
     from etude.server.keys import rewrap_keys
 
     count = rewrap_keys(database_url)
     print(f"Rewrapped {count} active issuer {'key' if count == 1 else 'keys'}.")
+    print("Rewrapped open session outboxes.")
 
 
 key_app = launch_cli._app(help="Create, revoke or list issuer keys.")
@@ -849,9 +753,8 @@ def continue_run(
     source: Annotated[
         str | None,
         typer.Option(
-            help="where the parents' tracked folders are: a bucket URI, stored storage name or "
-            "runs directory; default: where runs are written on this computer, else the "
-            "machine that last ran the parent"
+            help="where to read the parent's tracked run: a bucket URI, stored storage name or "
+            "runs directory; defaults to this computer's tracking directory"
         ),
     ] = None,
     ordinal: Annotated[
@@ -871,45 +774,32 @@ def continue_run(
 ) -> None:
     """Go past a run's target from its out. This makes a new run with a parent."""
     # Continuation joins the launcher's runs with tracking's checkpoints.
-    import tempfile
-    from contextlib import ExitStack
-
-    from etude.carriage import put_back
     from etude.identity import run_address
     from etude.jobs import continue_from, continued_config
+    from etude.launch.client import server
     from etude.launch.listing import show_runs
     from etude.push import configured_origin
     from etude.reconciler.source import open_source
     from etude.run import RunListing
-    from etude.storage import DirectoryStorage
 
-    scheduler = launch_cli.default()
+    launcher = server()
     try:
-        parent = scheduler.record(run_address(run, experiment))
-    except LauncherError as error:
-        raise LauncherError(f"{error}; a changed config needs a new --experiment") from error
-    name = parent.id.rsplit("/", 1)[-1]
-    listing = RunListing.read(open_source(source), run=name)
-    with ExitStack() as relay:
-        if source is None and not any(
-            item.file.id == parent.id
-            and (parent.uid is None or item.file.uid in (None, parent.uid))
-            for item in listing.declarations
-        ):
-            # A parent on another owned host can supply its own records.
-            if files := scheduler.held(parent.id):
-                relayed = relay.enter_context(tempfile.TemporaryDirectory())
-                put_back(Path(relayed) / parent.id, files)
-                listing = RunListing.read(DirectoryStorage(relayed), run=name)
-        request = continue_from(
-            parent,
-            until,
-            source=listing,
-            ordinal=ordinal,
-            config=None if config is None else continued_config(parent, config),
-        )
-    (child,) = scheduler.queue(request, parent.launch.pool, rent=parent.launch.rent)
-    show_runs(scheduler, [child], origin=configured_origin())
+        (found,) = launcher.standing(runs=(run_address(run, experiment),))
+    except EtudeError as error:
+        if error.code != "run_not_found":
+            raise
+        raise LauncherError(str(error), fix="a changed config needs a new --experiment") from error
+    parent = found.record
+    listing = RunListing.read(open_source(source), run=parent.id.rsplit("/", 1)[-1])
+    request = continue_from(
+        parent,
+        until,
+        source=listing,
+        ordinal=ordinal,
+        config=None if config is None else continued_config(parent, config),
+    )
+    children = launcher.launch(request, parent.launch.pool, rent=parent.launch.rent)
+    show_runs(launcher.standing(runs=children), origin=configured_origin())
 
 
 # Each may reach a bucket, so it is a wait rather than a read.
@@ -917,46 +807,12 @@ app.command()(kind(Kind.wait)(checkpoints))
 app.command()(kind(Kind.wait)(sync))
 
 
-_EXPERIMENT_COMMANDS = ("check", "launch", "queue", "run", "smoke", "train", "eval")
-
-# Commands that stay here when a controller is selected. Some submit through
-# the controller themselves.
-_HERE = (
-    *_EXPERIMENT_COMMANDS,
-    "guide",
-    "server",
-    "source",
-    "fetch",
-    "worker",
-    "logs",
-    "report",
-    "status",
-    "checkpoints",
-    "sync",
-    "convert-eval",
-    "delete-eval-files",
-)
+_EXPERIMENT_COMMANDS = ("check", "launch", "run", "smoke", "train", "eval")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     try:
-        if (
-            argv
-            and argv[0] not in _HERE
-            and argv[:2] not in (["push", "experiment"], ["machine", "join"])
-            and not {"--help", "-h"} & set(argv)
-        ):
-            # Entry points import only the command being run (AGENTS.md).
-            from etude.launch import remote_controller
-
-            if argv == ["--controller-request"]:
-                return remote_controller.receive(launch_cli.default)
-            local = argv[:2] in (["controller", "set"], ["controller", "unset"])
-            if not local and (address := remote_controller.selected()):
-                if argv == ["controller"]:
-                    print(f"controller: {address}", flush=True)
-                return remote_controller.forward(address, argv)
         result = app(args=argv, prog_name="etude", standalone_mode=False)
         return result if isinstance(result, int) else 0
     except typer.Exit as error:

@@ -4,11 +4,8 @@ from __future__ import annotations
 
 import io
 import zipfile
-from itertools import chain
 from pathlib import Path
 from typing import Literal
-
-from etude.launch.provenance import frontier
 
 type GuardianModule = Literal["watchdog", "runpod.pod", "vast.instance"]
 
@@ -50,12 +47,10 @@ def program_archive() -> bytes:
     """Stable ZIP bytes, including when an installed client forwards itself."""
     out = io.BytesIO()
     root = Path(__file__).resolve().parents[3]
-    migrations = root / "launch" / "migrations"
-    paths = chain(root.rglob("*.py"), migrations.glob("*.sql"), (migrations / "released.json",))
+    paths = root.rglob("*.py")
     with zipfile.ZipFile(out, "w") as archive:
         for path in sorted(paths):
             _write(archive, "etude/" + path.relative_to(root).as_posix(), path.read_bytes())
-        _write(archive, "etude/launch/migrations/merged.json", frontier(root))
         package = root / "_package"
         if not package.exists():
             package = root.parents[1]

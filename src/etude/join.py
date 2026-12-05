@@ -1,7 +1,16 @@
-"""Enroll an owned host, retain its membership and send machine heartbeats."""
+"""Enroll an owned host, send its heartbeats and run the sessions they bring back.
+
+Each heartbeat carries a `SessionReport` of every session this host holds; the
+reply carries each open session's `Outbox`. `_Host` lays an outbox out as a
+session folder (`$ETUDE_HOME/machine/sessions/SESSION`), spawns `etude worker`
+on it without `ETUDE_SERVER_*`, and reads the folder back for the next report.
+Workers outlive this process, so a job that ends while Etude Server or this
+host is down reports its real exit on the next heartbeat.
+"""
 
 from __future__ import annotations
 
+import os
 import platform
 import signal
 import socket
@@ -9,9 +18,10 @@ import sys
 import time
 from collections import Counter
 from contextlib import ExitStack, suppress
+from datetime import UTC, datetime
 from pathlib import Path
 from select import select
-from subprocess import SubprocessError
+from subprocess import DEVNULL, STDOUT, Popen, SubprocessError
 from tempfile import NamedTemporaryFile
 from types import FrameType
 from typing import Self
@@ -23,24 +33,39 @@ from etude.errors import EtudeError, LauncherError, sanitize
 from etude.hardware import Accelerator, Device, available_cpus, detect_accelerator, memory_bytes
 from etude.home import home
 from etude.identity import machine_name
+from etude.launch.records import BootstrapLinks
+from etude.launch.schemas import (
+    MachineHeartbeat,
+    MachineReply,
+    Observation,
+    Outbox,
+    Packet,
+    SessionReport,
+    Work,
+    read_progress,
+)
+from etude.launch.storage.files import parse_transfers, write, write_bytes
 from etude.push import (
     IssuerKey,
     KeyRefused,
     MachineCredential,
     MachineGPU,
     MachineHardware,
-    MachineHeartbeat,
     MachineJoinRequest,
     ServerOrigin,
     ServerSigner,
     configured_origin,
+    get_machine_source,
     post_machine_join,
     put_heartbeat,
 )
 
 _EXCHANGE_SECONDS = 5
+_SOURCE_SECONDS = 60
 _SHUTDOWN_SECONDS = 5
 _PROBE_SECONDS = 5
+# A joined host may be handed work at any time; any other only reports inventory.
+_JOINED_HEARTBEAT_SECONDS = 5
 _HEARTBEAT_SECONDS = 30
 
 
@@ -158,16 +183,236 @@ def _probe_hardware() -> MachineHardware:
     )
 
 
+class _Host:
+    """This host's session folders, as `etude worker` reads and writes them."""
+
+    def __init__(self, signer: ServerSigner, name: str, root: Path) -> None:
+        self._signer, self._name = signer, name
+        self._sessions = root.resolve() / "sessions"
+        self._sources = root / "sources"  # archives by SHA256, shared by sessions
+        self._open: set[str] = set()  # sessions the last reply still held open
+        self._children: dict[str, Popen[bytes]] = {}
+
+    def reports(self) -> dict[str, SessionReport]:
+        """Open sessions, including their final journals while the server still knows them."""
+        self._children = {
+            name: child for name, child in self._children.items() if child.poll() is None
+        }
+        if not self._sessions.is_dir():
+            return {}
+        reports: dict[str, SessionReport] = {}
+        for session in sorted(self._sessions.iterdir()):
+            if not any((session / name).exists() for name in ("packet.json", "start-claim")):
+                continue
+            if session.name not in self._open and _ended(session) is not None:
+                continue
+            # Check the process before reading progress so dead processes report a final journal.
+            alive = self._alive(session)
+            attempts = session / "attempts"
+            names = sorted(attempts.iterdir()) if attempts.is_dir() else []
+            try:
+                usage = (session / "usage.jsonl").read_text()
+            except FileNotFoundError:
+                usage = None
+            reports[session.name] = SessionReport(
+                observation=Observation(
+                    alive=alive,
+                    progress=tuple(read_progress(attempt) for attempt in names),
+                    transfers=parse_transfers(usage),
+                ),
+                started=(session / "pid").exists(),
+                # A courier owns the session through its worker's exit and final delivery.
+                ended_at=None if alive else _ended(session),
+            )
+        return reports
+
+    def _alive(self, session: Path) -> bool:
+        if (child := self._children.get(session.name)) is not None:
+            return child.poll() is None
+        courier = _pid(session, "courier-pid")
+        if courier is None and _ended(session) is not None:
+            return False
+        return _running(courier or _pid(session, "pid"))
+
+    def _end(self, session: Path) -> None:
+        if not self._alive(session):
+            if _ended(session) is None:
+                write(session / "ended", datetime.now(UTC).isoformat())
+            return
+        if _ended(session) is not None:
+            return  # the worker has exited and its courier still owns delivery
+        # Once a worker has started, only it receives a stop, even on later heartbeats.
+        child = self._children.get(session.name)
+        pid = _pid(session, "pid") or (child.pid if child else _pid(session, "courier-pid"))
+        if pid is not None:
+            with suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGTERM)
+
+    def apply(self, reply: MachineReply) -> None:
+        self._open = {outbox.packet.session for outbox in reply.sessions}
+        for outbox in reply.sessions:
+            try:
+                self._apply(outbox)
+            except (OSError, EtudeError) as error:
+                # The next heartbeat brings the same outbox again.
+                detail = sanitize(" ".join(str(error).splitlines()))
+                print(f"session {outbox.packet.session}: {detail}", file=sys.stderr, flush=True)
+
+    def _apply(self, outbox: Outbox) -> None:
+        packet = outbox.packet
+        session = self._sessions / packet.session
+        if outbox.end:
+            if session.is_dir():
+                self._end(session)
+            return
+        if outbox.bootstrap is not None:
+            # Storage carries work, stops and finish to its courier.
+            self._start_courier(session, packet, outbox.bootstrap)
+            return
+        if not (session / "packet.json").exists():
+            session.mkdir(parents=True, mode=0o700, exist_ok=True)
+            for work in packet.work:
+                self._place_source(session, work)
+            attempts = {work.attempt for work in packet.work}
+            packet.place(session, {a: g for a, g in outbox.grants.items() if a in attempts})
+            try:
+                self._start_worker(session, packet)
+            except OSError as error:
+                # No worker will write its end: record it so the report is final.
+                write(session / "ended", datetime.now(UTC).isoformat())
+                raise OSError(f"worker did not start: {error}") from error
+            write(session / "pid", str(self._children[session.name].pid))
+        if outbox.stop:
+            stop = session / "stop"
+            stop.mkdir(exist_ok=True)
+            for attempt in outbox.stop:
+                (stop / attempt).touch(exist_ok=True)
+        for work in outbox.work:
+            if not (session / "work" / f"{work.attempt}.json").exists():
+                self._place_source(session, work)
+                (session / "work").mkdir(exist_ok=True)
+                work.place(session, outbox.grants.get(work.attempt))
+        if outbox.finish:
+            (session / "finish").touch(exist_ok=True)
+
+    def _start_worker(self, session: Path, packet: Packet) -> None:
+        if (session / "cancel-start").exists():
+            raise OSError("startup cancelled before worker entry")
+        limits = [d for d in (packet.deadline, packet.startup_deadline) if d is not None]
+        if limits and datetime.now(UTC) >= min(limits):
+            raise TimeoutError("startup or rental deadline reached before worker entry")
+        self._spawn(session, [str(session)], "session.log")
+
+    def _start_courier(self, session: Path, packet: Packet, links: BootstrapLinks) -> None:
+        """Run the session's courier once: it reads the packet and runs the worker."""
+        session.mkdir(parents=True, mode=0o700, exist_ok=True)
+        try:
+            with (session / "start-claim").open("x"):
+                pass
+        except FileExistsError:
+            return
+        deadline = packet.startup_deadline
+        try:
+            self._spawn(
+                session,
+                # An empty cleanup leaves this host as it is: nothing here is rented.
+                ["--root", str(self._sessions), "--cleanup", "[]"],
+                "courier.log",
+                ETUDE_BOOTSTRAP_URL=links.url,
+                ETUDE_SESSION=packet.session,
+                ETUDE_WORKER_LOG_URL=links.worker_log_url,
+                ETUDE_STARTUP_DEADLINE="" if deadline is None else deadline.isoformat(),
+                ETUDE_STARTUP_CANCEL=str(session / "cancel-start"),
+            )
+        except OSError as error:
+            write(session / "ended", datetime.now(UTC).isoformat())
+            raise OSError(f"courier did not start: {error}") from error
+        write(session / "courier-pid", str(self._children[session.name].pid))
+
+    def _spawn(self, session: Path, args: list[str], log_name: str, **settings: str) -> None:
+        environment = {
+            name: value
+            for name, value in os.environ.items()
+            if not name.startswith("ETUDE_SERVER_")
+            and name not in {"ETUDE_DEADLINE", "ETUDE_BOOTSTRAP_URL"}
+        }
+        with (session / log_name).open("wb") as log:
+            self._children[session.name] = Popen(
+                [sys.executable, "-m", "etude", "worker", *args],
+                cwd=session,
+                env={
+                    **environment,
+                    **settings,
+                    "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+                },
+                stdin=DEVNULL,
+                stdout=log,
+                stderr=STDOUT,
+                start_new_session=True,
+            )
+
+    def _place_source(self, session: Path, work: Work) -> None:
+        if work.archive is None:
+            return
+        digest = work.archive.sha256
+        placed = session / "sources" / f"{digest}.tar"
+        if placed.exists():
+            return
+        cached = self._sources / f"{digest}.tar"
+        if not cached.exists():
+            body = get_machine_source(self._signer, self._name, digest, seconds=_SOURCE_SECONDS)
+            self._sources.mkdir(parents=True, exist_ok=True)
+            write_bytes(cached, body)
+        placed.parent.mkdir(exist_ok=True)
+        write_bytes(placed, cached.read_bytes())
+
+
+def _ended(session: Path) -> datetime | None:
+    try:
+        text = (session / "ended").read_text().strip()
+    except FileNotFoundError:
+        return None
+    return datetime.fromisoformat(text) if text else None
+
+
+def _pid(session: Path, name: str) -> int | None:
+    try:
+        text = (session / name).read_text().strip()
+    except FileNotFoundError:
+        return None
+    return (int(text) or None) if text.isascii() and text.isdecimal() else None
+
+
+def _running(pid: int | None) -> bool:
+    if pid is None:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    # On Linux a zombie can answer kill(0) even after a restarted host has lost its Popen.
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return True
+
+
 def join_machine(
     *, name: str | None = None, labels: tuple[str, ...] = (), token: str | None = None
 ) -> None:
     """Send heartbeats on the main thread and bound the final write on a clean stop."""
     signer, local_name, joined = _join_credentials(name, token)
     heartbeat = MachineHeartbeat(labels=labels, hardware=_probe_hardware())
+    host = _Host(signer, local_name, home() / "machine")
 
     def send(update: MachineHeartbeat, *, report_failure: bool) -> bool:
+        update = update.model_copy(update={"sessions": host.reports()})
         try:
-            put_heartbeat(signer, local_name, update, seconds=_EXCHANGE_SECONDS)
+            reply = put_heartbeat(
+                signer, local_name, update.model_dump_json().encode(), seconds=_EXCHANGE_SECONDS
+            )
         except OSError as error:
             if report_failure:
                 if joined and isinstance(error, KeyRefused):
@@ -180,6 +425,10 @@ def join_machine(
                     detail = sanitize(" ".join(str(error).splitlines()))
                 print("Etude Server: " + detail, file=sys.stderr, flush=True)
             return False
+        try:
+            host.apply(MachineReply.model_validate_json(reply))
+        except ValidationError:
+            print("Etude Server: invalid heartbeat reply", file=sys.stderr, flush=True)
         return True
 
     with ExitStack() as scope:
@@ -205,7 +454,7 @@ def join_machine(
                 if not printed_link:
                     print(f"server: {signer.origin}/machines", flush=True)
                     printed_link = True
-                delay = _HEARTBEAT_SECONDS
+                delay = _JOINED_HEARTBEAT_SECONDS if joined else _HEARTBEAT_SECONDS
                 backoff = 1
             else:
                 delay = backoff

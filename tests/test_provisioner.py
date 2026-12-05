@@ -3,13 +3,13 @@
 import tarfile
 from base64 import b64encode
 from collections.abc import Callable
-from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from typing import Literal
+from urllib.parse import quote as quote_path
 from urllib.parse import urlsplit
 
 import psycopg
@@ -18,7 +18,6 @@ import pytest
 from etude.aws import Keys
 from etude.cli import main
 from etude.errors import EtudeError, LauncherError
-from etude.launch.client import rental_services
 from etude.launch.commands import ProviderKind
 from etude.launch.executor import Executor, ProviderService
 from etude.launch.provisioner.machines import Bill, Safeguards
@@ -32,23 +31,24 @@ from etude.launch.records import (
     Session,
     Storage,
 )
-from etude.launch.schemas import Bootstrap, Packet
+from etude.launch.schemas import Bootstrap, ControlStatus, LaunchAdmission, Packet
 from etude.launch.storage.bucket import BucketJournal
 from etude.launch.store import LauncherStore
 from etude.launch.worker.attempts import _lay_out
 from etude.push import AttemptGrant, IssuerKey, ServerGrantTarget, ServerSigner, operator_request
 from etude.s3 import Bucket
 from etude.server import provisioner
-from etude.server.control import ControlStatus, LaunchAdmission, PostgresLauncherStore
+from etude.server.control import PostgresLauncherStore
 from etude.server.keys import create_key, revoke_key
-from etude.server.provisioner import run_provisioner
+from etude.server.provisioner import rental_services, run_provisioner
 from etude.server.secrets import read_secret
 from etude.spec import Job, RunRequest
 from etude.transport import HTTPReply
-from tests.launch.fake import L4, Clock, FakeService, open_database
+from tests.launch.fake import L4, Clock, FakeService, open_store
 from tests.run.storage import MemoryBucket
+from tests.served import live_server
 from tests.test_control_plane import _browser_ask
-from tests.test_server import _dump_postgres, _get, _live_server
+from tests.test_server import _dump_postgres, _get
 from tests.test_server import postgres_database as postgres_database
 
 
@@ -73,7 +73,7 @@ def test_queued_run_explains_a_missing_secret_and_quotes_only_read_cached_offers
         return cloud
 
     monkeypatch.setattr(provisioner, "rental_services", lambda *a, **kw: {"runpod": reach})
-    with _live_server(postgres_database) as origin:
+    with live_server(postgres_database) as origin:
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
         signer = ServerSigner(origin, key)
         _configure(signer)
@@ -122,7 +122,7 @@ def test_queued_run_explains_a_missing_secret_and_quotes_only_read_cached_offers
         assert "[redacted URL]" in repeated.message and signed_url not in status.model_dump_json()
         assert missing in repeated.message and cloud.offers == cloud.creates == 0
 
-        operator_request(signer, "POST", f"/api/runs/{run.uid}/cancel")
+        operator_request(signer, "POST", f"/api/runs/{quote_path(run.address, safe='')}/cancel")
         assert missing not in _get(origin + path)
 
         secret.write_text("fixture-key")
@@ -153,7 +153,7 @@ def test_hosted_machine_limit_wait_clears_when_the_first_run_finishes(
     key = IssuerKey.generate()
     create_key(postgres_database, key, owner="alice")
     with (
-        _live_server(postgres_database) as origin,
+        live_server(postgres_database) as origin,
         psycopg.connect(postgres_database, autocommit=True) as db,
     ):
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
@@ -342,7 +342,7 @@ def test_provisioner_delivers_source_retries_and_settles_browser_requests(
     monkeypatch.setattr(provisioner, "rental_services", services)
     monkeypatch.setattr(provisioner, "open_bucket", lambda *args, **kwargs: bucket)
     with (
-        _live_server(postgres_database) as origin,
+        live_server(postgres_database) as origin,
         psycopg.connect(postgres_database, autocommit=True) as db,
     ):
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
@@ -470,7 +470,7 @@ def test_terminate_cancels_running_rental_attempts(
     key = IssuerKey.generate()
     create_key(postgres_database, key, owner="alice")
     with (
-        _live_server(postgres_database) as origin,
+        live_server(postgres_database) as origin,
         psycopg.connect(postgres_database, autocommit=True) as db,
     ):
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
@@ -568,7 +568,7 @@ def test_provisioner_settles_refused_dispatch_without_renting(
 
     monkeypatch.setattr(provisioner, "rental_services", lambda *a, **kw: {"runpod": reach})
     with (
-        _live_server(postgres_database) as origin,
+        live_server(postgres_database) as origin,
         psycopg.connect(postgres_database, autocommit=True) as db,
     ):
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
@@ -584,12 +584,14 @@ def test_provisioner_settles_refused_dispatch_without_renting(
             revoke_key(postgres_database, key.kid)
         else:
             run = store.run(planned.run)
-            operator_request(signer, "POST", f"/api/runs/{run.uid}/cancel")
+            operator_request(signer, "POST", f"/api/runs/{quote_path(run.id, safe='')}/cancel")
 
         assert main(["server", "provisioner", "--once"]) == 0
         (attempt,) = store.attempts(run="demo/train@0")
         assert attempt.outcome == ("failed" if revoke else "cancelled") and cloud.creates == 0
         assert store.rentals(held_only=True) == ()
+        (standing,) = store.standings(datetime.now(UTC), runs=(attempt.run,)).runs
+        assert standing.status.machine is None
         for path in (run_path, "/experiments/demo"):
             page = _get(origin + path)
             assert f">{attempt.outcome}</span>" in page
@@ -626,21 +628,21 @@ def test_all_cloud_drivers_can_construct_from_mounted_secrets(
         monkeypatch.delenv(name + "_FILE", raising=False)
         (tmp_path / name).write_text("fixture-value\n")
 
-    with closing(open_database(tmp_path / "launcher.sqlite")) as store:
-        store.add_storage(
-            Storage(name="test", provider="s3", bucket="example", prefix="runs", region="us-east-1")
+    store = open_store()
+    store.add_storage(
+        Storage(name="test", provider="s3", bucket="example", prefix="runs", region="us-east-1")
+    )
+    services = rental_services(store, read=read_secret)
+    kinds: tuple[ProviderKind, ...] = ("runpod", "vast", "lium", "lambda", "ec2", "colab")
+    assert set(services) == set(kinds)
+    for kind in kinds:
+        store.set_provider(Provider(name=kind, kind=kind, storage="test", registry=""))
+        ondemand = OnDemand(
+            name=kind, storage="test", template=MachineTemplate(provider=kind, gpu="L4")
         )
-        services = rental_services(store, read=read_secret)
-        kinds: tuple[ProviderKind, ...] = ("runpod", "vast", "lium", "lambda", "ec2", "colab")
-        assert set(services) == set(kinds)
-        for kind in kinds:
-            store.set_provider(Provider(name=kind, kind=kind, storage="test", registry=""))
-            ondemand = OnDemand(
-                name=kind, storage="test", template=MachineTemplate(provider=kind, gpu="L4")
-            )
-            assert isinstance(services[kind](ondemand), Executor)
-        (tmp_path / "RUNPOD_API_KEY").unlink()
-        with pytest.raises(LauncherError, match="RUNPOD_API_KEY is not set"):
-            services["runpod"](
-                OnDemand(name="runpod", storage="test", template=MachineTemplate(provider="runpod"))
-            )
+        assert isinstance(services[kind](ondemand), Executor)
+    (tmp_path / "RUNPOD_API_KEY").unlink()
+    with pytest.raises(LauncherError, match="RUNPOD_API_KEY is not set"):
+        services["runpod"](
+            OnDemand(name="runpod", storage="test", template=MachineTemplate(provider="runpod"))
+        )

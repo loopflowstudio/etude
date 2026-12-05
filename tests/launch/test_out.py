@@ -19,15 +19,13 @@ from etude.launch.schemas import Delivery, Inbox, Work
 from etude.launch.storage.bucket import BucketJournal
 from etude.launch.worker.courier import Courier
 from etude.out import MEMBERSHIP, OutFile, OutFiles
-from etude.records import Clock
+from etude.records import Clock, RunRecord, RunSubmission
 from etude.s3 import Bucket
 from etude.spec import Input, Job
-from etude.storage import DirectoryStorage
 from etude.storage_timeout import StorageUnavailable
 from etude.train.read import read
 from etude.transport import HTTPReply
 from tests.launch.test_runpod_machines import BucketObjects, Observed, Storage, machine
-from tests.launch.test_worker_attempts import local
 from tests.run.storage import MeasuredStorage
 from tests.train.tracking import open_run
 
@@ -139,9 +137,6 @@ def test_courier_hashes_mutable_out_and_restores_every_file_once(
         for method, key in storage.asked[before:]
         if method in ("PUT", "POST") and "/run1/out/" in key
     ]
-    # Relaying from storage to an owned host carries the same complete directory.
-    held = journal.held("run1")
-    assert held["out/state"] == b"save two" and held["out/weights/model.json"] == b"weights"
     # A replaced machine's last flush after the listing is a newer whole file.
     storage.objects["etude/run1/out/state"] = b"save three, flushed on teardown"
     late, _, late_root = machine(tmp_path / "late", storage)
@@ -222,10 +217,7 @@ def test_deleted_files_stay_absent_after_restart_recovery_and_continuation(
     storage = Writes()
     storage.grants = grants
     courier, _, root = machine(tmp_path / "first", storage)
-    scheduler = local(tmp_path / "client")
-    (parent,) = scheduler.queue(Job(command="train", max_hours=1), "local")
-    # The fixture's courier grant names run1; use its tracked run with this job.
-    record = scheduler.record(parent).model_copy(update={"id": "run1"})
+    record = RunRecord(id="run1", submission=RunSubmission(spec=Job(command="train", max_hours=1)))
     monkeypatch.setenv("ETUDE_OUT", str(root / "out"))
     monkeypatch.setenv("ETUDE_RUN", "run1")
     monkeypatch.setenv("ETUDE_ATTEMPT", "a1")
@@ -287,20 +279,6 @@ def test_deleted_files_stay_absent_after_restart_recovery_and_continuation(
     reads = [key.partition("?")[0] for method, key in storage.asked[before:] if method == "GET"]
     assert reads == [member, "etude/run1/checkpoints/updates-2.json", "etude/run1/run.json"]
     assert list((restored / "out").iterdir()) == []
-    before = len(storage.asked)
-    held = journal.held("run1")
-    reads = [key.partition("?")[0] for method, key in storage.asked[before:] if method == "GET"]
-    assert len(reads) == 4  # one publication, the checkpoint record, declaration and membership
-    relayed = tmp_path / "relay/run1"
-    (relayed / "out").mkdir(parents=True)
-    (relayed / "out/stale").write_bytes(b"old host state")
-    put_back(relayed, held)
-    assert not (relayed / "out/stale").exists()
-    source = MeasuredStorage(DirectoryStorage(relayed.parent))
-    with pytest.raises(LauncherError, match="latest checkpoint's out file was removed"):
-        continue_from(record, "updates=4", source=source)
-    assert source.listings == 1
-    assert not any("/out/" in key for key in source.got)
     source = MeasuredStorage(BucketObjects(storage, "b"))
     with pytest.raises(LauncherError, match="latest checkpoint's out file was removed"):
         continue_from(record, "updates=4", source=source)
@@ -311,8 +289,6 @@ def test_deleted_files_stay_absent_after_restart_recovery_and_continuation(
     assert [given.key for given in child.job.inputs] == ["out/final.pt"]
     assert member not in source.got and source.listings == 1
     assert not any("/out/" in key for key in source.got)
-    # Explicit checkpoint selection still retrieves the immutable object.
-    assert journal.held("run1", "out/final.pt")["out/final.pt"] == b"immutable weights"
     # Recreating the same mutable bytes is visible again; a fresh host does not
     # mistake its retained storage object for membership.
     (root / "out/state").write_bytes(b"saved")
@@ -436,7 +412,22 @@ def test_failed_membership_delivery_keeps_the_previous_membership_until_replayed
         Place(name="east", bucket="b", prefix="etude", provider="s3", region="us-east-1"),
         Bucket("b", "us-east-1", Keys(access_key="AKIA", secret_key="secret"), storage),
     )
-    assert journal.held("run1")["out/old"] == (b"new" if same_key else b"old")
+    work = Work(
+        attempt="a2",
+        command="true",
+        limit_seconds=30,
+        limit_kind="out_of_time",
+        seed=None,
+        until=None,
+        config=None,
+        repo=None,
+        commit=None,
+        run="run1",
+        resumes=True,
+    )
+    fresh, _, restored = machine(tmp_path / "fresh", storage)
+    fresh.restore(journal._restore([work], datetime.now(UTC) + timedelta(hours=1)), [work])
+    assert (restored / "out/old").read_bytes() == (b"new" if same_key else b"old")
     monkeypatch.setattr(folder, "write_bytes", write)
     courier._track("run1", done=False)
     assert OutFiles.model_validate_json(storage.objects["etude/run1/out.json"]).files == (

@@ -13,6 +13,7 @@ import hmac
 import json
 import os
 import re
+import socket
 import ssl
 import time
 from collections.abc import Callable, Iterator, Mapping
@@ -38,6 +39,8 @@ from etude.spec import Record, Until
 MAX_OBSERVATION_BYTES = 8 * 1024 * 1024
 MAX_FILE_BYTES = 32 * 1024 * 1024
 MAX_MACHINE_REQUEST_BYTES = 64 * 1024
+# A heartbeat reply carries the open session's outbox: its work and attempt grants.
+MAX_MACHINE_REPLY_BYTES = 4 * 1024 * 1024
 MAX_LAUNCH_REQUEST_BYTES = 32 * 1024 * 1024
 MAX_QUOTE_REQUEST_BYTES = 1024 * 1024
 MACHINE_JOIN_ROUTE = "/api/machines/join"
@@ -223,9 +226,6 @@ class AttemptGrant(_Grant):
     attempt_number: int | None = Field(
         default=None, ge=1, le=2**63 - 1, exclude_if=lambda number: number is None
     )
-    # Authorize numbered controller exits and prevent unnumbered repairs from
-    # starting a new attempt on an existing run.
-    repair: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @property
     def experiment(self) -> str:
@@ -241,12 +241,15 @@ class ExperimentGrant(_Grant):
     sha256: Digest
 
 
-type OperatorMethod = Literal["GET", "POST", "PUT"]
+type OperatorMethod = Literal["GET", "POST", "PUT", "DELETE"]
+
+_ENCODED = r"(?:[A-Za-z0-9._~!$&'()*+,;=:@/-]|%[0-9A-F]{2})"
 
 
 def _operator_path(path: str) -> str:
-    if not re.fullmatch(r"/api/(?:[A-Za-z0-9._~!$&'()*+,;=:@/-]|%[0-9A-F]{2})+", path):
-        raise ValueError("expected an encoded API path without a query or fragment")
+    # The grant signs the exact request target, so a read's filters are part of what it allows.
+    if not re.fullmatch(rf"/api/{_ENCODED}+(?:\?(?:{_ENCODED}|\?)*)?", path):
+        raise ValueError("expected an encoded API path and query without a fragment")
     return path
 
 
@@ -259,7 +262,7 @@ class OperatorGrant(_Grant):
     sha256: Digest
 
 
-_MachineText = Annotated[str, Field(min_length=1, pattern=r"^[^\x00-\x1f\x7f]+$")]
+MachineText = Annotated[str, Field(min_length=1, pattern=r"^[^\x00-\x1f\x7f]+$")]
 # A machine's name is its key and one URL path segment.
 MachineName = Annotated[str, Field(min_length=1, max_length=255, pattern=r"^[^/\x00-\x1f\x7f]+$")]
 _Gigabytes = Annotated[float, Field(gt=0, allow_inf_nan=False)]
@@ -290,7 +293,7 @@ class MachineCredential(Record):
 
 
 class MachineGPU(Record):
-    name: _MachineText
+    name: MachineText
     count: int = Field(default=1, ge=1)
     memory_gb: _Gigabytes | None = None
 
@@ -300,16 +303,8 @@ class MachineHardware(Record):
     memory_gb: _Gigabytes | None = None
     gpus: tuple[MachineGPU, ...] = ()
     accelerator: Literal["cuda", "metal", "cpu"] | None = None
-    platform: _MachineText | None = None
-    arch: _MachineText | None = None
-
-
-class MachineHeartbeat(Record):
-    """Current hardware and labels from a joined machine. A final heartbeat marks a clean stop."""
-
-    labels: tuple[_MachineText, ...] = ()
-    hardware: MachineHardware
-    ended: bool = False
+    platform: MachineText | None = None
+    arch: MachineText | None = None
 
 
 class ExperimentCapture(Record):
@@ -379,7 +374,6 @@ class ServerSigner:
         attempt_number: int | None = None,
         expires: int,
         context: AttemptContext,
-        repair: bool = False,
     ) -> ServerGrantTarget:
         now = int(time.time())
         grant = AttemptGrant(
@@ -392,7 +386,6 @@ class ServerSigner:
             attempt=attempt,
             attempt_number=attempt_number,
             exp=min(expires, now + MAX_GRANT_SECONDS),
-            repair=repair,
         )
         return ServerGrantTarget(
             origin=self.origin,
@@ -411,10 +404,11 @@ class AttemptContext(Record):
 
 
 class ConsoleObservation(Record):
-    position: int = Field(ge=0, le=2**63 - 1)
+    position: int = Field(ge=0, le=2**63 - 1)  # raw file bytes, for the ingest fence
     body: str
     gaps: bool
     complete: bool
+    text_offset: int = Field(default=0, ge=0, le=2**63 - 1)  # sanitized characters before body
 
 
 class AttemptStatus(Record):
@@ -431,7 +425,7 @@ class AttemptStatus(Record):
 
 
 class AttemptExit(AttemptStatus):
-    """Execution known to the controller, with an optional retained console tail."""
+    """A settled execution, with an optional retained console tail."""
 
     phase: Literal["done"] = "done"
     finished_at: AwareDatetime
@@ -521,18 +515,6 @@ def post_observation(
     )
 
 
-def post_exit(target: ServerGrantTarget, exited: AttemptExit, *, seconds: float | None) -> None:
-    """Send one controller exit on the attempt's repair grant."""
-    _send(
-        "POST",
-        target.origin,
-        target.token,
-        "/api/attempts/exit",
-        exited.model_dump_json().encode(),
-        seconds=seconds,
-    )
-
-
 def post_experiment(
     signer: ServerSigner, capture: ExperimentCapture, *, seconds: float | None
 ) -> None:
@@ -553,13 +535,7 @@ def post_experiment(
     _send("POST", grant.origin, grant.sign(signer.key), "/api/experiments", data, seconds=seconds)
 
 
-def put_heartbeat(
-    signer: ServerSigner, name: str, heartbeat: MachineHeartbeat, *, seconds: float | None
-) -> None:
-    """Issue a fresh grant for each heartbeat, including retries and clean stops."""
-    body = heartbeat.model_dump_json().encode()
-    if len(body) > MAX_MACHINE_REQUEST_BYTES:
-        raise LauncherError("machine heartbeat exceeds 64 KiB")
+def _machine_grant(signer: ServerSigner, name: str) -> str:
     now = int(time.time())
     try:
         grant = MachineGrant(
@@ -574,8 +550,42 @@ def put_heartbeat(
         raise LauncherError(
             "machine name must be 1-255 characters without '/' or controls"
         ) from None
-    route = "/api/machines/" + quote(name, safe="")
-    _send("PUT", signer.origin, grant.sign(signer.key), route, body, seconds=seconds)
+    return grant.sign(signer.key)
+
+
+def _machine_route(name: str) -> str:
+    return "/api/machines/" + quote(name, safe="")
+
+
+def put_heartbeat(signer: ServerSigner, name: str, body: bytes, *, seconds: float | None) -> bytes:
+    """Send one serialized heartbeat with a fresh grant and return the server's reply body."""
+    if len(body) > MAX_MACHINE_REQUEST_BYTES:
+        raise LauncherError("machine heartbeat exceeds 64 KiB")
+    token = _machine_grant(signer, name)
+    return _send("PUT", signer.origin, token, _machine_route(name), body, seconds=seconds)
+
+
+def get_machine_source(
+    signer: ServerSigner, name: str, digest: str, *, seconds: float | None
+) -> bytes:
+    """Read the source archive an open attempt on this machine runs, verified by its digest."""
+    route = f"{_machine_route(name)}/sources/{digest}"
+    token = _machine_grant(signer, name)
+
+    def exchange() -> bytes:
+        with _response("GET", signer.origin, token, route, b"", {}) as response:
+            body = response.read(MAX_FILE_BYTES + 1)
+            if response.status != 200:
+                code = body[:128].decode("ascii", errors="replace")
+                raise OSError(
+                    f"Etude Server refused source {digest} (HTTP {response.status}, {code})"
+                )
+        if sha256(body).hexdigest() != digest:
+            raise OSError(f"source archive {digest} arrived with another digest")
+        return body
+
+    with limit_time(seconds):
+        return call(exchange)
 
 
 def post_machine_join(
@@ -610,6 +620,8 @@ def _join_exchange(origin: str, token: str, request: MachineJoinRequest) -> Mach
             (401, "invalid_join_token"): "use a join token from etude server token create",
             (401, "join_token_expired"): "create a fresh join token",
             (401, "join_token_used"): "create a fresh join token",
+            (409, "pool_not_found"): "create a token for an existing pool",
+            (409, "machine_name_in_use"): "join under another name",
         }
         if fix := messages.get((response.status, code)):
             raise EtudeError(code, response.status, fix=fix)
@@ -632,8 +644,10 @@ def operator_request(
         data = json.dumps(dict(body), allow_nan=False).encode()
     else:
         data = b""
-    if method == "GET" and data:
-        raise ValueError("GET takes no request body")
+    if method in ("GET", "DELETE") and data:
+        raise ValueError(f"{method} takes no request body")
+    if method != "GET" and "?" in path:
+        raise ValueError("only reads take a query")
     limit = {
         "/api/launch": MAX_LAUNCH_REQUEST_BYTES,
         "/api/quote": MAX_QUOTE_REQUEST_BYTES,
@@ -678,11 +692,11 @@ def _send(
     *,
     seconds: float | None,
     headers: dict[str, str] | None = None,
-) -> None:
+) -> bytes:
     content_headers = headers or {"Content-Type": "application/json"}
     # Even a peer that slowly drips bytes cannot hold up final delivery.
     with limit_time(seconds):
-        call(lambda: _exchange(method, origin, token, route, body, content_headers))
+        return call(lambda: _exchange(method, origin, token, route, body, content_headers))
 
 
 def _exchange(
@@ -692,10 +706,10 @@ def _exchange(
     route: str,
     body: bytes,
     headers: dict[str, str],
-) -> None:
+) -> bytes:
     with _response(method, origin, token, route, body, headers) as response:
         if response.status == 200:
-            return
+            return response.read(MAX_MACHINE_REPLY_BYTES)
         if response.status == 401:
             raise KeyRefused(
                 f"Etude Server rejected the grant for {route} (HTTP 401). "
@@ -760,5 +774,9 @@ def _response(
     except HTTPException as error:
         # Protocol errors may quote arbitrary bytes from the peer.
         raise OSError(f"Invalid HTTP response from Etude Server: {type(error).__name__}") from None
+    except (ConnectionError, socket.gaierror) as error:
+        # Still an OSError, so callers that ride out an outage keep doing so.
+        reason = error.strerror or type(error).__name__
+        raise ConnectionError(f"cannot reach Etude Server at ETUDE_SERVER_URL: {reason}") from None
     finally:
         client.close()

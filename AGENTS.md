@@ -132,13 +132,13 @@ while runtime validation expects JSON text. Keep `provisioner/providers/runpod/h
 `provisioner/providers/vast/instance.py`,
 `provisioner/providers/watchdog.py`,
 `provisioner/providers/http.py`, `provisioner/providers/bootstrap.py`,
-`provisioner/providers/package.py`, `environment.py`, and `ssh_boot.py`, plus
+`provisioner/providers/package.py` and `environment.py`, plus
 the top-level `tls.py` and `transport.py`,
 standard-library-only: each rental guardian must start before
 client dependency installation. The client and each job use separate environments.
 `logging.py` and top-level `storage_timeout.py` are also in the standard-library
-bootstrap subset. New bootstrap imports must be present in both the guardian
-archive (`provisioner/providers/package.py`) and SSH's pre-install loader (`ssh_boot.py`).
+bootstrap subset. New bootstrap imports must be present in the guardian archive
+(`provisioner/providers/package.py`).
 Vast validates the total size of the create request's `env` field. Keep the
 guardian and signed URLs in one compressed environment. Exercise this path
 with session-token URLs, which can each approach 2 KB.
@@ -242,22 +242,20 @@ expiry does not prove remote cancellation. Rental deadlines remain binding.
 
 **Dependencies.** Keep launcher and tracking dependencies in one uv lock file.
 Group SDK extras by role. The base install supports authors and workers.
-`[controller]` and `[server]` add what each role needs. Tracking and launching
-must each work independently. On a remote machine, give Etude its own
-environment separate from the job's. Processes that must start before
+`[server]` adds the Web and provisioner dependencies. Offline tracking must
+work without it. On a worker machine, give Etude its own environment separate
+from the job's. Processes that must start before
 installation, including rental guardians, use only the standard library.
-An SSH controller installs the controller extra in a separate digest
-environment so the same host can run workers with the base package.
 
 **Consequential actions are explicit.** Spending money, deleting something or
 publishing something is never a side effect of a command that reads as doing
 something else.
 
 **What a command may wait on.** Every command is one of three kinds and says
-which. A read answers from the database, at once, and says how fresh its answer
-is. An ask records what is wanted and returns with an id. Only a wait may
-depend on another machine, and accepts an explicit optional time limit. A command needs only what
-its kind implies: a read must work with no provider key and no network.
+which. A remote read takes one request to Etude Server, makes no provider or
+bucket calls, and says how fresh its answer is. An ask records what is wanted
+and returns with an id where applicable. Only a wait may wait for work on
+another machine, and accepts an explicit optional time limit.
 
 **Measure by counting.** Machine load makes timings unreliable, so tests count
 what matters to a user: calls to a provider, a bucket, SSH and git, database
@@ -309,22 +307,12 @@ journal folder. The process itself is the worker (`etude worker`). Use rent and
 terminate for making and deleting paid machines. A record refers to another by
 its name or id as a plain `str`.
 
-The launcher database changes only through a new SQL file in
-`src/etude/launch/migrations/`, named for what it does and never numbered;
-`docs/dev/launcher.md` ("Writing a migration") shows one. It may change until it merges to main; afterwards it never changes
-(`scripts/check_migrations.py`). Explicit `controller upgrade` advances the one
-operational `launcher.sqlite`. A write command may initialize an absent
-database. Reads never create one, and ordinary opens never migrate or select
-copies. Recovery snapshots are never scheduling inputs.
-Unmerged SQL runs only in explicit empty development fixtures. Expand before
-contracting; destructive changes export facts before commit and name their
-preceding expansion. Release metadata records reader floors, and packaged
-merged-frontier evidence authorizes operational upgrades before release.
-Inserts name their columns. Old row shapes are rewritten by a migration, never
-tolerated in Python, and no second schema definition sits beside the SQL
-files. An older etude may keep writing after an additive release, so new
-columns must read sensibly when empty; journal records a previous release's
-worker writes must still decode, so new fields on them take defaults.
+Etude Server's Postgres schema changes through named Alembic revisions in
+`src/etude/server/migrations/versions/`. Merged revisions are immutable
+(`scripts/check_migrations.py`). Only `etude server upgrade` advances the
+schema. Expand before contracting and preserve old writer behavior when adding
+columns. Inserts name their columns. Migrations rewrite old row shapes. Give
+new journal fields defaults so a previous release's worker can still write them.
 
 Supported Python modules declare a literal `__all__` tuple of locally defined
 names. The author surface in `etude.__all__` lazily re-exports those names.

@@ -7,7 +7,7 @@ import pytest
 
 from etude.cli import main
 from etude.jobs import checkpoint_inputs_for
-from etude.launch.database import upgrade
+from etude.launch.records import Pool
 from etude.reconciler.declarations import read_training_jobs, select_runs
 from etude.records import Clock, Continuation, RunRecord, SourceKey
 from etude.run import declare, run_directories, runs, sync
@@ -15,6 +15,7 @@ from etude.spec import Job, expand_runs
 from etude.storage import DirectoryStorage
 from etude.train.read import read
 from tests.run.storage import MeasuredStorage
+from tests.served import served
 from tests.train.tracking import open_run
 
 
@@ -139,26 +140,28 @@ def test_delivery_keeps_historical_qualified_addresses(tmp_path: Path) -> None:
 def test_queue_status_and_logs_use_the_selected_address(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
-    upgrade(tmp_path / "home", development=True)
-    file = tmp_path / "sweep.py"
-    file.write_text(
-        r"""from etude.jobs import TrainingJob
+    with served(tmp_path, monkeypatch) as server:
+        # A pool with no machine keeps the run queued.
+        server.scheduler.add_pool(Pool(name="parked"))
+        server.scheduler.set_default("parked")
+        file = tmp_path / "sweep.py"
+        file.write_text(
+            r"""from etude.jobs import TrainingJob
 from tests.launch.tasks import Command, RUNTIME, train_command
 from etude.spec import Job
 def training_jobs():
     return [TrainingJob(train=train_command, runtime=RUNTIME, config=Command(command='true'), name=name, seeds=(0, 7), max_hours=1, repo=None) for name in ('small', 'wide')]
 """
-    )
-    assert main(["queue", str(file), "--job", "wide", "--seed", "7"]) == 0
-    assert "sweep/wide@7  new, queued" in capsys.readouterr().out
-    assert main(["status", "sweep/wide@7"]) == 0
-    assert "queued" in capsys.readouterr().out
-    assert main(["logs", "--run", "sweep/wide@7"]) == 0
-    assert main(["queue", str(file), "--job", "wide", "--seed", "7"]) == 0
-    assert "wide@7  queued" in capsys.readouterr().out
-    assert main(["status", "sweep@7"]) == 1
-    assert "no run 'sweep@7'" in capsys.readouterr().err
+        )
+        assert main(["launch", str(file), "--job", "wide", "--seed", "7"]) == 0
+        assert "sweep/wide@7  new, queued" in capsys.readouterr().out
+        assert main(["status", "sweep/wide@7"]) == 0
+        assert "queued" in capsys.readouterr().out
+        assert main(["logs", "--run", "sweep/wide@7"]) == 0
+        assert main(["launch", str(file), "--job", "wide", "--seed", "7"]) == 0
+        assert "wide@7  queued" in capsys.readouterr().out
+        assert main(["status", "sweep@7"]) == 1
+        assert "no run named 'sweep@7'" in capsys.readouterr().err
 
 
 def test_a_job_named_for_its_experiment_keeps_its_qualified_address(tmp_path: Path) -> None:
@@ -284,7 +287,6 @@ def test_local_declarations_need_no_hours_or_git_but_submission_and_smoke_do(
     packaged: bool,
 ) -> None:
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
-    upgrade(tmp_path / "home", development=True)
     file = tmp_path / "sweep.py"
     file.write_text(SELECTION)
     if packaged:
@@ -302,11 +304,11 @@ def test_local_declarations_need_no_hours_or_git_but_submission_and_smoke_do(
     data = read(tmp_path / "home/track", "sweep", "wide@0")
     assert data.rows == 4
     assert all(writer.commit is None for writer in data.writers)
-    for command in ("launch", "queue", "smoke"):
+    for command in ("launch", "smoke"):
         assert main([command, str(file)]) == 1
         assert "needs max_hours" in capsys.readouterr().err
     file.write_text(SELECTION.replace("name=name, seeds=", "max_hours=1, name=name, seeds="))
-    for command in ("launch", "queue", "smoke"):
+    for command in ("launch", "smoke"):
         assert main([command, str(file)]) == 1
         assert "no git checkout" in capsys.readouterr().err
 

@@ -5,24 +5,16 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
-from functools import wraps
+from functools import cache, wraps
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Concatenate
 
 from etude.cache import Content, Fetched
 from etude.carriage import (
     CHECKPOINTS,
-    checkpoint_file,
-    checkpoint_file_name,
+    STORED,
     evaluation_files,
-    note_stored,
     older_saves,
-    purpose,
-    recorded_file,
-    recorded_files,
-    restore_set,
-    resume_file,
     state_pointer,
 )
 from etude.errors import LauncherError
@@ -45,9 +37,10 @@ from etude.launch.source import source_archive
 from etude.launch.storage.download import Download, download
 from etude.launch.storage.files import select_output
 from etude.launch.usage import Transfer
-from etude.out import MEMBERSHIP, OutFiles, recovery
+from etude.out import MEMBERSHIP, OutFiles
 from etude.push import ServerGrantTarget
 from etude.s3 import GRANT_LIMIT, WEEK, Bucket, Grant
+from etude.spec import Input
 from etude.storage_timeout import StorageUnavailable
 from etude.transport import attribute
 
@@ -103,9 +96,18 @@ class BucketJournal:
     version last read, so storage sends its body only when it has changed.
     """
 
-    def __init__(self, storage: Storage, bucket: Bucket) -> None:
+    def __init__(
+        self,
+        storage: Storage,
+        bucket: Bucket,
+        *,
+        source_journal: Callable[[str], BucketJournal] | None = None,
+        input_storage: Callable[[Input], str | None] | None = None,
+    ) -> None:
         self._storage = storage
         self._prefix, self._bucket = storage.prefix, bucket
+        self._source_journal = None if source_journal is None else cache(source_journal)
+        self._input_storage = input_storage
         self._kept: dict[str, bytes] = {}
         # The version last read of each object, by session, most recent last.
         self._versions: OrderedDict[str, dict[str, Fetched]] = OrderedDict()
@@ -123,6 +125,29 @@ class BucketJournal:
     def _run_grant(self, run: str, until: datetime) -> Grant:
         """What a machine may write for one run: everything under its folder."""
         return self._bucket.grant(self._run_prefix(run), until, run)
+
+    def _source(self, work: Work, run: str | None) -> BucketJournal:
+        if run is None or (storage := work.read_from.get(run)) is None:
+            return self
+        return self._journal(storage)
+
+    def _journal(self, storage: str) -> BucketJournal:
+        if self._source_journal is None:
+            raise LauncherError(f"no provisioner storage connection for {storage!r}")
+        return self._source_journal(storage)
+
+    def _input(self, work: Work, given: Input, until: datetime) -> Download:
+        holder = self._source(work, given.run)
+        key = holder._storage.input_key(given, within_run=holder is not self)
+        if key is None and self._input_storage is not None:
+            if source := self._input_storage(given):
+                holder = self if source == self._storage.name else self._journal(source)
+                key = holder._storage.input_key(given)
+        if key is None:
+            key = given.key if given.run is None else holder._run_prefix(given.run) + given.key
+        return Download(
+            url=holder._bucket.get_url(key, until), sha256=given.sha256, size_bytes=given.size_bytes
+        )
 
     def prepare(
         self,
@@ -221,25 +246,9 @@ class BucketJournal:
                     size_bytes=archive.size_bytes,
                 )
             for given in work.inputs:
-                # A run's file is where its folder was carried.
-                key = given.key if given.run is None else self._run_prefix(given.run) + given.key
-                if given.uri is not None:
-                    # Storage.uri uses literal object keys for s3/r2 locators;
-                    # percent signs, question marks and hashes belong to the key.
-                    scheme, _, address = given.uri.partition("://")
-                    bucket, _, source_key = address.partition("/")
-                    if (
-                        scheme in ("s3", "r2")
-                        and bucket == self._bucket.name
-                        and (not self._prefix or source_key.startswith(self._prefix + "/"))
-                    ):
-                        key = source_key
                 # Named by digest, so attempts given the same file share one download.
-                inputs[given.sha256] = Download(
-                    url=self._bucket.get_url(key, until),
-                    sha256=given.sha256,
-                    size_bytes=given.size_bytes,
-                )
+                if given.sha256 not in inputs:
+                    inputs[given.sha256] = self._input(work, given, until)
         return Fetch(sources=sources, inputs=tuple(inputs.values()))
 
     def _restore(self, works: Sequence[Work], until: datetime) -> dict[str, str]:
@@ -248,16 +257,16 @@ class BucketJournal:
         for work in works:
             if not work.resumes:
                 continue
-            folder = self._run_prefix(work.run)
+            holder = self._source(work, work.run)
+            bucket = holder._bucket
+            folder = holder._run_prefix(work.run)
             with attribute(run=work.run, attempt=work.attempt, purpose="control"):
-                listed = [key[len(folder) :] for key in self._bucket.list(folder)]
+                listed = [key[len(folder) :] for key in bucket.list(folder)]
                 # A group can stop before opening its first tournament. Only
                 # training writes checkpoint records at the allocation root.
                 evaluation: set[str] = set()
                 if not any(key.startswith(CHECKPOINTS + "/") for key in listed):
-                    declaration = (
-                        self._bucket.get(folder + "run.json") if "run.json" in listed else None
-                    )
+                    declaration = bucket.get(folder + "run.json") if "run.json" in listed else None
                     if "run.json" in listed and declaration is None:
                         raise StorageUnavailable(
                             "listed run declaration disappeared during restore"
@@ -266,86 +275,11 @@ class BucketJournal:
             for relative in listed:
                 if (
                     relative in evaluation
-                    or relative in ("run.json", MEMBERSHIP)
+                    or relative in ("run.json", MEMBERSHIP, STORED)
                     or relative.startswith(("checkpoints/", "out/"))
                 ):
-                    links[f"{work.run}/{relative}"] = self._bucket.get_url(folder + relative, until)
+                    links[f"{work.run}/{relative}"] = bucket.get_url(folder + relative, until)
         return links
-
-    def held(self, run: str, key: str | None = None) -> dict[str, bytes]:
-        """What a machine without storage needs of a run's folder kept here, by key.
-
-        Staged in a folder on this computer, then given as a host holding it
-        gives it (`etude.carriage.restore_set`, or with `key` `recorded_file`):
-        one listing, the declaration, checkpoint records and out files.
-        A copied checkpoint passes through the verified cache. With `key`,
-        only that file and the checkpoint records are read. Missing or damaged
-        out files raise `StorageUnavailable`; an absent selected checkpoint
-        raises `FileNotFoundError`.
-        """
-        folder = self._run_prefix(run)
-        with TemporaryDirectory() as staging, attribute(run=run, purpose="control"):
-            root = Path(staging)
-            (root / CHECKPOINTS).mkdir()
-            listed = [name[len(folder) :] for name in self._bucket.list(folder)]
-            note_stored(
-                root, [checkpoint_file_name(name) for name in listed if checkpoint_file(name)]
-            )
-            records = [
-                name
-                for name in listed
-                if name.rpartition("/")[0] == CHECKPOINTS and name.endswith(".json")
-            ]
-            for name in records if key is not None else [*records, "run.json"]:
-                if (raw := self._bucket.get(folder + name)) is not None:
-                    (root / name).write_bytes(raw)
-            if key is None:
-                found = recovery(listed, lambda name: self._bucket.get(folder + name))
-                selected, pointers = found.keys, found.pointers
-                if found.membership is not None:
-                    (root / "out").mkdir(exist_ok=True)
-            else:
-                selected, pointers = [key], {}
-            evaluation = (
-                evaluation_files(
-                    listed,
-                    (root / "run.json").read_bytes() if (root / "run.json").is_file() else None,
-                )
-                if key is None
-                else set()
-            )
-            recorded = recorded_files(root)
-            for name in selected:
-                if name not in evaluation and not name.startswith("out/"):
-                    continue
-                with attribute(purpose=purpose(name, recorded)):
-                    raw = pointers[name] if name in pointers else self._bucket.get(folder + name)
-                if raw is None:
-                    raise StorageUnavailable(f"restored file {name} is missing")
-                target = root / name
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(raw)
-            wanted = resume_file(root) if key is None else recorded.get(key)
-            if (
-                wanted is not None
-                and wanted.key in listed
-                and not (root / wanted.key).exists()
-                and (key is not None or not wanted.key.startswith("out/"))
-            ):
-                with attribute(purpose="checkpoint"):
-                    download(
-                        Download(
-                            url=self._bucket.get_url(folder + wanted.key, _grant_expiry()),
-                            sha256=wanted.sha256,
-                            size_bytes=wanted.size_bytes,
-                        ),
-                        root / wanted.key,
-                        send=self._bucket.send,
-                    )
-            return restore_set(root) if key is None else recorded_file(root, key)
-
-    def hold(self, run: str, files: dict[str, bytes]) -> None:
-        """Nothing to keep: a machine of this journal restores the run from storage."""
 
     def _session_versions(self, session_id: str) -> dict[str, Fetched]:
         """What is kept of one session's objects, now its most recently asked about."""

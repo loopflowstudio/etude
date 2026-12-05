@@ -278,7 +278,7 @@ def input_path(session: Path, shared: Path, given: Input) -> Path:
 
     The cache's read-only copy, which the courier holds for the session; else
     content too large for the cache, staged beside the session; else this
-    machine's folder for the input's run, its own or relayed to it.
+    machine's folder for the input's run.
     """
     content = Content(sha256=given.sha256, size_bytes=given.size_bytes)
     held = Cache().held(content)
@@ -643,9 +643,9 @@ class AttemptJournal:
         with stream:
             # Snapshot the end so a noisy producer cannot monopolize publication.
             end = os.fstat(stream.fileno()).st_size
-            if end - self._tail.position > LIMIT:
-                self._tail = ConsoleTail(end - LIMIT)
             tail = self._tail
+            if end - tail.position > LIMIT:
+                tail.skip_to(end - LIMIT)
             stream.seek(tail.position)
             while tail.position < end:
                 chunk = stream.read(min(end - tail.position, 65536))

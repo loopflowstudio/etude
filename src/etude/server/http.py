@@ -25,7 +25,15 @@ from etude.call import validation_message
 from etude.deadline import limit_time, remaining
 from etude.errors import EtudeError, LauncherError, explain, sanitize
 from etude.identity import SAFE_NAME
-from etude.launch.records import ExperimentCeiling, OnDemand, Provider, Storage
+from etude.launch.records import ExperimentCeiling, OnDemand, Pool, Provider, Storage, Target
+from etude.launch.schemas import (
+    LaunchAdmission,
+    LaunchOrder,
+    MachineHeartbeat,
+    ObservationRequest,
+    QuoteRequest,
+    RentalOrder,
+)
 from etude.push import (
     MACHINE_JOIN_ROUTE,
     MAX_FILE_BYTES,
@@ -33,12 +41,10 @@ from etude.push import (
     MAX_MACHINE_REQUEST_BYTES,
     MAX_OBSERVATION_BYTES,
     MAX_QUOTE_REQUEST_BYTES,
-    AttemptExit,
     AttemptGrant,
     AttemptObservation,
     ExperimentGrant,
     MachineGrant,
-    MachineHeartbeat,
     MachineJoinRequest,
     MachineName,
     OperatorGrant,
@@ -46,7 +52,7 @@ from etude.push import (
     run_path,
     split_run_key,
 )
-from etude.server.control import LaunchOrder, PostgresLauncherStore, QuoteRequest, SpendingRefused
+from etude.server.control import PostgresLauncherStore, SpendingRefused
 from etude.server.pages import (
     REPORT_ROUTE,
     Pages,
@@ -60,16 +66,28 @@ from etude.storage_timeout import StorageUnavailable
 
 _DISCONNECTED = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 _MACHINE_ROUTE = re.compile(r"/api/machines/([^/]+)")
+_MACHINE_SOURCE_ROUTE = re.compile(r"/api/machines/([^/]+)/sources/([0-9a-f]{64})")
 _CANCEL_ROUTE = re.compile(r"/runs/([^/]+)/cancel")
 _TERMINATE_ROUTE = re.compile(r"/machines/([^/]+)/terminate")
-_CONFIG_ROUTE = re.compile(r"/api/(storages|providers|ondemands|limits)/([^/]+)")
+_TURN_ROUTE = re.compile(r"/machines/([^/]+)/(off|on)")
+_RENT_ROUTE = re.compile(r"/api/ondemands/([^/]+)/rent")
+_CONFIG_ROUTE = re.compile(r"/api/(storages|providers|ondemands|limits|pools)/([^/]+)")
 _MACHINE_NAME = TypeAdapter(MachineName)
+# Each read answers one request from one snapshot; its query names its filters.
+_READS = {
+    "/api/status": ("status", frozenset()),
+    "/api/runs": ("runs", frozenset({"experiment", "job", "run", "done", "finishing"})),
+    "/api/logs": ("logs", frozenset({"run", "machine", "experiment", "job"})),
+    "/api/outputs": ("outputs", frozenset({"run"})),
+    "/api/usage": ("usage", frozenset({"run", "machine"})),
+    "/api/limits": ("measured_limits", frozenset({"experiment"})),
+    "/api/machines": ("machines", frozenset({"all"})),
+}
 type _GrantKind = type[AttemptGrant] | type[ExperimentGrant] | type[MachineGrant]
 _EVIDENCE_ROUTES: dict[str, tuple[str, int, _GrantKind]] = {
     "/api/experiments": ("experiment", MAX_FILE_BYTES, ExperimentGrant),
     "/api/files": ("file", MAX_FILE_BYTES, AttemptGrant),
     "/api/attempts": ("attempt", MAX_OBSERVATION_BYTES, AttemptGrant),
-    "/api/attempts/exit": ("exit", MAX_OBSERVATION_BYTES, AttemptGrant),
 }
 
 
@@ -84,6 +102,24 @@ def _security_headers(
     if https:
         return (*headers, ("Strict-Transport-Security", "max-age=31536000; includeSubDomains"))
     return headers
+
+
+def _query(target: str) -> dict[str, list[str]]:
+    url = urlsplit(target)
+    query = parse_qs(url.query, keep_blank_values=True, strict_parsing=bool(url.query))
+    unknown = set(query) - _READS.get(url.path, ("", frozenset()))[1]
+    if unknown:
+        raise ValueError(f"unknown query fields: {', '.join(sorted(unknown))}")
+    return query
+
+
+def _one(query: dict[str, list[str]], name: str) -> str | None:
+    values = query.get(name)
+    if values is None:
+        return None
+    if len(values) != 1 or not values[0]:
+        raise ValueError(f"name {name} once")
+    return values[0]
 
 
 class EtudeServer(ThreadingHTTPServer):
@@ -190,13 +226,32 @@ class _ServerHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         path = urlsplit(self.path).path
-        if path == "/api/status":
-            return self._operator("GET", "status")
+        if read := _READS.get(path):
+            return self._operator("GET", read[0])
         if path == "/favicon.ico":
             self.send_response(204)
             self.end_headers()
             return
+        if match := _MACHINE_SOURCE_ROUTE.fullmatch(path):
+            return self._machine_source(unquote(match[1]), match[2])
         self._respond(refresh=False)
+
+    def _machine_source(self, machine: str, digest: str) -> None:
+        """Send a joined machine the source archive one of its open attempts runs."""
+        try:
+            token = self._bearer("missing_server_grant")
+            grant = MachineGrant.verify(token, self.server.store.issuer_key, self.server.origin)
+            if grant.name != machine:
+                raise EtudeError("server_grant_refused", 403)
+            body = self.server.store.machine_source(grant, digest)
+        except EtudeError as error:
+            return self._reply(error.status, error.code)
+        except _DISCONNECTED:
+            raise
+        except Exception as error:
+            print(explain(error), file=sys.stderr, flush=True)
+            return self._reply(503, "Etude Server unavailable.")
+        self._reply(200, body, "application/octet-stream")
 
     def _reply(
         self,
@@ -323,17 +378,26 @@ class _ServerHandler(BaseHTTPRequestHandler):
             return self._operator("POST", "quote", limit=MAX_QUOTE_REQUEST_BYTES)
         if path == "/api/launch":
             return self._operator("POST", "launch", limit=MAX_LAUNCH_REQUEST_BYTES)
+        if path == "/api/observation":
+            return self._operator("POST", "observe", limit=MAX_QUOTE_REQUEST_BYTES)
+        if match := _RENT_ROUTE.fullmatch(path):
+            return self._operator("POST", "rent", unquote(match[1]), limit=MAX_QUOTE_REQUEST_BYTES)
         control_path = path.removeprefix("/api")
         if match := _CANCEL_ROUTE.fullmatch(control_path):
             uid = unquote(match[1])
             if path != control_path:
-                return self._operator("POST", "cancel", uid)
+                return self._operator("POST", "cancel_run", uid)
             return self._browser_control("cancel", uid, run_path(uid))
         if match := _TERMINATE_ROUTE.fullmatch(control_path):
             name = unquote(match[1])
             if path != control_path:
                 return self._operator("POST", "terminate", name)
             return self._browser_control("terminate", name, "/machines")
+        if match := _TURN_ROUTE.fullmatch(control_path):
+            name = unquote(match[1])
+            if path != control_path:
+                return self._operator("POST", match[2], name)
+            return self._browser_control(match[2], name, "/machines")
         if self.path == MACHINE_JOIN_ROUTE:
             return self._join()
         if REPORT_ROUTE.fullmatch(unquote(urlsplit(self.path).path)):
@@ -345,8 +409,16 @@ class _ServerHandler(BaseHTTPRequestHandler):
             return self._reply(404)
         self._write(*route)
 
+    def do_DELETE(self) -> None:  # noqa: N802
+        match = _CONFIG_ROUTE.fullmatch(urlsplit(self.path).path)
+        if match is None or match[1] != "limits":
+            return self._reply(404)
+        self._operator("DELETE", "unset_limit", unquote(match[2]))
+
     def do_PUT(self) -> None:  # noqa: N802
         path = urlsplit(self.path).path
+        if path == "/api/default":
+            return self._operator("PUT", "default", limit=MAX_MACHINE_REQUEST_BYTES)
         if match := _CONFIG_ROUTE.fullmatch(path):
             return self._operator(
                 "PUT", match[1], unquote(match[2]), limit=MAX_MACHINE_REQUEST_BYTES
@@ -434,10 +506,18 @@ class _ServerHandler(BaseHTTPRequestHandler):
                     raise EtudeError("incomplete_server_request", 422)
                 if sha256(data).hexdigest() != grant.sha256:
                     raise EtudeError("server_grant_refused", 403)
-                with store.control(grant=grant, read=action in ("status", "quote")) as control:
+                # Quotes and observations carry structured questions, so they POST a read.
+                read = method == "GET" or action in ("quote", "observe")
+                with store.control(grant=grant, read=read) as control:
                     if limit and self.headers.get_content_type() != "application/json":
                         raise EtudeError("expected_json", 415)
                     result = self._control(control, action, name, data)
+                if isinstance(result, SpendingRefused):
+                    raise result
+                if isinstance(result, LaunchAdmission):
+                    # After commit: the launch may have declared the experiment's report.
+                    for experiment in sorted({run.experiment for run in result.runs}):
+                        store.redraw_experiment(experiment)
         except SpendingRefused as error:
             details = error.limit.model_dump(mode="json", exclude={"estimated", "set_at"})
             return self._reply(
@@ -445,7 +525,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
                 json.dumps(
                     {
                         "code": error.code,
-                        "message": error.limit.explain_refusal(error.ask),
+                        "message": error.detail,
                         **details,
                         "ask_usd": str(error.ask),
                     }
@@ -479,18 +559,64 @@ class _ServerHandler(BaseHTTPRequestHandler):
 
     def _control(
         self, control: PostgresLauncherStore, action: str, name: str, data: bytes
-    ) -> Record | None:
+    ) -> Record | SpendingRefused | None:
         now = datetime.now(UTC)
+        query = _query(self.path)
         match action:
             case "status":
                 return control.control_status(now)
+            case "runs":
+                return control.standings(
+                    now,
+                    experiment=_one(query, "experiment"),
+                    job=_one(query, "job"),
+                    runs=tuple(query.get("run", ())),
+                    done=_one(query, "done") == "1",
+                    finishing=_one(query, "finishing") == "1",
+                )
+            case "logs":
+                return control.run_logs(
+                    now,
+                    run=_one(query, "run"),
+                    machine=_one(query, "machine"),
+                    experiment=_one(query, "experiment"),
+                    job=_one(query, "job"),
+                )
+            case "outputs":
+                run = _one(query, "run")
+                if run is None:
+                    raise ValueError("name run once")
+                return control.run_files(now, run)
+            case "usage":
+                return control.usage(run=_one(query, "run"), machine=_one(query, "machine"))
+            case "measured_limits":
+                return control.measured_limits(now, _one(query, "experiment"))
+            case "machines":
+                return control.machine_statuses(now, ended=_one(query, "all") == "1")
+            case "observe":
+                return control.observe(now, ObservationRequest.model_validate_json(data))
+            case "unset_limit":
+                control.unset_limit(name)
+                return None
+            case "default":
+                target = Target.model_validate_json(data)
+                control.set_default_target(target)
+                return target
             case "cancel":
                 if not SAFE_NAME.fullmatch(name):
                     raise ValueError("invalid run UID")
                 control.request_cancel(name, now)
                 return None
+            case "cancel_run":
+                control.request_cancel(control.run_uid(name), now)
+                return control.standings(now, runs=(name,))
+            case "rent":
+                return control.request_rental(name, RentalOrder.model_validate_json(data), now)
             case "terminate":
                 return control.request_terminate(_MACHINE_NAME.validate_python(name), now)
+            case "off" | "on":
+                control.turn_machine(_MACHINE_NAME.validate_python(name), off=action == "off")
+                return None
             case "quote":
                 return control.quote_request(QuoteRequest.model_validate_json(data), now)
             case "launch":
@@ -510,6 +636,8 @@ class _ServerHandler(BaseHTTPRequestHandler):
             case "ondemands":
                 demand = OnDemand.model_validate({**body, "name": name}, extra="forbid")
                 return control.set_ondemand(demand)
+            case "pools":
+                return control.set_pool(Pool.model_validate({**body, "name": name}, extra="forbid"))
             case "limits":
                 ceiling = ExperimentCeiling.model_validate(
                     {**body, "experiment": name, "set_at": now}, extra="forbid"
@@ -549,13 +677,10 @@ class _ServerHandler(BaseHTTPRequestHandler):
                 if isinstance(grant, ExperimentGrant):
                     self.server.store.accept_experiment(grant, data)
                 elif isinstance(grant, MachineGrant):
-                    self.server.store.record_heartbeat(
+                    reply = self.server.store.record_heartbeat(
                         grant, MachineHeartbeat.model_validate_json(data)
                     )
-                elif evidence == "exit":
-                    if not grant.repair or grant.attempt_number is None:
-                        raise EtudeError("server_repair_grant_required", 403)
-                    self.server.store.accept_exit(grant, AttemptExit.model_validate_json(data))
+                    return self._reply(200, reply.model_dump_json(), "application/json")
                 else:
                     self.server.store.accept_observation(
                         grant, AttemptObservation.model_validate_json(data)

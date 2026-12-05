@@ -35,7 +35,6 @@ if TYPE_CHECKING:
     )
     from etude.reconciler.declarations import push_experiment
     from etude.records import Record
-    from etude.recovery import push_run
     from etude.report import Report, Score
     from etude.spec import Until
     from etude.stopping import Stopped
@@ -76,7 +75,6 @@ __all__ = (
     "continue_from",
     "environment",
     "push_experiment",
-    "push_run",
     "restore",
     "statsdb",
     "track",
@@ -117,7 +115,6 @@ _EXPORTS = {
     "continue_from": "etude.jobs",
     "environment": "etude.eval.match",
     "push_experiment": "etude.reconciler.declarations",
-    "push_run": "etude.recovery",
     "restore": "etude.eval.records",
     "statsdb": "etude.eval.query",
     "track": "etude.train.tracking",

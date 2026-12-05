@@ -10,20 +10,13 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from textwrap import dedent
-from typing import Literal
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from websockets.sync.server import ServerConnection, serve
 
 from etude.aws import Keys
-from etude.cli import main
 from etude.errors import LauncherError
-from etude.jobs import evaluation_group
-from etude.launch import client, database
-from etude.launch.client import _open
-from etude.launch.database import launcher_file, migrations, open_home, upgrade
 from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.executor import Execution, Executor, ProviderService
 from etude.launch.listing import show_availability, show_machines, show_quote
@@ -66,9 +59,10 @@ from etude.launch.worker.courier import Courier
 from etude.launch.worker.courier import run as run_courier
 from etude.records import Outcome
 from etude.s3 import GRANT_LIMIT, Bucket
+from etude.server.control import PostgresLauncherStore
 from etude.spec import Job
 from etude.transport import HTTPReply
-from tests.launch.fake import open_database
+from tests.launch.fake import open_store, quote_runs, stage_archives, submit
 from tests.launch.test_runpod_machines import Storage, released, repository
 
 ENDPOINT = "gpu-l4-s-demo-123456"
@@ -244,7 +238,7 @@ def _scheduler(
     delivery_seconds: float | None = None,
     slots: int = 1,
 ) -> Scheduler:
-    store = open_database(launcher_file(tmp_path))
+    store = open_store()
     place = Place(
         name="evidence", bucket="journal", prefix="etude/launch", provider="s3", region="us-west-2"
     )
@@ -265,7 +259,12 @@ def _scheduler(
         stock_image=False,
         startup_seconds=ColabMachines.startup_seconds,
     )
-    scheduler = Scheduler(store, {"colab": service}, clock=clock)
+    scheduler = Scheduler(
+        store,
+        {"colab": service},
+        clock=clock,
+        stage_sources=stage_archives(store, lambda name: bucket),
+    )
     scheduler.set_provider(
         Provider(
             name=template.provider,
@@ -410,7 +409,8 @@ def test_offer_units_balance_unknown_quote_and_live_provider_updates(
 
     # Quote reports unknown planned cost when usd_per_unit > 0 and rate is observed on assign.
     repo = repository(tmp_path)
-    quote = scheduler.quote(
+    quote = quote_runs(
+        scheduler,
         Job(command="true", repo=str(repo), max_hours=1, max_usd=Decimal("2")).runs(1),
         rent="colab-l4",
     )
@@ -431,7 +431,8 @@ def test_offer_units_balance_unknown_quote_and_live_provider_updates(
     zeroed = scheduler.availability("colab-l4")
     assert zeroed.offer.usd_per_unit == Decimal("0")
     assert zeroed.offer.usd_per_hour == Decimal("0")
-    zero_quote = scheduler.quote(
+    zero_quote = quote_runs(
+        scheduler,
         Job(command="true", repo=str(repo), max_hours=1, max_usd=Decimal("2")).runs(1),
         rent="colab-l4",
     )
@@ -708,7 +709,8 @@ def test_colab_scheduler_lifecycle_updates_cap_and_displays_cu_and_usd(
     assert availability.offer.usd_per_hour is None
 
     repo = repository(tmp_path)
-    run_id = scheduler.launch(
+    run_id = submit(
+        scheduler,
         Job(
             command='test -f train.sh && echo retained > "$ETUDE_OUTPUT_DIR/ok.txt"',
             repo=str(repo),
@@ -717,6 +719,7 @@ def test_colab_scheduler_lifecycle_updates_cap_and_displays_cu_and_usd(
             max_usd=Decimal("0.50"),
         ),
         rent="colab-l4",
+        place=True,
     )[0]
 
     machines = scheduler.machines("colab-l4")
@@ -736,7 +739,7 @@ def test_colab_scheduler_lifecycle_updates_cap_and_displays_cu_and_usd(
     assert attempt.limit_seconds == 9000
     assert attempt.limit_kind == "over_budget"
 
-    show_machines(scheduler, ended=False)
+    show_machines(scheduler.machine_statuses(ended=False))
     listed = capsys.readouterr().out
     assert machines[0].name in listed and "CU (" in listed and "L4" in listed
 
@@ -776,28 +779,26 @@ def test_colab_scheduler_lifecycle_updates_cap_and_displays_cu_and_usd(
         assert scheduler.machines("colab-l4")[0].deleted_at is not None
         assert colab.counts["POST /tun/m/assign"] == 1
         assert colab.counts[f"POST /tun/m/unassign/{ENDPOINT}"] == 1
-        fetched = scheduler.fetch(run_id, "ok.txt", tmp_path / "fetched")
-        assert fetched.read_text() == "retained\n"
+        key = f"etude/launch/{run_id}/attempts/{attempt.id}/ok.txt"
+        assert storage.objects[key] == b"retained\n"
     finally:
         thread.join(timeout=10)
         assert not thread.is_alive()
 
 
 @pytest.mark.parametrize(
-    ("submission", "hours", "outcome"),
+    ("lost_reply", "hours", "outcome"),
     [
-        ("launch", 5.0, "over_budget"),
-        ("queue", 5.0, "over_budget"),
-        ("recovered queue", 5.0, "over_budget"),
-        ("queue", 1.0, "out_of_time"),
-        ("launch", None, "over_budget"),
-        ("queue", None, "over_budget"),
+        (False, 5.0, "over_budget"),
+        (True, 5.0, "over_budget"),
+        (False, 1.0, "out_of_time"),
+        (False, None, "over_budget"),
     ],
 )
 def test_colab_records_the_limit_that_ended_the_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    submission: Literal["launch", "queue", "recovered queue"],
+    lost_reply: bool,
     hours: float | None,
     outcome: Outcome,
 ) -> None:
@@ -819,17 +820,14 @@ def test_colab_records_the_limit_that_ended_the_run(
         max_usd=Decimal("0.50"),
         max_attempts=2,
     )
-    if submission == "launch":
-        (run,) = scheduler.launch(job, rent="colab-l4")
-    else:
-        colab.lost_create_reply = submission == "recovered queue"
-        (run,) = scheduler.queue(job, rent="colab-l4")
-        scheduler.tick()
-        if colab.lost_create_reply:
-            assert not colab.executed
-            colab.lost_create_reply = False
-            scheduler.tick()  # find the assignment whose create reply was lost
-        scheduler.tick()  # deliver the priced work through the inbox
+    colab.lost_create_reply = lost_reply
+    (run,) = submit(scheduler, job, rent="colab-l4")
+    scheduler.tick()
+    if lost_reply:
+        assert not colab.executed
+        colab.lost_create_reply = False
+        scheduler.tick()  # find the assignment whose create reply was lost
+    scheduler.tick()  # deliver the priced work through the inbox
 
     (attempt,) = scheduler.attempts(run)
     (cost,) = scheduler.rentals()
@@ -908,10 +906,10 @@ def test_colab_without_job_hours_reuses_the_same_rental(tmp_path: Path) -> None:
     colab, storage = FakeColab(burn_rate=2.0), Storage()
     scheduler = _scheduler(tmp_path, colab, storage, clock=lambda: now)
     job = Job(command="true", repo=str(repository(tmp_path)), max_usd=Decimal("1.00"))
-    (quoted,) = scheduler.quote(job.runs(), rent="colab-l4").machines
+    (quoted,) = quote_runs(scheduler, job.runs(), rent="colab-l4").machines
     assert quoted.machine is None and quoted.max_usd == 0
     assert colab.counts["POST /tun/m/assign"] == 0
-    (first,) = scheduler.launch(job, rent="colab-l4")
+    (first,) = submit(scheduler, job, rent="colab-l4", place=True)
     (attempt,) = scheduler.attempts(first)
     (cost,) = scheduler.rentals()
     assert cost.rental.deadline == began + timedelta(seconds=GRANT_LIMIT)
@@ -919,7 +917,7 @@ def test_colab_without_job_hours_reuses_the_same_rental(tmp_path: Path) -> None:
 
     now += timedelta(hours=1)
     _finish_colab_job(storage, attempt, began, now, "succeeded")
-    (second,) = scheduler.queue(job, rent="colab-l4")
+    (second,) = submit(scheduler, job, rent="colab-l4")
     scheduler.tick()
     (next_attempt,) = scheduler.attempts(second)
     assert next_attempt.session == attempt.session
@@ -949,14 +947,14 @@ def test_colab_recovers_the_rate_before_giving_its_free_slot_to_a_queued_job(
     )
     repo = str(repository(tmp_path))
     colab.lost_create_reply = True
-    (first,) = scheduler.queue(
-        Job(command="true", repo=repo, max_usd=Decimal("0.50")), rent="colab-l4"
+    (first,) = submit(
+        scheduler, Job(command="true", repo=repo, max_usd=Decimal("0.50")), rent="colab-l4"
     )
     scheduler.tick()
     assert not colab.executed
 
-    (second,) = scheduler.queue(
-        Job(command="true", repo=repo, max_usd=Decimal("0.10")), rent="colab-l4"
+    (second,) = submit(
+        scheduler, Job(command="true", repo=repo, max_usd=Decimal("0.10")), rent="colab-l4"
     )
     colab.lost_create_reply = False
     scheduler.tick()
@@ -969,64 +967,6 @@ def test_colab_recovers_the_rate_before_giving_its_free_slot_to_a_queued_job(
     assert colab.counts["POST /tun/m/assign"] == 1
 
 
-def test_colab_cli_quotes_and_queues_training_and_grouped_evals_without_hours(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    colab, storage = FakeColab(), Storage()
-    scheduler = _scheduler(tmp_path, colab, storage)
-    monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
-    monkeypatch.setattr(client, "default", lambda: scheduler)
-    repo = repository(tmp_path)
-    file = repo / "colab_experiment.py"
-    file.write_text(
-        dedent("""\
-        from decimal import Decimal
-        from pydantic import BaseModel
-        from etude import Code, EvalJob, RoundRobin, TrainingJob
-        from etude.eval.match import environment
-
-        class Config(BaseModel):
-            pass
-
-        def train(config: Config) -> None:
-            pass
-
-        def play(match):
-            return {"scores": [{"seat": 0, "score": 7}]}
-
-        def training_jobs():
-            return TrainingJob(name="base", train=train, config=Config(), max_usd=Decimal("1"))
-
-        def eval_jobs(state):
-            return [
-                EvalJob(
-                    tournament=RoundRobin(name=name, environment=environment("colab"),
-                                          config={"tournament": name}, games=1),
-                    enter=(Code(name="a"), Code(name="b")), play=play,
-                    max_hours=hours, max_usd=Decimal("2"),
-                )
-                for name, hours in (("first", None), ("second", 1))
-            ]
-        """)
-    )
-    args = [str(file), "--rent", "colab-l4", "--source", str(tmp_path / "runs")]
-    assert main(["run", *args, "--quote"]) == 0
-    quote = capsys.readouterr().out
-    assert "colab_experiment/base@0  new, would launch" in quote
-    assert "nothing rented" in quote
-    assert scheduler.runs() == ()
-    assert main(["queue", *args]) == 0
-    training, group = sorted(scheduler.runs(), key=lambda run: run.id)
-    assert training.id == "colab_experiment/base@0"
-    assert training.launch.spec.max_hours is None and training.launch.spec.max_usd == Decimal("1")
-    assert group.launch.spec.max_hours is None and group.launch.spec.max_usd == Decimal("4")
-    assert {spec.definition.name for spec in evaluation_group(group.launch.spec).evaluations} == {
-        "first",
-        "second",
-    }
-    assert colab.counts["POST /tun/m/assign"] == 0
-
-
 @pytest.mark.parametrize("kept", [False, True], ids=["grant", "hold"])
 def test_colab_without_job_hours_retries_after_the_rental_deadline(
     tmp_path: Path, kept: bool
@@ -1036,7 +976,8 @@ def test_colab_without_job_hours_retries_after_the_rental_deadline(
     scheduler = _scheduler(tmp_path, colab, storage, clock=lambda: now)
     if kept:
         scheduler.rent("colab-l4", 2)
-    (run,) = scheduler.queue(
+    (run,) = submit(
+        scheduler,
         Job(command="true", repo=str(repository(tmp_path)), max_usd=Decimal("1"), max_attempts=2),
         rent="colab-l4",
     )
@@ -1074,14 +1015,14 @@ def test_colab_quotes_and_launches_without_job_hours_on_a_priced_hold(tmp_path: 
         template=MachineTemplate(provider="my-colab", gpu="L4"),
     )
     with pytest.raises(LauncherError, match="needs max_usd"):
-        scheduler.queue(Job(command="true"), rent="colab-l4")
+        submit(scheduler, Job(command="true"), rent="colab-l4")
     machine = scheduler.rent("colab-l4", 2)
     job = Job(command="true", repo=str(repository(tmp_path)), max_usd=Decimal("0.10"))
 
-    quote = scheduler.quote(job.runs(), rent="colab-l4")
+    quote = quote_runs(scheduler, job.runs(), rent="colab-l4")
     (quoted,) = quote.machines
     assert quoted.machine == machine and quoted.max_usd == Decimal("0.10")
-    (run,) = scheduler.launch(job, rent="colab-l4")
+    (run,) = submit(scheduler, job, rent="colab-l4", place=True)
     (attempt,) = scheduler.attempts(run)
     assert (attempt.machine, attempt.limit_seconds, attempt.limit_kind) == (
         machine,
@@ -1107,13 +1048,16 @@ def test_colab_manual_rent_respects_max_usd_and_terminate(
     vm_deadline = datetime.fromisoformat(env["ETUDE_DEADLINE"])
     assert abs((vm_deadline - cost.rental.deadline).total_seconds()) < 1.0
 
-    show_machines(scheduler, ended=False)
+    show_machines(scheduler.machine_statuses(ended=False))
     out = capsys.readouterr().out
     assert machine_name in out and "L4" in out and "CU (" in out
     assert colab.counts["POST /tun/m/assign"] == 1
 
-    ended = scheduler.terminate(machine_name)
-    assert ended.deleted_at is not None
+    store = scheduler._store
+    assert isinstance(store, PostgresLauncherStore)
+    store.request_terminate(machine_name, scheduler.now())
+    scheduler.tick()
+    assert store.machine(machine_name).deleted_at is not None
     assert not colab.assigned
     assert colab.counts[f"POST /tun/m/unassign/{ENDPOINT}"] == 1
 
@@ -1128,11 +1072,13 @@ def test_colab_ceiling_exceeded_unassigns_before_booting_kernel(tmp_path: Path) 
         max_usd_per_hour=Decimal("0.15"),  # 1.94 * 0.10 = $0.194/hr > $0.15/hr
     )
     repo = repository(tmp_path)
-    with pytest.raises(LauncherError, match="exceeds ceiling"):
-        scheduler.launch(
-            Job(command="true", repo=str(repo), max_hours=1.0, max_usd=Decimal("1.00")),
-            rent="colab-l4",
-        )
+    (run,) = submit(
+        scheduler,
+        Job(command="true", repo=str(repo), max_hours=1.0, max_usd=Decimal("1.00")),
+        rent="colab-l4",
+        place=True,
+    )
+    assert "exceeds ceiling" in str(scheduler.read(run))
     # Runtime unassigned immediately; no kernel started; zero endpoints held.
     assert not colab.assigned
     assert colab.counts["POST /tun/m/assign"] == 1
@@ -1148,9 +1094,11 @@ def test_colab_multi_attempt_sums_cu_and_marks_estimated_at_zero_usd(tmp_path: P
     scheduler = _scheduler(tmp_path, colab, storage, usd_per_unit=Decimal(0), clock=lambda: now[0])
 
     repo = repository(tmp_path)
-    (run_id,) = scheduler.launch(
+    (run_id,) = submit(
+        scheduler,
         Job(command="true", repo=str(repo), max_hours=2.0, max_usd=Decimal("1.00"), max_attempts=2),
         rent="colab-l4",
+        place=True,
     )
     (first,) = scheduler.attempts(run_id)
     storage.objects[f"etude/launch/sessions/{first.session}/out/receipt"] = b"1"
@@ -1176,67 +1124,6 @@ def test_colab_multi_attempt_sums_cu_and_marks_estimated_at_zero_usd(tmp_path: P
     assert "~1.50 CU ($0.00)" in str(status)
 
 
-def test_colab_cli_configuration_is_offline(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    home = tmp_path / "home"
-    monkeypatch.setenv("ETUDE_HOME", str(home))
-    monkeypatch.delenv("COLAB_OAUTH_TOKEN", raising=False)
-    monkeypatch.delenv("COLAB_ACCESS_TOKEN", raising=False)
-    _open.cache_clear()
-    try:
-        upgrade(home, development=True)
-        assert (
-            main(
-                "storage add evidence --bucket b --prefix p --provider s3 --region us-west-2".split()
-            )
-            == 0
-        )
-        assert main("provider set colab --kind colab --storage evidence".split()) == 0
-        assert "$0/CU" in capsys.readouterr().out
-        account = "provider set colab --kind colab --storage evidence --usd-per-unit".split()
-        assert main([*account, "0.10"]) == 0
-        assert "$0.10/CU" in capsys.readouterr().out
-        assert main([*account, "invalid"]) != 0
-        assert main("ondemand add bad --provider colab --gpu H200".split()) != 0
-        assert main("ondemand add colab-l4 --provider colab --gpu L4 --max 1".split()) == 0
-        capsys.readouterr()
-        assert main(["ondemands"]) == 0
-        out = capsys.readouterr().out
-        assert "colab-l4" in out and "L4 on colab" in out
-        assert "safeguards: provider lifetime, launcher cleanup" in out
-    finally:
-        _open.cache_clear()
-
-
-def test_provider_units_migration_preserves_existing_rows(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    known = migrations()
-    preceding = known[: next(i for i, m in enumerate(known) if m.name == "provider_units")]
-    # Both upgrades stand for merged builds, whatever this branch has yet to merge.
-    monkeypatch.setattr(database, "_merged", lambda: {m.name: m.sha256 for m in known})
-    with monkeypatch.context() as old:
-        old.setattr(database, "migrations", lambda: preceding)
-        upgrade(tmp_path)
-        store = open_home(tmp_path)
-        store.add_storage(
-            Place(name="west", bucket="b", prefix="p", provider="s3", region="us-west-2")
-        )
-        store._db.execute(
-            "INSERT INTO providers(name, kind, registry, storage) VALUES (?, ?, ?, ?)",
-            ("runpod", "runpod", "", "west"),
-        )
-        store._db.commit()
-        store.close()
-    result = upgrade(tmp_path)
-    assert "provider_units" in result.applied
-    store = open_home(tmp_path)
-    saved = store.provider("runpod")
-    assert saved.kind == "runpod" and saved.usd_per_unit is None
-    store.close()
-
-
 def test_kernel_bootstrap_code_is_valid_python() -> None:
     code = _kernel_bootstrap_code(Boot(env={"ETUDE_SESSION": "s1"}, code="print('hi')"))
     compile(code, "<colab-bootstrap>", "exec")
@@ -1257,9 +1144,11 @@ def test_unobserved_burn_rate_reports_unobserved_instead_of_zero_usd(
     colab = RacyColab(burn_rate=2.0)
     scheduler = _scheduler(tmp_path, colab, Storage(), usd_per_unit=Decimal("0.10"))
     repo = repository(tmp_path)
-    (run_id,) = scheduler.launch(
+    (run_id,) = submit(
+        scheduler,
         Job(command="true", repo=str(repo), max_usd=Decimal("1.00")),
         rent="colab-l4",
+        place=True,
     )
     status = scheduler.read(run_id)
     assert status.unit == "cu" and status.units is None and status.estimated is True
@@ -1270,7 +1159,7 @@ def test_unobserved_burn_rate_reports_unobserved_instead_of_zero_usd(
     assert (
         cost.rental.deadline - scheduler.session(attempt.session).planned_at
     ).total_seconds() == GRANT_LIMIT
-    show_machines(scheduler, ended=False)
+    show_machines(scheduler.machine_statuses(ended=False))
     assert "CU rate unobserved" in capsys.readouterr().out
 
 
@@ -1289,7 +1178,8 @@ def test_queued_ceiling_refusal_backs_off_fifteen_minutes_and_formats_limit(
         clock=lambda: now[0],
     )
     repo = repository(tmp_path)
-    (run_id,) = scheduler.queue(
+    (run_id,) = submit(
+        scheduler,
         Job(command="true", repo=str(repo), max_hours=1.0, max_usd=Decimal("1.00")),
         rent="colab-l4",
     )
@@ -1323,9 +1213,11 @@ def test_courier_bounds_packet_deadline_by_trimmed_etude_deadline(
         delivery_seconds=120,
     )
     repo = repository(tmp_path)
-    run_id = scheduler.launch(
+    run_id = submit(
+        scheduler,
         Job(command="true", repo=str(repo), max_hours=5.0, max_usd=Decimal("0.50")),
         rent="colab-l4",
+        place=True,
     )[0]
     env = _bootstrap_env(colab.executed[0])
     vm_deadline = datetime.fromisoformat(env["ETUDE_DEADLINE"])

@@ -204,6 +204,7 @@ def test_https_provider_storage_and_log_publication(
 
 def test_wss_kernel_execution(tls_server: ssl.SSLContext) -> None:
     received: list[str] = []
+    client_done = threading.Event()
 
     def kernel(channel: ServerConnection) -> None:
         message = json.loads(channel.recv(timeout=5))
@@ -217,6 +218,8 @@ def test_wss_kernel_execution(tls_server: ssl.SSLContext) -> None:
                 }
             )
         )
+        # A real kernel keeps the channel open after acknowledging a cell.
+        client_done.wait()
 
     with serve(kernel, "127.0.0.1", 0, ssl=tls_server) as server:
         thread = threading.Thread(target=server.serve_forever)
@@ -233,5 +236,6 @@ def test_wss_kernel_execution(tls_server: ssl.SSLContext) -> None:
                         execute_in_kernel(url, "fixture", "test-kernel", "print(1)")
                     assert received == []
         finally:
+            client_done.set()
             server.shutdown()
             thread.join()

@@ -251,6 +251,17 @@ def test_default_filled_stored_run_json_still_decodes() -> None:
     assert record.name == "r"
 
 
+def test_retained_submission_reads_without_its_obsolete_queued_flag() -> None:
+    body = {
+        "id": "pilot/r",
+        "experiment": "pilot",
+        "submission": {"spec": {"command": "train"}, "rent": "gpu", "queued": True},
+    }
+    record = RunRecord.model_validate(body)
+    assert record.launch.rent == "gpu"
+    assert "queued" not in record.launch.model_dump()
+
+
 @pytest.mark.parametrize(
     "body",
     [

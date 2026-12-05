@@ -75,7 +75,7 @@ worker pool size. Local `etude eval` and rental targets (`--gpu` or `--rent`,
 with `max_usd` set) can run with `max_hours` omitted. Set a positive, finite
 `max_hours` for owned pools (`--pool`, including combined `--pool` and
 `--rent`) because owned machines have no rental deadline. Supply `max_hours`
-or `max_usd` for `etude check`, `etude launch`, `etude queue` and `etude smoke`.
+or `max_usd` for `etude check`, `etude launch` and `etude smoke`.
 See [Dollar-only jobs](launcher.md#dollar-only-jobs). Compatible jobs share
 compute automatically. See [Grouping and shared matches](#grouping-and-shared-matches).
 
@@ -224,8 +224,8 @@ play omitted stays empty for that match.
 
 Tournaments in the same experiment and environment share matches. A queued or
 running worker records its own tournament. When another tournament covers the
-whole schedule, the controller can record it after submitting launches or
-finishing local play. The controller prints `recorded` for each record it writes.
+whole schedule, the CLI can record it after Etude Server admits the launches or
+after local play finishes. The CLI prints `recorded` for each record it writes.
 If a write fails, the command still prints the submitted run addresses.
 `--quote` leaves storage untouched.
 
@@ -602,18 +602,6 @@ Export the default report for a script-driven evaluation by experiment name:
 ```sh
 uv run etude report --experiment prototype --open
 ```
-
-To see the results in the [Etude Server](tracking.md#etude-server), set
-`ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` and push the finished eval run after
-the `with` block:
-
-```python
-etude.push_run(root=run.root)
-```
-
-You can also push any retained run directory from the command line with
-`uv run etude push run --root PATH`. The server serves the default report at
-`/experiments/prototype/report`.
 
 Use `checkpoint=` for one benchmark checkpoint or `enter=` for round-robin
 entrants. These calls plan from the supplied players. With `resume=True`,

@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
-from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from email import policy
 from email.parser import BytesParser
@@ -24,7 +23,7 @@ from etude.launch.worker.courier import Courier
 from etude.s3 import Bucket, Grant, PostForm
 from etude.storage_timeout import StorageUnavailable
 from etude.transport import HTTPReply, attribute, emit, observe
-from tests.launch.fake import open_database
+from tests.launch.fake import open_store
 from tests.launch.test_runpod_machines import Storage
 
 
@@ -154,14 +153,14 @@ def test_transfer_retention_runs_on_the_invoking_database_thread_with_its_deadli
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "cache"))
     files = _Files()
     courier, outputs = _courier(tmp_path, files)
-    with closing(open_database(tmp_path / "owner.sqlite")) as database:
-        with (
-            limit_time(60),
-            attribute(session="session", run="study", attempt="a1"),
-            observe(database.retain_transfer_json),
-        ):
-            courier._put_outputs(outputs, "study", "a1")
-        events = database.transfers()
+    database = open_store()
+    with (
+        limit_time(60),
+        attribute(session="session", run="study", attempt="a1"),
+        observe(database.retain_transfer_json),
+    ):
+        courier._put_outputs(outputs, "study", "a1")
+    events = database.usage().events
     assert len(events) == 4 and all(event.completed for event in events)
     assert all(
         (event.session, event.run, event.attempt) == ("session", "study", "a1") for event in events

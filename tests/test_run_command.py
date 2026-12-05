@@ -3,40 +3,33 @@
 import shlex
 import subprocess
 import sys
-from collections.abc import Mapping
-from contextlib import nullcontext
-from dataclasses import dataclass
+from collections.abc import Iterator
+from datetime import UTC, datetime, tzinfo
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Self
 
 import pytest
 
 from etude.cli import main
+from etude.errors import EtudeError
 from etude.jobs import evaluation_group, hold_group
-from etude.launch import client, database, remote_controller
-from etude.launch.database import Database, launcher_file, migrations
+from etude.launch import client
 from etude.launch.logs import snapshot_stream
-from etude.launch.provisioner.providers.ec2.api import EC2API, EC2Offer
-from etude.launch.provisioner.providers.runpod.api import RunPodAPI
-from etude.launch.records import GPU, LogStream, MachineTemplate, Offer, OnDemand
-from etude.launch.scheduler.loop import Reach, Scheduler
+from etude.launch.records import LogStream, Offer, OnDemand, Provider, Session
 from etude.launch.schemas import Observation
 from etude.spec import Job
-from etude.storage import DirectoryStorage
+from etude.storage import DirectoryStorage, Storage, storage_from_uri
 from etude.storage_timeout import StorageUnavailable
 from tests.launch.counting import Counting
-from tests.launch.fake import L4, Bench, Clock, FakeService, bench
+from tests.launch.fake import L4, Bench, bench, set_ceiling, submit
+from tests.launch.test_source import git
+from tests.postgres import fresh_database
+from tests.served import operating, served
 from tests.train.tracking import open_run
 
 PROTOTYPE = Path(__file__).resolve().parents[1] / "examples" / "prototype.py"
-
-
-@pytest.fixture(autouse=True)
-def _merged_migrations(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Commands here initialize fresh homes; a branch's own migration counts as merged.
-    # Provenance refusal is covered in tests/launch/test_migrations.py.
-    monkeypatch.setattr(database, "_merged", lambda: {m.name: m.sha256 for m in migrations()})
 
 
 def _coin_recipe(*, declared: bool = True) -> str:
@@ -95,22 +88,47 @@ def eval_jobs(state):
 )
 
 
-def _rental(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Bench, list[str]]:
+def _pace_rental(b: Bench, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Let the provisioner run when the laptop pauses between HTTP polls.
+    def advance(seconds: float) -> None:
+        b.run(seconds)
+        b.store.record_provisioner_pass(b.clock(), b.scheduler.placement_waits())
+
+    timer = SimpleNamespace(monotonic=lambda: b.clock().timestamp(), sleep=advance)
+
+    class ServerTime(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> Self:
+            return cls.fromtimestamp(b.clock().timestamp(), tz)
+
+    monkeypatch.setattr("etude.server.http.datetime", ServerTime)
+    monkeypatch.setattr("etude.reconciler.complete.time", timer)
+    monkeypatch.setattr("etude.launch.client.time", timer)
+    monkeypatch.setattr("etude.deadline.time", timer)
+
+
+@pytest.fixture
+def rental(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[Bench, list[str]]]:
     file = tmp_path / "attached.py"
     file.write_text(FILE)
-    b = bench(tmp_path, max_machines=1)
+    b = bench(max_machines=1)
+    b.clock.now = datetime.now(UTC)
     b.service.seconds = 2
     b.service.finish_seconds = 5
-    clock = SimpleNamespace(monotonic=lambda: b.clock().timestamp(), sleep=b.clock.advance)
-    monkeypatch.setattr("etude.reconciler.complete.time", clock)
-    monkeypatch.setattr("etude.deadline.time", clock)
-    monkeypatch.setattr(client, "_client", lambda: b.scheduler)
-    monkeypatch.setattr(client, "default", lambda: b.scheduler)
-    monkeypatch.setattr(client, "standing", b.scheduler.standing)
-    monkeypatch.setattr(client, "retained_scheduler", lambda: nullcontext(b.scheduler))
-    monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
+    _pace_rental(b, monkeypatch)
+    stored = b.store.storage("test")
+    assert b.store.record_ondemand_offer(b.store.ondemand("l4"), b.service.offer(), b.clock())
+
+    def open_records(uri: str | Path, *, region: str | None = None) -> Storage:
+        if uri == stored.uri:
+            assert region == stored.region
+            return DirectoryStorage(tmp_path / "delivery")
+        return storage_from_uri(uri, region=region)
+
+    monkeypatch.setattr("etude.storage.storage_from_uri", open_records)
     monkeypatch.chdir(tmp_path)
-    return b, [str(file), "--rent", "l4", "--source", str(tmp_path / "source")]
+    with operating(b.url, monkeypatch):
+        yield b, [str(file), "--rent", "l4", "--source", str(tmp_path / "source")]
 
 
 def test_run_trains_and_evaluates_without_a_launcher(
@@ -132,7 +150,6 @@ def test_run_trains_and_evaluates_without_a_launcher(
     assert "8 played" in out
     assert shlex.split(out.splitlines()[-1]) == ["report:", "etude", "report", str(file), "--open"]
     assert not (home / "track/reports/prototype.html").exists()
-    assert not (home / "launcher.sqlite").exists()
     assert main(["run", str(file)]) == 0
     assert "eval prototype: nothing to play" in capsys.readouterr().out
 
@@ -289,7 +306,6 @@ def test_local_source_keeps_training_and_eval_with_the_other_seeds(
     assert (records / "local_seeds/coin@1/run.json").is_file()
     assert not (records / "reports/local_seeds.html").exists()
     assert not (home / "track").exists()
-    assert not launcher_file(home).exists()
     assert main(args) == 1
     assert "eval prediction: nothing to play" in capsys.readouterr().out
 
@@ -509,10 +525,46 @@ def test_local_run_cannot_detach(tmp_path: Path, capsys: pytest.CaptureFixture[s
     assert "--detach needs --gpu, --rent or --pool" in capsys.readouterr().err
 
 
-def test_configured_detach_submits_once_and_wait_finishes_the_rental(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_attached_run_streams_a_joined_hosts_console(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command_python: str,
 ) -> None:
-    b, args = _rental(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init")
+    git(repo, "config", "user.name", "Fixture")
+    git(repo, "config", "user.email", "fixture@example.test")
+    git(repo, "remote", "add", "origin", str(repo))
+    file = repo / "joined_console.py"
+    file.write_text(
+        "from etude.jobs import TrainingJob\n"
+        "from etude.spec import Runtime\n"
+        "from tests.launch.tasks import Command, train_command\n"
+        "def training_jobs():\n"
+        "    return TrainingJob(name='hello', train=train_command, "
+        f"runtime=Runtime(python={command_python!r}), repo={str(repo)!r}, "
+        "config=Command(command='echo joined-worker-output'), max_hours=1)\n"
+    )
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "Joined console fixture")
+    with served(tmp_path, monkeypatch) as live:
+        assert main(["run", str(file), "--pool", "local", "--timeout", "30"]) == 0
+        output = capsys.readouterr().out
+        assert output.count("joined_console/hello@0 | joined-worker-output\n") == 1
+        assert "joined_console/hello@0  done: succeeded" in output
+        assert f"server: {live.url}/experiments/joined_console/report" in output
+        (row,) = live.scheduler.standing("joined_console")
+        assert row.status.machine == "local-host"
+
+
+def test_configured_detach_submits_once_and_wait_finishes_the_rental(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    rental: tuple[Bench, list[str]],
+) -> None:
+    b, args = rental
     file = Path(args[0]).rename(tmp_path / "file with spaces.py")
     args[0] = str(file)
     command = ["run", *args, "--experiment", "attached", "--seeds", "2"]
@@ -528,25 +580,60 @@ def test_configured_detach_submits_once_and_wait_finishes_the_rental(
     assert "until their deadlines" in output
     assert "report: " not in output
     rows = b.scheduler.standing("attached")
-    assert [row.status.phase for row in rows] == ["setting_up", "queued"]
-    assert b.service.creates == 1
+    assert [row.status.phase for row in rows] == ["queued", "queued"]
+    assert b.service.creates == 0
     calls = b.service.calls.copy()
     assert main([*command, "--detach"]) == 75
     assert b.service.calls == calls
     assert len(b.scheduler.standing("attached")) == 2
-    assert main(["wait", "--experiment", "attached"]) == 0
+    assert main(["wait", "--experiment", "attached", "--timeout", "90"]) == 0
     assert all(row.status.rental_ended for row in b.scheduler.standing("attached"))
     assert len(b.scheduler.standing("attached")) == 2
 
 
+@pytest.mark.parametrize("selected", [False, True], ids=["all", "experiment"])
+def test_wait_times_out_during_cleanup_without_cancelling_work(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    rental: tuple[Bench, list[str]],
+    selected: bool,
+) -> None:
+    b, args = rental
+    Path(args[0]).write_text(TRAINING)
+    assert main(["run", *args, "--detach"]) == 75
+    b.run(0)
+
+    def defer_finish(session: Session, at: datetime) -> None:
+        pass
+
+    with monkeypatch.context() as patch:
+        if not selected:
+            # Let the unscoped wait land between the final outcome and the finish request.
+            patch.setattr(b.store, "record_finish", defer_finish)
+        b.run(b.service.seconds)
+
+    (finished,) = b.scheduler.standing("attached")
+    assert finished.status.outcome == "succeeded" and finished.status.rental_ended is False
+    (session,) = b.store.sessions()
+    assert (session.finish_requested_at is not None) == selected
+
+    command = ["wait", *(("--experiment", "attached") if selected else ())]
+    assert main([*command, "--timeout", "1"]) == 1
+    assert "time limit reached" in capsys.readouterr().err
+    assert b.scheduler.standing("attached") == (finished,)
+    assert main([*command, "--timeout", "20"]) == 0
+    (deleted,) = b.scheduler.standing("attached")
+    assert deleted.status.rental_ended is True
+    assert deleted.record.launch.cancel_requested_at is None
+
+
 @pytest.mark.parametrize("timeout", [1, 60], ids=["deadline-expires", "slot-frees"])
 def test_detach_waits_for_rental_deletion_before_its_first_pass(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     timeout: int,
+    rental: tuple[Bench, list[str]],
 ) -> None:
-    b, args = _rental(tmp_path, monkeypatch)
+    b, args = rental
     Path(args[0]).write_text(TRAINING)
     assert main(["launch", *args]) == 0
     b.run(0)
@@ -570,6 +657,8 @@ def test_detach_waits_for_rental_deletion_before_its_first_pass(
         assert "attached: detached" in output
         assert rows[0].status.rental_ended is True
         assert rows[1].record.id == "attached/base@1" and not rows[1].status.done
+        assert b.service.creates == 1
+        assert main(["wait", rows[1].record.id, "--timeout", "90"]) == 0
         assert b.service.creates == 2 and b.service.most_live == 1
 
 
@@ -577,15 +666,15 @@ def test_detach_waits_for_rental_deletion_before_its_first_pass(
     "selection", [(), ("--job", "base", "--seed", "1", "--resume", "--until", "updates=4")]
 )
 def test_automatic_detach_leaves_pool_active_work_without_submitting(
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     selection: tuple[str, ...],
+    rental: tuple[Bench, list[str]],
 ) -> None:
-    b, args = _rental(tmp_path, monkeypatch)
+    b, args = rental
     file, _, _, _, directory = args
     Path(file).write_text(TRAINING)
-    b.scheduler.add_machine("shared", "owned")
+    b.join("shared")
     assert main(["launch", file, "--pool", "shared", "--source", directory]) == 0
     (before,) = b.scheduler.standing("attached")
     assert not before.status.done and before.record.launch.pool == "shared"
@@ -611,9 +700,12 @@ def test_automatic_detach_leaves_pool_active_work_without_submitting(
 
 
 def test_configured_rental_uses_its_own_storage_and_leaves_a_stored_limit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    rental: tuple[Bench, list[str]],
 ) -> None:
-    b, args = _rental(tmp_path, monkeypatch)
+    b, args = rental
     (stored,) = b.scheduler.storages()
     records = {(stored.uri, stored.region): DirectoryStorage(tmp_path / "delivery")}
     monkeypatch.setattr(
@@ -621,17 +713,11 @@ def test_configured_rental_uses_its_own_storage_and_leaves_a_stored_limit(
         lambda uri, *, region=None: records[uri, region],
     )
     monkeypatch.setenv("ETUDE_STORAGE", "r2://unrelated/bucket")
-    ceiling = b.scheduler.set_limit("attached", Decimal(1))
+    ceiling = set_ceiling(b.scheduler, "attached", Decimal(1))
     command = ["run", *args[:-2]]
     assert main([*command, "--quote"]) == 0
     assert "would launch" in capsys.readouterr().out
-    assert b.scheduler.limit("attached") == ceiling
-    b.service.refuse = 1
-    assert main(command) == 1
-    assert "no capacity" in capsys.readouterr().err
-    assert b.scheduler.standing("attached") == ()
-    assert b.scheduler.limit("attached") == ceiling
-
+    assert b.store.measured_limits(b.clock(), "attached").limits[0] == ceiling
     assert main([*command, "--detach"]) == 75
     (reattach,) = [
         line.removeprefix("continue with ")
@@ -639,11 +725,12 @@ def test_configured_rental_uses_its_own_storage_and_leaves_a_stored_limit(
         if line.startswith("continue with ")
     ]
     assert shlex.split(reattach) == ["etude", *command]
-    assert (limit := b.scheduler.limit("attached")) is not None
+    assert (limit := b.store.measured_limits(b.clock(), "attached").limits[0]) is not None
     assert limit.max_usd == limit.committed_usd == 1
     assert limit.set_at == ceiling.set_at
-    assert b.service.creates == 2
-    assert main(["wait", "--experiment", "attached"]) == 0
+    assert b.service.creates == 0
+    assert main(["wait", "--experiment", "attached", "--timeout", "90"]) == 0
+    assert b.service.creates == 1
 
 
 @pytest.mark.parametrize("mode", ["run", "refused-seed", "launch-wait"])
@@ -652,8 +739,9 @@ def test_run_streams_and_waits_for_a_second_rental_after_delayed_cleanup(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     mode: str,
+    rental: tuple[Bench, list[str]],
 ) -> None:
-    b, args = _rental(tmp_path, monkeypatch)
+    b, args = rental
     if mode == "refused-seed":
         file = Path(args[0])
         file.write_text(
@@ -680,7 +768,7 @@ def test_run_streams_and_waits_for_a_second_rental_after_delayed_cleanup(
             work = next(
                 w for w, _ in b.service.sessions[session].work() if w.attempt == progress.attempt
             )
-            record = b.scheduler.record(work.run)
+            record = b.scheduler._store.run(work.run)
             if record.launch.spec.name == "base":
                 with open_run(
                     experiment="attached",
@@ -703,7 +791,7 @@ def test_run_streams_and_waits_for_a_second_rental_after_delayed_cleanup(
         if mode == "launch-wait":
             for _ in range(2):
                 assert main(["launch", *args]) == 0
-                assert main(["wait"]) == 0
+                assert main(["wait", "--timeout", "90"]) == 0
         else:
             assert main(["run", *args]) == int(mode == "refused-seed")
     counts = counting.snapshot()
@@ -713,22 +801,12 @@ def test_run_streams_and_waits_for_a_second_rental_after_delayed_cleanup(
     assert b.service.most_live == 1
     assert len(delivered) == 2
     assert all(item.status.rental_ended for item in b.scheduler.standing("attached"))
-    billing_requests = 1 if mode == "launch-wait" else 0
-    assert len(b.service.billing_requests) == billing_requests
-    assert (counts.provider, counts.bucket, counts.ssh) == (20 + billing_requests, 32, 0)
+    assert (counts.provider, counts.bucket, counts.ssh) == (17, 26, 0)
     if mode == "launch-wait":
         return
     assert output.count("attached/base@0 | log of ") == 1
-    assert "eval duel: 1 new, 0 running, 0 failed, running attached/evals-" in output
-    assert shlex.split(output.splitlines()[-1]) == [
-        "report:",
-        "etude",
-        "report",
-        Path(args[0]).name,
-        "--source",
-        str(root),
-        "--open",
-    ]
+    assert "eval duel: 1 new, 0 running, 0 failed, queued attached/evals-" in output
+    assert output.splitlines()[-1].endswith("/experiments/attached/report")
     assert "rented machines deleted" in output
     assert not (root / "reports/attached.html").exists()
     if mode == "refused-seed":
@@ -743,15 +821,16 @@ def test_run_streams_and_waits_for_a_second_rental_after_delayed_cleanup(
 
 
 def test_cli_shows_subcent_spend_when_a_late_finish_revises_the_estimate(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    capsys: pytest.CaptureFixture[str],
+    rental: tuple[Bench, list[str]],
 ) -> None:
-    b, args = _rental(tmp_path, monkeypatch)
+    b, args = rental
     Path(args[0]).write_text(TRAINING)
     b.service.seconds = 18
     b.service.finish_seconds = 24
-    b.scheduler.set_limit("attached", Decimal(1))
-    monkeypatch.setattr("etude.launch.cli.default", lambda: b.scheduler)
+    set_ceiling(b.scheduler, "attached", Decimal(1))
     assert main(["launch", *args]) == 0
+    b.run(0)
     b.run(1)
     b.clock.advance(34)  # The job has finished, but the launcher has not seen it yet.
     run = "attached/base@0"
@@ -767,23 +846,25 @@ def test_cli_shows_subcent_spend_when_a_late_finish_revises_the_estimate(
     output = capsys.readouterr().out
     assert f"{run}  running, ~$0.00574, machine" in output
     assert f"{run}  done: succeeded, ~$0.00295, machine" in output
-    assert "attached: ~$0.00295 of $1.00 committed, rented machines deleted" in output
+    assert "attached: ~$0.00983 of $1.00 committed, rented machines deleted" in output
     assert main(["status", run]) == 0
     assert "done: succeeded, ~$0.00295, machine" in capsys.readouterr().out
     assert main(["machines", "--all"]) == 0
-    assert "~$0.00967" in capsys.readouterr().out  # The rental ended at 59 seconds.
+    assert "~$0.00983" in capsys.readouterr().out  # The rental includes cleanup.
     assert main(["limits"]) == 0
-    assert "attached  ~$0.00295 of $1.00 committed" in capsys.readouterr().out
+    assert "attached  ~$0.00983 of $1.00 committed" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("during_training", [False, True], ids=["admission", "queued"])
+@pytest.mark.parametrize(
+    "during_training", [False, True], ids=["after-training", "during-training"]
+)
 def test_run_reports_an_underfunded_eval_after_training_cleanup(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     during_training: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    rental: tuple[Bench, list[str]],
 ) -> None:
-    b, args = _rental(tmp_path, monkeypatch)
+    b, args = rental
     file = Path(args[0])
     text = FILE.replace(
         "play=play, repo=None, max_hours=1, max_usd=Decimal(1)",
@@ -800,24 +881,24 @@ def test_run_reports_an_underfunded_eval_after_training_cleanup(
     rows = b.scheduler.standing("attached")
     assert rows[0].status.rental_ended
     assert b.service.creates == 1
-    if during_training:
-        assert "queued attached/evals-" in output.out
-        assert len(rows) == 2 and rows[1].status.phase == "queued"
-        assert f"etude cancel {rows[1].record.id}" in output.err
-    else:
-        assert len(rows) == 1
+    assert "queued attached/evals-" in output.out
+    assert len(rows) == 2 and rows[1].status.phase == "queued"
+    assert f"etude cancel {rows[1].record.id}" in output.err
 
 
 def test_run_waits_for_a_rental_occupied_by_another_experiment(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    capsys: pytest.CaptureFixture[str],
+    rental: tuple[Bench, list[str]],
 ) -> None:
-    b, args = _rental(tmp_path, monkeypatch)
+    b, args = rental
     Path(args[0]).write_text(TRAINING)
     b.service.seconds = 15
-    (other,) = b.scheduler.launch(
-        Job(command="true", experiment="other", max_hours=1, max_usd=Decimal(1)), rent="l4"
+    (other,) = submit(
+        b.scheduler,
+        Job(command="true", experiment="other", max_hours=1, max_usd=Decimal(1)),
+        rent="l4",
     )
-    assert main(["queue", *args]) == 0
+    assert main(["launch", *args]) == 0
     capsys.readouterr()
     assert main(["run", *args, "--timeout", "90"]) == 0
     assert b.scheduler.read(other).outcome == "succeeded"
@@ -829,15 +910,17 @@ def test_run_waits_for_a_rental_occupied_by_another_experiment(
 
 
 def test_run_waits_for_a_busy_pool_when_the_rental_fallback_is_disabled(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    capsys: pytest.CaptureFixture[str],
+    rental: tuple[Bench, list[str]],
 ) -> None:
-    b, args = _rental(tmp_path, monkeypatch)
+    b, args = rental
     Path(args[0]).write_text(TRAINING)
-    b.scheduler.add_machine("shared", "owned")
+    b.join("shared")
     b.scheduler.set_ondemand_max("l4", 0)
-    b.scheduler.launch(Job(command="true", experiment="other", max_hours=1), pool="shared")
+    submit(b.scheduler, Job(command="true", experiment="other", max_hours=1), pool="shared")
+    b.run(0)
     args.extend(("--pool", "shared"))
-    assert main(["queue", *args]) == 0
+    assert main(["launch", *args]) == 0
     capsys.readouterr()
     assert main(["run", *args, "--timeout", "1300"]) == 0
     (row,) = b.scheduler.standing("attached")
@@ -849,15 +932,19 @@ def test_run_waits_for_a_busy_pool_when_the_rental_fallback_is_disabled(
 
 
 def test_run_waits_through_a_spot_capacity_backoff(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    capsys: pytest.CaptureFixture[str],
+    rental: tuple[Bench, list[str]],
 ) -> None:
-    b, args = _rental(tmp_path, monkeypatch)
+    b, args = rental
     Path(args[0]).write_text(TRAINING)
     b.scheduler.add_ondemand(OnDemand(name="spot", template=L4.model_copy(update={"spot": True})))
     args[2] = "spot"
-    assert main(["queue", *args]) == 0
+    assert main(["launch", *args]) == 0
     b.service.refuse = 1
     b.scheduler.tick()
+    capsys.readouterr()
+    assert main(["status", "attached/base@0"]) == 0
+    assert "queued (provider refused: no capacity)" in capsys.readouterr().out
     assert main(["run", *args, "--timeout", "120"]) == 0
     (row,) = b.scheduler.standing("attached")
     assert row.status.outcome == "succeeded" and row.status.rental_ended
@@ -867,12 +954,33 @@ def test_run_waits_through_a_spot_capacity_backoff(
     assert "cancel with" not in out.err
 
 
-def test_run_exits_when_its_queued_rental_is_disabled(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("enable", [False, True], ids=["stays-blocked", "next-pass-places"])
+def test_run_checks_a_fresh_provisioner_pass_before_reporting_a_block(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    rental: tuple[Bench, list[str]],
+    enable: bool,
 ) -> None:
-    b, args = _rental(tmp_path, monkeypatch)
-    assert main(["queue", *args]) == 0
+    b, args = rental
+    Path(args[0]).write_text(TRAINING)
+    assert main(["launch", *args]) == 0
     b.scheduler.set_ondemand_max("l4", 0)
+    b.run(0)
+    b.store.record_provisioner_pass(b.clock(), b.scheduler.placement_waits())
+    if enable:
+        step = b.run
+
+        def enable_on_pause(seconds: float) -> None:
+            if b.store.ondemand("l4").max_machines == 0:
+                b.scheduler.set_ondemand_max("l4", 1)
+            step(seconds)
+
+        monkeypatch.setattr(b, "run", enable_on_pause)
+        assert main(["run", *args, "--timeout", "90"]) == 0
+        (run,) = b.scheduler.standing("attached")
+        assert run.status.outcome == "succeeded" and run.status.rental_ended is True
+        return
+
     assert main(["run", *args, "--timeout", "90"]) == 1
     assert b.service.creates == 0
     out = capsys.readouterr()
@@ -882,13 +990,13 @@ def test_run_exits_when_its_queued_rental_is_disabled(
 
 @pytest.mark.parametrize(("elapsed", "status"), [(0, 1), (2, 75)], ids=["outage", "expiry"])
 def test_run_distinguishes_a_storage_failure_from_caller_expiry(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     elapsed: int,
     status: int,
+    monkeypatch: pytest.MonkeyPatch,
+    rental: tuple[Bench, list[str]],
 ) -> None:
-    b, args = _rental(tmp_path, monkeypatch)
+    b, args = rental
 
     def unavailable(storage: DirectoryStorage, prefix: str) -> dict[str, str]:
         b.clock.advance(elapsed)
@@ -906,9 +1014,12 @@ def test_run_distinguishes_a_storage_failure_from_caller_expiry(
 
 
 def test_run_timeout_keeps_work_and_reattachment_does_not_cancel_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    rental: tuple[Bench, list[str]],
 ) -> None:
-    b, args = _rental(tmp_path, monkeypatch)
+    b, args = rental
     alias = tmp_path / "alias.py"
     alias.symlink_to(args[0])
     args[0] = str(alias)
@@ -919,7 +1030,8 @@ def test_run_timeout_keeps_work_and_reattachment_does_not_cancel_it(
     assert f"etude run {args[0]} --rent l4 --source {args[-1]} --seeds 2" in first
     assert "unfinished: attached/base@0, attached/base@1" in first
     assert len(b.scheduler.runs()) == 2
-    assert b.service.creates == 1
+    assert b.service.creates == 0
+    b.run(0)
 
     def interrupt(seconds: float) -> None:
         raise KeyboardInterrupt
@@ -932,9 +1044,11 @@ def test_run_timeout_keeps_work_and_reattachment_does_not_cancel_it(
 
 
 def test_run_interrupt_cancels_only_its_own_admissions(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    rental: tuple[Bench, list[str]],
 ) -> None:
-    b, args = _rental(tmp_path, monkeypatch)
+    b, args = rental
     Path(args[0]).write_text(TRAINING)
     b.service.seconds = 300
     assert main(["launch", *args]) == 0
@@ -960,12 +1074,13 @@ def test_run_interrupt_cancels_only_its_own_admissions(
 
 @pytest.mark.parametrize("setup_failure", [False, True], ids=["job", "setup"])
 def test_run_resume_streams_only_new_attempts_after_a_failure(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     setup_failure: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    rental: tuple[Bench, list[str]],
 ) -> None:
-    b, args = _rental(tmp_path, monkeypatch)
+    b, args = rental
     Path(args[0]).write_text(TRAINING)
     args[0] = Path(args[0]).name
     args[-1] = str(tmp_path / "records with spaces")
@@ -1034,9 +1149,12 @@ def test_run_resume_streams_only_new_attempts_after_a_failure(
 
 
 def test_failed_bucket_run_keeps_the_invoked_rental_in_its_recovery_hint(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    rental: tuple[Bench, list[str]],
 ) -> None:
-    b, args = _rental(tmp_path, monkeypatch)
+    b, args = rental
     (stored,) = b.scheduler.storages()
     records = DirectoryStorage(tmp_path / "delivery")
     sources = {(stored.uri, None): records}
@@ -1053,7 +1171,7 @@ def test_failed_bucket_run_keeps_the_invoked_rental_in_its_recovery_hint(
     assert b.scheduler.standing("attached") == ()
     assert b.service.creates == 0
     output = capsys.readouterr().out
-    assert "Resume attached/base@0 on the launcher that holds its run record" in output
+    assert "Resume attached/base@0 on the Etude Server that holds its run record" in output
     (resume,) = [line for line in output.splitlines() if line.startswith("etude run ")]
     assert shlex.split(resume) == [
         "etude",
@@ -1065,101 +1183,6 @@ def test_failed_bucket_run_keeps_the_invoked_rental_in_its_recovery_hint(
         "--seed",
         "0",
     ]
-
-
-@dataclass(frozen=True)
-class _Automatic:
-    home: Path
-    args: list[str]
-    offers: list[tuple[str, bool]]
-    service: FakeService
-
-
-@pytest.fixture
-def automatic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Automatic:
-    frontier = {migration.name: migration.sha256 for migration in migrations()}
-    monkeypatch.setattr(database, "_merged", lambda: frontier)
-    home = tmp_path / "fresh"
-    bucket = tmp_path / "delivery"
-    file = tmp_path / "automatic.py"
-    file.write_text(TRAINING)
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("ETUDE_HOME", str(home))
-    monkeypatch.setenv("ETUDE_STORAGE", "s3://bucket/prefix")
-    monkeypatch.delenv("AWS_REGION", raising=False)
-    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-west-2")
-    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "fixture")
-    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "fixture")
-    monkeypatch.setenv("RUNPOD_API_KEY", "fixture")
-    monkeypatch.delenv("VAST_API_KEY", raising=False)
-    monkeypatch.setattr(
-        "etude.storage.storage_from_uri",
-        lambda uri, *, region=None: DirectoryStorage(bucket),
-    )
-    offers: list[tuple[str, bool]] = []
-
-    def runpod(
-        api: RunPodAPI,
-        *,
-        gpu: str | None,
-        vcpus: int,
-        memory_gb: int,
-        data_center: str | None = None,
-        gpu_count: int = 1,
-    ) -> Offer:
-        assert gpu is not None
-        offers.append((gpu, False))
-        return Offer(hardware=GPU(id=gpu), usd_per_hour=Decimal("0.59"), available=True)
-
-    def ec2(api: EC2API, template: MachineTemplate, zone: str | None) -> EC2Offer:
-        assert template.gpu is not None
-        offers.append((template.gpu, template.spot))
-        return EC2Offer(
-            hardware=GPU(id=template.gpu),
-            usd_per_hour=Decimal("0.39"),
-            available=True,
-        )
-
-    monkeypatch.setattr(RunPodAPI, "quote", runpod)
-    monkeypatch.setattr(EC2API, "offer", ec2)
-    clock = Clock()
-    service = FakeService(clock, "0.39", seconds=2)
-    timer = SimpleNamespace(monotonic=lambda: clock().timestamp(), sleep=clock.advance)
-    monkeypatch.setattr("etude.reconciler.complete.time", timer)
-    monkeypatch.setattr("etude.deadline.time", timer)
-    monkeypatch.setattr(client, "Executor", lambda machines, control, journal: service)
-
-    def scheduler(store: Database, services: Mapping[str, Reach]) -> Scheduler:
-        return Scheduler(store, services, clock=clock, sleep=clock.advance)
-
-    monkeypatch.setattr(client, "Scheduler", scheduler)
-    observe = service.observe
-    delivered: set[str] = set()
-
-    def with_delivery(session: str) -> Observation:
-        observation = observe(session)
-        for progress in observation.progress:
-            if progress.outcome != "succeeded" or progress.attempt in delivered:
-                continue
-            work = next(
-                w for w, _ in service.sessions[session].work() if w.attempt == progress.attempt
-            )
-            record = client.default().record(work.run)
-            with open_run(
-                experiment="automatic",
-                run=record.name,
-                uid=record.uid,
-                job="base",
-                seed=record.seed,
-                directory=bucket,
-                clocks=["updates"],
-            ) as run:
-                run.log({"value": 1}, updates=1)
-            delivered.add(progress.attempt)
-        return observation
-
-    monkeypatch.setattr(service, "observe", with_delivery)
-    return _Automatic(home, ["run", str(file), "--gpu", "l-4"], offers, service)
 
 
 def _set_limit(experiment: str, amount: str = "2") -> None:
@@ -1193,7 +1216,6 @@ def _save_bucket() -> None:
         ("run", "--gpu", "L4"),
         ("run", "--pool", "local"),
         ("launch",),
-        ("queue",),
         ("report",),
         ("eval",),
     ],
@@ -1208,13 +1230,14 @@ def test_source_rejects_a_name_shared_by_local_path_and_stored_bucket(
     file = tmp_path / "source_collision.py"
     file.write_text(FILE)
     (tmp_path / "saved").mkdir()
-    _save_bucket()
-    capsys.readouterr()
+    with operating(fresh_database(), monkeypatch):
+        _save_bucket()
+        capsys.readouterr()
 
-    assert main([*command, str(file), "--source", "saved"]) == 1
-    error = capsys.readouterr().err
-    assert "stored storage s3://bucket/prefix" in error
-    assert f"local path {tmp_path / 'saved'}" in error
+        assert main([*command, str(file), "--source", "saved"]) == 1
+        error = capsys.readouterr().err
+        assert "stored storage s3://bucket/prefix" in error
+        assert f"local path {tmp_path / 'saved'}" in error
 
 
 def test_eval_and_run_open_a_named_bucket_using_its_region(
@@ -1223,31 +1246,32 @@ def test_eval_and_run_open_a_named_bucket_using_its_region(
     monkeypatch.chdir(tmp_path)
     file = tmp_path / "named_source.py"
     file.write_text(EVAL_ONLY)
-    _save_bucket()
-    records = {("s3://bucket/prefix", "us-west-2"): DirectoryStorage(tmp_path / "delivery")}
-    monkeypatch.setenv("AWS_REGION", "us-east-1")
-    monkeypatch.setattr(
-        "etude.storage.storage_from_uri",
-        lambda uri, *, region=None: records[uri, region],
-    )
-    capsys.readouterr()
+    with operating(fresh_database(), monkeypatch):
+        _save_bucket()
+        records = {("s3://bucket/prefix", "us-west-2"): DirectoryStorage(tmp_path / "delivery")}
+        monkeypatch.setenv("AWS_REGION", "us-east-1")
+        monkeypatch.setattr(
+            "etude.storage.storage_from_uri",
+            lambda uri, *, region=None: records[uri, region],
+        )
+        capsys.readouterr()
 
-    assert main(["eval", str(file), "--source", "saved"]) == 0
-    assert "1 played" in capsys.readouterr().out
-    assert main(["run", str(file), "--source", "saved", "--experiment", "eval_only"]) == 0
-    assert "1 played" in capsys.readouterr().out
-    assert not (tmp_path / "delivery/reports/eval_only.html").exists()
-    assert main(["smoke", str(file), "--step", "eval", "--source", "saved"]) == 0
-    assert "smoke eval duel: passed" in capsys.readouterr().err
+        assert main(["eval", str(file), "--source", "saved"]) == 0
+        assert "1 played" in capsys.readouterr().out
+        assert main(["run", str(file), "--source", "saved", "--experiment", "eval_only"]) == 0
+        assert "1 played" in capsys.readouterr().out
+        assert not (tmp_path / "delivery/reports/eval_only.html").exists()
+        assert main(["smoke", str(file), "--step", "eval", "--source", "saved"]) == 0
+        assert "smoke eval duel: passed" in capsys.readouterr().err
 
-    with open_run(
-        experiment="named_source", run="training", directory=tmp_path / "delivery"
-    ) as run:
-        weights = tmp_path / "model.pt"
-        weights.write_bytes(b"weights")
-        run.checkpoint(weights)
-    assert main(["checkpoints", "--source", "saved"]) == 0
-    assert "named_source/training\t" in capsys.readouterr().out
+        with open_run(
+            experiment="named_source", run="training", directory=tmp_path / "delivery"
+        ) as run:
+            weights = tmp_path / "model.pt"
+            weights.write_bytes(b"weights")
+            run.checkpoint(weights)
+        assert main(["checkpoints", "--source", "saved"]) == 0
+        assert "named_source/training\t" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("command", ["check", "train", "run"])
@@ -1258,8 +1282,9 @@ def test_directory_source_takes_precedence_for_directory_only_commands(
     file = tmp_path / "local_source.py"
     file.write_text(TRAINING)
     (tmp_path / "saved").mkdir()
-    _save_bucket()
-    assert main([command, str(file), "--source", "saved"]) == 0
+    with operating(fresh_database(), monkeypatch):
+        _save_bucket()
+        assert main([command, str(file), "--source", "saved"]) == 0
 
 
 @pytest.mark.parametrize(
@@ -1267,14 +1292,17 @@ def test_directory_source_takes_precedence_for_directory_only_commands(
     [(command, source) for command in ("check", "train", "run") for source in ("runs", ".")]
     + [("train", None), ("report", "."), ("report", "..")],
 )
-def test_local_source_paths_stay_offline_with_a_selected_server(
+def test_local_paths_work_without_a_server_connection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, source: str | None
 ) -> None:
     home = tmp_path / "home"
     home.mkdir()
-    (home / "server").write_text("unreachable.invalid")
     monkeypatch.setenv("ETUDE_HOME", str(home))
-    monkeypatch.delenv("ETUDE_CONTROLLER_LOCAL", raising=False)
+    if command in ("check", "report"):
+        monkeypatch.setenv("ETUDE_SERVER_URL", "http://127.0.0.1:1")
+    else:
+        monkeypatch.delenv("ETUDE_SERVER_URL", raising=False)
+    monkeypatch.delenv("ETUDE_SERVER_KEY", raising=False)
     work = tmp_path / "work"
     work.mkdir()
     monkeypatch.chdir(work)
@@ -1304,34 +1332,23 @@ def training_jobs() -> list[TrainingJob[Config]]:
     elif command == "report":
         with open_run(experiment="offline_source", run="offline_source", directory=records):
             pass
-    exchanges = 0
-
-    def unreachable(
-        address: str, argv: list[str], **options: object
-    ) -> subprocess.CompletedProcess[bytes]:
-        nonlocal exchanges
-        exchanges += 1
-        return subprocess.CompletedProcess(argv, 255, stderr=b"server unreachable")
-
-    monkeypatch.setattr(remote_controller, "_ssh", unreachable)
     source_args = [] if source is None else ["--source", source]
     status = main([command, str(file), *source_args])
-    assert exchanges == 0
     assert status == 0
     if command in ("train", "run"):
         assert (records / "offline_source/base@0/run.json").is_file()
     if command == "run":
         assert not (records / "reports/offline_source.html").exists()
-    assert not launcher_file(home).exists()
 
 
 def test_launched_commands_refuse_an_unknown_source_before_provider_or_storage_calls(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    capsys: pytest.CaptureFixture[str],
+    rental: tuple[Bench, list[str]],
 ) -> None:
-    b, args = _rental(tmp_path, monkeypatch)
+    b, args = rental
     counting = Counting(b.store, b.service)
     args[-1] = "tset"
-    for command in (("run", "--detach"), ("launch",), ("queue",)):
+    for command in (("run", "--detach"), ("launch",)):
         with counting.record():
             assert main([*command, *args]) == 1
         counts = counting.snapshot()
@@ -1341,524 +1358,53 @@ def test_launched_commands_refuse_an_unknown_source_before_provider_or_storage_c
         assert "fix: use a name from etude storages" in error
     assert b.scheduler.standing() == ()
     Path("tset").mkdir()
-    assert main(["queue", *args]) == 0
+    assert main(["launch", *args]) == 0
     assert b.scheduler.read("attached/base@0").phase == "queued"
 
 
-def test_gpu_run_refuses_an_unknown_source_before_probing(
-    automatic: _Automatic, capsys: pytest.CaptureFixture[str]
+def test_gpu_quote_and_run_use_cached_offers_and_leave_config_intact(
+    capsys: pytest.CaptureFixture[str], rental: tuple[Bench, list[str]]
 ) -> None:
-    assert main([*automatic.args, "--source", "missing"]) == 1
-    assert "--source 'missing' names no storage" in capsys.readouterr().err
-    assert automatic.offers == [] and automatic.service.creates == 0
-    assert not launcher_file(automatic.home).exists()
-
-
-def test_gpu_run_explains_how_to_set_the_bucket_region(
-    automatic: _Automatic,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    monkeypatch.delenv("AWS_DEFAULT_REGION")
-
-    assert main(automatic.args) == 1
-    assert "set AWS_REGION to the bucket's region" in capsys.readouterr().err
-    assert not automatic.offers
-    assert not launcher_file(automatic.home).exists()
-
-
-def test_gpu_quote_reads_offers_and_prices_the_wave_without_initializing(
-    automatic: _Automatic,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    assert main([*automatic.args, "--quote", "--seeds", "2"]) == 0
-    assert automatic.offers == [("NVIDIA L4", False), ("L4", False)]
-    output = capsys.readouterr().out
-    assert "runpod  NVIDIA L4  $0.59/hour  rentable now" in output
-    assert "ec2     L4         $0.39/hour  rentable now" in output
-    assert "automatic/base@0  new, would launch" in output
-    assert "automatic/base@1  new, would queue" in output
-    assert "planned first-wave rental cost: $0.88; nothing rented" in output
-    assert not launcher_file(automatic.home).exists()
-    assert automatic.service.creates == 0
-
-
-@pytest.mark.parametrize(
-    ("declaration", "address_prefix"),
-    [(TRAINING, "automatic/base@0  "), (EVAL_ONLY, "automatic/evals-")],
-    ids=["training", "evaluation"],
-)
-def test_gpu_quote_funds_dollar_only_jobs_including_startup(
-    automatic: _Automatic,
-    capsys: pytest.CaptureFixture[str],
-    declaration: str,
-    address_prefix: str,
-) -> None:
-    file = Path(automatic.args[1])
-    # The cap buys less than the default 15-minute startup reserve at $0.39/hour.
-    file.write_text(
-        declaration.replace("max_hours=1, max_usd=Decimal(1)", 'max_usd=Decimal("0.08")')
+    b, args = rental
+    file = Path(args[0])
+    file.write_text(TRAINING)
+    client.server().set_provider(Provider(name="aws", kind="ec2", registry="", storage="test"))
+    client.server().add_ondemand(
+        OnDemand(name="ec2-l4", template=L4.model_copy(update={"provider": "aws", "gpu": "L4"}))
     )
-
-    assert main([*automatic.args, "--quote"]) == 0
-    output = capsys.readouterr().out
-    assert any(
-        line.startswith(address_prefix)
-        and line.endswith("  rent L4 at $0.39/hour  planned rental cost $0.08, up to 0.205 hours")
-        for line in output.splitlines()
+    other = b.store.ondemand("ec2-l4")
+    assert b.store.record_ondemand_offer(
+        other, Offer(available=True, hardware=None, usd_per_hour=Decimal("0.80")), b.clock()
     )
-    assert "planned first-wave rental cost: $0.08; nothing rented" in output
-    assert "job rental budget: $0.08" in output
-    assert not launcher_file(automatic.home).exists()
-    assert automatic.service.creates == 0
+    configured = b.scheduler.ondemands()
+    command = ["run", str(file), "--gpu", "L4"]
+    counted = Counting(b.store, b.service)
 
-
-@pytest.mark.parametrize("selection", [("--job", "base"), ("--seed", "0")])
-@pytest.mark.parametrize("quote", [False, True], ids=["run", "quote"])
-def test_gpu_run_selection_requires_resume_before_probing(
-    automatic: _Automatic,
-    capsys: pytest.CaptureFixture[str],
-    selection: tuple[str, str],
-    quote: bool,
-) -> None:
-    args = [*automatic.args, "--seeds", "2", *selection]
-    if quote:
-        args.append("--quote")
-    assert main(args) == 2
-    assert "--job, --seed and --until need --resume" in capsys.readouterr().err
-    assert not automatic.offers
-    assert automatic.service.creates == 0
-    assert not launcher_file(automatic.home).exists()
-
-
-@pytest.mark.parametrize("detach", [False, True], ids=["attached", "detached"])
-def test_gpu_run_persists_only_the_winner_and_reopens_without_probing(
-    automatic: _Automatic,
-    capsys: pytest.CaptureFixture[str],
-    detach: bool,
-) -> None:
-    _set_limit("automatic")
-    capsys.readouterr()
-    first = automatic.args
-    if detach:
-        assert main([*first, "--detach"]) == 75
-        output = capsys.readouterr().out
-        assert f"etude {' '.join(automatic.args)} --source s3://bucket/prefix" in output
-        assert "--max-usd" not in output
-        (item,) = client.standing("automatic")
-        assert item.status.phase == "setting_up"
-        assert main(automatic.args) == 0
-        output += capsys.readouterr().out
-    else:
-        assert main(first) == 0
-        output = capsys.readouterr().out
-    assert automatic.offers == [("NVIDIA L4", False), ("L4", False)]
-    assert "renting from ec2 at $0.39/hour; records in s3://bucket/prefix" in output
-    assert "automatic/base@0 | log of " in output
-    assert output.splitlines()[-1] == (
-        "report: etude report automatic.py --source s3://bucket/prefix --open"
-    )
-    assert automatic.service.creates == 1
-    scheduler = client.default()
-    (storage,) = scheduler.storages()
-    assert (storage.name, storage.uri, storage.region) == (
-        "bucket-prefix",
-        "s3://bucket/prefix",
-        "us-west-2",
-    )
-    (provider,) = scheduler.providers()
-    assert provider.kind == "ec2"
-    (ondemand,) = scheduler.ondemands()
-    assert (ondemand.name, ondemand.storage, ondemand.max_machines) == ("ec2-l4", storage.name, 1)
-    (item,) = scheduler.standing("automatic")
-    assert item.record.launch.rent == ondemand.name
-    assert item.status.done and item.status.rental_ended
-    limit = scheduler.limit("automatic")
-    assert limit is not None and limit.max_usd == Decimal(2)
-    calls = automatic.service.calls.copy()
-    automatic.offers.clear()
-    assert main(automatic.args) == 0
-    assert main([*automatic.args, "--detach"]) == 0
-    assert automatic.offers == []
-    assert automatic.service.calls == calls
-
-
-def test_spot_probe_skips_on_demand_only_providers(
-    automatic: _Automatic,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    assert main([*automatic.args, "--spot", "--quote"]) == 0
-    assert automatic.offers == [("L4", True)]
-    output = capsys.readouterr().out
-    assert "runpod  spot unavailable" in output
-    assert "rent L4 at $0.39/hour, spot" in output
-    assert not launcher_file(automatic.home).exists()
-
-
-def test_gpu_without_rentable_offers_leaves_no_rental_settings(
-    automatic: _Automatic,
-    capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("RUNPOD_API_KEY")
-    _set_limit("automatic")
-    assert main([*automatic.args, "--provider", "runpod"]) == 1
-    captured = capsys.readouterr()
-    assert "runpod  no key: RUNPOD_API_KEY is not set" in captured.out
-    assert "ec2" not in captured.out
-    assert "no provider can rent L4 now" in captured.err
-    scheduler = client.default()
-    assert not (scheduler.storages() or scheduler.providers() or scheduler.ondemands())
-    assert automatic.offers == []
-
-
-def test_gpu_create_refusal_keeps_the_winning_settings_without_a_run(
-    automatic: _Automatic, capsys: pytest.CaptureFixture[str]
-) -> None:
-    _set_limit("automatic")
-    automatic.service.refuse = 1
-    assert main([*automatic.args, "--provider", "runpod"]) == 1
-    assert "no capacity" in capsys.readouterr().err
-    scheduler = client.default()
-    assert [storage.name for storage in scheduler.storages()] == ["bucket-prefix"]
-    assert [provider.name for provider in scheduler.providers()] == ["runpod"]
-    assert [ondemand.name for ondemand in scheduler.ondemands()] == ["runpod-l4"]
-    assert scheduler.standing("automatic") == ()
-    assert automatic.service.creates == 1
-
-
-def test_gpu_reselects_for_a_new_seed_after_its_previous_provider_loses_credentials(
-    automatic: _Automatic,
-    capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _set_limit("automatic")
-    assert main([*automatic.args, "--provider", "runpod"]) == 0
-    capsys.readouterr()
-    monkeypatch.delenv("RUNPOD_API_KEY")
-    automatic.offers.clear()
-    args = [*automatic.args, "--seeds", "2"]
-    assert main([*args, "--quote"]) == 0
-    quote = capsys.readouterr().out
-    assert "runpod  no key: RUNPOD_API_KEY is not set" in quote
-    assert "automatic/base@1  new, would launch" in quote
-    assert automatic.offers == [("L4", False)]
-    automatic.offers.clear()
-    assert main(args) == 0
-    assert automatic.offers == [("L4", False)]
-    rows = client.standing("automatic")
-    assert [row.record.launch.rent for row in rows] == ["runpod-l4", "ec2-l4"]
-    assert all(row.status.rental_ended for row in rows)
-
-
-def test_gpu_probe_names_the_occupied_supply(
-    automatic: _Automatic, capsys: pytest.CaptureFixture[str]
-) -> None:
-    args = [*automatic.args, "--provider", "runpod"]
-    _set_limit("automatic")
-    assert main([*args, "--detach"]) == 75
-    capsys.readouterr()
-    automatic.offers.clear()
-    assert main([*args, "--experiment", "another", "--quote"]) == 1
-    assert "at its machine limit (runpod-l4, 1/1 in use)" in capsys.readouterr().out
-    assert automatic.offers == []
-
-
-def test_gpu_queues_new_work_on_the_live_target_without_probing(automatic: _Automatic) -> None:
-    _set_limit("automatic")
-    args = [*automatic.args, "--detach"]
-    assert main([*args, "--provider", "runpod"]) == 75
-    automatic.offers.clear()
-    assert main([*args, "--seeds", "2"]) == 75
-    assert automatic.offers == []
-    rows = client.standing("automatic")
-    assert [row.record.launch.rent for row in rows] == ["runpod-l4", "runpod-l4"]
-    assert rows[1].status.phase == "queued"
-    assert automatic.service.creates == 1
-
-
-def test_gpu_preflight_without_r2_grant_credentials_leaves_no_rental_settings(
-    automatic: _Automatic,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    monkeypatch.setenv("R2_ACCOUNT_ID", "fixture")
-    monkeypatch.setenv("R2_ACCESS_KEY_ID", "fixture")
-    monkeypatch.setenv("R2_SECRET_ACCESS_KEY", "fixture")
-    monkeypatch.delenv("R2_API_TOKEN", raising=False)
-    args = [*automatic.args, "--provider", "runpod", "--source", "r2://bucket/prefix"]
-    _set_limit("automatic")
-    assert main(args) == 1
-    assert "R2_API_TOKEN is not set" in capsys.readouterr().err
-    scheduler = client.default()
-    assert not (scheduler.storages() or scheduler.providers() or scheduler.ondemands())
-    assert automatic.service.creates == 0
-    assert automatic.offers == []
-
-
-@pytest.mark.parametrize("target", ["gpu", "default"])
-def test_run_source_freeze_failure_leaves_no_rental_settings(
-    automatic: _Automatic,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-    target: str,
-) -> None:
-    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True, capture_output=True)
-    file = Path(automatic.args[1])
-    file.write_text(file.read_text().replace("repo=None", f"repo={str(tmp_path)!r}"))
-    if target == "gpu":
-        _set_limit("automatic")
-    command = (
-        automatic.args
-        if target == "gpu"
-        else ["launch", str(file), "--source", str(tmp_path / "source")]
-    )
-    assert main(command) == 1
-    assert "HEAD" in capsys.readouterr().err
-    if target == "gpu":
-        assert client.default().ondemands() == ()
-    else:
-        assert not launcher_file(automatic.home).exists()
-    assert automatic.service.creates == 0
-
-
-def test_run_requires_existing_named_rental_before_creating_launcher(
-    automatic: _Automatic, capsys: pytest.CaptureFixture[str]
-) -> None:
-    _, file, *_ = automatic.args
-    for command in ("run", "launch"):
-        assert main([command, file, "--rent", "missing", "--source", "s3://bucket/prefix"]) == 1
-        assert "no on-demand 'missing'" in capsys.readouterr().err
-        assert not launcher_file(automatic.home).exists()
-
-
-def test_gpu_needs_a_stored_limit_before_probing_or_creating(
-    automatic: _Automatic,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    assert main(automatic.args) == 1
-    error = capsys.readouterr().err
-    assert "renting with --gpu requires a spending limit" in error
-    assert "etude limit set automatic --max-usd D" in error
-    assert not launcher_file(automatic.home).exists()
-    _set_limit("automatic", "0.50")
-    assert main(automatic.args) == 1
-    assert "new, not queued: limit $0.50" in capsys.readouterr().out
-    assert client.default().runs() == ()
-    assert automatic.offers == []
-
-
-def test_gpu_reattachment_checks_the_ceiling_again_when_reserving(
-    automatic: _Automatic,
-    capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _set_limit("automatic")
-    assert main(automatic.args) == 0
-    scheduler = client.default()
-    capsys.readouterr()
-
-    def after_limit_removal() -> Scheduler:
-        scheduler.unset_limit("automatic")
-        return scheduler
-
-    monkeypatch.setattr(client, "writable", after_limit_removal)
-    assert main([*automatic.args, "--seeds", "2"]) == 1
-    assert "renting with --gpu requires a spending limit" in capsys.readouterr().err
-    assert [row.record.id for row in scheduler.standing("automatic")] == ["automatic/base@0"]
-    assert scheduler.limit("automatic") is None
-    assert automatic.service.creates == 1
-
-
-def test_detach_reports_a_spending_refusal_when_some_work_was_submitted(
-    automatic: _Automatic,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    _set_limit("automatic", "1")
-    assert main([*automatic.args, "--detach", "--seeds", "2"]) == 1
-    output = capsys.readouterr().out
-    assert "automatic/base@1  new, not queued: limit" in output
-    assert "continue with etude run" in output
-    (item,) = client.standing("automatic")
-    assert item.record.id == "automatic/base@0"
-    assert not item.status.done
-
-
-def test_run_exits_successfully_if_a_refused_seed_is_admitted_on_a_later_pass(
-    automatic: _Automatic, capsys: pytest.CaptureFixture[str]
-) -> None:
-    _set_limit("automatic", "1.1")
-    assert main([*automatic.args, "--seeds", "2"]) == 0
-    assert "automatic/base@1  new, not queued: limit" in capsys.readouterr().out
-    assert [row.status.outcome for row in client.standing("automatic")] == [
-        "succeeded",
-        "succeeded",
-    ]
-
-
-@pytest.mark.parametrize("use_environment", [False, True], ids=["implicit", "environment-uri"])
-def test_gpu_resume_hint_preserves_target_storage(
-    automatic: _Automatic,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    use_environment: bool,
-) -> None:
-    _save_bucket()
-    _set_limit("automatic")
-    if not use_environment:
-        monkeypatch.delenv("ETUDE_STORAGE")
-    automatic.service.outcome = lambda work: "failed"
-    assert main(automatic.args) == 1
+    with counted.record():
+        assert main([*command, "--quote"]) == 0
     out = capsys.readouterr().out
-    (resume,) = [
-        shlex.split(line)[1:] for line in out.splitlines() if line.startswith("etude run ")
-    ]
-    target = ["--source", "s3://bucket/prefix"] if use_environment else []
-    assert resume == [*automatic.args, *target, "--resume", "--job", "base", "--seed", "0"]
-    automatic.offers.clear()
-    automatic.service.outcome = lambda work: "succeeded"
-    assert main(resume) == 0
-    (row,) = client.standing("automatic")
-    assert row.status.outcome == "succeeded" and row.status.rental_ended
-    assert automatic.offers
+    assert "NVIDIA L4  $0.59/hour" in out and "$0.80/hour" in out
+    assert "would launch" in out and "nothing rented" in out
+    assert counted.snapshot().provider == b.service.creates == 0
+    assert b.scheduler.standing("attached") == ()
 
-
-def test_gpu_resume_retries_two_failed_seeds_with_one_streaming_command(
-    automatic: _Automatic, capsys: pytest.CaptureFixture[str]
-) -> None:
-    _set_limit("automatic", "5")
-    args = [*automatic.args, "--provider", "runpod", "--seeds", "2"]
-    automatic.service.outcome = lambda work: "failed"
-    assert main(args) == 1
-    rows = client.standing("automatic")
-    assert [(row.record.launch.rent, row.status.outcome) for row in rows] == [
-        ("runpod-l4", "failed"),
-        ("runpod-l4", "failed"),
-    ]
-    output = capsys.readouterr().out
-    (resume,) = [
-        shlex.split(line)[1:] for line in output.splitlines() if line.startswith("etude run ")
-    ]
-    assert resume == [
-        *automatic.args,
-        "--provider",
-        "runpod",
-        "--source",
-        "s3://bucket/prefix",
-        "--seeds",
-        "2",
-        "--resume",
-    ]
-    automatic.service.outcome = lambda work: "succeeded"
-    report = automatic.home.parent / "delivery/reports/automatic.html"
-    assert main(resume) == 0
-    assert not report.exists()
-    rows = client.standing("automatic")
-    assert [row.status.outcome for row in rows] == ["succeeded", "succeeded"]
-    assert all(row.status.rental_ended for row in rows)
-
-
-def test_a_first_limit_command_initializes_but_a_read_does_not(
-    automatic: _Automatic,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    assert main(["limits"]) == 1
-    assert "not initialized" in capsys.readouterr().err
-    assert not launcher_file(automatic.home).exists()
-    assert main(["limit", "set", "automatic", "--max-usd", "2"]) == 0
-    assert "initialized " in capsys.readouterr().out
-    assert launcher_file(automatic.home).exists()
-    assert main(["limit", "set", "automatic", "--max-usd", "3"]) == 0
-    assert "initialized " not in capsys.readouterr().out
-
-
-def test_terminate_does_not_initialize_a_fresh_launcher(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    home = tmp_path / "fresh"
-    monkeypatch.setenv("ETUDE_HOME", str(home))
-    assert main(["terminate", "pod-1"]) == 1
-    assert "not initialized" in capsys.readouterr().err
-    assert not launcher_file(home).exists()
-
-
-def test_gpu_reuses_named_storage_and_matched_on_demand(
-    automatic: _Automatic,
-    capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _save_bucket()
-    assert main(["provider", "set", "aws", "--kind", "ec2", "--storage", "saved"]) == 0
-    assert main(["ondemand", "add", "existing", "--provider", "aws", "--gpu", "L4"]) == 0
-    capsys.readouterr()
-    monkeypatch.delenv("ETUDE_STORAGE")
-    path = launcher_file(automatic.home)
-    files = (path, path.with_name(path.name + "-wal"))
-    before = {file: file.read_bytes() for file in files if file.exists()}
-    args = [*automatic.args, "--provider", "ec2"]
-    assert main([*args, "--quote", "--source", "saved"]) == 0
-    assert {file: file.read_bytes() for file in files if file.exists()} == before
-    assert "first-wave rental cost:" in capsys.readouterr().out
-    assert automatic.offers == [("L4", False)]
-    assert automatic.service.creates == 0
-    automatic.offers.clear()
-    _set_limit("automatic")
-    assert main(args) == 0
-    assert automatic.offers == [("L4", False)]
-    scheduler = client.default()
-    assert [item.name for item in scheduler.storages()] == ["saved"]
-    assert [item.name for item in scheduler.providers()] == ["aws"]
-    assert [item.name for item in scheduler.ondemands()] == ["existing"]
-    assert scheduler.standing("automatic")[0].record.launch.rent == "existing"
-
-
-def test_gpu_run_leaves_no_settings_when_job_dollars_cannot_fund_placement(
-    automatic: _Automatic,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    file = tmp_path / "underfunded.py"
-    file.write_text(TRAINING.replace("max_usd=Decimal(1)", 'max_usd=Decimal("0.10")'))
-    args = ["run", str(file), "--gpu", "L4"]
-    assert main([*args, "--quote"]) == 1
-    assert "cannot rent a GPU: max_usd 0.10 does not cover" in capsys.readouterr().err
-    assert not launcher_file(automatic.home).exists()
-    automatic.offers.clear()
-    _set_limit("underfunded")
-    assert main(args) == 1
-    assert "cannot rent a GPU: max_usd 0.10 does not cover" in capsys.readouterr().err
-    assert automatic.offers == [("NVIDIA L4", False), ("L4", False)]
-    assert automatic.service.creates == 0
-    scheduler = client.default()
-    assert not (scheduler.storages() or scheduler.providers() or scheduler.ondemands())
-
-
-def test_gpu_does_not_adopt_an_eight_gpu_on_demand_with_the_canonical_name(
-    automatic: _Automatic,
-) -> None:
-    _save_bucket()
-    assert main(["provider", "set", "runpod", "--kind", "runpod", "--storage", "saved"]) == 0
-    assert (
-        main(
-            [
-                "ondemand",
-                "add",
-                "runpod-l4",
-                "--provider",
-                "runpod",
-                "--gpu",
-                "NVIDIA L4",
-                "--gpu-count",
-                "8",
-            ]
+    assert main([*command, "--spot", "--quote"]) == 1
+    assert "etude ondemand add runpod-l4-spot" in capsys.readouterr().err
+    assert main([*command, "--detach"]) == 1
+    assert "etude limit set attached --max-usd D" in capsys.readouterr().err
+    with pytest.raises(EtudeError, match="renting with --gpu requires a spending limit"):
+        client.server().launch(
+            Job(command="true", experiment="attached", max_usd=Decimal(1)),
+            rent="l4",
+            require_ceiling=True,
         )
-        == 0
-    )
-    _set_limit("automatic")
-    assert main([*automatic.args, "--provider", "runpod"]) == 0
-    scheduler = client.default()
-    assert {item.name: item.template.gpu_count for item in scheduler.ondemands()} == {
-        "runpod-l4": 8,
-        "runpod-l4-saved": 1,
-    }
-    assert scheduler.standing("automatic")[0].record.launch.rent == "runpod-l4-saved"
+    assert b.scheduler.standing("attached") == ()
+
+    set_ceiling(b.scheduler, "attached", Decimal(2))
+    assert main([*command, "--detach"]) == 75
+    (queued,) = b.scheduler.standing("attached")
+    assert queued.record.launch.rent == "l4" and b.service.creates == 0
+    assert main([*command, "--timeout", "90"]) == 0
+    (done,) = b.scheduler.standing("attached")
+    assert done.status.outcome == "succeeded" and done.status.rental_ended is True
+    assert b.scheduler.ondemands() == configured

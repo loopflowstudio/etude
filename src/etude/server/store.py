@@ -35,18 +35,16 @@ from etude.eval.block import Block
 from etude.eval.records import Environment, TournamentRun, find_line_experiments
 from etude.experiment_declaration import ExperimentDeclaration
 from etude.identity import resume_conflicts, run_address
+from etude.launch.schemas import MachineHeartbeat, MachineReply
 from etude.page import DEFAULT_REPORT, build_page, run_chart_data
 from etude.push import (
     CLOCK_SKEW_SECONDS,
-    AttemptExit,
     AttemptGrant,
     AttemptObservation,
-    AttemptStatus,
     ExperimentGrant,
     IssuerKey,
     MachineCredential,
     MachineGrant,
-    MachineHeartbeat,
     MachineJoinRequest,
     OperatorGrant,
     evaluation_table,
@@ -57,11 +55,16 @@ from etude.records import BUILT_IN_NAMES, RunOutcome, RunRecord, RunWriter
 from etude.report import Report
 from etude.run import DeclarationCache, LocatedRun, RunListing
 from etude.server.control import (
+    PLACEMENT_WAITS_SQL,
     RETRY_CAUSES,
     RUN_PLACEMENT_COLUMNS,
     RUN_PLACEMENT_JOIN,
     PostgresLauncherStore,
+    attempt_summary,
+    begin_attempt,
+    store_declaration,
 )
+from etude.server.journal import open_outbox
 from etude.server.keys import (
     EncryptionKeyring,
     configured_encryption_keyring,
@@ -313,42 +316,8 @@ def _register_attempt(
         if number < latest:
             raise EtudeError("superseded_attempt", 409)
         return number, kind, False
-    if grant.repair and signed is None and latest:
-        raise EtudeError("superseded_attempt", 409)
     number = signed if signed is not None else latest + 1
-    db.execute(
-        "INSERT INTO attempts(run_uid,number,attempt_id) VALUES (%s,%s,%s)",
-        (uid, number, grant.attempt),
-    )
-    # Fence in-flight projections. A root checkpoint descriptor can share the outcome basename.
-    pending = db.execute(
-        """WITH cleared AS (
-               DELETE FROM run_files WHERE run_uid=%s
-               AND (key='outcome.json' OR right(key,13)='/outcome.json')
-               AND key<>'checkpoints/outcome.json'
-           )
-           UPDATE runs SET latest_attempt_number=%s,last_push_at=now(),
-               last_progress_at=NULL,attempt_state=NULL,machine=NULL,attempt_progress=NULL,
-               accepted_rev=accepted_rev+(accepted_rev>0)::int,
-               projection_rev=projection_rev+(projection_rev>published_rev)::int,
-               file_state=NULL WHERE uid=%s
-           RETURNING projection_rev>published_rev""",
-        (uid, number, uid),
-    ).fetchone()
-    assert pending is not None
-    return number, kind, pending[0]
-
-
-def _attempt_summary(number: int, status: AttemptStatus) -> str:
-    context = status.context
-    label = (
-        f"Attempt {number} of {context.max_attempts}"
-        if context.max_attempts is not None
-        else f"Attempt {number}"
-    )
-    return " · ".join(
-        part for part in (label, context.machine, context.hardware, status.cause) if part
-    )
+    return number, kind, begin_attempt(db, uid, number, grant.attempt)
 
 
 @dataclass(frozen=True)
@@ -624,9 +593,11 @@ class ServerStore:
         assert name is not None
         return MachineCredential(name=name, key=issuer.key.text())
 
-    def record_heartbeat(self, grant: MachineGrant, heartbeat: MachineHeartbeat) -> None:
+    def record_heartbeat(self, grant: MachineGrant, heartbeat: MachineHeartbeat) -> MachineReply:
+        """Keep the host's inventory and session reports; answer with its open sessions."""
         with self.pool.connection() as db:
-            self._authorize(db, grant.kid, machine=grant.name)
+            # Lock the machine before checking revocation. A rejoin takes the same
+            # lock before revoking old keys. An unauthorized upsert rolls back.
             saved = db.execute(
                 """INSERT INTO machines (name, labels, hardware, ended_at)
                    VALUES (%s, %s, %s, CASE WHEN %s THEN now() END)
@@ -643,8 +614,46 @@ class ServerStore:
                     heartbeat.ended,
                 ),
             )
+            self._authorize(db, grant.kid, machine=grant.name)
             if saved.rowcount != 1:
                 raise EtudeError("machine_name_in_use", 409)
+            # A report names its session; the machine's pin keeps it to its own.
+            for session, report in heartbeat.sessions.items():
+                db.execute(
+                    """UPDATE sessions SET report=%s, reported_at=statement_timestamp()
+                       WHERE id=%s AND machine=%s AND outbox IS NOT NULL""",
+                    (Jsonb(report.model_dump(mode="json")), session, grant.name),
+                )
+            rows = db.execute(
+                """SELECT id, outbox FROM sessions
+                   WHERE machine=%s AND outbox IS NOT NULL
+                     AND ended_at IS NULL AND refused_at IS NULL
+                   ORDER BY seq""",
+                (grant.name,),
+            ).fetchall()
+        return MachineReply(
+            sessions=tuple(
+                open_outbox(self._keyring, session, grant.name, sealed) for session, sealed in rows
+            )
+        )
+
+    def machine_source(self, grant: MachineGrant, digest: str) -> bytes:
+        """A source archive, only for the machine holding an open attempt that runs it."""
+        with self.pool.connection() as db:
+            self._authorize(db, grant.kid, machine=grant.name)
+            row = db.execute(
+                """SELECT a.body, EXISTS (
+                       SELECT FROM launcher_attempts t JOIN launcher_runs r ON r.id=t.run
+                       WHERE t.machine=%s AND t.outcome IS NULL
+                         AND r.source_archive_sha256=a.sha256)
+                   FROM source_archives a WHERE a.sha256=%s""",
+                (grant.name, digest),
+            ).fetchone()
+        if row is None:
+            raise EtudeError("source_not_found", 404)
+        if not row[1]:
+            raise EtudeError("server_machine_scope_refused", 403)
+        return bytes(row[0])
 
     @contextmanager
     def _attempt(self, grant: AttemptGrant) -> Iterator[tuple[Connection, int, str | None]]:
@@ -663,7 +672,8 @@ class ServerStore:
             # Render headers on every tab without reading a retained console or job config.
             accepted = db.execute(
                 """UPDATE attempts SET producer_seq=%s,console_position=%s,finished=%s,
-                   summary=CASE WHEN controller_exit IS NULL THEN %s ELSE summary END,observation=%s
+                   summary=CASE WHEN controller_exit IS NULL THEN %s ELSE summary END,
+                   observation=%s,observed_at=statement_timestamp()
                    WHERE run_uid=%s AND number=%s
                    AND producer_seq < %s AND console_position <= %s
                    AND ((NOT finished AND controller_exit IS NULL) OR %s)
@@ -672,7 +682,7 @@ class ServerStore:
                     observation.producer_seq,
                     position,
                     finished,
-                    _attempt_summary(number, observation),
+                    attempt_summary(number, observation),
                     body,
                     grant.run_uid,
                     number,
@@ -709,37 +719,6 @@ class ServerStore:
                     grant.run_uid,
                 ),
             )
-
-    def accept_exit(self, grant: AttemptGrant, exited: AttemptExit) -> None:
-        """Retain controller facts under the existing fence and leave producer cursors alone."""
-        uid = grant.run_uid
-        # A controller can record a ledger exit before a job starts tracking.
-        with self._attempt(grant) as (db, number, _):
-            body = Jsonb(exited.model_dump(mode="json"))
-            accepted = db.execute(
-                """UPDATE attempts SET controller_exit=%s,summary=%s
-                   WHERE run_uid=%s AND number=%s AND controller_exit IS DISTINCT FROM %s
-                   RETURNING 1""",
-                (
-                    body,
-                    _attempt_summary(number, exited),
-                    uid,
-                    number,
-                    body,
-                ),
-            ).fetchone()
-            if accepted:
-                db.execute(
-                    """UPDATE runs SET attempt_state=%s,machine=%s,attempt_progress=%s,
-                       accepted_rev=accepted_rev+1
-                       WHERE uid=%s""",
-                    (
-                        "finished" if exited.outcome == "succeeded" else exited.outcome,
-                        exited.context.machine,
-                        AttemptProgress.of(exited).model_dump_json(),
-                        uid,
-                    ),
-                )
 
     def accept_file(
         self, grant: AttemptGrant, key: str, digest: str, modified: datetime, body: bytes
@@ -869,30 +848,15 @@ class ServerStore:
             raise EtudeError("server_experiment_grant_mismatch", 403)
         if declaration.declared_at.timestamp() > time.time() + CLOCK_SKEW_SECONDS:
             raise EtudeError("server_experiment_declaration_in_future", 422)
-        record = declaration.model_dump(mode="json")
         with self.pool.connection() as db:
-            owner = self._authorize(db, grant.kid)
-            changed = db.execute(
-                """INSERT INTO experiments(experiment,declared_at,owner,sha256,report,origin,tournaments)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s)
-                   ON CONFLICT(experiment) DO UPDATE SET declared_at=excluded.declared_at,
-                   owner=excluded.owner,sha256=excluded.sha256,report=excluded.report,origin=excluded.origin,
-                   tournaments=excluded.tournaments
-                   WHERE experiments.declared_at<excluded.declared_at""",
-                (
-                    declaration.experiment,
-                    declaration.declared_at,
-                    owner,
-                    digest,
-                    Jsonb(record["report"]) if declaration.report is not None else None,
-                    declaration.origin,
-                    Jsonb(record["tournaments"]),
-                ),
-            )
-            redraw = bool(changed.rowcount)
+            redraw = store_declaration(db, declaration, self._authorize(db, grant.kid), digest)
         if redraw:
-            self._queue_projection(declaration.experiment, scope="experiment")
-            self._queue_projection(declaration.experiment, scope="report")
+            self.redraw_experiment(declaration.experiment)
+
+    def redraw_experiment(self, experiment: str) -> None:
+        """Rebuild an experiment's index and report after its declaration changed."""
+        self._queue_projection(experiment, scope="experiment")
+        self._queue_projection(experiment, scope="report")
 
     @staticmethod
     def _panels(db: Connection, experiment: str) -> Report:
@@ -1273,7 +1237,9 @@ class Snapshot:
                            {facts},{parent} AS parent,
                            {attempt} AS attempt,{marks} AS checkpoints,e.experiment,e.kind,{files} AS files,
                            (e.accepted_rev>0 OR e.latest_attempt_number>0) AS has_evidence,
-                           {RUN_PLACEMENT_COLUMNS}, demand.wait AS placement_wait,
+                           {RUN_PLACEMENT_COLUMNS},
+                           nullif(concat_ws('; ', waits.snapshot -> 'waits' -> r.pool ->> 'message',
+                                                  waits.snapshot -> 'waits' -> r.rent ->> 'message'), '') AS placement_wait,
                            CASE WHEN a.outcome='failed' THEN (
                                SELECT body ->> 'message' FROM diagnostics
                                WHERE body ->> 'attempt'=a.id AND body ->> 'operation'='dispatch'
@@ -1281,7 +1247,7 @@ class Snapshot:
                            ) END AS dispatch_failure
                     FROM runs e {join} LEFT JOIN attempts ON attempts.run_uid=e.uid
                         AND attempts.number=e.latest_attempt_number {RUN_PLACEMENT_JOIN}
-                        LEFT JOIN ondemands demand ON demand.name=r.rent WHERE e.uid=%s""",
-                (*payload_args, *RETRY_CAUSES, uid),
+                        LEFT JOIN ({PLACEMENT_WAITS_SQL}) waits ON true WHERE e.uid=%s""",
+                (*payload_args, *RETRY_CAUSES, None, uid),
             ).fetchone()
         return RunDetail.model_validate(row) if row is not None else None

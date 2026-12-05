@@ -142,8 +142,10 @@ def funded_group(
             group[key] = candidate
         if not group:
             if first is None:
-                return PlacementWait("rented machine has too little time remaining")
-            return PlacementWait(first.funding_refusal(price, reservation_hours), blocked=True)
+                return PlacementWait(message="rented machine has too little time remaining")
+            return PlacementWait(
+                message=first.funding_refusal(price, reservation_hours), blocked=True
+            )
 
         limits = timed.copy()
         occupied = {key: seconds + startup_reserve for key, (seconds, _) in limits.items()}

@@ -9,7 +9,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
-from pathlib import Path
 from typing import Protocol
 
 from etude.launch.errors import Refused
@@ -18,7 +17,6 @@ from etude.launch.provisioner.machines import (
     Bill,
     MachineRequest,
     Machines,
-    OwnedMachine,
     Safeguards,
     check_creation,
 )
@@ -31,8 +29,6 @@ from etude.launch.records import (
     Session,
 )
 from etude.launch.schemas import Observation, Packet, Work
-from etude.launch.startup import ProcessStart
-from etude.launch.storage.disk import DirectoryJournal
 from etude.push import ServerGrantTarget
 from etude.storage_timeout import StorageUnavailable
 
@@ -85,20 +81,6 @@ class Execution(Protocol):
 
     def observe(self, session_id: str) -> Observation: ...
 
-    def held(self, run: str, key: str | None = None) -> dict[str, bytes]:
-        """What a machine without this one's storage needs of a run's folder, by key.
-
-        A retry elsewhere: `etude.carriage.restore_set`. With `key`, just that
-        recorded file and its record (`etude.carriage.recorded_file`), as a
-        job's input. Read from the storage this machine keeps records in, else
-        from its disk. Raises while neither can be reached.
-        """
-        ...
-
-    def hold(self, run: str, files: dict[str, bytes]) -> None:
-        """Put a run's folder, relayed from the machine that held it, on this one. Safe to repeat."""
-        ...
-
     def stop(self, session_id: str, attempt: str) -> None:
         """Ask one attempt to stop. Safe to repeat."""
         ...
@@ -119,10 +101,6 @@ class Execution(Protocol):
         self, session_id: str, attempt: str | None = None, *, producer: str = "job"
     ) -> LogStream: ...
 
-    def fetch(self, session_id: str, attempt: str, name: str, destination: Path) -> Path:
-        """Copy one output into the destination directory and return its path."""
-        ...
-
 
 class Journal(Protocol):
     def add(
@@ -135,13 +113,10 @@ class Journal(Protocol):
     ) -> None: ...
     def stage(self, repo: str, commit: str) -> None: ...
     def observe(self, session_id: str) -> Observation: ...
-    def held(self, run: str, key: str | None = None) -> dict[str, bytes]: ...
-    def hold(self, run: str, files: dict[str, bytes]) -> None: ...
     def stop(self, session_id: str, attempt: str) -> None: ...
     def logs(
         self, session_id: str, attempt: str | None = None, *, producer: str = "job"
     ) -> LogStream: ...
-    def fetch(self, session_id: str, attempt: str, name: str, destination: Path) -> Path: ...
     def started(self, session_id: str) -> bool: ...
     def claimed(self, session_id: str) -> bool:
         """Whether a start reached the machine, even if its worker is not running yet."""
@@ -179,12 +154,6 @@ class Executor:
     ) -> None:
         self.machines, self.starter, self.journal = machines, starter, journal
         self.control = control or journal
-
-    @property
-    def track_directory(self) -> Path | None:
-        if isinstance(self.journal, DirectoryJournal):
-            return self.journal.track_directory
-        return None
 
     def offer(self) -> Offer:
         return self.machines.offer()
@@ -272,13 +241,6 @@ class Executor:
     def stage(self, repo: str, commit: str) -> None:
         self.journal.stage(repo, commit)
 
-    def held(self, run: str, key: str | None = None) -> dict[str, bytes]:
-        return self.journal.held(run, key)
-
-    def hold(self, run: str, files: dict[str, bytes]) -> None:
-        # The machine's own control reaches its disk even where storage is the journal.
-        self.control.hold(run, files)
-
     def stop(self, session_id: str, attempt: str) -> None:
         self.journal.stop(session_id, attempt)
 
@@ -286,13 +248,6 @@ class Executor:
         self, session_id: str, attempt: str | None = None, *, producer: str = "job"
     ) -> LogStream:
         return self.journal.logs(session_id, attempt, producer=producer)
-
-    def fetch(self, session_id: str, attempt: str, name: str, destination: Path) -> Path:
-        return self.journal.fetch(session_id, attempt, name, destination)
-
-
-def local(root: Path) -> Executor:
-    return Executor(OwnedMachine(), ProcessStart(root), DirectoryJournal(root))
 
 
 @dataclass(frozen=True)

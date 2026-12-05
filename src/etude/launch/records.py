@@ -17,7 +17,6 @@ Every time is timezone-aware UTC.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import ROUND_FLOOR, Decimal
@@ -27,6 +26,7 @@ from typing import Literal, Self
 
 from pydantic import Field, field_validator, model_validator
 
+from etude.carriage import within
 from etude.errors import LauncherError as LauncherError
 from etude.errors import sanitize
 from etude.launch.commands import ProviderKind
@@ -129,7 +129,7 @@ class Provider(Record):
 class Storage(Record):
     """A named place in a bucket where sessions keep their packets, logs and outputs.
 
-    It never changes once added, because live sessions are read from it.
+    It never changes once a session uses it, so historical files remain addressable.
     The launcher resolves its keys when it opens the bucket
     (`etude.s3.open_bucket`). An R2 bucket's account is
     `R2_ACCOUNT_ID`, so no account is recorded here.
@@ -154,6 +154,19 @@ class Storage(Record):
 
     def source_key(self, digest: str) -> str:
         return f"{self.prefix}/sources/{digest}.tar"
+
+    def input_key(self, given: Input, *, within_run: bool = True) -> str | None:
+        """The literal key in an unsigned locator, scoped to the named producer if present."""
+        if given.uri is None:
+            return None
+        # Unlike file URLs, %, ? and # are part of an S3/R2 key.
+        address = f"{self.provider}://{self.bucket}/"
+        folder = self.prefix + "/" if self.prefix else ""
+        if within_run and given.run is not None:
+            folder += given.run + "/"
+        if given.uri.startswith(address + folder) and within(given.uri[len(address + folder) :]):
+            return given.uri[len(address) :]
+        return None
 
     def require_unambiguous_source(self) -> None:
         """A CLI source name must identify either this bucket or a path."""
@@ -338,6 +351,8 @@ class Pool(Record):
     log_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     off: bool = False  # takes no new runs; what it already holds finishes and stays readable
     slots: int = Field(default=1, ge=1)  # runs at once on each machine, sharing it whole
+    # Where its runs' folders live; without one a run stays on the machine that ran it.
+    storage: str | None = None
 
 
 class OnDemand(Record):
@@ -389,8 +404,7 @@ class RentalSupply:
 Supply = Pool | OnDemand
 
 
-@dataclass(frozen=True)
-class PlacementWait:
+class PlacementWait(Record):
     """Why placement did not proceed and whether it needs a change to proceed."""
 
     message: str
@@ -407,16 +421,16 @@ def refusal(
     A machine rented by hand (`manual`) is allowed under a zero machine limit.
     """
     if in_use >= ondemand.max_machines and not (manual and ondemand.max_machines == 0):
-        return PlacementWait("at its machine limit", blocked=ondemand.max_machines == 0)
+        return PlacementWait(message="at its machine limit", blocked=ondemand.max_machines == 0)
     if ondemand.storage is None:
-        return PlacementWait("a rented machine needs a storage", blocked=True)
+        return PlacementWait(message="a rented machine needs a storage", blocked=True)
     if offer is None:
         return None
     if not offer.available:
-        return PlacementWait(offer.reason or "provider reports no available machines")
+        return PlacementWait(message=offer.reason or "provider reports no available machines")
     ceiling = ondemand.max_usd_per_hour
     if ceiling is not None and offer.usd_per_hour is not None and offer.usd_per_hour > ceiling:
-        return PlacementWait("price is above its ceiling", blocked=True)
+        return PlacementWait(message="price is above its ceiling", blocked=True)
     return None
 
 
@@ -437,8 +451,8 @@ MachineState = Literal["starting", "available", "unavailable", "deleted"]
 class Machine(Record):
     """A machine you own, in a pool, or one rented from an on-demand.
 
-    Kind describes how it was acquired: this computer, an added SSH host, or
-    rented. Provider names the account separately. What the provider said about
+    Kind describes how it was acquired: this computer, an added SSH host, a
+    host that joined Etude Server, or rented. Provider names the account separately. What the provider said about
     making and deleting a rented machine is recorded on its one session and read
     here; only rented machines may be deleted. An owned machine's cost is
     committed when it is added and it leaves its pool at `expires_at`.
@@ -446,7 +460,7 @@ class Machine(Record):
     """
 
     name: str
-    kind: Literal["local", "ssh", "rented"]
+    kind: Literal["joined", "rented"]
     pool: str | None = None  # an owned machine's pool
     ondemand: str | None = None  # the on-demand a rented machine came from
     cost_usd: Decimal = Decimal(0)  # an owned machine's committed cost
@@ -461,6 +475,14 @@ class Machine(Record):
     address: str | None = None  # SSH address for an added host; never a provider receipt
     storage: str | None = None
     deleted_at: datetime | None = None  # only a rented machine is ever deleted
+    off: bool = False  # a joined machine its owner turned off: it takes no new work
+    online: bool = True  # False for a joined machine whose host stopped or went quiet
+    accelerator: Literal["cuda", "metal", "cpu"] | None = None  # a joined host's last report
+
+    def accepts(self, job: Job) -> bool:
+        """A job pinned to a CUDA build runs on a joined host only if it reported CUDA."""
+        cuda = job.runtime is not None and job.runtime.cuda is not None
+        return not cuda or self.kind != "joined" or self.accelerator == "cuda"
 
     @property
     def supply(self) -> str:
@@ -478,7 +500,7 @@ class Machine(Record):
         """Acquisition state at `now`; pool withdrawal also makes a machine unavailable."""
         if self.deleted_at is not None:
             return "deleted"
-        if off or self.refused_at is not None or self.expired(now):
+        if off or self.off or not self.online or self.refused_at is not None or self.expired(now):
             return "unavailable"
         if self.kind == "rented" and self.started_at is None:
             return "starting"
@@ -570,6 +592,7 @@ class Session(Record):
     id: str
     supply: str  # read from its machine: the pool or on-demand it belongs to
     machine: str
+    storage: str | None = None  # where this session delivered, independent of later pool changes
     planned_at: datetime
     claimed_at: datetime | None  # the right to create it was taken; only the claimer asks
     startup_deadline: datetime | None = None
@@ -586,6 +609,8 @@ class Session(Record):
     version: int
     autorun: bool = False
     hardware: Hardware | None = None
+    # A joined session without a bucket journal publishes its job console directly.
+    pushed_console: bool = False
 
 
 class Prepared(Record):
@@ -822,10 +847,16 @@ class ExperimentLimit(ExperimentCeiling, ExperimentSpend):
     ) -> str:
         return self.format_commitment(self.max_usd if show_limit else None, committed=committed)
 
-    def explain_refusal(self, ask: Decimal) -> str:
+    def explain_refusal(self, ask: Decimal, *, pending: Decimal) -> str:
+        suggestion = (
+            "Retry after in-flight launches settle, or use"
+            if self.allows(self.committed_usd - pending, ask)
+            else "Use"
+        )
         return (
             f"experiment {self.experiment!r} is limited to {self.format_usd(self.max_usd)}: "
-            f"{self.format_committed()} and this launch asks {self.format_usd(ask)}"
+            f"{self.format_committed()} and this launch asks {self.format_usd(ask)}. "
+            f"{suggestion} `etude limit set {self.experiment} --max-usd D` to raise the limit"
         )
 
 
@@ -867,13 +898,6 @@ class Launch(Record):
 
     def lease_live(self, at: datetime) -> bool:
         return self.pending and self.expires_at is not None and self.expires_at > at
-
-    def addressed(self, runs: Sequence[RunRequest]) -> tuple[RunRequest, ...]:
-        """Give the original requests their retained run addresses."""
-        return tuple(
-            run.model_copy(update={"id": request.run})
-            for run, request in zip(runs, self.requests, strict=True)
-        )
 
 
 class Diagnostic(Record):
@@ -959,6 +983,18 @@ class LogSnapshot(RunConsole):
         )
 
 
+class LogSelection(Record):
+    """Shared launch/session evidence and only the selected runs' attempts."""
+
+    launches: tuple[Launch, ...] = ()
+    sessions: tuple[Session, ...] = ()
+    attempts: tuple[RunAttempt, ...] = ()
+
+    @property
+    def sessions_ended(self) -> bool:
+        return all(s.ended_at is not None or s.refused_at is not None for s in self.sessions)
+
+
 class BootstrapLinks(Record):
     """Read bootstrap instructions and write exactly the two startup log objects."""
 
@@ -992,11 +1028,36 @@ class Standing(Record):
         return "queued" if self.status.phase in {"queued", "renting"} else "running"
 
 
+class RunStandings(Record):
+    """Runs as the database holds them, read once and stamped with when."""
+
+    observed_at: datetime
+    runs: tuple[Standing, ...]
+    finishing_machines: tuple[str, ...] = ()
+
+
+class RunFiles(Record):
+    """Where a run's latest attempt left its files, for a reader with the bucket's keys.
+
+    `storage` is None when the attempt ran in a pool without storage: its files
+    stay on that machine.
+    """
+
+    observed_at: datetime
+    run: str
+    session: str
+    attempt: str
+    machine: str
+    finished: bool
+    storage: Storage | None
+
+
 class RunObservation(Record):
     """Standings and requested console updates from one database snapshot."""
 
     runs: tuple[Standing, ...] = ()
     consoles: dict[str, RunConsole] = Field(default_factory=dict)
+    placement_observed_at: datetime | None = None
 
     @property
     def active(self) -> tuple[Standing, ...]:
@@ -1005,11 +1066,3 @@ class RunObservation(Record):
     @property
     def finishing(self) -> bool:
         return any(run.status.rental_ended is False for run in self.runs)
-
-
-def group_standing(runs: Sequence[Standing]) -> dict[str, list[Standing]]:
-    """Group a launcher snapshot by experiment label, preserving run order."""
-    groups: dict[str, list[Standing]] = {}
-    for run in runs:
-        groups.setdefault(run.record.experiment, []).append(run)
-    return groups

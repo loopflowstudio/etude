@@ -12,29 +12,55 @@ from collections import deque
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
+from typing import Annotated, Literal
 
-from pydantic import Field, field_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
 
 from etude.cache import Content
-from etude.errors import LauncherError, sanitize
+from etude.errors import sanitize
+from etude.identity import SAFE_NAME
 from etude.launch.logging import LIMIT, TRUNCATED, Console
-from etude.launch.records import Limit, Output, Prepared, RunAttempt, Session
+from etude.launch.records import (
+    BootstrapLinks,
+    Diagnostic,
+    ExperimentLimit,
+    ExperimentSpend,
+    Limit,
+    MachineStatus,
+    Offer,
+    OnDemand,
+    Output,
+    Pool,
+    Prepared,
+    Provider,
+    Quote,
+    Rental,
+    Session,
+    Storage,
+    Target,
+)
 from etude.launch.storage.download import Download
 from etude.launch.storage.files import write
 from etude.launch.usage import Transfer
-from etude.push import AttemptContext, AttemptExit, ConsoleObservation, ServerGrantTarget
+from etude.push import (
+    AttemptContext,
+    ConsoleObservation,
+    ExperimentCapture,
+    MachineHardware,
+    MachineText,
+    ServerGrantTarget,
+)
 from etude.records import (
     Cause,
     Outcome,
     RunProgress,
-    RunRecord,
     RunUid,
     RunWriter,
     Tally,
     read_result,
 )
 from etude.s3 import Grant
-from etude.spec import Input, Preparation, Record, Runtime, Until, Variable
+from etude.spec import Input, Job, Preparation, Record, RunRequest, Runtime, Until, Variable
 
 
 class Work(Record):
@@ -64,6 +90,8 @@ class Work(Record):
     # another machine behind the same address.
     resumes: bool = False
     here: bool = False
+    # Producer run -> source storage when its files are in another bucket.
+    read_from: dict[str, str] = Field(default_factory=dict, exclude_if=lambda sources: not sources)
     job: str | None = None
     job_name: str | None = None
     experiment: str | None = None
@@ -205,9 +233,8 @@ class Finished(Record):
         )
 
 
-def describe_attempt(session: Session, run: RunRecord) -> AttemptContext:
-    """Display context shared by the hosted grant and the controller's exit."""
-    spec = run.launch.spec
+def describe_attempt(session: Session, spec: Job) -> AttemptContext:
+    """Display context shared by the hosted grant and the settled exit."""
     return AttemptContext(
         machine=session.machine,
         hardware=str(session.hardware) if session.hardware else None,
@@ -221,22 +248,36 @@ def describe_attempt(session: Session, run: RunRecord) -> AttemptContext:
 class ConsoleTail:
     """Retain the latest whole sanitized lines for a hosted attempt's console."""
 
-    def __init__(self, start: int = 0, *, max_bytes: int | None = LIMIT) -> None:
-        self.position = start
+    def __init__(self, *, max_bytes: int | None = LIMIT) -> None:
+        self.position = 0
         self._max_bytes = max_bytes
-        self._gaps = self._skip_partial = start > 0
+        self._gaps = self._skip_partial = False
         self._lines: deque[str] = deque()
         self._size = 0
+        self._offset = 0
+        self._console = Console("job", retain=self._append)
+
+    def skip_to(self, position: int) -> None:
+        """Jump over an unscanned prefix without treating raw bytes as sanitized text."""
+        self.position = position
+        self._offset += sum(map(len, self._lines)) + 1  # one position marks the unknown gap
+        self._lines.clear()
+        self._size = 0
+        self._gaps = self._skip_partial = True
         self._console = Console("job", retain=self._append)
 
     def _append(self, line: str) -> None:
+        # A live snapshot ends at a line boundary, including its newline.
+        line += "\n"
         self._lines.append(line)
-        self._size += len(line.encode()) + 1
+        self._size += len(line.encode())
         self._gaps |= TRUNCATED in line
         while len(self._lines) > 500 or (
             self._max_bytes is not None and self._size > self._max_bytes
         ):
-            self._size -= len(self._lines.popleft().encode()) + 1
+            removed = self._lines.popleft()
+            self._size -= len(removed.encode())
+            self._offset += len(removed)
             self._gaps = True
 
     def write(self, body: bytes) -> None:
@@ -251,32 +292,12 @@ class ConsoleTail:
         if complete:
             self._console.write(b"", final=True)
         return ConsoleObservation(
-            position=self.position, body="\n".join(self._lines), gaps=self._gaps, complete=complete
+            position=self.position,
+            body="".join(self._lines),
+            gaps=self._gaps,
+            complete=complete,
+            text_offset=self._offset,
         )
-
-
-def build_exit(
-    attempt: RunAttempt,
-    facts: Finished | RunAttempt,
-    context: AttemptContext,
-    *,
-    started_at: datetime | None = None,
-    console: ConsoleObservation | None = None,
-) -> AttemptExit:
-    """Combine terminal facts with the allocation and any retained console."""
-    if facts.finished_at is None or facts.outcome is None:
-        raise LauncherError(f"{attempt.run} has an active attempt with no recorded exit")
-    return AttemptExit(
-        started_at=attempt.started_at or started_at,
-        finished_at=facts.finished_at,
-        outcome=facts.outcome,
-        cause=facts.cause,
-        exit_code=facts.exit_code,
-        clocks=facts.clocks,
-        tally=facts.tally,
-        context=context,
-        console=console,
-    )
 
 
 def read_progress(home: Path) -> Progress:
@@ -393,3 +414,190 @@ class Inbox(Record):
     # No more work will come: the session ends once its work is done, after
     # delivering its final files and its end receipt.
     finish: bool = False
+
+
+# A joined machine's sessions travel over its heartbeat: the scheduler writes
+# each session's `Outbox` through the provisioner, Web relays it in the reply,
+# and the host lays it out as a session folder for `etude worker` and reports
+# that folder back as a `SessionReport`.
+
+
+class Outbox(Record):
+    """Everything a joined machine's session should hold so far.
+
+    Cumulative, so the host applies the whole of it on every heartbeat and a
+    lost reply costs nothing.
+    """
+
+    packet: Packet
+    grants: dict[str, ServerGrantTarget] = Field(default_factory=dict, repr=False)
+    # A storage-backed pool's session: the host runs a courier from these links,
+    # and its work, stops and finish travel through storage, not this outbox.
+    bootstrap: BootstrapLinks | None = Field(default=None, repr=False)
+    work: tuple[Work, ...] = ()  # added after the packet
+    stop: tuple[str, ...] = ()
+    finish: bool = False  # no more work will come
+    end: bool = False  # stop the worker now
+
+
+class SessionReport(Record):
+    """A joined session's folder as its host last read it."""
+
+    observation: Observation
+    started: bool  # the worker process was spawned
+    ended_at: datetime | None = None
+
+
+class MachineHeartbeat(Record):
+    """Current hardware, labels and sessions from a joined machine.
+
+    A final heartbeat marks a clean stop.
+    """
+
+    labels: tuple[MachineText, ...] = ()
+    hardware: MachineHardware
+    ended: bool = False
+    sessions: dict[str, SessionReport] = Field(default_factory=dict)
+
+
+class MachineReply(Record):
+    """The heartbeat's answer: the outbox of each session the machine still holds."""
+
+    sessions: tuple[Outbox, ...] = ()
+
+
+# Operator requests and replies of Etude Server's launch, quote, cancel and limit routes.
+
+_Name = Annotated[str, Field(pattern=SAFE_NAME.pattern)]
+
+
+class QuoteRequest(Record):
+    """Runs for one experiment on a pool, an on-demand, both, or the default target."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    experiment: _Name
+    pool: _Name | None = None
+    rent: _Name | None = None
+    runs: tuple[RunRequest, ...] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _one_experiment(self) -> QuoteRequest:
+        if any(run.job.experiment != self.experiment for run in self.runs):
+            raise ValueError("every job must name the request's experiment")
+        return self
+
+
+class LaunchOrder(QuoteRequest):
+    source_archive: str | None = Field(default=None, min_length=1, repr=False)
+    declaration: ExperimentCapture | None = None
+    require_ceiling: bool = False
+
+    @model_validator(mode="after")
+    def _declares_the_experiment(self) -> LaunchOrder:
+        if self.declaration is not None and self.declaration.experiment != self.experiment:
+            raise ValueError("the declaration must name the request's experiment")
+        return self
+
+
+class ControlQuote(Quote):
+    experiment: str
+    ask_usd: Decimal
+    observed_at: datetime
+    offer_observed_at: datetime | None  # None when the quote rents nothing
+
+
+class ControlRun(Record):
+    uid: str
+    address: str
+    experiment: str
+    pool: str | None = None
+    rent: str | None
+    state: Literal["queued", "renting", "setting_up", "running", "stopping"]
+    attempt: str | None = None
+    machine: str | None = None
+    cancel_requested_at: datetime | None = None
+
+
+class Limits(Record):
+    """Spending ceilings and their commitments, read once and stamped with when."""
+
+    observed_at: datetime
+    limits: tuple[ExperimentLimit, ...]
+
+
+class ControlRental(Rental):
+    ondemand: str
+    session: str
+    terminate_requested_at: datetime | None
+
+
+class TerminationRequest(Record):
+    cancel_requested_runs: tuple[str, ...]
+
+
+class RentalOrder(Record):
+    """`etude rent`: hold a machine from an on-demand for `hours`, ending sooner at `max_usd`."""
+
+    hours: float = Field(gt=0)
+    max_usd: Decimal | None = Field(default=None, ge=0)
+
+
+class RentalRequest(RentalOrder):
+    """A rental asked of Etude Server; its provisioner settles it with a machine or a refusal."""
+
+    id: str
+    ondemand: str
+    requested_at: datetime
+    machine: str | None = None
+    refusal: str | None = None
+
+
+class ControlOnDemand(OnDemand):
+    offer: Offer | None
+    offer_observed_at: datetime | None
+    wait: str | None
+
+
+class ControlSpend(ExperimentSpend):
+    experiment: str
+    max_usd: Decimal | None
+    set_at: datetime | None
+
+    def format_committed(self) -> str:
+        total = self.format_commitment(self.max_usd)
+        return total + ", no limit" if self.max_usd is None else total
+
+
+class ControlStatus(Record):
+    observed_at: datetime
+    provisioner_last_pass_at: datetime | None
+    warning: str | None
+    storages: tuple[Storage, ...]
+    providers: tuple[Provider, ...]
+    ondemands: tuple[ControlOnDemand, ...]
+    spending: tuple[ControlSpend, ...]
+    runs: tuple[ControlRun, ...]
+    rentals: tuple[ControlRental, ...]
+    diagnostics: tuple[Diagnostic, ...]
+    default_target: Target
+    pools: tuple[Pool, ...]
+    machines: tuple[MachineStatus, ...]  # held machines; `GET /api/machines?all=1` adds ended ones
+    rental_requests: tuple[RentalRequest, ...]  # waiting, or refused in the last day
+
+
+class MachineStatuses(Record):
+    observed_at: datetime
+    machines: tuple[MachineStatus, ...]
+
+
+class ObservationRequest(Record):
+    """Watched stream offsets by run; `None` watches each unfinished run from its start."""
+
+    experiment: str
+    positions: dict[str, dict[str, int]] | None = None
+
+
+class LaunchAdmission(Record):
+    id: str
+    runs: tuple[ControlRun, ...]

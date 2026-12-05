@@ -18,7 +18,6 @@ from etude.deadline import limit_time, remaining
 from etude.errors import sanitize
 from etude.home import home
 from etude.launch.errors import ProviderUnavailable, Refused
-from etude.launch.openssh import ssh_command
 from etude.launch.provisioner.machines import (
     Allocation,
     Bill,
@@ -73,22 +72,22 @@ def _start(session: str, pod: Pod, boot: Boot) -> None:
         known_hosts.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         known_hosts.touch(mode=0o600)
         # A fresh connection checks the session key without forwarding the agent.
-        argv = ssh_command(
-            address,
-            "python3.12 -c " + shlex.quote(_START),
-            batch=True,
-            options=(
+        result = subprocess.run(
+            [
+                "ssh",
                 "-a",
                 "-S",
                 "none",
                 "-o",
+                "BatchMode=yes",
+                "-o",
                 "StrictHostKeyChecking=accept-new",
                 "-o",
                 f'UserKnownHostsFile="{known_hosts}"',
-            ),
-        )
-        result = subprocess.run(
-            argv,
+                "--",
+                address,
+                "python3.12 -c " + shlex.quote(_START),
+            ],
             input=boot.model_dump_json().encode(),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,

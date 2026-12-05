@@ -1,30 +1,224 @@
-"""Run the shared launcher scheduler on Postgres with the cloud credentials."""
+"""Run the shared launcher scheduler on Postgres with the cloud credentials.
+
+`RENTAL_PROVIDERS` composes each provider kind's machines; this is the only
+module that imports the cloud drivers, so neither Web nor the CLI holds them.
+"""
 
 from collections.abc import Callable, Sequence
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import cache, partial
 from time import sleep
 
 import psycopg
 
-from etude.errors import LauncherError
-from etude.launch.client import rental_services
-from etude.launch.provisioner.providers.colab.machines import ColabKernels
-from etude.launch.records import OnDemand, Stale
-from etude.launch.scheduler.loop import Pacer, Scheduler
+from etude.aws import Credentials
+from etude.errors import LauncherError, sanitize
+from etude.launch.commands import ProviderKind
+from etude.launch.executor import Execution, Executor, ProviderService
+from etude.launch.pacing import Pacer
+from etude.launch.provisioner.machines import Machines, OwnedMachine, Safeguards
+from etude.launch.provisioner.providers.colab.api import ColabAPI
+from etude.launch.provisioner.providers.colab.http import load_credentials
+from etude.launch.provisioner.providers.colab.machines import ColabKernels, ColabMachines
+from etude.launch.provisioner.providers.ec2.api import EC2API, location
+from etude.launch.provisioner.providers.ec2.machines import EC2Machines
+from etude.launch.provisioner.providers.lambda_cloud.api import LambdaAPI
+from etude.launch.provisioner.providers.lambda_cloud.machines import LambdaMachines
+from etude.launch.provisioner.providers.lium.api import LiumAPI
+from etude.launch.provisioner.providers.lium.machines import LiumMachines
+from etude.launch.provisioner.providers.runpod.api import RunPodAPI
+from etude.launch.provisioner.providers.runpod.machines import RunPodMachines
+from etude.launch.provisioner.providers.vast.api import VastAPI
+from etude.launch.provisioner.providers.vast.machines import VastMachines
+from etude.launch.records import Machine, MachineTemplate, OnDemand, Provider, Stale, Storage
+from etude.launch.scheduler.loop import Scheduler
+from etude.launch.storage.bucket import BucketJournal
 from etude.push import ServerSigner, configured_origin
 from etude.records import RunRecord
 from etude.s3 import AlreadyThere, Bucket, open_bucket
 from etude.server.control import PostgresLauncherStore
+from etude.server.journal import PostgresJournal
 from etude.server.keys import configured_encryption_keyring, run_issuer
 from etude.server.postgres import connection_string, server_database
 from etude.server.secrets import read_secret
-from etude.transport import attribute, observe
+from etude.transport import Send, attribute, observe, send_http
+
+_RUNPOD_KEY = "RUNPOD_API_KEY"
+_VAST_KEY = "VAST_API_KEY"
+_LIUM_KEY = "LIUM_API_KEY"
+_LAMBDA_KEY = "LAMBDA_API_KEY"
+_LAMBDA_TERMINATE = "LAMBDA_TERMINATE_KEY"
+
+
+def _key(read: Callable[[str], str | None], name: str) -> str:
+    if key := read(name):
+        return key
+    raise LauncherError(f"{name} is not set")
+
+
+@dataclass(frozen=True)
+class RentalProvider:
+    machines: Callable[
+        [Provider, MachineTemplate, Bucket, Storage, Send, Callable[[str], str | None]], Machines
+    ]
+    safeguards: Safeguards
+    startup_seconds: int
+    stock_image: bool = True
+
+
+def _ec2(
+    account: Provider,
+    template: MachineTemplate,
+    bucket: Bucket,
+    storage: Storage,
+    send: Send,
+    read: Callable[[str], str | None],
+) -> Machines:
+    region, zone = location(template, storage.region)
+    return EC2Machines(
+        template,
+        EC2API(Credentials(read), region, send),
+        zone,
+        bucket,
+        storage.prefix,
+    )
+
+
+def _colab(
+    account: Provider,
+    template: MachineTemplate,
+    bucket: Bucket,
+    storage: Storage,
+    send: Send,
+    read: Callable[[str], str | None],
+    *,
+    kernels: ColabKernels | None = None,
+) -> Machines:
+    return ColabMachines(
+        template, ColabAPI(load_credentials(read)), bucket, storage.prefix, kernels=kernels
+    )
+
+
+RENTAL_PROVIDERS: dict[ProviderKind, RentalProvider] = {
+    "runpod": RentalProvider(
+        lambda account, template, bucket, storage, send, read: RunPodMachines(
+            account, template, RunPodAPI(_key(read, _RUNPOD_KEY)), bucket, storage.prefix
+        ),
+        RunPodMachines.safeguards,
+        RunPodMachines.startup_seconds,
+    ),
+    "vast": RentalProvider(
+        lambda _, template, bucket, storage, send, read: VastMachines(
+            template, VastAPI(_key(read, _VAST_KEY)), bucket, storage.prefix
+        ),
+        VastMachines.safeguards,
+        VastMachines.startup_seconds,
+    ),
+    "lium": RentalProvider(
+        lambda _, template, bucket, storage, send, read: LiumMachines(
+            template,
+            LiumAPI(_key(read, _LIUM_KEY)),
+            bucket,
+            storage.prefix,
+            public_key=read("LIUM_SSH_PUBLIC_KEY") or "",
+        ),
+        LiumMachines.safeguards,
+        LiumMachines.startup_seconds,
+    ),
+    "lambda": RentalProvider(
+        lambda _, template, bucket, storage, send, read: LambdaMachines(
+            template,
+            LambdaAPI(_key(read, _LAMBDA_KEY)),
+            read(_LAMBDA_TERMINATE),
+            bucket,
+            storage.prefix,
+            ssh_key_name=read("LAMBDA_SSH_KEY_NAME") or "",
+        ),
+        LambdaMachines.safeguards,
+        LambdaMachines.startup_seconds,
+    ),
+    "ec2": RentalProvider(_ec2, EC2Machines.safeguards, EC2Machines.startup_seconds),
+    "colab": RentalProvider(
+        _colab,
+        ColabMachines.safeguards,
+        ColabMachines.startup_seconds,
+        stock_image=False,
+    ),
+}
+
+
+def _bucket_journal(
+    store: PostgresLauncherStore,
+    name: str,
+    *,
+    read: Callable[[str], str | None],
+    send: Send = send_http,
+) -> BucketJournal:
+    storage = store.storage(name)
+    bucket = open_bucket(
+        storage.bucket, storage.provider, region=storage.region, send=send, read=read
+    )
+    return BucketJournal(
+        storage,
+        bucket,
+        source_journal=partial(_bucket_journal, store, read=read, send=send),
+        input_storage=store.input_storage,
+    )
+
+
+def rental_services(
+    store: PostgresLauncherStore,
+    *,
+    read: Callable[[str], str | None],
+    send: Send = send_http,
+    colab_kernels: ColabKernels | None = None,
+) -> dict[str, ProviderService]:
+    """Compose each provider kind's rental service over the stored providers and storages."""
+
+    def for_provider(kind: ProviderKind, service: RentalProvider) -> ProviderService:
+        machines = (
+            partial(_colab, kernels=colab_kernels)
+            if kind == "colab" and colab_kernels is not None
+            else service.machines
+        )
+
+        def rented(held: Machine | OnDemand) -> Execution:
+            if not isinstance(held, OnDemand) or held.storage is None:
+                raise LauncherError("rentals need an on-demand with storage")
+            name = held.template.provider
+            account = store.find_provider(name)
+            if account is None:
+                raise LauncherError(f"no provider named {name!r}")
+            storage = store.storage(held.storage)
+            bucket = open_bucket(
+                storage.bucket, storage.provider, region=storage.region, send=send, read=read
+            )
+            return Executor(
+                machines(account, held.template, bucket, storage, send, read),
+                None,
+                BucketJournal(
+                    storage,
+                    bucket,
+                    source_journal=partial(_bucket_journal, store, read=read, send=send),
+                    input_storage=store.input_storage,
+                ),
+            )
+
+        return ProviderService(
+            rented,
+            service.safeguards,
+            stock_image=service.stock_image,
+            startup_seconds=service.startup_seconds,
+        )
+
+    return {kind: for_provider(kind, service) for kind, service in RENTAL_PROVIDERS.items()}
 
 
 def _stage(
     store: PostgresLauncherStore,
-    supply: OnDemand,
+    storage_name: str,
     runs: Sequence[RunRecord],
 ) -> None:
     # Several runs can share the same immutable archive in this placement.
@@ -36,8 +230,7 @@ def _stage(
             sources.setdefault(run.launch.archive.sha256, run.id)
     if not sources:
         return
-    assert supply.storage is not None
-    storage = store.storage(supply.storage)
+    storage = store.storage(storage_name)
     bucket: Bucket | None = None
     for digest, run_id in sources.items():
         key = storage.source_key(digest)
@@ -57,6 +250,19 @@ def _stage(
             raise Stale(f"storage {storage.name!r} changed during source upload")
 
 
+def rent_requested(
+    store: PostgresLauncherStore, scheduler: Scheduler, clock: Callable[[], datetime]
+) -> None:
+    """Rent what `etude rent` asked of Web, settling each request with its machine or why not."""
+    while (request := store.take_rental_request(clock())) is not None:
+        try:
+            machine = scheduler.rent(request.ondemand, request.hours, request.max_usd)
+        except LauncherError as refused:
+            store.settle_rental_request(request.id, clock(), refusal=sanitize(str(refused)))
+        else:
+            store.settle_rental_request(request.id, clock(), machine=machine)
+
+
 def _now() -> datetime:
     return datetime.now(UTC)
 
@@ -71,7 +277,7 @@ def run_provisioner(
     """Advance rentals and retain each completed pass, without binding a socket."""
     pacer = Pacer(poll_seconds)
     origin = configured_origin()
-    keyring = configured_encryption_keyring(database_url) if origin is not None else None
+    keyring = cache(lambda: configured_encryption_keyring(database_url))
     with (
         server_database(database_url) as database,
         psycopg.connect(connection_string(database.url), autocommit=True) as db,
@@ -82,20 +288,35 @@ def run_provisioner(
         def sign_run(run: RunRecord) -> ServerSigner | None:
             if origin is None:
                 return None
-            assert keyring is not None and run.uid is not None
-            return ServerSigner(origin, run_issuer(db, keyring, run.uid))
+            assert run.uid is not None
+            return ServerSigner(origin, run_issuer(db, keyring(), run.uid))
+
+        # Every joined machine shares one journal: its sessions are rows here.
+        joined = PostgresJournal(db, keyring)
+
+        def reach_joined(machine: Machine | OnDemand) -> Execution:
+            if machine.storage is None:
+                return Executor(OwnedMachine(), joined, joined)
+            # Its runs' folders live in the session's storage: the host runs a courier.
+            journal = _bucket_journal(store, machine.storage, read=read_secret)
+            return Executor(OwnedMachine(), joined, journal, control=joined)
 
         scheduler = Scheduler(
             store,
-            rental_services(store, read=read_secret, colab_kernels=kernels),
+            {
+                **rental_services(store, read=read_secret, colab_kernels=kernels),
+                "joined": ProviderService(reach_joined, startup_seconds=0),
+            },
             clock=clock,
             sign_run=sign_run,
-            stage_sources=lambda supply, runs: _stage(store, supply, runs),
+            stage_sources=lambda storage, runs: _stage(store, storage, runs),
             retain_clients=False,
         )
         billed_at = None
+        store.abandon_rental_requests(clock())
         while True:
             with observe(store.retain_transfer_json):
+                rent_requested(store, scheduler, clock)
                 scheduler.tick()
                 scheduler.refresh_offers(store.offers_due, store.record_ondemand_offer)
                 scheduler.bill()

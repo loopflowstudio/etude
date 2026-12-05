@@ -33,7 +33,6 @@ from etude.experiment_file import git_checkout
 from etude.experiment_state import TrainingRuns
 from etude.identity import machine_name, run_address
 from etude.jobs import ExperimentState, TrainingRunSummary, load_job_function
-from etude.launch import client
 from etude.publisher import publish_local
 from etude.push import ServerSigner, configured_origin, print_server
 from etude.reconciler.declarations import (
@@ -107,16 +106,13 @@ def train(
             publish_local_experiment(signer, replace(definition, name=label), state)
 
     if definition.training is not None:
-        # A direct train in the default directory knows the local launcher's
-        # allocations, including runs cancelled before their first save.
-        retained = client.standing(label, local=True) if directory is None and not complete else ()
         # Recipes may complete without writing records, so remember addresses tried here.
         attempted: set[str] = set()
         failed = False
         while True:
             remaining()
             selected = job is not None or seed is not None or resume
-            state = observe(base, label, retained=retained)
+            state = observe(base, label, retained=())
             requests = read_training_jobs(
                 file,
                 given,

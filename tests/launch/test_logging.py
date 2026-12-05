@@ -12,8 +12,6 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
-from contextlib import redirect_stderr, redirect_stdout
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import IO
@@ -23,20 +21,15 @@ from urllib.request import Request
 import pytest
 
 from etude.aws import Keys
-from etude.cli import main
-from etude.errors import LauncherError
-from etude.launch import logging, source
-from etude.launch.database import launcher_file
+from etude.launch import logging
 from etude.launch.environment import install
-from etude.launch.errors import LaunchError
 from etude.launch.logging import CLOSED, LIMIT, bound, bounded
 from etude.launch.logs import LogCursor, render, snapshot_stream
 from etude.launch.provisioner.providers import bootstrap
 from etude.launch.provisioner.providers.package import program_archive
 from etude.launch.provisioner.providers.runpod import pod
-from etude.launch.records import Diagnostic, LogSnapshot, LogStream, Pool
+from etude.launch.records import Diagnostic, LogSnapshot, LogStream
 from etude.launch.records import Storage as StorageRecord
-from etude.launch.remote_controller import PythonClient
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import (
     WORKER_LOG,
@@ -51,7 +44,6 @@ from etude.launch.schemas import (
     log_piece,
 )
 from etude.launch.storage.bucket import BucketJournal
-from etude.launch.storage.disk import DirectoryJournal
 from etude.launch.storage.files import write
 from etude.launch.worker import courier as courier_module
 from etude.launch.worker.courier import Courier
@@ -61,130 +53,19 @@ from etude.s3 import Bucket, Grant, PostForm
 from etude.spec import RunRequest
 from etude.transport import HTTPReply
 from tests.launch.counting import Counting, Counts, job_text
-from tests.launch.fake import Clock, FakeService, bench, open_database
+from tests.launch.fake import bench, open_store, submit
 from tests.launch.test_runpod_machines import Storage as MemoryStorage
 from tests.launch.test_runpod_machines import signed_url_expiry
 from tests.launch.test_scheduler import job
 from tests.launch.test_source import repository  # noqa: F401
 
 
-def test_failed_preparation_survives_restart_and_does_not_consume_id(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    b = bench(tmp_path)
-    original = source.freeze
-
-    def fail(run: RunRequest) -> RunRequest:
-        raise OSError("source publication refused")
-
-    monkeypatch.setattr(source, "freeze", fail)
-    requested = RunRequest(id="baseline-seed-7", job=job())
-    with pytest.raises(LaunchError) as caught:
-        b.scheduler.launch(requested, rent="l4")
-    assert caught.value.runs == (requested.id,)
-    assert b.store.runs() == () and b.service.creates == 0
-    b.store.close()
-    store = open_database(launcher_file(tmp_path))
-    scheduler = Scheduler(store, {"runpod": lambda held: b.service}, clock=b.clock)
-    snapshot = scheduler.logs(refresh=True, run="baseline-seed-7")
-    assert "source publication refused" in render(snapshot)
-    assert snapshot.launches[0].id == caught.value.launch
-    assert snapshot.streams == ()
-    monkeypatch.setattr(source, "freeze", original)
-    assert scheduler.launch(requested, rent="l4")[0] == "baseline-seed-7"
-    assert len(store.runs()) == 1
-    assert [
-        launch.state for launch in scheduler.logs(refresh=True, run="baseline-seed-7").launches
-    ] == [
-        "failed",
-        "admitted",
-    ]
-    with pytest.raises(LauncherError, match="already admitted"):
-        scheduler.launch(requested, rent="l4")
-    assert b.service.creates == 1
-
-
-def test_uncertain_creation_blocks_reusing_id_until_confirmed_cleanup(tmp_path: Path) -> None:
-    b = bench(tmp_path)
-    b.service.lose_reply = 1
-    requested = RunRequest(id="chosen", job=job())
-    with pytest.raises(LaunchError):
-        b.scheduler.launch(requested, rent="l4")
-    for _ in range(2):
-        with pytest.raises(LauncherError, match="reconciling existing request"):
-            b.scheduler.launch(requested, rent="l4")
-    assert b.service.creates == 1 and b.store.runs() == ()
-    assert "reply never arrived" in render(b.scheduler.logs(refresh=True, run="chosen"))
-    b.run(1)
-    b.run(1)
-    b.scheduler.launch(requested, rent="l4")
-    assert b.service.creates == 2 and len(b.store.runs()) == 1
-
-
-def test_an_owned_host_that_never_answers_does_not_block_launching_elsewhere(
-    tmp_path: Path,
-) -> None:
-    clock = Clock()
-    hosts = {name: FakeService(clock, "0") for name in ("asleep", "awake")}
-    hosts["asleep"].lose_reply = 1
-    scheduler = Scheduler(
-        open_database(launcher_file(tmp_path)), {"ssh": lambda held: hosts[held.name]}, clock=clock
-    )
-    for name in hosts:
-        scheduler.add_pool(Pool(name=name))
-        scheduler.add_machine(name, f"{name}.local", pool=name)
-    requested = RunRequest(id="chosen", job=job(max_usd=None))
-    with pytest.raises(LaunchError, match="create reply unknown"):
-        scheduler.launch(requested, "asleep")
-    # Its unsettled session still holds the asleep host, but the run may go anywhere else.
-    with pytest.raises(LaunchError, match="no free machine"):
-        scheduler.launch(requested, "asleep")
-    assert scheduler.launch(requested, "awake") == ("chosen",)
-    assert scheduler.read("chosen").machine == "awake"
-    assert hosts["asleep"].creates == 1
-
-
-def test_partial_cohort_retains_shared_failure_without_admitting_members(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    b = bench(tmp_path)
-    create = b.service.create
-    calls = 0
-
-    def fail_second(
-        packet: Packet, server_grants: dict[str, ServerGrantTarget] | None = None
-    ) -> str:
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            b.service.refuse = 1
-        return create(packet, server_grants)
-
-    monkeypatch.setattr(b.service, "create", fail_second)
-    ids = b.scheduler.launch(
-        [RunRequest(id="one", job=job()), RunRequest(id="two", job=job())], rent="l4"
-    )
-    assert ids == ("one", "two")
-    assert b.scheduler.read("one").machine is not None
-    assert b.scheduler.read("two").phase == "queued"
-    first, second = (
-        b.scheduler.logs(refresh=True, run="one"),
-        b.scheduler.logs(refresh=True, run="two"),
-    )
-    assert first.launches == second.launches
-    assert "no capacity" in render(first)
-    assert b.store.sessions()[1].refused_at is not None
-    assert b.service.creates == 2
-
-
 def test_all_attempts_retained_after_cleanup_and_storage_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    b = bench(tmp_path)
-    (run,) = b.scheduler.queue(job(), rent="l4")
+    b = bench()
+    (run,) = submit(b.scheduler, job(), rent="l4")
     cursor = LogCursor()
     snapshots = [b.scheduler.logs(refresh=True, run=run)]
     followed = [cursor.render(snapshots[-1])]
@@ -207,8 +88,7 @@ def test_all_attempts_retained_after_cleanup_and_storage_failure(
     followed.append(cursor.render(before))
     assert before.complete
     assert len([s for s in before.streams if s.producer == "job"]) == 2
-    b.store.close()
-    store = open_database(launcher_file(tmp_path))
+    store = open_store(b.url)
     scheduler = Scheduler(store, {"runpod": lambda held: b.service}, clock=b.clock)
 
     def unavailable(*args: object, **kwargs: object) -> LogStream:
@@ -231,15 +111,10 @@ def test_all_attempts_retained_after_cleanup_and_storage_failure(
     assert b.service.creates == 2
 
 
-def test_missing_silent_and_unavailable_are_distinct(tmp_path: Path) -> None:
-    home = tmp_path / "s" / "attempts" / "a"
-    home.mkdir(parents=True)
-    journal = DirectoryJournal(tmp_path)
-    missing = journal.logs("s", "a")
-    (home / "log").touch()
-    silent = journal.logs("s", "a")
-    (home / "finished.json").write_text("{}")
-    final = journal.logs("s", "a")
+def test_missing_and_silent_streams_render_distinct_states() -> None:
+    missing = snapshot_stream("s", "a", "job", None, False)
+    silent = snapshot_stream("s", "a", "job", b"", False)
+    final = snapshot_stream("s", "a", "job", b"", True)
     assert not missing.received and not missing.complete
     assert silent.received and not silent.complete and silent.text == ""
     assert final.received and final.complete and final.text == ""
@@ -256,35 +131,11 @@ def test_missing_silent_and_unavailable_are_distinct(tmp_path: Path) -> None:
         assert cursor.render(snapshot) == ""
 
 
-def test_disk_completion_during_log_read_keeps_partial_output_refreshable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    home = tmp_path / "s" / "attempts" / "a"
-    home.mkdir(parents=True)
-    log = home / "log"
-    log.write_bytes(b"early output\n")
-    read_bytes = Path.read_bytes
-
-    def read(path: Path) -> bytes:
-        body = read_bytes(path)
-        if path == log:
-            log.write_bytes(b"early output\nfinal output\n")
-            (home / "finished.json").write_text("{}")
-        return body
-
-    monkeypatch.setattr(Path, "read_bytes", read)
-    journal = DirectoryJournal(tmp_path)
-    early = journal.logs("s", "a")
-    assert early.text == "early output\n" and not early.complete
-    final = journal.logs("s", "a")
-    assert final.complete and final.text == "early output\nfinal output\n"
-
-
 def test_bucket_completion_during_log_read_keeps_cached_output_refreshable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    b = bench(tmp_path)
-    (run,) = b.scheduler.launch(job(), rent="l4")
+    b = bench()
+    (run,) = submit(b.scheduler, job(), rent="l4", place=True)
     attempt = b.scheduler.attempts(run)[0]
     session = b.service.sessions[attempt.session]
     packet = session.packet.model_copy(update={"work": tuple(w for w, _ in session.work())})
@@ -502,13 +353,13 @@ def test_follow_positions_survive_truncation_without_repeating_text() -> None:
 
 
 def test_log_reads_never_drive_execution(tmp_path: Path) -> None:
-    b = bench(tmp_path)
-    (run,) = b.scheduler.launch(job(), rent="l4")
+    b = bench()
+    (run,) = submit(b.scheduler, job(), rent="l4", place=True)
     counting = Counting(b.store, b.service)
     with counting.record():
         b.scheduler.logs(refresh=True, run=run)
         count = counting.snapshot()
-    assert count == Counts(bucket=3, database=28)
+    assert count == Counts(bucket=3, database=17)
     with counting.record():
         assert b.scheduler.diagnostics(run=run)
         count = counting.snapshot()
@@ -520,11 +371,11 @@ def test_log_reads_never_drive_execution(tmp_path: Path) -> None:
 
 
 def test_machine_view_excludes_job_output(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     machine = b.scheduler.rent("l4", 2)
-    (first,) = b.scheduler.launch(RunRequest(id="first", job=job()), rent="l4")
+    (first,) = submit(b.scheduler, RunRequest(id="first", job=job()), rent="l4", place=True)
     b.run(601)
-    (second,) = b.scheduler.launch(RunRequest(id="second", job=job()), rent="l4")
+    (second,) = submit(b.scheduler, RunRequest(id="second", job=job()), rent="l4", place=True)
     assert "log of" not in render(b.scheduler.logs(refresh=True, machine=machine))
     assert b.scheduler.attempts(first)[0].id not in job_text(
         b.scheduler.logs(refresh=True, run=second)
@@ -558,8 +409,8 @@ def test_cached_partial_output_and_refresh_error_are_both_visible(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    b = bench(tmp_path)
-    (identity,) = b.scheduler.launch(job(), rent="l4")
+    b = bench()
+    (identity,) = submit(b.scheduler, job(), rent="l4", place=True)
     before = b.scheduler.logs(refresh=True, run=identity)
 
     def unavailable(*args: object, **kwargs: object) -> LogStream:
@@ -576,8 +427,8 @@ def test_cached_partial_output_and_refresh_error_are_both_visible(
 
 
 def test_queue_is_not_mistaken_for_complete_logs(tmp_path: Path) -> None:
-    b = bench(tmp_path)
-    (identity,) = b.scheduler.queue(job(), rent="l4")
+    b = bench()
+    (identity,) = submit(b.scheduler, job(), rent="l4")
     snapshot = b.scheduler.logs(refresh=True, run=identity)
     assert snapshot.streams == () and not snapshot.complete
     assert b.service.creates == 0
@@ -589,11 +440,11 @@ def test_diagnostics_use_positions_without_showing_another_attempts_error(
     monkeypatch: pytest.MonkeyPatch,
     closed: bool,
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.scheduler.rent("l4", 2)
-    (first,) = b.scheduler.launch(job(), rent="l4")
+    (first,) = submit(b.scheduler, job(), rent="l4", place=True)
     b.run(601)
-    (second,) = b.scheduler.launch(job(), rent="l4")
+    (second,) = submit(b.scheduler, job(), rent="l4", place=True)
     previous = b.scheduler.attempts(first)[0]
     error = Diagnostic(
         id="previous-error",
@@ -617,8 +468,7 @@ def test_diagnostics_use_positions_without_showing_another_attempts_error(
     assert "other job" not in render(snapshot)
     assert all(error.id != d.id for d in snapshot.diagnostics)
     assert all(not stream.diagnostics for stream in snapshot.streams)
-    b.store.close()
-    store = open_database(launcher_file(tmp_path))
+    store = open_store(b.url)
     scheduler = Scheduler(store, {"runpod": lambda held: b.service}, clock=b.clock)
     after = scheduler.logs(refresh=True, run=first)
     assert "other job" in render(after)
@@ -656,60 +506,17 @@ def test_client_chosen_id_freezes_source_before_admission(
     repository: tuple[Path, Path],  # noqa: F811
 ) -> None:
     repo, _ = repository
-    b = bench(tmp_path)
-    (identity,) = b.scheduler.queue(
-        RunRequest(id="my-scientific-id", job=job(repo=str(repo))), rent="l4"
+    b = bench()
+    (identity,) = submit(
+        b.scheduler, RunRequest(id="my-scientific-id", job=job(repo=str(repo))), rent="l4"
     )
-    record = b.scheduler.record(identity)
-    assert record.id == "my-scientific-id"
+    record = b.scheduler._store.run(identity)
+    assert record.id == f"{record.experiment}/my-scientific-id"
     assert (
         record.launch.source is not None
         and record.launch.spec.revision == record.launch.source.commit
     )
     assert record.launch.spec.revision != "HEAD"
-
-
-@pytest.mark.parametrize("swept", [False, True])
-def test_remote_preparation_failure_keeps_server_evidence(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    swept: bool,
-) -> None:
-    b = bench(tmp_path)
-    requested = RunRequest(id="remote-id", job=job())
-
-    def exchange(
-        address: str, argv: Sequence[str], *, input: bytes, capture_output: bool
-    ) -> subprocess.CompletedProcess[bytes]:
-        with monkeypatch.context() as scope:
-            scope.setattr("etude.launch.cli.default", lambda: b.scheduler)
-            scope.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(input)))
-            stdout, stderr = io.StringIO(), io.StringIO()
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                code = main(argv)
-        return subprocess.CompletedProcess(
-            argv, code, stdout.getvalue().encode(), stderr.getvalue().encode()
-        )
-
-    def publication_failed(run: RunRequest) -> RunRequest:
-        if swept:
-            b.run(301)
-            (expired,) = b.store.launches("remote-id")
-            assert expired.state == "failed"
-        raise OSError("source publication failed: denied")
-
-    monkeypatch.setattr("etude.launch.remote_controller._ssh", exchange)
-    with monkeypatch.context() as scope:
-        scope.setattr("etude.launch.remote_controller.freeze", publication_failed)
-        with pytest.raises(LaunchError, match="source publication failed: denied") as caught:
-            PythonClient("fixture").queue(requested, rent="l4")
-    assert "controller evidence update unconfirmed" not in str(caught.value)
-    evidence = render(b.scheduler.logs(run="remote-id"))
-    assert f"launch {caught.value.launch}: failed" in evidence
-    assert "source preparation: OSError: source publication failed: denied" in evidence
-    assert ("reservation expired" in evidence) is swept
-    assert b.store.runs() == () and b.service.creates == 0
-    assert b.scheduler.launch(requested, rent="l4") == ("remote-id",)
 
 
 @pytest.mark.parametrize("failure", ["install", "spawn", "import", "entry"])
@@ -720,9 +527,12 @@ def test_bootstrap_failure_remains_readable_after_deletion_and_restart(
     failure: str,
     storage_denied: bool,
 ) -> None:
-    b = bench(tmp_path)
-    (identity,) = b.scheduler.launch(
-        RunRequest(id="install-failure", job=job(max_attempts=1)), rent="l4"
+    b = bench()
+    (identity,) = submit(
+        b.scheduler,
+        RunRequest(id="install-failure", job=job(max_attempts=1)),
+        rent="l4",
+        place=True,
     )
     session = b.scheduler.session(b.scheduler.attempts(identity)[0].session)
     marker = tmp_path / "guardian-started"
@@ -823,8 +633,7 @@ def test_bootstrap_failure_remains_readable_after_deletion_and_restart(
     assert all(0 < allowance <= 2 for allowance in allowances)
     b.run(1)
     assert b.store.machine(session.machine).deleted_at is not None
-    b.store.close()
-    store = open_database(launcher_file(tmp_path))
+    store = open_store(b.url)
     scheduler = Scheduler(store, {"runpod": lambda held: b.service}, clock=b.clock)
 
     def unavailable(*args: object, **kwargs: object) -> LogStream:
@@ -859,8 +668,8 @@ def test_cleanup_failure_retains_reason_and_never_claims_deletion(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    b = bench(tmp_path)
-    (identity,) = b.scheduler.launch(job(), rent="l4")
+    b = bench()
+    (identity,) = submit(b.scheduler, job(), rent="l4", place=True)
 
     def unavailable(session: str) -> None:
         raise OSError("deletion endpoint unavailable")
@@ -877,8 +686,8 @@ def test_expired_log_read_uses_cache_without_starting_another_request(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    b = bench(tmp_path)
-    (identity,) = b.scheduler.launch(job(), rent="l4")
+    b = bench()
+    (identity,) = submit(b.scheduler, job(), rent="l4", place=True)
     before = b.scheduler.logs(refresh=True, run=identity)
     clock = iter([0.0, 2.0, 2.0, 2.0])
     monkeypatch.setattr("etude.deadline.time.monotonic", lambda: next(clock))
@@ -892,25 +701,6 @@ def test_expired_log_read_uses_cache_without_starting_another_request(
         for stream in after.streams
     )
     assert count.provider == 0 and count.bucket == 0
-
-
-def test_failure_after_atomic_admission_does_not_relabel_it_as_failed_admission(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    b = bench(tmp_path)
-
-    def broken(session: str, work: Work, *, finish: bool = False) -> None:
-        raise RuntimeError("unexpected delivery failure")
-
-    monkeypatch.setattr(b.service, "add", broken)
-    with pytest.raises(LaunchError, match="run admitted; delivery unconfirmed"):
-        b.scheduler.launch(RunRequest(id="admitted", job=job()), rent="l4")
-    assert b.store.run("admitted").id == "admitted"
-    assert b.store.launches("admitted")[0].state == "admitted"
-    with pytest.raises(LauncherError, match="already admitted"):
-        b.scheduler.launch(RunRequest(id="admitted", job=job()), rent="l4")
-    assert b.service.creates == 1
 
 
 def test_initial_and_added_capabilities_share_the_rental_deadline() -> None:
@@ -989,9 +779,12 @@ def test_courier_owns_child_through_failure_cleanup_and_cached_restart(
     monkeypatch: pytest.MonkeyPatch,
     failure: str,
 ) -> None:
-    b = bench(tmp_path)
-    (identity,) = b.scheduler.launch(
-        RunRequest(id="courier-failure", job=job(max_attempts=1)), rent="l4"
+    b = bench()
+    (identity,) = submit(
+        b.scheduler,
+        RunRequest(id="courier-failure", job=job(max_attempts=1)),
+        rent="l4",
+        place=True,
     )
     session = b.scheduler.session(b.scheduler.attempts(identity)[0].session)
     root = tmp_path / "sessions"
@@ -1149,8 +942,7 @@ signal.pause()
     assert len(uploaded) == 1 and all(0 < allowance <= 2 for allowance in allowances)
     assert worker_log() == log.read_bytes()
     # Restart with the earlier open snapshot still cached, then refresh final output.
-    b.store.close()
-    store = open_database(launcher_file(tmp_path))
+    store = open_store(b.url)
     scheduler = Scheduler(store, {"runpod": lambda held: b.service}, clock=b.clock)
     after = scheduler.logs(refresh=True, run=identity)
     worker = next(s for s in after.streams if s.producer == "worker")
@@ -1170,8 +962,7 @@ signal.pause()
         assert "client ready" in earlier[0] and "client ready" not in fresh
     scheduler.tick()
     assert store.machine(session.machine).deleted_at is not None
-    store.close()
-    store = open_database(launcher_file(tmp_path))
+    store = open_store(b.url)
     scheduler = Scheduler(store, {"runpod": lambda held: b.service}, clock=b.clock)
 
     def unavailable(*args: object, **kwargs: object) -> LogStream:

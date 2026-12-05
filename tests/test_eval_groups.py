@@ -44,19 +44,20 @@ from etude.launch import client
 from etude.launch.records import Pool, Standing, Status
 from etude.launch.target import ConfiguredTarget
 from etude.page import build_page
-from etude.push import IssuerKey, ServerSigner
+from etude.push import ServerSigner
 from etude.reconciler.advance import Pass, advance
 from etude.reconciler.experiment import ExperimentFile, read_experiment
 from etude.reconciler.report import build_report_page
 from etude.records import RunCounters, RunOutcome, RunProgress, RunRecord, RunSubmission
 from etude.run import RunFiles, StorageDestination, sync
 from etude.spec import Job, RunRequest
-from etude.storage import DirectoryStorage, Storage, default_root
+from etude.storage import DirectoryStorage, Storage
 from etude.train.read import read_all
 from tests.eval.arithmetic import checkpoint
 from tests.launch.counting import Counting, job_text
-from tests.launch.fake import Bench, bench
+from tests.launch.fake import Bench, bench, set_ceiling, submit
 from tests.run.storage import MeasuredStorage
+from tests.served import operating, served
 from tests.test_jobs import checkout
 from tests.train.tracking import open_run
 
@@ -295,8 +296,6 @@ def test_advance_prints_queued_runs_when_recording_a_shared_tournament_fails(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.delenv("ETUDE_CONTROLLER_LOCAL", raising=False)
-
     def fail_record(
         self: StoredRuns,
         added: TournamentRun,
@@ -308,20 +307,17 @@ def test_advance_prints_queued_runs_when_recording_a_shared_tournament_fails(
         raise OSError("tournament storage unavailable")
 
     monkeypatch.setattr(StoredRuns, "record_tournament", fail_record)
-    monkeypatch.setenv("ETUDE_SERVER_URL", "http://127.0.0.1:8765")
-    monkeypatch.setenv("ETUDE_SERVER_KEY", IssuerKey.generate().text())
     with pytest.raises(OSError, match="tournament storage unavailable"):
         advance(
             _shared_experiment(("first", "shared")),
             source=shared_source,
             target=ConfiguredTarget(pool="waiting"),
-            queued=True,
         )
     (allocation,) = waiting_pool.scheduler.runs()
     assert capsys.readouterr().out.splitlines()[1:] == [
         f"eval first: 1 new, 0 running, 0 failed, queued {allocation.id}",
         "eval shared: 0 new, 1 running, 0 failed",
-        f"server: http://127.0.0.1:8765/runs/{allocation.uid}",
+        f"server: {os.environ['ETUDE_SERVER_URL']}/runs/{allocation.uid}",
     ]
 
 
@@ -349,19 +345,11 @@ def shared_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> DirectoryS
 
 
 @pytest.fixture
-def waiting_pool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Bench]:
-    backend = bench(tmp_path / "home")
-    backend.scheduler.add_pool(Pool(name="waiting"))
-
-    def standing(experiment: str | None = None, *, local: bool = False) -> tuple[Standing, ...]:
-        return () if local else backend.scheduler.standing(experiment)
-
-    monkeypatch.setattr(client, "_client", lambda: backend.scheduler)
-    monkeypatch.setattr(client, "standing", standing)
-    try:
-        yield backend
-    finally:
-        backend.store.close()
+def waiting_pool(monkeypatch: pytest.MonkeyPatch) -> Iterator[Bench]:
+    b = bench()
+    b.scheduler.add_pool(Pool(name="waiting"))
+    with operating(b.url, monkeypatch):
+        yield b
 
 
 def _shared_benchmark(name: str, *, alias: bool = False) -> Benchmark:
@@ -513,7 +501,7 @@ def test_shared_claims_keep_one_worker(
     owner, shared = ("second", "first") if case == "second_queued" else ("first", "second")
     target = ConfiguredTarget(pool="waiting")
     if case == "refused":
-        waiting_pool.scheduler.set_limit("grouped", Decimal("0.5"))
+        set_ceiling(waiting_pool.scheduler, "grouped", Decimal("0.5"))
         target = ConfiguredTarget(pool="waiting", rent="l4")
     if case in {"first_queued", "second_queued"}:
         (previous,) = advance(
@@ -521,13 +509,12 @@ def test_shared_claims_keep_one_worker(
             source=source,
             directory=working,
             target=target,
-            queued=True,
         ).tournaments
         assert previous.state == "queued"
     if case != "queued":
         _assert_quote_preserves_storage(definition, source, target)
     measured = MeasuredStorage(source)
-    result = advance(definition, source=measured, directory=working, target=target, queued=True)
+    result = advance(definition, source=measured, directory=working, target=target)
     _assert_shared_record(result, measured, shared, records=1)
     if case in {"first_queued", "second_queued"}:
         (waiting_owner,) = [each for each in result.tournaments if each.tournament == owner]
@@ -548,7 +535,7 @@ def test_shared_claims_keep_one_worker(
         ] == [owner]
 
     waiting = MeasuredStorage(source)
-    repeated = advance(definition, source=waiting, directory=working, target=target, queued=True)
+    repeated = advance(definition, source=waiting, directory=working, target=target)
     assert all(not each.recorded for each in repeated.tournaments)
     assert waiting.uploads == 0
 
@@ -566,9 +553,7 @@ def test_shared_claims_keep_one_worker(
     if case == "second_queued":
         # The queued tournament still owns its record after another tournament delivers the match.
         delivered = MeasuredStorage(source)
-        repeated = advance(
-            definition, source=delivered, directory=working, target=target, queued=True
-        )
+        repeated = advance(definition, source=delivered, directory=working, target=target)
         assert not repeated.submitted and all(not each.recorded for each in repeated.tournaments)
         assert delivered.uploads == 0
     else:
@@ -623,7 +608,7 @@ def test_a_stopped_shared_schedule_is_recorded_once_and_still_needs_a_retry(
     source = shared_source
     root = source.root
     target = ConfiguredTarget(pool="waiting")
-    initial = advance(definition, source=source, directory=root, target=target, queued=True)
+    initial = advance(definition, source=source, directory=root, target=target)
     (allocation,) = initial.submitted
     assert initial.tournaments[1].recorded
     waiting_pool.scheduler.cancel(allocation)
@@ -631,7 +616,7 @@ def test_a_stopped_shared_schedule_is_recorded_once_and_still_needs_a_retry(
 
     measured = MeasuredStorage(source)
     working = tmp_path / "working"
-    stopped = advance(definition, source=measured, directory=working, target=target, queued=True)
+    stopped = advance(definition, source=measured, directory=working, target=target)
     assert not stopped.submitted
     assert [each.tournament for each in stopped.tournaments if each.recorded] == ["first"]
     assert measured.uploads == 4
@@ -647,19 +632,16 @@ def test_a_stopped_shared_schedule_is_recorded_once_and_still_needs_a_retry(
         assert db.sql("select * from matches").fetchall() == []
 
     measured = MeasuredStorage(source)
-    repeated = advance(definition, source=measured, directory=working, target=target, queued=True)
+    repeated = advance(definition, source=measured, directory=working, target=target)
     assert not repeated.submitted and all(not each.recorded for each in repeated.tournaments)
     assert measured.uploads == 0
     assert f"eval first: 1 new, 0 running, 0 failed{retry}" in capsys.readouterr().out.splitlines()
 
 
 def test_a_pass_groups_by_worker_override_and_keeps_group_limits(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, waiting_pool: Bench
 ) -> None:
-    b = bench(tmp_path)
-    b.scheduler.add_pool(Pool(name="waiting"))
-    monkeypatch.setattr(client, "_client", lambda: b.scheduler)
-    monkeypatch.setattr(client, "standing", b.scheduler.standing)
+    b = waiting_pool
     jobs = [job("one", workers=1), job("two", workers=1), job("default")]
 
     def declare(state: ExperimentState) -> list[EvalJob]:
@@ -670,7 +652,6 @@ def test_a_pass_groups_by_worker_override_and_keeps_group_limits(
         ExperimentFile(name="grouped", eval=declare),
         source=source,
         target=ConfiguredTarget(pool="waiting"),
-        queued=True,
     ).tournaments
     records = b.scheduler.runs()
     assert len(records) == 2
@@ -694,14 +675,11 @@ def test_a_pass_groups_by_worker_override_and_keeps_group_limits(
 @pytest.mark.parametrize("history", [False, True])
 @pytest.mark.parametrize("budget", ["1", "2"])
 def test_pending_group_queues_during_training_within_budget(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, history: bool, budget: str
+    tmp_path: Path, waiting_pool: Bench, monkeypatch: pytest.MonkeyPatch, history: bool, budget: str
 ) -> None:
-    b = bench(tmp_path)
+    b = waiting_pool
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
-    b.scheduler.add_pool(Pool(name="waiting"))
-    b.scheduler.set_limit("grouped", Decimal(budget))
-    monkeypatch.setattr(client, "_client", lambda: b.scheduler)
-    monkeypatch.setattr(client, "standing", b.scheduler.standing)
+    set_ceiling(b.scheduler, "grouped", Decimal(budget))
     source = DirectoryStorage(tmp_path / "source")
 
     def declare(state: ExperimentState) -> list[EvalJob]:
@@ -727,7 +705,6 @@ def test_pending_group_queues_during_training_within_budget(
                 definition,
                 source=measured,
                 target=ConfiguredTarget(pool="waiting", rent="l4"),
-                queued=True,
             ).tournaments
         assert (measured.listings, measured.requests) == (1, 10 if history else 2)
         assert all(measured.got.count(key) == 1 for key in measured.got)
@@ -747,7 +724,6 @@ def test_pending_group_queues_during_training_within_budget(
                 definition,
                 source=source,
                 target=ConfiguredTarget(pool="waiting", rent="l4"),
-                queued=True,
             ).tournaments
             assert all(d.new == 0 and d.running == 1 and d.launched is None for d in again)
             assert len(b.scheduler.runs()) == 1
@@ -757,15 +733,15 @@ def test_pending_group_queues_during_training_within_budget(
 def test_pending_group_uses_existing_room_or_one_rental(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capacity: str
 ) -> None:
-    b = bench(tmp_path, slots=2 if capacity == "free" else 1)
-    monkeypatch.setattr(client, "_client", lambda: b.scheduler)
-    monkeypatch.setattr(client, "standing", b.scheduler.standing)
+    b = bench(slots=2 if capacity == "free" else 1)
     if capacity in {"free", "occupied"}:
-        b.scheduler.launch(
+        submit(
+            b.scheduler,
             RunRequest(
                 id="before", job=Job(command="true", repo=None, max_hours=1, max_usd=Decimal(1))
             ),
             rent="l4",
+            place=True,
         )
         assert b.service.creates == 1
 
@@ -774,26 +750,27 @@ def test_pending_group_uses_existing_room_or_one_rental(
 
     source = DirectoryStorage(tmp_path / "source")
     definition = ExperimentFile(name="grouped", eval=declare)
-    with open_run(experiment="grouped", run="training", directory=source.root):
+    with (
+        operating(b.url, monkeypatch),
+        open_run(experiment="grouped", run="training", directory=source.root),
+    ):
         decisions = advance(
             definition,
             source=source,
             target=ConfiguredTarget(rent="l4"),
-            queued=capacity == "unavailable",
         ).tournaments
         assert decisions[0].launched == decisions[1].launched
+        assert b.service.creates == (1 if capacity in {"free", "occupied"} else 0)
         if capacity == "unavailable":
-            assert b.service.creates == 0
             b.service.refuse = 1
-            b.scheduler.tick()
+        b.scheduler.tick()
+        if capacity == "unavailable":
             assert b.scheduler.read(str(decisions[0].launched)).phase == "queued"
         assert b.service.creates == (2 if capacity == "occupied" else 1)
         records = b.scheduler.runs()
         assert len([r for r in records if r.experiment == "grouped"]) == 1
         creates = b.service.creates
-        again = advance(
-            definition, source=source, target=ConfiguredTarget(rent="l4"), queued=True
-        ).tournaments
+        again = advance(definition, source=source, target=ConfiguredTarget(rent="l4")).tournaments
         assert all(d.new == 0 and d.running == 1 and d.launched is None for d in again)
         assert b.scheduler.runs() == records
         assert b.service.creates == creates
@@ -801,12 +778,9 @@ def test_pending_group_uses_existing_room_or_one_rental(
 
 @pytest.mark.parametrize("transient", [False, True])
 def test_group_admission_skips_deliveries_and_preserves_retry_rules(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transient: bool
+    tmp_path: Path, waiting_pool: Bench, transient: bool
 ) -> None:
-    b = bench(tmp_path)
-    b.scheduler.add_pool(Pool(name="waiting"))
-    monkeypatch.setattr(client, "_client", lambda: b.scheduler)
-    monkeypatch.setattr(client, "standing", b.scheduler.standing)
+    b = waiting_pool
     source = DirectoryStorage(tmp_path / "source")
     jobs = [
         job(name).model_copy(
@@ -856,7 +830,7 @@ def test_group_admission_skips_deliveries_and_preserves_retry_rules(
 
     definition = ExperimentFile(name="grouped", eval=declare)
     decisions = advance(
-        definition, source=source, target=ConfiguredTarget(pool="waiting"), queued=True
+        definition, source=source, target=ConfiguredTarget(pool="waiting")
     ).tournaments
     if not transient:
         assert all(d.new == 0 and d.failed == 1 for d in decisions)
@@ -865,7 +839,6 @@ def test_group_admission_skips_deliveries_and_preserves_retry_rules(
             definition,
             source=source,
             target=ConfiguredTarget(pool="waiting"),
-            queued=True,
             retry_failed=True,
         ).tournaments
     assert all(d.new == 1 and d.state == "queued" for d in decisions)
@@ -1054,12 +1027,9 @@ def play(match: Match) -> Tables:
 
 
 def test_unknown_durations_rent_instead_of_stranding_new_tournaments(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, waiting_pool: Bench
 ) -> None:
-    b = bench(tmp_path)
-    b.scheduler.add_pool(Pool(name="waiting"))
-    monkeypatch.setattr(client, "_client", lambda: b.scheduler)
-    monkeypatch.setattr(client, "standing", b.scheduler.standing)
+    b = waiting_pool
     source = DirectoryStorage(tmp_path / "source")
 
     def declare(state: ExperimentState) -> list[EvalJob]:
@@ -1070,7 +1040,6 @@ def test_unknown_durations_rent_instead_of_stranding_new_tournaments(
             ExperimentFile(name="grouped", eval=declare),
             source=source,
             target=ConfiguredTarget(pool="waiting"),
-            queued=True,
         ).tournaments
         assert decisions[0].launched is not None
         assert len(b.scheduler.runs()) == 1
@@ -1217,20 +1186,17 @@ def eval_jobs(state: ExperimentState) -> list[EvalJob]:
 """
         },
     )
-    scheduler = client.default()
-    monkeypatch.setattr(client, "_client", lambda: scheduler)
-    monkeypatch.setattr(client, "standing", scheduler.standing)
-    source = DirectoryStorage(default_root())
+    source = DirectoryStorage(tmp_path / "machine" / "track")
     definition = read_experiment(repo / "launched_batch.py")
-    try:
+    with served(tmp_path, monkeypatch):
         decisions = advance(
             definition, source=source, target=ConfiguredTarget(pool="local")
         ).tournaments
         assert decisions[0].launched == decisions[1].launched
-        (status,) = scheduler.wait(str(decisions[0].launched), every=0.05, timeout=30)
-        assert status.outcome == "succeeded", job_text(scheduler.logs(refresh=True, run=status.run))
+        (status,) = client.wait(str(decisions[0].launched), every=0.05, timeout=30)
+        assert status.outcome == "succeeded", job_text(client.logs(run=status.run))
         assert len([key for key in source.keys("") if key.endswith("tournament.json")]) == 2
-        log = job_text(scheduler.logs(refresh=True, run=status.run))
+        log = job_text(client.logs(run=status.run))
         assert log.count("etude: eval: 1 worker") == 1
         assert "4 matches" in log
         with statsdb("launched_batch", source.root) as db:
@@ -1239,11 +1205,7 @@ def eval_jobs(state: ExperimentState) -> list[EvalJob]:
             definition, source=source, target=ConfiguredTarget(pool="local")
         ).tournaments
         assert all(d.new == 0 and d.launched is None for d in again)
-        assert len(scheduler.runs(done=True)) == 1
-    finally:
-        for active in scheduler.runs():
-            scheduler.cancel(active.id)
-        scheduler.wait(every=0.05, timeout=30)
+        assert len(client.standing("launched_batch")) == 1
 
 
 def stop_parent(match: Match) -> Tables:
@@ -1516,35 +1478,39 @@ def test_legacy_group_ownership_requires_the_retained_address_and_member_folder(
     submitted = definition.lower(ExperimentState(experiment="grouped")).model_copy(
         update={"config": EvalGroup(evaluations=(spec,)).model_dump_json()}
     )
-    backend = bench(tmp_path / "launcher")
-    backend.scheduler.queue(
-        [RunRequest(id=address, job=submitted) for address in addresses], rent="l4"
+    backend = bench()
+    submit(
+        backend.scheduler,
+        [RunRequest(id=address, job=submitted) for address in addresses],
+        rent="l4",
     )
-    monkeypatch.setattr(client, "standing", backend.scheduler.standing)
-    copied = DirectoryStorage(tmp_path / "copy")
-    assert sync(source.root, storages=[copied]) == {}
-    rows = {s.address: s for s in observe(copied, "grouped").eval_runs}
-    assert set(rows) == {*addresses, spec.address}
-    for address in addresses:
-        row = rows[address]
-        assert row.state == "queued" and row.last_write and row.status
-        assert row.matches == tuple(match.key for match in spec.matches)
-    assert rows[spec.address].state == "finished" and rows[spec.address].status is None
-    detached = state_of(read_all(copied), "grouped", retained=())
-    assert [(r.address, r.state) for r in detached.eval_runs] == [(spec.address, "finished")]
-    # A declaration is authoritative even if old launcher evidence names a
-    # different tournament at the same physical location.
-    parent = "copy/" + addresses[0] + "/run.json"
-    copied.put(
-        parent,
-        RunRecord(
-            id=addresses[0], experiment="grouped", kind="evaluation", members=("grouped/different",)
+    with operating(backend.url, monkeypatch):
+        copied = DirectoryStorage(tmp_path / "copy")
+        assert sync(source.root, storages=[copied]) == {}
+        rows = {s.address: s for s in observe(copied, "grouped").eval_runs}
+        assert set(rows) == {*addresses, spec.address}
+        for address in addresses:
+            row = rows[address]
+            assert row.state == "queued" and row.last_write and row.status
+            assert row.matches == tuple(match.key for match in spec.matches)
+        assert rows[spec.address].state == "finished" and rows[spec.address].status is None
+        detached = state_of(read_all(copied), "grouped", retained=())
+        assert [(r.address, r.state) for r in detached.eval_runs] == [(spec.address, "finished")]
+        # A declaration is authoritative even if old launcher evidence names a
+        # different tournament at the same physical location.
+        parent = "copy/" + addresses[0] + "/run.json"
+        copied.put(
+            parent,
+            RunRecord(
+                id=addresses[0],
+                experiment="grouped",
+                kind="evaluation",
+                members=("grouped/different",),
+            )
+            .model_dump_json()
+            .encode(),
         )
-        .model_dump_json()
-        .encode(),
-    )
-    os.utime(copied.root / parent, (1000, 1000))
-    updated = {s.address: s for s in observe(copied, "grouped").eval_runs}
-    written = updated[addresses[0]].last_write
-    assert written and written.timestamp() == 1000
-    backend.store.close()
+        os.utime(copied.root / parent, (1000, 1000))
+        updated = {s.address: s for s in observe(copied, "grouped").eval_runs}
+        written = updated[addresses[0]].last_write
+        assert written and written.timestamp() == 1000
