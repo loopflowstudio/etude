@@ -84,3 +84,6 @@ Keep one storage definition per name and store its foreign key on the session, i
 
 ## 45. A pinned token replaces the machine credential (4a)
 An unpinned token cannot claim an existing machine name. A pinned rejoin is explicit authority to replace that identity, so revoke earlier machine keys for the name even when the pool did not change. Keep already-placed work on that name. Rewrap open outboxes, which still have readers, and leave closed history sealed. Use the existing bootstrap URL environment name on owned hosts to keep signed links out of argv. Full pytest and the wheel build are the CI gate under the implement skill's narrow-check rule.
+
+## 46. One retained snapshot for a log selection (4b)
+Experiment and job filters select admitted runs, including history, as they did when the CLI used standings. A refused admission is still available by its exact address. Follow reapplies the filter on each poll and keeps one cursor for the selected producers, so overlapping selections of launch or session evidence do not replay it. An explicit run can be qualified by its experiment but is not combined with a job filter. Scoped usage keeps the existing latest-event timestamp and session-based machine attribution.
