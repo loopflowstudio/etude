@@ -178,8 +178,9 @@ Postgres schema changes live as Alembic revisions under
 `src/etude/server/migrations/versions/` and are applied explicitly with
 `etude server upgrade`. `scripts/check_migrations.py` enforces that merged
 revisions remain immutable. Neither `etude server run` nor
-`etude server provisioner` migrates on startup; running workers and rental
-guardians continue undisturbed during upgrades. See
+`etude server provisioner` migrates on startup. Before upgrading to outbound
+dispatch, drain rentals and storage-backed owned sessions. Upgrade Web before
+join clients so it can acknowledge their transfer batches. See
 [Etude Server](server.md#storage-and-reads) for Postgres tables and local
 embedded Postgres lifecycle.
 
@@ -758,6 +759,9 @@ storage-backed host (owned or rented), `etude machine join` reports the session
 as alive while its local courier finishes delivery, even after `etude worker`
 has written `ended`, and `read_progress(..., require_delivered=True)` reports
 `delivered=False` until `attempts/<attempt>/delivered` exists.
+Web clears a rental's outbox in the same transaction that retains its final
+report. The provisioner gives bootstrap time to close its log before normal
+deletion. Explicit termination and the rental deadline do not wait for logs.
 
 Disk cleanup on hosts has two owners. Just before writing `finished.json` on
 every host, `attempts.py` deletes the attempt's working trees (`src/`,
@@ -863,8 +867,8 @@ need no reverse dependency. `launch/records.py` owns launcher records;
 
 Inside `provisioner/providers/`, `bootstrap.py` starts the guardian before
 installing the client, runs `etude machine join --ephemeral`, publishes final
-`bootstrap.log`, and deletes the machine in `finally`. RunPod and Vast use
-instance-scoped credentials for deletion. Lium, EC2 and Lambda use `watchdog.py`
+`bootstrap.log`, and requests deletion in `finally` where the host owns it.
+RunPod and Vast use instance-scoped credentials for deletion. Lium, EC2 and Lambda use `watchdog.py`
 to stop the process group. EC2 and Lambda also arm a host timer to terminate the
 machine. `package.py` builds the client archive and its standard-library
 bootstrap subset. A session's packet, journal folder and bucket keys are named

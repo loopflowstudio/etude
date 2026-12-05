@@ -120,8 +120,9 @@ local setup, control-plane pages and machine joining.
 - The **joined host** (`etude machine join`, base `etude-sdk`) runs on both
   owned machines (persisting `$ETUDE_HOME/machine.json` mode `0600`) and rented
   cloud GPUs (started by `bootstrap.py` with `--ephemeral`, keeping its
-  machine-scoped key in memory only and using `/run/etude/sessions` as its
-  session root). It polls outbound over HTTPS (`PUT /api/machines/{name}`),
+  machine-scoped key in memory only). Its rental session root is
+  `$ETUDE_HOME/sessions` when set and `/run/etude/sessions` otherwise.
+  It polls outbound over HTTPS (`PUT /api/machines/{name}`),
   reports each open session's `SessionReport` (including the SHA256 digest of
   the last applied outbox), and receives only changed `Outbox` bodies plus a
   list of unchanged open session IDs. For storage-less owned pools it fetches
@@ -264,6 +265,13 @@ never reading or writing `machine.json` or `ETUDE_SERVER_KEY`), then `--token`
 joined host keeps polling with its narrow machine key), and finally
 `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` from the environment.
 
+Rental enrollment retries transport failures and HTTP 5xx with a 1- to
+30-second backoff. Requests and delays share the earlier of the startup and
+rental deadlines. Other HTTP refusals, including `401 join_token_used`, end
+enrollment immediately. A lost reply can spend the token without delivering
+the key, so a retry may receive `join_token_used`. Owned enrollment makes one
+request and omits the default `ephemeral: false` field for older servers.
+
 Each heartbeat uses a fresh `MachineGrant` for the machine name, valid for up
 to 60 seconds. The grant must match the decoded route name (and, for a `machine`
 key, its pinned `machine_name`). The accepting transaction checks key
@@ -283,6 +291,9 @@ after applying the change, so a lost reply is retried and older hosts that do
 not acknowledge a digest keep receiving whole outboxes. A live heartbeat after a
 clean stop starts a new join on an owned host. If an owned machine row was
 deleted, the next heartbeat recreates it.
+An ephemeral host retries an unknown key like an outage, since another Web
+replica may not have refreshed its issuer cache since enrollment. Only
+`401 server_key_revoked` ends the heartbeat loop on an authentication refusal.
 
 For a rental, a report with `observation.alive=false` and `ended_at` closes
 dispatch. Web stores that final report and clears the outbox in the same
@@ -293,8 +304,9 @@ deletion. Only the provisioner confirms provider absence and revokes the key.
 The host fits pending `usage.jsonl` entries into the space left by each
 heartbeat under 64 KiB. Web commits the batch directly to `transfers` in the
 heartbeat transaction and returns `usage_accepted` for that session. The host
-advances through the file only on acknowledgement. Lost replies and restarts
-can replay entries, which deduplicate by transfer ID. The provisioner does not
+advances its in-memory cursor only on acknowledgement. Lost replies and restarts
+can replay entries, which deduplicate by transfer ID. Upgrade Web before the
+join clients so it can acknowledge their batches. The provisioner does not
 have to see each heartbeat to retain usage. Counts are still lower bounds when
 a machine disappears with transfers it hasn't reported.
 

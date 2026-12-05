@@ -34,8 +34,10 @@ deadline guardian.
   token passed in `ETUDE_JOIN_TOKEN` (never in argv), keeping its machine-scoped
   HMAC-SHA384 key in memory only (never reading or writing
   `$ETUDE_HOME/machine.json`). The server refuses mismatched token/flag
-  combinations (`403`) without burning the token, and the provisioner revokes
-  the ephemeral key when the rental ends or is refused.
+  combinations (`403`) without burning the token. Rentals retry transport
+  failures and HTTP 5xx until the startup deadline, but do not retry a refused
+  token. The provisioner revokes the ephemeral key when the rental ends or is
+  refused.
 - **Bucket `bootstrap.json` and `inbox.json` retired.** S3/R2 buckets now carry
   the data plane only (client package, `bootstrap.log`, sources, checkpoints,
   `out/`, `outputs/`, attempt receipts and provider reconciliation receipts).
@@ -56,8 +58,9 @@ deadline guardian.
    delivered exits remain recoverable from bucket attempt records.
 2. Run `uv run --extra server etude server upgrade` to apply the Postgres
    migration before starting `etude server run` and `etude server provisioner`.
-3. Upgrade the `etude machine join` client on storage-backed pool machines
-   before giving them new work.
+3. Start the upgraded Web server before upgrading `etude machine join`
+   clients so it can acknowledge their transfer batches. Upgrade the clients
+   on storage-backed pool machines before giving them new work.
 4. Ensure `ETUDE_SERVER_URL` is set on both `etude server run` and
    `etude server provisioner` to an HTTPS origin reachable from rented GPUs.
 

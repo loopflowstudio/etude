@@ -705,9 +705,10 @@ into `~/.etude/programs/DIGEST/.venv`, and runs
 `ETUDE_JOIN_TOKEN` via environment variables, never argv). Etude is never
 fetched by package name from an index. `etude machine join --ephemeral`
 exchanges the join token at `POST /api/machines/join` for an in-memory
-machine-scoped HMAC-SHA384 key, pulls its `Outbox` from
-`PUT /api/machines/{name}`, runs an out-of-process local `Courier` for S3/R2
-data-plane delivery, and spawns `etude worker DIRECTORY` in an isolated child
+machine-scoped HMAC-SHA384 key. It retries transport failures and HTTP 5xx
+only within the remaining startup and rental allowance. Then it pulls its
+`Outbox` from `PUT /api/machines/{name}`, runs a local `Courier` process for
+S3/R2 data-plane delivery, and spawns `etude worker DIRECTORY` in an isolated child
 process with `ETUDE_SERVER_*`, `ETUDE_JOIN_TOKEN`, `ETUDE_GUARDIAN`,
 `ETUDE_PACKAGE_URL` and `ETUDE_BOOTSTRAP_LOG_URL` stripped. The client and each
 job use separate environments. RunPod/Vast start commands, Lium's SSH start and
@@ -777,19 +778,14 @@ asked for and never rented (`unavailable, nothing rented DATE TIME UTC`). `termi
 the machine's name. `etude pools` shows each pool's machines and `etude ondemands` each
 on-demand's template, budget, machines and safeguards; both mark the default.
 
-A rental made by hand boots with no runs, then pulls added work from
-`PUT /api/machines/{name}` as the scheduler updates `sessions.outbox`. There is
-one rental record and execution path. A window made by hand stays until its
-deadline or termination; one rented for queued work ends when no work is left.
-Every rented machine takes waiting runs that fit its remaining time. The
-scheduler delivers each next run; keep its loop running to drain the queue.
-A machine rented for queued work ends when no waiting run fits any free slot; a
-manually rented one waits until its deadline or termination. Ending a machine
-rented for queued work sets `outbox.finish = True`: its courier finishes final
-bucket uploads, `etude machine join --ephemeral` sends its final heartbeat
-(`ended=True`) and exits `0`. `bootstrap.py` publishes final `bootstrap.log`.
-The provisioner confirms provider deletion and revokes the ephemeral machine
-key. `etude wait` returns after that confirmation.
+A rental made by hand starts with no runs and stays until its deadline or
+termination. All rentals pull waiting runs that fit their remaining time from
+`PUT /api/machines/{name}`. For a rental made for queued work, the provisioner
+sets `outbox.finish = True` once the work is delivered and no waiting run fits.
+The courier finishes uploads, then Web retains the host's final session report
+and clears the outbox. The join exits so bootstrap can close `bootstrap.log`.
+`etude wait` returns after the provisioner confirms provider deletion and
+revokes the machine key.
 
 The provisioner needs its provider's keys and the storage's credentials (from
 [AWS credential sources](../tracking.md#storage) or `R2_*` environment

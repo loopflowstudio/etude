@@ -319,7 +319,8 @@ console, while using their configured S3/R2 bucket for checkpoints, outputs and
 `bootstrap.log`. `etude server provisioner` requires `ETUDE_SERVER_URL` to be
 set before renting any cloud machine; a loopback origin
 (`http://127.0.0.1:8765`) works for local runs and same-host pools, not remote
-cloud rentals.
+cloud rentals. A rental retries a temporary server outage until its startup
+deadline. If it cannot join, look for the cause in `etude logs --run RUN`.
 
 - **Canonical GPU names.** `--gpu` accepts `T4`, `L4`, `A10`, `3090`, `4090`,
   `5090`, `L40S`, `A100` and `H100` (matched case-insensitively, ignoring `RTX`,

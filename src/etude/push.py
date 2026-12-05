@@ -619,6 +619,10 @@ def _join_exchange(origin: str, token: str, request: MachineJoinRequest) -> Mach
                 return MachineCredential.model_validate_json(response.read(4096))
             except ValueError:
                 raise LauncherError("Etude Server returned an invalid machine membership") from None
+        if 500 <= response.status < 600:
+            raise OSError(
+                f"Etude Server could not accept the machine join (HTTP {response.status})"
+            )
         code = response.read(128).decode("ascii", errors="replace")
         messages = {
             (401, "missing_join_token"): "pass a join token with --token",

@@ -1079,6 +1079,66 @@ def test_ephemeral_join_waits_for_an_unchanged_open_session(
     assert next(replies, None) is None
 
 
+def test_ephemeral_join_retries_an_unreachable_server_and_503_but_not_a_used_token(
+    postgres: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with (
+        closing(socket.socket()) as unserved,
+        psycopg.connect(postgres, autocommit=True) as db,
+        live_server(postgres) as url,
+    ):
+        # A bound port without a listener refuses the first connection.
+        unserved.bind(("127.0.0.1", 0))
+        refused_port = unserved.getsockname()[1]
+        connections: list[int | None] = []
+
+        def connect(host: str, port: int | None, *, timeout: float | None) -> HTTPConnection:
+            connections.append(port)
+            return HTTPConnection(host, refused_port if len(connections) == 1 else port, timeout)
+
+        # Web returns 503 on the first redemption (key insert conflicts). The
+        # transaction rolls back so the same token can be redeemed after recovery.
+        issuers = iter((KEY, IssuerKey.generate()))
+        monkeypatch.setattr(IssuerKey, "generate", classmethod(lambda cls: next(issuers)))
+        monkeypatch.setattr(push, "HTTPConnection", connect)
+        monkeypatch.setattr(join, "_probe_hardware", lambda: HARDWARE)
+        monkeypatch.setenv("ETUDE_SERVER_URL", url)
+        monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
+        deadline = datetime.now(UTC) + timedelta(seconds=30)
+        monkeypatch.setenv("ETUDE_STARTUP_DEADLINE", deadline.isoformat())
+        db.execute("INSERT INTO machines(name,kind) VALUES ('gpu','rented')")
+        db.execute(
+            """INSERT INTO sessions(id,machine,planned_at,autorun)
+               VALUES ('rental','gpu',now(),false)"""
+        )
+        token = create_rental_join_token(db, "rental", deadline)
+        command = ["machine", "join", "--ephemeral", "--token", token]
+        assert main(command) == 0
+        joined = capsys.readouterr()
+        assert "joined as gpu" in joined.out
+        assert f"Etude Server at {url}" in joined.err and "retrying join" in joined.err
+        assert len(connections) == 4  # refused, 503, admitted, then one heartbeat
+        burned = db.execute("SELECT used_at FROM join_tokens WHERE session='rental'").fetchall()
+        assert len(burned) == 1 and burned[0][0] is not None
+        assert db.execute("SELECT count(*) FROM issuer_keys WHERE role='machine'").fetchone() == (
+            1,
+        )
+
+        assert main(command) == 1
+        replay = capsys.readouterr()
+        assert "join_token_used" in replay.err
+        assert len(connections) == 5  # The terminal reply never starts a retry.
+        assert (
+            db.execute("SELECT used_at FROM join_tokens WHERE session='rental'").fetchall()
+            == burned
+        )
+        if any(token in stream for stream in (joined.out, joined.err, replay.err)):
+            pytest.fail("machine join printed the rental token")
+
+
 def test_ephemeral_machine_join_never_uses_owned_membership(
     postgres: str,
     monkeypatch: pytest.MonkeyPatch,

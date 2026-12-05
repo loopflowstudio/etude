@@ -681,7 +681,8 @@ The command chooses credentials in this order.
    machine key in memory only, and exits `0` once the server closes its session
    and final delivery finishes. Cloud rental boot uses this mode; the server
    refuses mismatched token and flag combinations (`403`) without burning the
-   token.
+   token. Rental boot retries connection failures and HTTP 5xx within its
+   startup deadline. A refused token ends enrollment immediately.
 2. With `--token` (or `ETUDE_JOIN_TOKEN`), it contacts `ETUDE_SERVER_URL` and
    saves the returned name, origin and machine-scoped HMAC-SHA384 key in
    `$ETUDE_HOME/machine.json` (mode `0600`). A successful exchange replaces

@@ -103,8 +103,26 @@ def _enroll(path: Path | None, token: str, name: str | None) -> Membership:
             "machine name must be 1-255 characters without '/' or controls"
         ) from None
     if path is None:
-        response = post_machine_join(origin, token, request, seconds=_EXCHANGE_SECONDS)
-        return Membership(origin=origin, name=response.name, key=response.key)
+        delay = 1
+        while True:
+            remaining()
+            try:
+                response = post_machine_join(origin, token, request, seconds=_EXCHANGE_SECONDS)
+            except OSError as error:
+                left = remaining()
+                if left is None:
+                    raise  # No provisioned startup allowance to retry within.
+                if delay == 1:
+                    detail = sanitize(" ".join(str(error).splitlines()))
+                    print(
+                        f"Etude Server at {origin}: {detail}; retrying join",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                time.sleep(min(delay, left))
+                delay = min(delay * 2, _HEARTBEAT_SECONDS)
+            else:
+                return Membership(origin=origin, name=response.name, key=response.key)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     # Open a private file before spending the token. Replace the prior record only on success.
     with NamedTemporaryFile(dir=path.parent, prefix=".machine-", delete_on_close=False) as staged:
