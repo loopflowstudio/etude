@@ -31,8 +31,14 @@
 ## 27. `--gpu` against Etude Server matches stored on-demands loosely (2h)
 Assumed: a stored on-demand serves `--gpu G` when its provider kind, provider GPU name, `gpu_count == 1`, spot flag and storage match; its image, price ceiling, slots and allowances are its owner's choice. Nothing is created from the laptop; the refusal prints the commands to add one. Reversible: tighten `AutomaticRental._matches`.
 
-## 28. Without a server, `standing()` is empty and other client calls raise (3b)
-Assumed: `client.standing()` returns `()` when `ETUDE_SERVER_URL` is unset (nothing was launched), while every other module function raises the setup guidance from `client.server()`. Direct `etude train` no longer consults a local launcher's allocations. Reversible: make `standing()` raise too.
+## 28. Without a server, `standing()` and `limit()` are empty and other client calls raise (3b, 3c)
+Assumed: `client.standing()` returns `()` and `client.limit()` returns `None` when `ETUDE_SERVER_URL` is unset (nothing was launched or limited), and `ConfiguredTarget.delivery_storage` knows no storage, so `launch`/`queue` report a declaration's own errors before the setup guidance from submission; while every other module function raises the setup guidance from `client.server()`. Direct `etude train` no longer consults a local launcher's allocations. Reversible: make `standing()` raise too.
 
 ## 29. `etude availability` is a read with no `--timeout` (3b)
 Assumed: it answers from the provisioner's cached offer in one request, so it is `Kind.read` and its `--timeout` option is gone. Ondemand listings show no safeguards (Web holds no provider driver), as 2d already chose.
+
+## 30. A launch writes its report declaration straight into `experiments` (3c)
+The server's scheduler shares Etude Server's database, so `PostgresLauncherStore.retain_experiment` now upserts `experiments` (one `store_declaration` writer shared with `POST /api/experiments`) and the web redraws after commit; the laptop-side relay (`pending_experiment`, `mark_experiment_pushed`, `Scheduler._push_experiments`, unused `Scheduler.push_experiment`) is gone. A malformed declaration body is now refused at admission. `launcher_experiment_declarations` is unread; dropping it is a contraction left for a later migration. Reversible.
+
+## 31. `etude.join` is launch machinery, not shared run code (3c)
+`join.py` reads the host's session journal through `etude.launch`, so it left `SHARED` in `tests/run/test_layout.py`.
