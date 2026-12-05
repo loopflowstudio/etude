@@ -442,7 +442,14 @@ class _ServerHandler(BaseHTTPRequestHandler):
             details = error.limit.model_dump(mode="json", exclude={"estimated", "set_at"})
             return self._reply(
                 error.status,
-                json.dumps({"code": error.code, **details, "ask_usd": str(error.ask)}),
+                json.dumps(
+                    {
+                        "code": error.code,
+                        "message": error.limit.explain_refusal(error.ask),
+                        **details,
+                        "ask_usd": str(error.ask),
+                    }
+                ),
                 "application/json",
             )
         except EtudeError as error:

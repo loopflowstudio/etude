@@ -501,9 +501,7 @@ class Scheduler:
                 else "Use"
             )
             raise LauncherError(
-                f"experiment {limit.experiment!r} is limited to "
-                f"{measured.format_usd(limit.max_usd)}: {measured.format_committed()} "
-                f"and this launch asks {measured.format_usd(ask)}. "
+                f"{measured.explain_refusal(ask)}. "
                 f"{suggestion} `etude limit set {limit.experiment} --max-usd D` to raise the limit"
             )
         return measured

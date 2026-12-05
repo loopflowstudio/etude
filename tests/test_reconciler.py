@@ -18,7 +18,7 @@ from etude.eval.tournament import StoredRuns
 from etude.experiment import observe
 from etude.jobs import EvalGroup, EvalJob, Evaluation, ExperimentState, TrainingJob
 from etude.launch import client
-from etude.launch.database import upgrade
+from etude.launch.database import Database, upgrade
 from etude.launch.records import Pool
 from etude.launch.target import ConfiguredTarget
 from etude.out import MEMBERSHIP, OutFile, OutFiles
@@ -647,6 +647,7 @@ def eval_jobs(state: ExperimentState) -> list[EvalJob]:
     scheduler = client.default()
     monkeypatch.setattr(client, "_client", lambda: scheduler)
     monkeypatch.setattr(client, "standing", scheduler.standing)
+    assert isinstance(scheduler._store, Database)
     counts = Counting(scheduler._store)
     measured = MeasuredStorage(source)
     monkeypatch.setattr("etude.storage.storage_from_uri", lambda uri: measured)

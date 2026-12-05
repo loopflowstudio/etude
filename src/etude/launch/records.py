@@ -822,6 +822,12 @@ class ExperimentLimit(ExperimentCeiling, ExperimentSpend):
     ) -> str:
         return self.format_commitment(self.max_usd if show_limit else None, committed=committed)
 
+    def explain_refusal(self, ask: Decimal) -> str:
+        return (
+            f"experiment {self.experiment!r} is limited to {self.format_usd(self.max_usd)}: "
+            f"{self.format_committed()} and this launch asks {self.format_usd(ask)}"
+        )
+
 
 class LaunchRequest(Record):
     run: str

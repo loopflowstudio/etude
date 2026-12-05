@@ -748,7 +748,11 @@ def _response(
     else:
         client = HTTPConnection(url.hostname, url.port, timeout=remaining())
     try:
-        client.request(method, route, body, {**headers, "Authorization": "Bearer " + token})
+        try:
+            client.request(method, route, body, {**headers, "Authorization": "Bearer " + token})
+        except (BrokenPipeError, ConnectionResetError):
+            # The server refuses an oversized body before reading it; read its reply.
+            pass
         with client.getresponse() as response:
             yield response
     except HTTPException as error:

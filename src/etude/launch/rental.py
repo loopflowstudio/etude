@@ -278,6 +278,7 @@ class AutomaticRental:
                     bucket,
                     self.storage,
                     send_http,
+                    os.environ.get,
                 ).offer()
                 remaining()
                 problem = refusal(ondemand, count, offer)

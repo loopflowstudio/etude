@@ -600,6 +600,7 @@ def test_offline_configuration_and_safeguards(
         assert scheduler.ondemands()[0].template.gpu_count == 2
         assert scheduler.safeguards("5090") == ("provider lifetime", "launcher cleanup")
     finally:
+        assert isinstance(scheduler._store, Database)
         scheduler._store.close()
 
 
@@ -964,6 +965,7 @@ def test_lium_cli_configuration_is_offline(tmp_path: Path, monkeypatch: pytest.M
     try:
         assert scheduler.ondemands()[0].template.gpu_count == 2
     finally:
+        assert isinstance(scheduler._store, Database)
         scheduler._store.close()
 
 

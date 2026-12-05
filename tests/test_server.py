@@ -2022,10 +2022,16 @@ def test_server_suppresses_aborted_client_tracebacks(
     reply = _ServerHandler.send_response
     dropped = [ConnectionResetError, BrokenPipeError]
 
-    def send(self: _ServerHandler, code: int, message: str | None = None) -> None:
+    def send(
+        self: _ServerHandler,
+        code: int,
+        message: str | None = None,
+        *,
+        referrer_policy: str = "no-referrer",
+    ) -> None:
         if dropped:
             raise dropped.pop()  # the browser has dropped the connection before the reply
-        reply(self, code, message)
+        reply(self, code, message, referrer_policy=referrer_policy)
 
     monkeypatch.setattr(_ServerHandler, "send_response", send)
     with _live_server(postgres) as origin:

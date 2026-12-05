@@ -387,7 +387,10 @@ def test_provisioner_delivers_source_retries_and_settles_browser_requests(
                 run = store.run(retry.run)
                 run_path = f"/runs/{run.uid}"
                 cancel = run_path + "/cancel"
-                assert f'action="{cancel}"' in _get(origin + run_path)
+                page = _get(origin + run_path)
+                assert f'action="{cancel}"' in page
+                # The retry has not pushed yet; the lost attempt's machine is history.
+                assert "Attempt 2" in page and str(first.machine) not in page
                 assert _browser_ask(origin, cancel) == (303, run_path, "")
                 assert retry.id not in cloud.sessions[retry.session].stops
                 assert "Cancellation requested" in _get(origin + run_path)

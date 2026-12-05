@@ -497,6 +497,14 @@ def test_operator_grants_bind_each_request_and_require_an_active_operator(
         assert _operator_http(
             origin, "POST", "/api/launch", token, content_length=MAX_LAUNCH_REQUEST_BYTES + 1
         ) == (413, {"code": "payload_too_large"})
+        # The server answers before reading the body; the sender still reads why.
+        with pytest.raises(EtudeError, match="payload_too_large"):
+            operator_request(
+                signer,
+                "POST",
+                "/api/launch",
+                body={"source_archive": "A" * MAX_LAUNCH_REQUEST_BYTES},
+            )
         for key in (revoked, operator):
             if key is operator:
                 revoke_key(postgres_database, operator.kid)
@@ -709,6 +717,8 @@ def test_operator_quotes_and_admits_under_the_shared_ceiling(
         assert admitted_status == 200
         assert refused_status == 409 and refused == {
             "code": "experiment_limit_exceeded",
+            "message": "experiment 'demo' is limited to $5.00: $3.00 committed ($3.00 in flight)"
+            " and this launch asks $3.00",
             "experiment": "demo",
             "max_usd": "5",
             "committed_usd": "3",

@@ -696,8 +696,10 @@ def _headline_panel(rows: list[RunRow]) -> tuple[str | None, int | None]:
 
 def _run_summary(chart: RunDetail, state: str) -> str:
     attempt = chart.launcher_attempt or chart.attempt_number
+    # A newer allocation that has not pushed yet must not wear the previous attempt's machine.
+    summary = chart.summary if attempt == chart.attempt_number else None
     facts = (
-        chart.summary or (f"Attempt {attempt}" if attempt else None),
+        summary or (f"Attempt {attempt}" if attempt else None),
         chart.launcher_cause.replace("_", " ")
         if chart.launcher_cause and not chart.unfinished
         else None,
