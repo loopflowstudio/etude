@@ -81,3 +81,6 @@ Use the existing fetch/restore payloads. The courier opens the source with objec
 
 ## 44. Pin a session's named storage at placement (3p)
 Keep one storage definition per name and store its foreign key on the session, including null for a disk-only session. A pool can point new sessions at a different storage, but a name referenced by session history cannot be repointed. Unused storage names can still be corrected and clear their staged-source receipts. For older checkpoints, prefer an explicit locator inside the producer's folder of a configured bucket over the latest session's location. This doesn't relocate the producer's mutable run folder.
+
+## 45. A pinned token replaces the machine credential (4a)
+An unpinned token cannot claim an existing machine name. A pinned rejoin is explicit authority to replace that identity, so revoke earlier machine keys for the name even when the pool did not change. Keep already-placed work on that name. Rewrap open outboxes, which still have readers, and leave closed history sealed. Use the existing bootstrap URL environment name on owned hosts to keep signed links out of argv. Full pytest and the wheel build are the CI gate under the implement skill's narrow-check rule.

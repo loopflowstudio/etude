@@ -203,9 +203,9 @@ Deletes all replaced SQLite, SSH, `DirectoryJournal`, `[controller]`, and `recov
 - Delete obsolete test files and update `tests/test_public.py`, `tests/launch/test_layout.py`, `tests/launch/test_measurement.py` (pinning worker <= 41 modules, new slim CLI import count, zero-provider-key reads, and HTTP/SQL counts), and remaining affected tests.
 
 ### Pass 4: Docs, Security Review & Full Verification Gate
-- Update `docs/launcher.md`, `docs/tracking.md`, `docs/dev/server.md`, `docs/dev/launcher.md`, `docs/dev/providers.md`, `docs/getting-started.md`, `docs/limits.md`, `README.md`, `release/UNRELEASED.md`, `src/etude/guide.md`, `AGENTS.md`.
-- Run `lf security-review` on the branch diff and resolve all findings.
-- Run the full gate:
+**4a built (1b73cfb3, 1940355d):** Fenced machine re-enrollment, made open outboxes survive first-key rotation, and kept joined bootstrap links out of argv (#45, `.lf/scratch/security-review.md`). Reconciled live `status` at `14N+4` and `runs` at `13N+5` SQL statements, one HTTP request each. Nine focused network-denied cases passed, as did 49 chart tests, mypy, Ruff, migration freeze, offline `check`, and `worker --help`. The release check now includes isolated-wheel `worker --help`.
+
+**4b remaining:** `logs --experiment/--job` still sends a standings request and one log request per run (`src/etude/launch/cli.py`, `client.py`, `server/http.py`, `server/control.py`). Give selected logs one signed retained read, with a counting fixture in `tests/launch/test_measurement.py` and output coverage in `tests/test_machines.py`. Print freshness for logs and inventory reads using the server's existing timestamps, and make scoped `usage` select only the relevant transfer rows rather than scanning all retained usage in Python. Reconcile `docs/dev/launcher.md` command expectations and the public command table with those paths. Full pytest and the wheel build are deferred to CI under the implement skill's narrow-check rule. Full gate for CI/review:
   - `uv run python scripts/test_network.py uv run pytest`
   - `node --test tests/test_charts.cjs`
   - `uv run mypy`
