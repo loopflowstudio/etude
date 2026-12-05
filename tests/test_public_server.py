@@ -30,6 +30,7 @@ from etude.push import (
     MachineHeartbeat,
     MachineJoinRequest,
     ServerGrantTarget,
+    Telemetry,
     post_file,
 )
 from etude.records import RunCounters, RunOutcome, RunRecord
@@ -197,6 +198,14 @@ def _seed_run_and_machine(store: ServerStore, origin: str, postgres_url: str) ->
         MachineHeartbeat(
             labels=("h100",),
             hardware=MachineHardware(cpus=32, memory_gb=256.0),
+            telemetry=Telemetry(
+                cpu_load_1m=2.5,
+                memory_used_mb=65536.0,
+                memory_total_mb=262144.0,
+                gpu_util_percent=84.0,
+                gpu_memory_used_mb=18432.0,
+                gpu_memory_total_mb=81920.0,
+            ),
         ),
     )
     return experiment, run_uid
@@ -449,6 +458,8 @@ def test_private_mode_retains_machines_console_and_no_store(postgres: str) -> No
             assert status == 200
             assert headers["cache-control"] == "no-store"
             assert "secret-gpu-box-01" in machines_html
+            assert "GPU 84%" in machines_html
+            assert "VRAM 18.0/80.0 GB" in machines_html
 
             status, _, console_html = _fetch(f"{origin}/runs/{run_uid}?tab=console")
             assert status == 200

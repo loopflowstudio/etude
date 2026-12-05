@@ -601,13 +601,19 @@ class ServerStore:
         return MachineCredential(name=name, key=issuer.key.text())
 
     def record_heartbeat(self, grant: MachineGrant, heartbeat: MachineHeartbeat) -> None:
+        telemetry = (
+            Jsonb(heartbeat.telemetry.model_dump(mode="json", exclude_none=True))
+            if heartbeat.telemetry is not None
+            else None
+        )
         with self.pool.connection() as db:
             self._authorize(db, grant.kid, machine=grant.name)
             db.execute(
-                """INSERT INTO machines (name, labels, hardware, ended_at)
-                   VALUES (%s, %s, %s, CASE WHEN %s THEN now() END)
+                """INSERT INTO machines (name, labels, hardware, telemetry, ended_at)
+                   VALUES (%s, %s, %s, %s, CASE WHEN %s THEN now() END)
                    ON CONFLICT (name) DO UPDATE SET
-                     labels=excluded.labels, hardware=excluded.hardware, seen_at=excluded.seen_at,
+                     labels=excluded.labels, hardware=excluded.hardware,
+                     telemetry=excluded.telemetry, seen_at=excluded.seen_at,
                      ended_at=excluded.ended_at,
                      joined_at=CASE WHEN machines.ended_at IS NOT NULL AND excluded.ended_at IS NULL
                                     THEN excluded.joined_at ELSE machines.joined_at END""",
@@ -615,6 +621,7 @@ class ServerStore:
                     grant.name,
                     list(heartbeat.labels),
                     Jsonb(heartbeat.hardware.model_dump(mode="json")),
+                    telemetry,
                     heartbeat.ended,
                 ),
             )

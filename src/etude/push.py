@@ -283,11 +283,23 @@ class MachineHardware(Record):
     arch: _MachineText | None = None
 
 
+class Telemetry(Record):
+    """Point-in-time host utilization sent on outbound machine heartbeats and attempt updates."""
+
+    cpu_load_1m: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    memory_used_mb: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    memory_total_mb: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    gpu_util_percent: float | None = Field(default=None, ge=0, le=100, allow_inf_nan=False)
+    gpu_memory_used_mb: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    gpu_memory_total_mb: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+
 class MachineHeartbeat(Record):
-    """Current hardware and labels from a joined machine. A final heartbeat marks a clean stop."""
+    """Current hardware, labels and optional live utilization from a joined machine."""
 
     labels: tuple[_MachineText, ...] = ()
     hardware: MachineHardware
+    telemetry: Telemetry | None = None
     ended: bool = False
 
 
@@ -394,6 +406,7 @@ class AttemptStatus(Record):
     tally: Tally | None
     context: AttemptContext
     console: ConsoleObservation | None
+    telemetry: Telemetry | None = None
 
 
 class AttemptExit(AttemptStatus):

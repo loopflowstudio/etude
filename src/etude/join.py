@@ -20,7 +20,14 @@ from pydantic import ValidationError
 
 from etude.deadline import limit_time, remaining
 from etude.errors import EtudeError, LauncherError, sanitize
-from etude.hardware import Accelerator, Device, available_cpus, detect_accelerator, memory_bytes
+from etude.hardware import (
+    Accelerator,
+    Device,
+    available_cpus,
+    detect_accelerator,
+    memory_bytes,
+    sample_telemetry,
+)
 from etude.home import home
 from etude.identity import machine_name
 from etude.push import (
@@ -33,6 +40,7 @@ from etude.push import (
     MachineJoinRequest,
     ServerOrigin,
     ServerSigner,
+    Telemetry,
     configured_origin,
     post_machine_join,
     put_heartbeat,
@@ -158,6 +166,22 @@ def _probe_hardware() -> MachineHardware:
     )
 
 
+def _sample_telemetry() -> Telemetry | None:
+    sample = None
+    with limit_time(_PROBE_SECONDS), suppress(OSError, ValueError, SubprocessError):
+        sample = sample_telemetry(timeout=remaining())
+    if sample is None or sample.is_empty():
+        return None
+    return Telemetry(
+        cpu_load_1m=sample.cpu_load_1m,
+        memory_used_mb=sample.memory_used_mb,
+        memory_total_mb=sample.memory_total_mb,
+        gpu_util_percent=sample.gpu_util_percent,
+        gpu_memory_used_mb=sample.gpu_memory_used_mb,
+        gpu_memory_total_mb=sample.gpu_memory_total_mb,
+    )
+
+
 def join_machine(
     *, name: str | None = None, labels: tuple[str, ...] = (), token: str | None = None
 ) -> None:
@@ -201,7 +225,8 @@ def join_machine(
         backoff = 1
         printed_link = False
         while stopped_at is None:
-            if send(heartbeat, report_failure=backoff == 1):
+            current = heartbeat.model_copy(update={"telemetry": _sample_telemetry()})
+            if send(current, report_failure=backoff == 1):
                 if not printed_link:
                     print(f"server: {signer.origin}/machines", flush=True)
                     printed_link = True

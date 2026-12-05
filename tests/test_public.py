@@ -23,7 +23,7 @@ SURFACE: dict[str, tuple[str, ...]] = {
         "Seat Seating Stopped Submission SubmissionStatus Tables TrainingJob "
         "TrainingRunSummary Until UvRuntime check_entrant checkpoint_player compare "
         "compose continue_from drain_ladder environment fit_bradley_terry open_entrants "
-        "plan_ladder push_experiment push_run restore statsdb track".split()
+        "plan_ladder publish_checkpoint push_experiment push_run restore statsdb track".split()
     ),
     "etude.reconciler.declarations": ("push_experiment",),
     "etude.jobs": tuple(
@@ -83,6 +83,7 @@ SURFACE: dict[str, tuple[str, ...]] = {
     "etude.launch.database": tuple("Database inspect upgrade Schema Upgrade".split()),
     "etude.launch.provisioner.images": ("resolve_image",),
     "etude.launch.usage": tuple("Usage Transfer".split()),
+    "etude.publish": ("publish_checkpoint",),
     "etude.recovery": ("push_run",),
 }
 

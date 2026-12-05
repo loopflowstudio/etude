@@ -66,6 +66,7 @@ if TYPE_CHECKING:
         TrainingRunSummary,
         continue_from,
     )
+    from etude.publish import publish_checkpoint
     from etude.reconciler.declarations import push_experiment
     from etude.records import Record
     from etude.recovery import push_run
@@ -139,6 +140,7 @@ __all__ = (
     "fit_bradley_terry",
     "open_entrants",
     "plan_ladder",
+    "publish_checkpoint",
     "push_experiment",
     "push_run",
     "restore",
@@ -211,6 +213,7 @@ _EXPORTS = {
     "fit_bradley_terry": "etude.eval.ladder",
     "open_entrants": "etude.eval.sandbox",
     "plan_ladder": "etude.eval.ladder",
+    "publish_checkpoint": "etude.publish",
     "push_experiment": "etude.reconciler.declarations",
     "push_run": "etude.recovery",
     "restore": "etude.eval.records",

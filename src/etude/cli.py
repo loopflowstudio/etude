@@ -27,6 +27,10 @@ from etude.train.cli import checkpoints, sync
 app = launch_cli.app
 server_app = launch_cli._app(help="Run and administer the shared Postgres server.")
 app.add_typer(server_app, name="server")
+publish_app = launch_cli._app(
+    help="Publish immutable checkpoints to Hugging Face Hub or object storage."
+)
+app.add_typer(publish_app, name="publish")
 
 
 ExperimentOption = Annotated[
@@ -1029,6 +1033,45 @@ def continue_run(
     show_runs(scheduler, [child], origin=configured_origin())
 
 
+@publish_app.command("checkpoint")
+@kind(Kind.wait)
+def publish_checkpoint_cmd(
+    source: Annotated[Path, typer.Argument(help="local checkpoint file to publish")],
+    to: Annotated[
+        str,
+        typer.Option(
+            "--to",
+            help="destination URI (hf://owner/repo/path, r2://..., s3://..., or file://...)",
+        ),
+    ],
+    name: Annotated[
+        str | None, typer.Option(help="artifact name in the returned PinnedArtifact")
+    ] = None,
+    revision: Annotated[str, typer.Option(help="target branch for hf:// uploads")] = "main",
+    message: Annotated[str | None, typer.Option(help="commit message for hf:// uploads")] = None,
+    json_output: Annotated[
+        bool, typer.Option("--json", help="emit the PinnedArtifact as JSON")
+    ] = False,
+) -> None:
+    """Publish a local checkpoint file and return its content-addressed PinnedArtifact."""
+    # Entry points import only what this command needs (AGENTS.md).
+    from etude.publish import publish_checkpoint
+
+    artifact = publish_checkpoint(
+        source,
+        to,
+        name=name,
+        revision=revision,
+        commit_message=message,
+    )
+    if json_output:
+        print(artifact.model_dump_json())
+    else:
+        print(f"uri: {artifact.uri}")
+        print(f"sha256: {artifact.sha256}")
+        print(f"bytes: {artifact.bytes}")
+
+
 # Each may reach a bucket, so it is a wait rather than a read.
 app.command()(kind(Kind.wait)(checkpoints))
 app.command()(kind(Kind.wait)(sync))
@@ -1046,6 +1089,7 @@ _HERE = (
     "fetch",
     "ladder",
     "entrant",
+    "publish",
     "worker",
     "logs",
     "report",
