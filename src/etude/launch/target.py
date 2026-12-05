@@ -42,8 +42,15 @@ class ConfiguredTarget:
         return client.quote(runs, self.pool, rent=self.rent, refresh=self.refresh_quote)
 
     def delivery_storage(self, *, explicit: bool) -> BucketLocation | None:
-        """The target's storage as Etude Server holds it; a pool keeps one for its machines."""
-        overview = client.server().overview()
+        """The target's storage as Etude Server holds it; a pool keeps one for its machines.
+
+        Without a configured server nothing is known yet: submission says how to set one up,
+        after the declaration's own errors.
+        """
+        server = client.ServerClient.configured()
+        if server is None:
+            return None
+        overview = server.overview()
         default = overview.default_target
         pool, rent = (
             (self.pool, self.rent) if self.pool or self.rent else (default.pool, default.rent)

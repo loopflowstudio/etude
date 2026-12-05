@@ -4,17 +4,18 @@ from __future__ import annotations
 
 import sys
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
 from etude.cli import main
-from etude.launch.client import default
 from etude.reconciler.smoke import smoke_file
 from etude.records import Clock
 from etude.spec import Runtime
 from etude.storage import DirectoryStorage, default_root
 from tests.run.storage import MeasuredStorage
+from tests.served import Served, served
 from tests.train.tracking import open_run
 
 
@@ -98,6 +99,12 @@ def _ids(out: str) -> list[str]:
     ]
 
 
+@pytest.fixture
+def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Served]:
+    with served(tmp_path, monkeypatch) as running:
+        yield running
+
+
 @pytest.fixture(autouse=True)
 def _restore_imports(monkeypatch: pytest.MonkeyPatch) -> None:
     # Experiment files put their folder on the import path; each test keeps its own.
@@ -105,7 +112,7 @@ def _restore_imports(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_a_passing_smoke_queues_and_its_runs_record_it(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    server: Served, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     file = experiment(tmp_path / "lab")
     assert main(["queue", str(file), "--seeds", "2", "--smoke"]) == 0
@@ -117,7 +124,7 @@ def test_a_passing_smoke_queues_and_its_runs_record_it(
     assert "smoke report: passed in" in err
     ids = _ids(out)
     assert len(ids) == 2
-    record = default().record(ids[0])
+    record = server.scheduler.record(ids[0])
     assert record.launch.smoke.outcome == "passed"
     assert [step.step for step in record.launch.smoke.steps] == ["train", "eval", "report"]
     assert main(["status", ids[0]]) == 0
@@ -156,6 +163,7 @@ def test_smoke_trains_and_evaluates_jobs_with_only_a_dollar_cap(
     ],
 )
 def test_a_failing_step_submits_nothing_and_is_named(
+    server: Served,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     step: str,
@@ -171,28 +179,28 @@ def test_a_failing_step_submits_nothing_and_is_named(
     assert summary.rstrip().endswith("nothing was submitted")
     if step == "train":
         assert "1 updates diverged" in err  # the job's own output, from its attempt's log
-    assert default().runs(done=True) == ()
+    assert server.scheduler.runs(done=True) == ()
 
 
 def test_a_job_without_a_smoke_form_is_reported_and_queues_as_before(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    server: Served, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     file = experiment(tmp_path / "lab")
     assert main(["queue", str(file), "--tiny", "", "--smoke"]) == 0
     said = capsys.readouterr()
     assert "smoke train ppo: not smoked (no smoke form)" in said.err
     (id,) = _ids(said.out)
-    assert default().record(id).launch.smoke.outcome == "not_smoked"
+    assert server.scheduler.record(id).launch.smoke.outcome == "not_smoked"
 
 
 def test_a_job_without_a_smoke_form_beside_one_with_it_is_not_recorded_passed(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    server: Served, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     file = experiment(tmp_path / "lab")
     assert main(["queue", str(file), "--bare", "--smoke"]) == 0
     said = capsys.readouterr()
     assert "smoke train plain: not smoked (no smoke form)" in said.err
-    ppo, plain = (default().record(id) for id in _ids(said.out))
+    ppo, plain = (server.scheduler.record(id) for id in _ids(said.out))
     assert (ppo.launch.spec.name, plain.launch.spec.name) == ("ppo", "plain")
     assert ppo.launch.smoke.outcome == "passed"
     assert [(s.step, s.name) for s in ppo.launch.smoke.steps] == [
@@ -208,7 +216,7 @@ def test_a_job_without_a_smoke_form_beside_one_with_it_is_not_recorded_passed(
 
 
 def test_a_tiny_job_that_saves_no_checkpoint_leaves_eval_not_smoked(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    server: Served, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     file = experiment(tmp_path / "lab")
     assert main(["queue", str(file), "--tiny", "1 unsaved", "--smoke"]) == 0
@@ -216,20 +224,20 @@ def test_a_tiny_job_that_saves_no_checkpoint_leaves_eval_not_smoked(
     assert "smoke train ppo: passed in" in said.err and "(0 checkpoints)" in said.err
     assert "smoke eval: not smoked (no checkpoints)" in said.err
     (id,) = _ids(said.out)
-    smoke = default().record(id).launch.smoke
+    smoke = server.scheduler.record(id).launch.smoke
     assert smoke.outcome == "not_smoked"
     assert str(smoke) == "not smoked (eval: no checkpoints)"
 
 
 def test_without_smoke_a_broken_tiny_job_queues_unsmoked(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    server: Served, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     file = experiment(tmp_path / "lab")
     assert main(["queue", str(file), "--tiny", "1 diverge"]) == 0
     said = capsys.readouterr()
     assert "smoke" not in said.err
     (id,) = _ids(said.out)
-    assert default().record(id).launch.smoke.outcome == "not_smoked"
+    assert server.scheduler.record(id).launch.smoke.outcome == "not_smoked"
     assert main(["status", id]) == 0
     assert "smoke:" not in capsys.readouterr().out
 
@@ -276,7 +284,11 @@ def test_eval_and_report_alone_read_a_source_and_deliver_nothing_to_it(
     ],
 )
 def test_a_launching_eval_that_fails_its_smoke_launches_nothing(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], change: dict[str, str], said: str
+    server: Served,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    change: dict[str, str],
+    said: str,
 ) -> None:
     source = tmp_path / "bucket"
     _trained(source, tmp_path)
@@ -284,7 +296,7 @@ def test_a_launching_eval_that_fails_its_smoke_launches_nothing(
     file.write_text(file.read_text().replace("def training_jobs(", "def fixture_training_jobs("))
     assert main(["launch", str(file), "--source", str(source), "--pool", "local", "--smoke"]) == 1
     assert said in capsys.readouterr().err
-    assert default().runs(done=True) == ()
+    assert server.scheduler.runs(done=True) == ()
 
 
 @pytest.mark.parametrize(
@@ -295,6 +307,7 @@ def test_a_launching_eval_that_fails_its_smoke_launches_nothing(
     ],
 )
 def test_a_launched_eval_run_records_its_smoke(
+    server: Served,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     flags: list[str],
@@ -306,9 +319,9 @@ def test_a_launched_eval_run_records_its_smoke(
     file = experiment(tmp_path / "lab", **change)
     file.write_text(file.read_text().replace("def training_jobs(", "def fixture_training_jobs("))
     assert main(["launch", str(file), "--source", str(source), "--pool", "local", *flags]) == 0
-    assert ", running " in capsys.readouterr().out
-    (launched,) = default().runs(done=True)
-    smoke = default().record(launched.id).launch.smoke
+    assert ", queued ppo/evals-" in capsys.readouterr().out
+    (launched,) = server.scheduler.runs(done=True)
+    smoke = server.scheduler.record(launched.id).launch.smoke
     assert smoke.outcome == outcome
     assert [step.step for step in smoke.steps] == (["eval", "report"] if flags else [])
 

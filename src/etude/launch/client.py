@@ -445,8 +445,9 @@ def observe_runs(
 
 
 def limit(experiment: str) -> ExperimentLimit | None:
-    """Read an experiment's spending ceiling and commitments."""
-    found = server().limits(experiment)
+    """Read an experiment's spending ceiling and commitments; none without a server."""
+    client = ServerClient.configured()
+    found = client.limits(experiment) if client is not None else ()
     return found[0] if found else None
 
 

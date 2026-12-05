@@ -145,9 +145,9 @@ def served(
     the server gets a fresh one.
     """
     if postgres is None:
+        monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", generate_encryption_key())
         postgres = fresh_database()
         create_key(postgres, KEY, owner="fixture")
-        monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", generate_encryption_key())
     with (
         live_server(postgres) as url,
         psycopg.connect(postgres, autocommit=True) as db,

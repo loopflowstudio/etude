@@ -17,7 +17,6 @@ import pytest
 from etude.carriage import publication
 from etude.cli import main
 from etude.errors import EtudeError
-from etude.launch.database import launcher_file
 from etude.page import build_page, render
 from etude.records import Clock
 from etude.run import runs, sync
@@ -402,14 +401,12 @@ def test_logging_from_training_code_imports_no_command_line_library() -> None:
     assert loaded.stdout.strip() == "[]"
 
 
-def test_tracking_commands_use_local_files_with_a_selected_server(
+def test_tracking_commands_use_local_files_with_a_configured_server(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     home = tmp_path / "home"
-    home.mkdir()
-    (home / "server").write_text("unreachable.invalid")
     monkeypatch.setenv("ETUDE_HOME", str(home))
-    monkeypatch.delenv("ETUDE_CONTROLLER_LOCAL", raising=False)
+    monkeypatch.setenv("ETUDE_SERVER_URL", "https://unreachable.invalid")
     local = tmp_path / "local"
     destination = tmp_path / "copy"
     with open_run(experiment="pilot", run="one", clocks=CLOCKS, directory=local) as run:
@@ -423,7 +420,6 @@ def test_tracking_commands_use_local_files_with_a_selected_server(
     ]
     assert main(["checkpoints", "--source", str(destination), "--experiment", "pilot"]) == 0
     assert "s3://models/one.pt" in capsys.readouterr().out
-    assert not launcher_file(home).exists()
 
 
 def test_finish_retries_retained_files_when_storage_recovers(tmp_path: Path) -> None:
