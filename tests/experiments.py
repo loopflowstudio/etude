@@ -1,4 +1,4 @@
-"""Experiment files for tests that draw a report: `etude report FILE` names its experiment by the file."""
+"""Author Python experiment files for tests."""
 
 from pathlib import Path
 

@@ -22,10 +22,10 @@ from etude.launch.database import upgrade
 from etude.launch.records import Pool
 from etude.launch.target import ConfiguredTarget
 from etude.out import MEMBERSHIP, OutFile, OutFiles
-from etude.page import build
 from etude.reconciler.advance import advance
 from etude.reconciler.experiment import read_experiment
 from etude.reconciler.local import _place_inputs
+from etude.reconciler.report import build_report_page
 from etude.records import ArtifactRef, RunRecord
 from etude.run import RunListing
 from etude.spec import Job, RunRequest, job_id
@@ -1194,7 +1194,10 @@ def eval_jobs(state):
     # The report keeps tla-frontier's runs apart from rival's own run of the same name.
     uid = observe(source, "rival").run("small@0").uid
     assert uid is not None
-    assert {(player.run, player.line) for player in build(source.root, file).players} == {
+    assert {
+        (player.run, player.line)
+        for player in build_report_page(source, read_experiment(file)).players
+    } == {
         (uid, "small@0"),
         (None, "tla-frontier/small@0"),
         (None, "tla-frontier/small@1"),

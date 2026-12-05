@@ -999,6 +999,9 @@ etude/
   downward from `etude.tls`, `etude.transport`, `etude.aws`, `etude.s3`,
   `etude.cache`, `etude.deadline`, `etude.errors` and `etude.storage_timeout`.
 - Storage cannot reach machine connections or startup through imports.
+- `etude.page` is a pure projection over run evidence and validated
+  declarations: it imports nothing from `etude.reconciler`, `etude.launch`,
+  `etude.experiment_file` or `etude.home`.
 - Imports use full module paths and all package initializers stay empty.
 
 Shared records and bootstrap facts stay outside level folders so their consumers
@@ -1027,7 +1030,7 @@ loop's last pass and prints when that was (`last loop: ...`); run `etude wait` o
 | --- | --- | --- | --- |
 | Read | `status`, `runs`, `logs`, `pools`, `ondemands`, `machines`, `providers`, `storages`, `controller`, `usage`, `limits` | database only | immediate answer with freshness |
 | Ask | `queue`, `cancel`, `terminate`, `rent`, `pool` and `ondemand` mutations, `limit set`, `limit unset`, `default`, `machine add`, `provider set`, `storage add` | database only | recorded intent and an id where applicable |
-| Wait | `run`, `wait`, `launch` (with or without `--quote` or `--resume`), `availability`, `fetch`, `logs --follow`, `source`, `continue`, `report`, `view` | other machines with a time limit | completion or the limit |
+| Wait | `run`, `wait`, `launch` (with or without `--quote` or `--resume`), `availability`, `fetch`, `logs --follow`, `source`, `continue`, `report` | other machines with a time limit | completion or the limit |
 
 Controller selection mutations are asks. `worker` and `controller run` are waits
 because they deliberately execute long-lived loops; they retain their existing
@@ -1181,8 +1184,8 @@ A run displayed by `etude status` includes a source line, for example:
 
 `status` defaults to unfinished launched runs. `runs` lists every launched run,
 finished ones included, and replaces `status --all`. Runs started with
-`etude train` are files outside the launcher database; read them with
-`etude report FILE` or `etude checkpoints`.
+`etude train` are files outside the launcher database. Inspect them with
+`etude checkpoints` or export their report with `etude report FILE`.
 Filters combine with AND; `--job` accepts a
 job digest or display name.
 

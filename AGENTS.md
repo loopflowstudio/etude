@@ -56,11 +56,10 @@ disguise a failure as an empty result.
 
 Put imports at the top and import explicitly from the defining module. There
 are two exceptions, each with a comment saying why. An optional dependency is
-imported where it is used. A command line or other top-level entry point
-imports what one command needs inside that command, so starting the program
-loads only what that command runs; keep these entry points as fast to start
-as possible, and keep the rule everywhere below them. Declare dependencies in
-`pyproject.toml`.
+imported where it is used. A top-level entry point imports each command's
+dependencies inside that command. If a shared module pulls in a dependency
+for an operation only some callers use, move that operation to a module
+those callers import. Declare dependencies in `pyproject.toml`.
 
 ## Comments and docs
 
@@ -71,9 +70,10 @@ them. Keep docstrings short; include non-obvious contracts, side effects and
 failure behaviour. No `Args:`/`Returns:` sections that repeat a signature, no
 comments that restate code, and no comments that narrate a change.
 
-Wrong documentation is worse than none: update it with the behaviour or delete
-it. In user-facing docs, lead with an example and keep prose terse around it;
-tables are for lookup, not teaching.
+Update or delete docs when behaviour changes. For CLI changes, check command
+hints, examples, release notes and wheel smoke commands in
+`.github/workflows/release.yml`. Lead user docs with an example, keep prose
+terse and use tables for lookup.
 
 ## Tests
 

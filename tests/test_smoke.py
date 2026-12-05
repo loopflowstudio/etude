@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -240,8 +241,9 @@ def _trained(source: Path, tmp_path: Path) -> None:
 
 
 def test_eval_and_report_alone_read_a_source_and_deliver_nothing_to_it(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     source = tmp_path / "bucket"
     _trained(source, tmp_path)
     before = sorted(source.rglob("*"))
@@ -252,10 +254,12 @@ def test_eval_and_report_alone_read_a_source_and_deliver_nothing_to_it(
         f"with Path({str(reads)!r}).open('a') as log: log.write('loaded\\n')\n" + file.read_text()
     )
     steps = ["--step", "eval", "--step", "report"]
-    assert main(["smoke", str(file), *steps, "--source", str(source)]) == 0
+    assert main(["smoke", str(file), *steps, "--source", str(source), "--keep"]) == 0
     err = capsys.readouterr().err
     assert "smoke eval ladder: passed" in err and "smoke report: passed" in err
     assert "smoke train" not in err
+    (kept,) = tmp_path.glob("etude-smoke-*")
+    assert not list(kept.rglob("*.html"))
     assert sorted(source.rglob("*")) == before
     assert reads.read_text() == "loaded\n"
     assert main(["smoke", str(file), "--step", "eval"]) == 1
@@ -401,3 +405,27 @@ def eval_jobs(state):
     error = capsys.readouterr().err
     assert "not smoked" in error and "cross-experiment seats: tla-frontier" in error
     assert "no checkpoints" not in error
+
+
+def test_a_plain_file_smoked_before_training_leaves_eval_and_report_not_smoked(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    file = tmp_path / "lab.py"
+    file.write_text("""
+from etude.eval.match import environment
+from etude.eval.records import Benchmark, CheckpointSlot, Code, Seating
+from etude.jobs import EvalJob
+from tests.eval.games import play
+
+def train(config: object) -> None: ...
+
+def eval_jobs(state):
+    return EvalJob(tournament=Benchmark(name="lab", environment=environment("duel"),
+        seatings=(Seating(name="vs fair", players=(CheckpointSlot(), Code(name="fair")),
+            games=2),)), checkpoints=state.checkpoints, play=play, repo=None, max_hours=1)
+""")
+    assert main(["smoke", str(file)]) == 0
+    error = capsys.readouterr().err
+    assert "smoke eval: not smoked (no checkpoints)" in error
+    assert "smoke report: not smoked (no runs)" in error

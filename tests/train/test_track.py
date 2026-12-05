@@ -18,7 +18,7 @@ from etude.carriage import publication
 from etude.cli import main
 from etude.errors import EtudeError
 from etude.launch.database import launcher_file
-from etude.page import build
+from etude.page import build_page, render
 from etude.records import Clock
 from etude.run import runs, sync
 from etude.s3 import open_bucket
@@ -27,7 +27,7 @@ from etude.train.read import buckets, read
 from etude.train.records import Time
 from etude.train.report import training
 from etude.train.tracking import EtudeWarning, TrainingRun, track
-from tests.experiments import authored, experiment_file
+from tests.experiments import authored
 from tests.run.storage import MemoryBucket
 from tests.train.tracking import open_run
 
@@ -238,17 +238,8 @@ def test_files_alone_read_back_and_report_with_a_seed_sample(tmp_path: Path) -> 
     assert band.runs[0] == 3 and band.runs[-1] == 2
     (job,) = page.jobs
     assert job.label == "arm · 3 runs"
-    pilot = str(experiment_file(tmp_path / "experiments", "pilot"))
-    assert main(["report", pilot, "--source", str(tmp_path)]) == 0
-    target = tmp_path / "reports/pilot.html"
-    html = target.read_text()
+    html = render(build_page("pilot", None, DirectoryStorage(tmp_path)))
     assert "__DATA__" not in html and "active training time, pauses excluded" in html
-    assert '"refresh": null' in html
-    # Writing again replaces the page, and pages are not mistaken for runs.
-    assert main(["report", pilot, "--source", str(tmp_path)]) == 0
-    assert list(target.parent.iterdir()) == [target] and len(runs(tmp_path)) == 3
-    absent = experiment_file(tmp_path / "experiments", "absent")
-    assert main(["report", str(absent), "--source", str(tmp_path)]) == 1
 
 
 def test_checkpoint_references_read_back_and_an_incomplete_coordinate_is_not_recorded(
@@ -333,8 +324,10 @@ def test_metrics_and_checkpoints_reach_an_s3_bucket_and_read_back(
     assert delivered.key == first.key and authored(delivered.at) == AT
     assert delivered.artifact.uri == f"s3://runs/{prefix}checkpoints/progress_updates-50.pt"
     assert delivered.artifact.sha256 == first.artifact.sha256
-    pilot = experiment_file(tmp_path / "experiments", "pilot")
-    assert build(bucket, pilot).training.runs == build(tmp_path / "local", pilot).training.runs
+    assert (
+        build_page("pilot", None, bucket).training.runs
+        == build_page("pilot", None, DirectoryStorage(tmp_path / "local")).training.runs
+    )
     assert sync(tmp_path / "local", storages=[bucket]) == {}
     assert main(["checkpoints", "--source", "s3://runs/team/a"]) == 0
     listed = capsys.readouterr().out.splitlines()
@@ -430,11 +423,6 @@ def test_tracking_commands_use_local_files_with_a_selected_server(
     ]
     assert main(["checkpoints", "--source", str(destination), "--experiment", "pilot"]) == 0
     assert "s3://models/one.pt" in capsys.readouterr().out
-    target = tmp_path / "pages"
-    pilot = str(experiment_file(tmp_path / "experiments", "pilot"))
-    assert main(["report", pilot, "--source", str(destination), "--out", str(target)]) == 0
-    assert (target / "pilot.html").is_file()
-
     assert not launcher_file(home).exists()
 
 

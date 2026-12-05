@@ -34,12 +34,7 @@ from etude.eval.block import Block
 from etude.eval.records import Environment, TournamentRun, find_line_experiments
 from etude.experiment_declaration import ExperimentDeclaration
 from etude.identity import resume_conflicts, run_address
-from etude.page import (
-    DEFAULT_REPORT,
-    _build_page,
-    _ReportRuns,
-    run_chart_data,
-)
+from etude.page import DEFAULT_REPORT, build_page, run_chart_data
 from etude.push import (
     CLOCK_SKEW_SECONDS,
     AttemptExit,
@@ -1072,7 +1067,7 @@ class ServerStore:
             evidence = _report_evidence(view.db, self.pool, experiment, full, lines)
             # Fence builds finishing out of order on separate web hosts.
             started = view.now
-        page = _build_page(experiment, loaded, _ReportRuns(evidence.listing), retained=()).page
+        page = build_page(experiment, loaded, evidence.listing)
         report = render_report(page, built=started)
         with self.pool.connection() as db:
             db.execute(

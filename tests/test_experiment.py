@@ -798,7 +798,7 @@ def test_relative_seats_fill_in_as_their_jobs_save_and_the_report_says_what_is_m
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Imported here: the page is the report's, and only this test draws one.
-    from etude.page import build  # noqa: PLC0415
+    from etude.reconciler.report import build_report_page  # noqa: PLC0415
     from etude.report import Matches  # noqa: PLC0415
 
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
@@ -833,7 +833,7 @@ def test_relative_seats_fill_in_as_their_jobs_save_and_the_report_says_what_is_m
     def drawn(seating: str) -> dict[float, float | Why | None]:
         """Large's points on the seating's curve: each one's score, or why it has none:
         whether a checkpoint may still appear, the job looked in and the updates looked at."""
-        page = build(bucket, file)
+        page = build_report_page(bucket, read_experiment(file))
         chosen = page.selections.index(Matches(seating=seating))
         return {
             p.at["updates"]: p.value
@@ -869,7 +869,7 @@ def test_relative_seats_fill_in_as_their_jobs_save_and_the_report_says_what_is_m
     # 200 also sits in 400's match, as its earlier partner; its point counts only the
     # match held for it: one condition, its seat's two games.
     assert [(p.matches, p.rows) for p in half_points] == [(1, 2), (1, 2)]
-    page = build(bucket, file)
+    page = build_report_page(bucket, read_experiment(file))
     (at_200,) = [
         p for p in page.points
         if p.selection == page.selections.index(Matches(seating="half-training"))

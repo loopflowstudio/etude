@@ -22,14 +22,14 @@ experiment/base@0  running, steps 1400, ~$0.11, machine runpod-l4-41840a01c3b1
 experiment/base@0  finished
 eval ladder: 3 new, 0 running, 0 failed, queued experiment/evals-a1b2c3d4e5f6
 ...
-report: /path/to/checkout/reports/experiment.html
 experiment: $0.31 of $2.00 committed, rented machines deleted
+report: etude report experiment.py --source s3://YOUR_BUCKET/etude/demo --open
 ```
 
-`etude run` takes an experiment file from nothing to a report and stays
-attached while it does. Validate offline with `etude check` and `etude smoke`
-first; `etude launch --smoke` runs the declared tiny `smoke=` config, eval and
-report locally before launching. No smoke rents compute, though your own game
+`etude run` takes an experiment file through training, evaluation and rental
+cleanup, staying attached while it does. Validate offline with `etude check` and
+`etude smoke` first; `etude launch --smoke` runs the declared tiny `smoke=`
+config, eval and an in-memory `report()` check locally before launching. No smoke rents compute, though your own game
 code can still call paid APIs. The tiny training run uses the job's
 `max_hours` if set and has a one-hour allowance if omitted.
 
@@ -43,22 +43,22 @@ Launching and S3/R2 bucket access work in the base `etude-sdk` install; install
 
 `etude run FILE [--gpu NAME] [--spot] [--provider KIND] [--source SOURCE]
 [--quote] [--rent NAME] [--pool NAME] [--detach]
-[--timeout SECONDS] [--open] [--experiment NAME] [--retry-failed]
+[--timeout SECONDS] [--experiment NAME] [--retry-failed]
 [--job NAME] [--seed N] [--resume] [--until CLOCK=VALUE]` plus the
 file's own training flags.
 
 | Target | Where it runs | Needs |
 | --- | --- | --- |
-| none | this computer, in process: training (skipped for eval-only files), local eval, report | no database, key, git or network (`etude default` does not apply) |
+| none | this computer, in process: training (skipped for eval-only files) and local eval | no database, key, git or network (`etude default` does not apply) |
 | `--gpu NAME` | cheapest rentable provider found in the environment | provider key, bucket keys, source, spending limit |
 | `--rent NAME` / `--pool NAME` | a configured on-demand or owned pool | existing launcher configuration |
 
 - **Observe first.** Before probing or renting, `etude run` reads standing runs
   and stored results. If every declared run and eval match is already finished,
-  it writes the report and exits `0` with no provider call. If runs are already
+  it exits `0` with no provider call. If runs are already
   standing, it re-attaches and follows them without probing or renting.
-- **Choose a records directory for local work.** `--source DIR` puts training,
-  eval and the report in that directory. Local `run` rereads
+- **Choose a records directory for local work.** `--source DIR` puts training
+  and eval records in that directory. Local `run` rereads
   `training_jobs(state)` after each training pass, so stages that
   depend on earlier results finish in the same invocation. If one seed fails,
   the command finishes the other seeds, later stages their results unlock, and
@@ -78,8 +78,9 @@ file's own training flags.
   After `--resume`, the stream starts with the new attempts. Use
   `etude logs --run ADDRESS` to read earlier attempts.
   Etude queues eval matches as checkpoints land (every 60 seconds during training
-  and whenever a run finishes), rewrites the report as results arrive (`--open`
-  opens it), and waits until every machine rented for its runs reads `deleted`.
+  and whenever a run finishes), pushes live observations and declarations to the
+  [Etude Server](tracking.md#etude-server) when configured, and waits until every
+  machine rented for its runs reads `deleted`.
   After training ends, it waits for deletion before trying to launch a new eval pass. If the
   pass cannot start, the command exits with the admission error. Queued work
   waits for busy targets, rental cleanup and capacity retries. If every
@@ -108,7 +109,7 @@ file's own training flags.
   `--timeout`, `--detach`, or Ctrl-C on re-attached work).
 - **Resume training.** Run the printed `etude run --resume` command on the
   launcher that holds the run record. It retries unfinished training, then
-  streams remaining stages through eval, the report and cleanup. Use
+  streams remaining stages through eval and cleanup. Use
   `--job` and `--seed` with `--resume` to select runs for the first pass.
   `--quote` previews the full experiment and cannot be combined with
   recovery options. Use `--until updates=4000` with `--resume` and one
@@ -677,7 +678,7 @@ explicitly lists that whole prefix so experiment-folder sources
 
 | Command | What it does |
 | --- | --- |
-| `run FILE.py` | Trains, evaluates, streams progress and writes the report (locally, with `--gpu`, or on `--rent`/`--pool`). |
+| `run FILE.py` | Trains and evaluates locally, with `--gpu`, or on `--rent`/`--pool`. Prints the server report link or an export command on completion. |
 | `check FILE.py` | Validates declarations offline and prints planned runs, matches or fixes. |
 | `guide` | Prints conventions, workflow, a minimal experiment file and all commands. |
 | `limit set EXPERIMENT --max-usd D` | Stores or changes an experiment label's spending limit (`0` freezes paid spend). |

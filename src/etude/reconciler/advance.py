@@ -90,7 +90,6 @@ class Pass:
     submitted: tuple[str, ...]
     refused: tuple[str, ...]
     failed_training: tuple[FailedTraining, ...]
-    has_results: bool
 
     def require_eval_delivery(self) -> None:
         stopped = {run for each in self.tournaments for run in each.stopped}
@@ -330,9 +329,7 @@ def advance(
     # Hosted reports draw the wanted tournaments as captured: matches to play here
     # mean `eval_jobs(state)` now wants checkpoints an earlier capture lacked.
     if server is not None and (declare_local or groups):
-        publish_local_experiment(
-            server, experiment, state, experiment=experiment.name, tournaments=tournaments
-        )
+        publish_local_experiment(server, experiment, state, tournaments=tournaments)
     failed_here: EtudeError | None = None
     for group in groups.values():
         members = [each.spec for each in group]
@@ -429,14 +426,7 @@ def advance(
                 print_server(uids[address], origin=origin)
     if failed_here is not None:
         raise failed_here
-    return Pass(
-        tuple(decisions),
-        submitted,
-        tuple(refused),
-        tuple(failed_training),
-        any(done.recorded for done in decisions)
-        or any(run.file.experiment == experiment.name for run in listing.declarations),
-    )
+    return Pass(tuple(decisions), submitted, tuple(refused), tuple(failed_training))
 
 
 def _play_here(
