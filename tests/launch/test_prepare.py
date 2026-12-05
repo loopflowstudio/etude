@@ -16,14 +16,14 @@ from types import SimpleNamespace
 import pytest
 
 from etude.cli import main
-from etude.launch.client import default
-from etude.launch.database import upgrade
 from etude.launch.records import Status
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.worker.prepared import Receipt, evict, home
 from etude.spec import Input, Job, Preparation, Runtime
 from tests.launch.counting import job_text
 from tests.launch.test_worker_attempts import local
+from tests.postgres import fresh_database
+from tests.served import operating
 
 PREPARE = """
 echo built >> "{count}"
@@ -102,12 +102,11 @@ def test_a_second_attempt_reuses_the_prepared_directory(tmp_path: Path) -> None:
 def test_attempts_and_usage_say_what_a_second_attempt_reused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
-    upgrade(tmp_path / "home", development=True)
+    url = fresh_database()
     repo, count = _repo(tmp_path), tmp_path / "count"
-    weights = _input(tmp_path / "home", "weights", b"w" * 1000)
+    weights = _input(tmp_path, "weights", b"w" * 1000)
     job = _job(repo, count, inputs=(weights,))
-    scheduler = default()
+    scheduler = local(tmp_path, url)
     runs = []
     for _ in range(2):
         status, _log = _launch(scheduler, job)
@@ -119,7 +118,8 @@ def test_attempts_and_usage_say_what_a_second_attempt_reused(
         (attempt,) = scheduler.attempts(run)
         assert attempt.prepared is not None and attempt.prepared.outcome == outcome
 
-    assert main(["usage", "--run", runs[1]]) == 0
+    with operating(url, monkeypatch):
+        assert main(["usage", "--run", runs[1]]) == 0
     assert "input: received 0 bytes, reused 1000 bytes" in capsys.readouterr().out.splitlines()
     assert count.read_text() == "built\n"  # the command ran once
 
