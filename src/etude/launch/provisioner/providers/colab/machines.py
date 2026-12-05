@@ -33,7 +33,13 @@ from etude.launch.provisioner.providers.colab.api import (
     resolve_template,
 )
 from etude.launch.provisioner.providers.startup import Boot, Startup
-from etude.launch.records import MachineTemplate, Offer, affordable_seconds, provider_unit
+from etude.launch.records import (
+    MachineTemplate,
+    Offer,
+    RentalTerms,
+    affordable_seconds,
+    provider_unit,
+)
 from etude.s3 import AlreadyThere, Bucket
 from etude.spec import Record
 
@@ -106,9 +112,33 @@ while True:
 """
 
 
+class ColabKernels:
+    """Own keepalive channels across provider client reconstruction."""
+
+    def __init__(self) -> None:
+        self.checked_at: dict[str, float] = {}
+        self.booted: set[str] = set()
+        self._channels: dict[str, ChannelHandle] = {}
+
+    def attach(self, endpoint: str, api: ColabAPI, proxy: RuntimeProxyInfo, kernel: str) -> None:
+        if (channel := self._channels.get(endpoint)) is not None:
+            channel.update(proxy.url, proxy.token)
+        elif (handle := api.watch_kernel(proxy, kernel)) is not None:
+            self._channels[endpoint] = handle
+
+    def detach(self, endpoint: str) -> None:
+        self.checked_at.pop(endpoint, None)
+        if (channel := self._channels.pop(endpoint, None)) is not None:
+            channel.close()
+
+    def close(self) -> None:
+        for endpoint in tuple(self._channels):
+            self.detach(endpoint)
+
+
 class ColabMachines(Machines):
     safeguards = Safeguards(lifetime=True)
-    startup_seconds = 900
+    startup_seconds = RentalTerms.for_provider("colab").startup_seconds
     owned = False
 
     def __init__(
@@ -117,13 +147,13 @@ class ColabMachines(Machines):
         api: ColabAPI,
         bucket: Bucket,
         prefix: str,
+        *,
+        kernels: ColabKernels | None = None,
     ) -> None:
         self._spec = resolve_template(template)
         self._api, self._bucket, self._prefix = api, bucket, prefix
         self._startup = Startup(bucket, prefix)
-        self._checked_kernel: dict[str, float] = {}
-        self._channels: dict[str, ChannelHandle] = {}
-        self._booted: set[str] = set()
+        self._kernels = ColabKernels() if kernels is None else kernels
 
     def _key(self, session: str, name: str) -> str:
         return f"{self._prefix}/sessions/{session}/{name}.json"
@@ -240,8 +270,8 @@ class ColabMachines(Machines):
                 with limit_time((cutoff - datetime.now(UTC)).total_seconds()):
                     kernel_id = self._api.execute(proxy, code)
                 self._bucket.put(self._key(request.session, "booted"), b"true")
-                self._booted.add(request.session)
-                self._ensure_channel(receipt.endpoint, proxy, kernel_id)
+                self._kernels.booted.add(request.session)
+                self._kernels.attach(receipt.endpoint, self._api, proxy, kernel_id)
         return Allocation(
             id=receipt.endpoint,
             address=None,
@@ -312,27 +342,12 @@ class ColabMachines(Machines):
             raise Refused(f"Colab observed rate {rate} CU/hour exceeds ceiling {limit} CU/hour")
 
     def _is_booted(self, session_id: str) -> bool:
-        if session_id in self._booted:
+        if session_id in self._kernels.booted:
             return True
         if self._bucket.get(self._key(session_id, "booted")) is not None:
-            self._booted.add(session_id)
+            self._kernels.booted.add(session_id)
             return True
         return False
-
-    def _ensure_channel(self, endpoint: str, proxy: RuntimeProxyInfo, kernel_id: str) -> None:
-        channel = self._channels.get(endpoint)
-        if channel is not None:
-            channel.update(proxy.url, proxy.token)
-            return
-        handle = self._api.watch_kernel(proxy, kernel_id)
-        if handle is not None:
-            self._channels[endpoint] = handle
-
-    def _close_channel(self, endpoint: str) -> None:
-        self._checked_kernel.pop(endpoint, None)
-        channel = self._channels.pop(endpoint, None)
-        if channel is not None:
-            channel.close()
 
     def alive(self, session_id: str) -> bool:
         receipt = self._read(session_id, "receipt", Receipt)
@@ -341,10 +356,10 @@ class ColabMachines(Machines):
         try:
             proxy = self._proxy_for(receipt.endpoint)
             if proxy is None:
-                self._close_channel(receipt.endpoint)
+                self._kernels.detach(receipt.endpoint)
                 return False
             if not self._refresh_kernel(session_id, receipt.endpoint, proxy):
-                self._close_channel(receipt.endpoint)
+                self._kernels.detach(receipt.endpoint)
                 return False
             return True
         except ProviderUnavailable:
@@ -353,20 +368,20 @@ class ColabMachines(Machines):
     def _refresh_kernel(self, session_id: str, endpoint: str, proxy: RuntimeProxyInfo) -> bool:
         """Keep the kernel WebSocket attached with fresh tokens and detect exited bootstraps."""
         now = time.monotonic()
-        if now - self._checked_kernel.get(endpoint, float("-inf")) < _KEEP_ALIVE_INTERVAL:
+        if now - self._kernels.checked_at.get(endpoint, float("-inf")) < _KEEP_ALIVE_INTERVAL:
             return True
         kernels = self._api.kernels(proxy)
-        self._checked_kernel[endpoint] = now
+        self._kernels.checked_at[endpoint] = now
         active = [k for k in kernels if k.execution_state != "idle"]
         if not active:
             return not self._is_booted(session_id)
-        self._ensure_channel(endpoint, proxy, active[0].id)
+        self._kernels.attach(endpoint, self._api, proxy, active[0].id)
         return True
 
     def end(self, session_id: str) -> datetime | None:
         endpoint = self.find(session_id)
         if endpoint is not None:
-            self._close_channel(endpoint)
+            self._kernels.detach(endpoint)
         return datetime.now(UTC) if endpoint is not None and self._unassign(endpoint) else None
 
     def _unassign(self, endpoint: str) -> bool:

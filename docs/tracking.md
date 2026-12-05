@@ -415,18 +415,21 @@ attempts stop pushing.
 | Path | What you see |
 | --- | --- |
 | `/` | Experiment cards, Open before Completed, with one chart per experiment, run states and freshness |
-| `/experiments/NAME` | Run table and selected run detail on Status, with a separate Report tab |
+| `/experiments/NAME` | Run table (including queued runs), spending, Cancel controls and selected run detail on Status, with a separate Report tab |
 | `/experiments/NAME/report` | The same report pane, opened on its own |
-| `/runs/UID` | Training Overview, or an evaluation's status and link to its report |
+| `/runs/UID` | Training Overview (with Cancel control for managed runs), or an evaluation's status and link to its report |
 | `/runs/UID?tab=charts` | All training charts. The URL also selects Console, Config, Checkpoints or Files. |
 | `/reports` | Experiment states and the reports built on this server |
-| `/machines` | Joined machines and hosts running active jobs, with hardware, liveness and run links |
+| `/machines` | Joined machines, active cloud rentals and hosts running active jobs, with pool or on-demand assignment, hardware, liveness, Terminate controls and run links |
 | `/healthz` | HTTP process health check |
 
 The breadcrumb above an experiment, run or report links back to Experiments.
 The side rail switches between Experiments, Reports and Machines and lists open
 experiments. Below 700 px it becomes a scrollable top row; printing omits it.
-Use `etude machines` and `etude limits` on the controller for rentals and spending.
+Local or SSH controller runs keep their rentals and spending in
+`launcher.sqlite` (`etude machines`, `etude limits`); server-managed spending
+limits, queued runs and rentals appear directly on `/experiments/NAME`,
+`/runs/UID` and `/machines`.
 
 **Experiments.** A card on `/` shows one metric, its current value or range
 (such as `0.42–0.61 nats`), its clock and any log scale. Its tag tells you
@@ -553,6 +556,79 @@ same attempt can refine the process exit.
 
 See [the server architecture reference](dev/server.md) for the storage tiers,
 protocols and roadmap.
+
+### Control plane
+
+Run the server as two separate processes when it manages shared spending
+limits, queued runs and cloud rentals. The internet-facing web process holds no
+cloud provider or bucket credentials; a separate headless provisioner process
+reads those secrets from files and talks to cloud providers and Postgres.
+
+```text
+# Process 1 — Web/API/UI (etude-sdk[server]; zero cloud or bucket keys)
+$ export ETUDE_SERVER_DATABASE_URL="postgresql://etude@db.example/etude?sslmode=verify-full"
+$ export ETUDE_SERVER_ENCRYPTION_KEY="etudeenc_..."
+$ export ETUDE_SERVER_URL="https://etude.example.com"
+$ uv run --extra server etude server upgrade
+$ uv run --extra server etude server run
+http://127.0.0.1:8765/  (external Postgres)
+
+# Process 2 — Provisioner (separate container or shell; no HTTP port; add --extra controller for Colab)
+$ export ETUDE_SERVER_DATABASE_URL="postgresql://etude@db.example/etude?sslmode=verify-full"
+$ export ETUDE_SERVER_ENCRYPTION_KEY="etudeenc_..."
+$ export ETUDE_SERVER_URL="https://etude.example.com"
+$ export ETUDE_SECRETS_DIR="/run/secrets/etude"   # e.g. RUNPOD_API_KEY, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY
+$ uv run --extra server etude server provisioner
+```
+
+`etude server provisioner` binds no HTTP listener and polls Postgres
+(`--poll-seconds` sets the interval; `--once` runs a single pass). Set
+`ETUDE_SERVER_URL` to the same worker-reachable origin in both processes.
+The provisioner reads
+cloud provider and bucket keys fresh on each client build from `<NAME>_FILE`,
+`$ETUDE_SECRETS_DIR/<NAME>`, environment variables, or the
+[AWS credential sources](#storage) Etude uses for S3 and EC2, and never stores
+them in Postgres. Replacing a mounted secret file takes effect automatically on
+the next pass without restarting.
+
+Operators configure storages, providers, on-demands and spending limits,
+request quotes, submit runs with bounded source archives (staged in Postgres and
+uploaded to the target bucket by the provisioner so laptops and
+`etude server run` need no bucket write keys) and inspect status through the
+`/api/*` control-plane routes authenticated by short-lived `OperatorGrant`
+tokens from an `operator` key; see the
+[control-plane API reference](dev/server.md#control-plane-api). When
+`ETUDE_SERVER_URL` is configured, the provisioner unwraps the run owner's active
+`operator` issuer key to sign worker `AttemptGrant`s. Dispatch fails if the
+run owner has no active operator key. Queued runs can use a replacement key
+issued to the same owner.
+
+What appears in the browser:
+
+- **`/experiments/NAME` (Status tab)** shows committed and in-flight spending
+  (`$3.00 of $5.00 committed ($3.00 in flight)` with a limit, or
+  `$3.00 committed ($3.00 in flight), no limit`), lists queued runs
+  before any worker pushes evidence, and provides **Cancel** while a managed
+  run is queued or active.
+- **`/runs/UID`** shows the scheduler's state for a managed run, including
+  dispatch failures before a worker starts. While the run is queued, it shows
+  why its on-demand is waiting as of the last completed provisioner pass
+  (`Waiting · at its machine limit`); the reason clears when the wait does.
+  **Cancel** records a request for the provisioner to handle.
+- **`/machines`** lists each machine's pool or on-demand assignment and active
+  cloud rentals alongside joined hosts. **Terminate** requests deletion and
+  shows how many managed runs it targets for cancellation. Runs that report
+  success or failure before deletion keep their outcome. The rental stays
+  listed until the provider confirms deletion.
+- **Provisioner liveness.** When queued or active work is waiting and no
+  provisioner pass has completed in 30 seconds, `/experiments/NAME` and
+  `/machines` display a warning (`work is waiting and no pass has completed in
+  30 seconds`).
+
+Browser **Cancel** and **Terminate** buttons check same-origin headers and rely
+on the deployment's authentication proxy or private network: on a shared
+deployment, anyone who passes the proxy can cancel runs and terminate rentals
+from the UI, while `/api/*` routes require an `operator` issuer key.
 
 ### Machines
 

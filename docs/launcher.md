@@ -595,8 +595,13 @@ ppo  no spending limit
 label in one launcher database, including runs recorded before you set it.
 Clients sharing an `etude controller` share its limit. Use `etude limits` to read
 totals and the last loop time from the database. This read needs no provider
-keys or provider calls. A `~` marks an estimated total, and `in flight` shows
-the portion held by launches awaiting admission or rental reconciliation.
+keys or provider calls. A `~` marks an estimated total. `in flight` shows the
+committed dollars beyond the spend already attributed.
+
+The Postgres control plane quotes and admits cloud rentals by on-demand. The
+experiment's Status tab shows the stored ceiling and the same committed and
+in-flight totals, with spend attributed from the hourly ledger.
+See [Etude Server control plane](tracking.md#control-plane).
 
 An unfinished paid run commits the greater of its attributed spend and its
 job's `max_usd`. A finished run commits its attributed spend. Training,
@@ -637,9 +642,10 @@ freezes new commitments. `etude limit unset EXPERIMENT` restores unlimited
 admission.
 
 `etude run --gpu` requires a stored spending limit for the experiment label.
-`etude limit set` is the only command that writes a ceiling, so shell
-permission rules can restrict it. A limit across separate databases, or one
-an agent sharing the same shell cannot raise, requires a hosted service.
+`etude limit set` is the only command that writes a ceiling in
+`launcher.sqlite`, so shell permission rules can restrict it. A limit across
+separate machines, or one an agent sharing the same shell cannot raise, uses
+the hosted [Etude Server control plane](tracking.md#control-plane).
 
 ## Queue, launch and wait
 
@@ -691,7 +697,7 @@ explicitly lists that whole prefix so experiment-folder sources
 | `wait` | Advances work until the selected runs finish and the machines rented for them are deleted. |
 | `logs --run RUN --follow --timeout SECONDS` | Collects new logs and follows them. |
 | `controller`, `controller set`, `unset`, `run`, `upgrade` | Manages the local or SSH controller, runs its scheduling loop and upgrades `launcher.sqlite`. |
-| `server run`, `server upgrade` | Serves the Postgres-backed Etude Server and applies its migrations (`$ETUDE_HOME/postgres` locally, or `ETUDE_SERVER_DATABASE_URL`). |
+| `server run`, `server upgrade`, `server provisioner` | Serves the Postgres-backed Etude Server, applies its migrations, and runs the headless cloud provisioner loop (`$ETUDE_HOME/postgres` locally, or `ETUDE_SERVER_DATABASE_URL`). |
 | `machine join [NAME] [--token TOKEN] [--label TAG]` | Joins the Etude Server from a machine you own and sends heartbeats. `--token` exchanges a one-time join token and saves `$ETUDE_HOME/machine.json`. |
 | `cancel RUN` | Requests cancellation and cleanup. |
 | `fetch RUN FILE DIRECTORY` | Copies one file the run wrote into `DIRECTORY` and verifies its fingerprint. |
@@ -699,10 +705,11 @@ explicitly lists that whole prefix so experiment-folder sources
 Queued work needs a scheduling loop: an attached `etude run`, `etude wait`, a
 later scheduling command, or the optional controller loop (`etude controller run`).
 An unattended queue does not run itself without one.
-`rent NAME --hours H --max-usd D` explicitly rents capacity;
-`terminate MACHINE` explicitly ends an idle rental. Both affect billing.
-Any machine `etude machines` lists as rented can be terminated, including one
-still `starting` whose provider details Etude could not read.
+`rent NAME --hours H --max-usd D` explicitly rents capacity. Laptop
+`etude terminate MACHINE` requires an idle rental. Both affect billing.
+An idle rental can be terminated while it is still `starting`, even if Etude
+could not read its provider details. The hosted Machines page's **Terminate**
+button also cancels the rental's unfinished managed runs.
 
 When `wait` returns, each machine rented for its runs reads `deleted` in
 `etude machines`, its final logs are collected, and the on-demand's `--max` is

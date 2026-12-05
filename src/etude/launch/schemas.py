@@ -15,6 +15,7 @@ from pathlib import Path
 
 from pydantic import Field, field_validator
 
+from etude.cache import Content
 from etude.errors import LauncherError, sanitize
 from etude.launch.logging import LIMIT, TRUNCATED, Console
 from etude.launch.records import Limit, Output, Prepared, RunAttempt, Session
@@ -54,6 +55,7 @@ class Work(Record):
     config: str | None
     repo: str | None
     commit: str | None
+    archive: Content | None = Field(default=None, exclude_if=lambda archive: archive is None)
     run: str  # names the run's folder in storage, shared by all its attempts
     run_uid: RunUid | None = Field(default=None, exclude_if=lambda uid: uid is None)
     # A retry: restore its run's records and out files before starting. When
@@ -67,6 +69,10 @@ class Work(Record):
     experiment: str | None = None
     inputs: tuple[Input, ...] = ()  # delivered to SESSION/inputs/SHA256
     environment: tuple[Variable, ...] = ()
+
+    @property
+    def source_name(self) -> str | None:
+        return self.commit if self.archive is None else self.archive.sha256
 
     def place(self, session: Path, grant: ServerGrantTarget | None) -> None:
         """Publish kept work only after its private grant is in place."""
@@ -290,7 +296,7 @@ def read_progress(home: Path) -> Progress:
 class Fetch(Record):
     """Read links to the files a session's work needs before it runs, each verified by digest."""
 
-    # By commit, each placed at SESSION/sources/COMMIT.tar.
+    # Each placed at SESSION/sources/WORK_SOURCE_NAME.tar.
     sources: dict[str, Download] = Field(default_factory=dict)
     # Each placed at SESSION/inputs/SHA256, shared by the attempts given it.
     inputs: tuple[Download, ...] = ()

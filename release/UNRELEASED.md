@@ -774,6 +774,20 @@ setting `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` where you train or launch make
 (`etude run`, `etude train`, `etude eval`) and launched workers push live runs
 and print `server:` links.
 
+Run `uv run --extra server etude server provisioner` in a separate process to
+advance rentals admitted through the operator API. It uploads staged sources,
+dispatches workers, settles cancellations and terminations, and retains hourly
+bills in Postgres. Give that process the provider and bucket credentials and
+set `ETUDE_SERVER_URL` so it can sign worker grants for the run's owner. See
+[Etude Server deployment](../docs/dev/server.md).
+
+- **Hosted spending and controls.** The experiment Status tab shows the
+  spending ceiling and in-flight commitments from the moment a run is queued.
+  Each run's billed spend reduces its outstanding reservation. Queued runs
+  show why their on-demand is waiting as of the last provisioner pass.
+  Cancel records a request for the provisioner. Machines lists active rentals
+  with Terminate, which also cancels the rental's unfinished managed runs.
+  The rental stays visible until the provider confirms deletion.
 - **Bounded server requests.** Configure simultaneous requests and read
   timeouts with `--request-limit` and `--request-timeout`. Browser report
   refresh uses the server's origin. Charts update in the background after

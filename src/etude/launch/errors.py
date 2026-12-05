@@ -19,6 +19,10 @@ class ProviderUnavailable(LauncherError):
     """No usable provider answer. This never means the requested thing is absent."""
 
 
+class DispatchRefused(LauncherError):
+    """The run cannot be handed to a worker and its attempt must fail."""
+
+
 class ProviderRejected(ProviderUnavailable):
     """A definite HTTP refusal, with a bounded and sanitized provider explanation."""
 

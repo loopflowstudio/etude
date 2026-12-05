@@ -536,6 +536,7 @@ def test_configured_vast_reads_need_no_provider_credentials(
     scheduler.add_ondemand(OnDemand(name="4090", template=TEMPLATE))
     assert scheduler.providers()[0].kind == "vast"
     assert scheduler.ondemands()[0].template == TEMPLATE
+    assert isinstance(scheduler._store, Database)
     scheduler._store.close()
 
 

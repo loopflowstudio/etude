@@ -10,7 +10,7 @@ import pytest
 
 from etude.cli import main
 from etude.errors import EtudeError, LauncherError
-from etude.experiment import stored_state
+from etude.experiment_state import stored_state
 from etude.jobs import continue_from, continued_config
 from etude.out import MEMBERSHIP, OutFiles
 from etude.reconciler.declarations import read_training_jobs

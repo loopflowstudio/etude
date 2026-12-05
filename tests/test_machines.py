@@ -173,10 +173,15 @@ def test_machines_page_joins_inventory_and_active_runs(postgres: str, tmp_path: 
             html = _get(page + path)
             statements = sql_log.read_bytes()[mark:].decode()
             assert (
-                len(re.findall(r"LOG: +(?:execute [^:\n]+|statement):\s*SELECT\b", statements)) == 4
+                len(
+                    re.findall(
+                        r"LOG: +(?:execute [^:\n]+|statement):\s*(?:SELECT|WITH)\b", statements
+                    )
+                )
+                == 4
             )
             assert all(
-                word not in statements
+                not re.search(rf"\b{word}\b", statements)
                 for word in (
                     "run_files",
                     "run_charts",

@@ -8,7 +8,8 @@ from shutil import copytree
 import pytest
 from pydantic import ValidationError
 
-from etude.experiment import observe, state_of
+from etude.experiment import observe
+from etude.experiment_state import state_of
 from etude.page import build_page
 from etude.records import Clock, Continuation, RunRecord, SourceKey
 from etude.run import runs, sync

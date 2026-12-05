@@ -1,13 +1,14 @@
-"""Receive authenticated attempt evidence and serve the committed pages over HTTP."""
+"""Receive evidence and operator requests, and serve the committed pages over HTTP."""
 
 from __future__ import annotations
 
+import json
 import re
 import signal
 import socket
 import sys
 from contextlib import suppress
-from datetime import datetime
+from datetime import UTC, datetime
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address
@@ -17,14 +18,21 @@ from types import FrameType
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from psycopg import OperationalError
+from psycopg.errors import CheckViolation, DataError, QueryCanceled
+from pydantic import TypeAdapter, ValidationError
 
+from etude.call import validation_message
 from etude.deadline import limit_time, remaining
-from etude.errors import EtudeError, LauncherError, explain
+from etude.errors import EtudeError, LauncherError, explain, sanitize
+from etude.identity import SAFE_NAME
+from etude.launch.records import ExperimentCeiling, OnDemand, Provider, Storage
 from etude.push import (
     MACHINE_JOIN_ROUTE,
     MAX_FILE_BYTES,
+    MAX_LAUNCH_REQUEST_BYTES,
     MAX_MACHINE_REQUEST_BYTES,
     MAX_OBSERVATION_BYTES,
+    MAX_QUOTE_REQUEST_BYTES,
     AttemptExit,
     AttemptGrant,
     AttemptObservation,
@@ -32,8 +40,13 @@ from etude.push import (
     MachineGrant,
     MachineHeartbeat,
     MachineJoinRequest,
+    MachineName,
+    OperatorGrant,
+    OperatorMethod,
+    run_path,
     split_run_key,
 )
+from etude.server.control import LaunchOrder, PostgresLauncherStore, QuoteRequest, SpendingRefused
 from etude.server.pages import (
     REPORT_ROUTE,
     Pages,
@@ -42,10 +55,15 @@ from etude.server.pages import (
     waiting_run_page,
 )
 from etude.server.store import ServerStore
+from etude.spec import Record
 from etude.storage_timeout import StorageUnavailable
 
 _DISCONNECTED = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 _MACHINE_ROUTE = re.compile(r"/api/machines/([^/]+)")
+_CANCEL_ROUTE = re.compile(r"/runs/([^/]+)/cancel")
+_TERMINATE_ROUTE = re.compile(r"/machines/([^/]+)/terminate")
+_CONFIG_ROUTE = re.compile(r"/api/(storages|providers|ondemands|limits)/([^/]+)")
+_MACHINE_NAME = TypeAdapter(MachineName)
 type _GrantKind = type[AttemptGrant] | type[ExperimentGrant] | type[MachineGrant]
 _EVIDENCE_ROUTES: dict[str, tuple[str, int, _GrantKind]] = {
     "/api/experiments": ("experiment", MAX_FILE_BYTES, ExperimentGrant),
@@ -55,10 +73,12 @@ _EVIDENCE_ROUTES: dict[str, tuple[str, int, _GrantKind]] = {
 }
 
 
-def _security_headers(https: bool) -> tuple[tuple[str, str], ...]:
+def _security_headers(
+    https: bool, referrer_policy: str = "no-referrer"
+) -> tuple[tuple[str, str], ...]:
     headers = (
         ("X-Content-Type-Options", "nosniff"),
-        ("Referrer-Policy", "no-referrer"),
+        ("Referrer-Policy", referrer_policy),
         ("X-Frame-Options", "SAMEORIGIN"),
     )
     if https:
@@ -159,23 +179,35 @@ def serve(server: EtudeServer) -> None:
 class _ServerHandler(BaseHTTPRequestHandler):
     server: EtudeServer
 
-    def send_response(self, code: int, message: str | None = None) -> None:
+    def send_response(
+        self, code: int, message: str | None = None, *, referrer_policy: str = "no-referrer"
+    ) -> None:
         super().send_response(code, message)
         headers = getattr(self, "headers", None)
         forwarded = headers is not None and headers.get("X-Forwarded-Proto", "").lower() == "https"
-        for name, value in _security_headers(self.server.https or forwarded):
+        for name, value in _security_headers(self.server.https or forwarded, referrer_policy):
             self.send_header(name, value)
 
     def do_GET(self) -> None:  # noqa: N802
-        if urlsplit(self.path).path == "/favicon.ico":
+        path = urlsplit(self.path).path
+        if path == "/api/status":
+            return self._operator("GET", "status")
+        if path == "/favicon.ico":
             self.send_response(204)
             self.end_headers()
             return
         self._respond(refresh=False)
 
-    def _reply(self, status: int, body: str | bytes = "", media: str = "text/plain") -> None:
+    def _reply(
+        self,
+        status: int,
+        body: str | bytes = "",
+        media: str = "text/plain",
+        *,
+        referrer_policy: str = "no-referrer",
+    ) -> None:
         data = body.encode() if isinstance(body, str) else body
-        self.send_response(status)
+        self.send_response(status, referrer_policy=referrer_policy)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Content-Type", media + "; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
@@ -274,9 +306,34 @@ class _ServerHandler(BaseHTTPRequestHandler):
             if report and rail is not None and not refresh:
                 return self._reply(code, report_error_page(report[1], reason, rail), "text/html")
             return self._reply(code, reason)
-        self._reply(code, html or "Not found.", "text/html")
+        # A native form navigation needs its origin. Suppress referrers to other origins.
+        controls = not report and (
+            path == "/machines" or path.startswith(("/runs/", "/experiments/"))
+        )
+        self._reply(
+            code,
+            html or "Not found.",
+            "text/html",
+            referrer_policy="same-origin" if controls else "no-referrer",
+        )
 
     def do_POST(self) -> None:  # noqa: N802
+        path = urlsplit(self.path).path
+        if path == "/api/quote":
+            return self._operator("POST", "quote", limit=MAX_QUOTE_REQUEST_BYTES)
+        if path == "/api/launch":
+            return self._operator("POST", "launch", limit=MAX_LAUNCH_REQUEST_BYTES)
+        control_path = path.removeprefix("/api")
+        if match := _CANCEL_ROUTE.fullmatch(control_path):
+            uid = unquote(match[1])
+            if path != control_path:
+                return self._operator("POST", "cancel", uid)
+            return self._browser_control("cancel", uid, run_path(uid))
+        if match := _TERMINATE_ROUTE.fullmatch(control_path):
+            name = unquote(match[1])
+            if path != control_path:
+                return self._operator("POST", "terminate", name)
+            return self._browser_control("terminate", name, "/machines")
         if self.path == MACHINE_JOIN_ROUTE:
             return self._join()
         if REPORT_ROUTE.fullmatch(unquote(urlsplit(self.path).path)):
@@ -289,18 +346,26 @@ class _ServerHandler(BaseHTTPRequestHandler):
         self._write(*route)
 
     def do_PUT(self) -> None:  # noqa: N802
-        match = _MACHINE_ROUTE.fullmatch(urlsplit(self.path).path)
+        path = urlsplit(self.path).path
+        if match := _CONFIG_ROUTE.fullmatch(path):
+            return self._operator(
+                "PUT", match[1], unquote(match[2]), limit=MAX_MACHINE_REQUEST_BYTES
+            )
+        match = _MACHINE_ROUTE.fullmatch(path)
         if match is None:
             return self._reply(404)
         self._write("machine", MAX_MACHINE_REQUEST_BYTES, MachineGrant, machine=unquote(match[1]))
 
-    def _bearer(self, missing: str) -> str:
-        scheme, _, token = self.headers.get("Authorization", "").partition(" ")
-        if scheme.lower() != "bearer" or not token:
+    def _bearer(self, missing: str, *, invalid: str | None = None) -> str:
+        headers = self.headers.get_all("Authorization")
+        if not headers:
             raise EtudeError(missing, 401)
+        scheme, _, token = headers[0].partition(" ")
+        if len(headers) != 1 or scheme.lower() != "bearer" or not token:
+            raise EtudeError(invalid or missing, 401)
         return token
 
-    def _content_length(self, limit: int) -> int:
+    def _content_length(self, limit: int, *, too_large: str = "server_file_too_large") -> int:
         sizes = self.headers.get_all("Content-Length")
         if (
             not sizes
@@ -312,7 +377,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
             raise EtudeError("content_length_required", 411)
         digits = sizes[0].lstrip("0") or "0"
         if len(digits) > len(str(limit)) or (size := int(digits)) > limit:
-            raise EtudeError("server_file_too_large", 413)
+            raise EtudeError(too_large, 413)
         return size
 
     def _read_json_body(self, size: int, evidence: str) -> bytes:
@@ -322,6 +387,136 @@ class _ServerHandler(BaseHTTPRequestHandler):
         if len(data) != size:
             raise EtudeError(f"incomplete_server_{evidence}", 422)
         return data
+
+    def _browser_control(self, action: str, name: str, location: str) -> None:
+        site = self.headers.get_all("Sec-Fetch-Site")
+        if site not in (["same-origin"], ["none"]) or not self._same_origin():
+            return self._reply(403, "server_origin_refused")
+        try:
+            with limit_time(self.server.request_timeout):
+                if "Content-Length" in self.headers or "Transfer-Encoding" in self.headers:
+                    self._content_length(0, too_large="payload_too_large")
+                with self.server.store.control(grant=None) as control:
+                    self._control(control, action, name, b"")
+        except EtudeError as error:
+            return self._reply(error.status, error.code)
+        except (ValueError, LauncherError, DataError, CheckViolation):
+            return self._reply(422, "invalid_request")
+        except (TimeoutError, QueryCanceled):
+            return self._reply(408, "server_request_timeout")
+        except _DISCONNECTED:
+            raise
+        except Exception as error:
+            print(explain(error), file=sys.stderr, flush=True)
+            return self._reply(503, "server_unavailable")
+        self.send_response(303)
+        self.send_header("Location", location)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _operator(
+        self, method: OperatorMethod, action: str, name: str = "", *, limit: int = 0
+    ) -> None:
+        try:
+            with limit_time(self.server.request_timeout):
+                store = self.server.store
+                token = self._bearer("missing_server_grant", invalid="invalid_server_grant")
+                audience = self.server.origin or self.server.listen_origin
+                grant = OperatorGrant.verify(token, store.issuer_key, audience)
+                if (grant.method, grant.path) != (method, self.path):
+                    raise EtudeError("server_grant_refused", 403)
+                size = 0
+                if limit or "Content-Length" in self.headers or "Transfer-Encoding" in self.headers:
+                    size = self._content_length(limit, too_large="payload_too_large")
+                data = self._read_body(size) if size else b""
+                if len(data) != size:
+                    raise EtudeError("incomplete_server_request", 422)
+                if sha256(data).hexdigest() != grant.sha256:
+                    raise EtudeError("server_grant_refused", 403)
+                with store.control(grant=grant, read=action in ("status", "quote")) as control:
+                    if limit and self.headers.get_content_type() != "application/json":
+                        raise EtudeError("expected_json", 415)
+                    result = self._control(control, action, name, data)
+        except SpendingRefused as error:
+            details = error.limit.model_dump(mode="json", exclude={"estimated", "set_at"})
+            return self._reply(
+                error.status,
+                json.dumps(
+                    {
+                        "code": error.code,
+                        "message": error.limit.explain_refusal(error.ask),
+                        **details,
+                        "ask_usd": str(error.ask),
+                    }
+                ),
+                "application/json",
+            )
+        except EtudeError as error:
+            return self._operator_error(error.status, error.code, error.detail)
+        except (DataError, CheckViolation):
+            return self._reply(422, '{"code":"invalid_request"}', "application/json")
+        except (ValueError, LauncherError) as error:
+            detail = validation_message(error) if isinstance(error, ValidationError) else str(error)
+            return self._operator_error(422, "invalid_request", detail)
+        except (TimeoutError, QueryCanceled):
+            return self._reply(408, '{"code":"server_request_timeout"}', "application/json")
+        except _DISCONNECTED:
+            raise
+        except Exception as error:
+            print(explain(error), file=sys.stderr, flush=True)
+            return self._reply(503, '{"code":"server_unavailable"}', "application/json")
+        self._reply(
+            200, result.model_dump_json() if result is not None else "{}", "application/json"
+        )
+
+    def _operator_error(self, status: int, code: str, detail: str | None) -> None:
+        body = {"code": code}
+        if detail is not None:
+            # Bound the sanitized line to fit the client's 4 KiB error read, including escapes.
+            body["message"] = " ".join(sanitize(detail).split())[:300]
+        self._reply(status, json.dumps(body), "application/json")
+
+    def _control(
+        self, control: PostgresLauncherStore, action: str, name: str, data: bytes
+    ) -> Record | None:
+        now = datetime.now(UTC)
+        match action:
+            case "status":
+                return control.control_status(now)
+            case "cancel":
+                if not SAFE_NAME.fullmatch(name):
+                    raise ValueError("invalid run UID")
+                control.request_cancel(name, now)
+                return None
+            case "terminate":
+                return control.request_terminate(_MACHINE_NAME.validate_python(name), now)
+            case "quote":
+                return control.quote_request(QuoteRequest.model_validate_json(data), now)
+            case "launch":
+                return control.submit_request(LaunchOrder.model_validate_json(data))
+        body = json.loads(data)
+        if not SAFE_NAME.fullmatch(name) or not isinstance(body, dict):
+            raise ValueError("invalid named configuration")
+        match action:
+            case "storages":
+                storage = Storage.model_validate({**body, "name": name}, extra="forbid")
+                control.set_storage(storage)
+                return storage
+            case "providers":
+                provider = Provider.model_validate({**body, "name": name}, extra="forbid")
+                control.set_provider(provider)
+                return provider
+            case "ondemands":
+                demand = OnDemand.model_validate({**body, "name": name}, extra="forbid")
+                return control.set_ondemand(demand)
+            case "limits":
+                ceiling = ExperimentCeiling.model_validate(
+                    {**body, "experiment": name, "set_at": now}, extra="forbid"
+                )
+                control.set_limit(ceiling)
+                return ceiling
+        raise AssertionError(f"unknown control action {action}")
 
     def _join(self) -> None:
         try:

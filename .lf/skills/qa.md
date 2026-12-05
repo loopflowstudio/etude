@@ -575,6 +575,46 @@ every five seconds to watch live refresh. After clicking **Refresh report**, wai
 for the navigation before reading text. Stop the server's Python child too: killing
 the `uv run` wrapper can leave it serving. Stop Postgres with `pg_ctl -m fast stop`.
 
+## Etude: the hosted control plane (operator API and provisioner)
+
+Run both processes from wrapper scripts that start with `env -i` so the
+isolation is real: Web gets only `PATH`, `HOME`, `ETUDE_HOME` (bundled
+Postgres) and `ETUDE_SERVER_ENCRYPTION_KEY`; the provisioner adds
+`ETUDE_SERVER_URL` and `ETUDE_SECRETS_DIR=LAB/secrets` (mode 700). Fill secret
+files with `doppler secrets get NAME --plain -p PROJECT -c prd > secrets/NAME`
+under `umask 077`: `RUNPOD_API_KEY` (etude) plus `R2_ACCOUNT_ID`,
+`R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` and `R2_API_TOKEN` (manabot). Start
+with the folder empty to see the missing-secret wait, then add files while
+`etude server provisioner --poll-seconds 5` runs: the next pass uses them.
+Web takes 5–10 s to listen. `ps eww -p $(lsof -tiTCP:PORT -sTCP:LISTEN)`
+lists Web's environment names.
+
+There is no operator CLI yet. Drive the API with a small `op.py` that calls
+`etude.push.operator_request(ServerSigner.configured(), METHOD, PATH, body=...)`
+and prints `EtudeError`; build quote and launch bodies from
+`etude.spec.Job(command=..., repo=".", revision=resolve(".", "HEAD"),
+experiment=..., name=..., max_usd=..., max_hours=...)` and
+`etude.launch.source.source_archive`. A command job that `cat`s a committed
+file and copies it to `$ETUDE_OUT` proves the staged archive reached the pod.
+On RunPod's `cpu3c` ($0.06/hour) a `max_usd` of 0.01 never covers the
+rental (the run waits, explained); 0.03 runs. Five runs cost about $0.003.
+
+With `ETUDE_SERVER_URL` on loopback the pod cannot push, so pages show only
+what the provisioner writes and relays: that is the window between a new
+attempt and its first push. Click **Cancel** and **Terminate** with Playwright
+(`page.get_by_role("button", name=...)`, then read the 303 target). For the
+revoked-owner check, stop the provisioner, launch with a second owner's key,
+`etude server key revoke KID`, then `--once`: no session is claimed and no pod
+exists. Read rows with the bundled server's `psql -h ETUDE_HOME/postgres -U
+postgres postgres`; refused sessions never get `ended_at`, so wait on
+`ended_at IS NULL AND refused_at IS NULL`. Compare `pg_dump --data-only`
+against the secret files in-process without printing them; `R2_ACCOUNT_ID`
+appears in R2 endpoint hostnames. Purge the storage prefix and delete the
+secret files afterwards.
+
+Run full `uv run mypy`, not targeted runs: it caught `etude run --gpu` passing
+five arguments to a six-argument `RentalProvider.machines`.
+
 ## Etude: a live RunPod check, when a Task authorizes spend
 
 Clone the checkout into `scratch/qa/repo` (commit first; a clone misses

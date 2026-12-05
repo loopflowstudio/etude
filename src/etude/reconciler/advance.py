@@ -19,7 +19,8 @@ from etude.eval.pool import Terminated
 from etude.eval.records import TournamentRun, digest, find_line_experiments
 from etude.eval.result import EvalResult
 from etude.eval.tournament import Played, StoredRuns, played
-from etude.experiment import TrainingRuns, observe, read_tournament_lines
+from etude.experiment import observe
+from etude.experiment_state import TrainingRuns, read_tournament_lines, stored_state
 from etude.jobs import (
     EvalGroup,
     EvalJob,
@@ -243,7 +244,7 @@ def advance(
         RunListing.read(source, experiments=others) if scoped and others else listing,
         state,
         tournaments,
-        include_standing=target is not None or retained is None,
+        read=observe if target is not None or retained is None else stored_state,
     )
     smoke = Smoke()
     if smoke_file_first and not quote:

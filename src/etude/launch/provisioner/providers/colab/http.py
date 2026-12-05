@@ -12,6 +12,7 @@ import ssl
 import threading
 import time
 import urllib.parse
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -80,15 +81,15 @@ class ColabCredentials(Record):
         return credentials
 
 
-def load_credentials() -> ColabCredentials:
+def load_credentials(read: Callable[[str], str | None] = os.environ.get) -> ColabCredentials:
     """Resolve Google OAuth credentials from environment or standard local token files.
 
     Never invokes interactive GUI prompts, so the launcher works identically on
     laptops and headless servers.
     """
-    if token := os.environ.get("COLAB_ACCESS_TOKEN", "").strip():
+    if token := (read("COLAB_ACCESS_TOKEN") or "").strip():
         return ColabCredentials(access_token=token)
-    if raw := os.environ.get("COLAB_OAUTH_TOKEN", "").strip():
+    if raw := (read("COLAB_OAUTH_TOKEN") or "").strip():
         try:
             return ColabCredentials.from_authorized_user_json(raw)
         except ValueError as error:

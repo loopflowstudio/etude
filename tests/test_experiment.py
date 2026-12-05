@@ -23,7 +23,8 @@ from etude.eval.match import environment
 from etude.eval.query import statsdb
 from etude.eval.records import Benchmark, CheckpointSlot, Code, Seating, checkpoint_player
 from etude.eval.tournament import evaluating, scores
-from etude.experiment import observe, state_of
+from etude.experiment import observe
+from etude.experiment_state import state_of
 from etude.jobs import EvalJob, ExperimentState, OutMembers, _hold, evaluation_group
 from etude.launch.records import Standing, Status
 from etude.launch.target import ConfiguredTarget

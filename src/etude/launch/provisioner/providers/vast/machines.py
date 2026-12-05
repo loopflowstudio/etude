@@ -36,7 +36,7 @@ from etude.launch.provisioner.providers.vast.api import (
     VastAPI,
     VastOffer,
 )
-from etude.launch.records import STOCK_IMAGE, MachineTemplate, Offer
+from etude.launch.records import STOCK_IMAGE, MachineTemplate, Offer, RentalTerms
 from etude.s3 import Bucket
 from etude.spec import Record
 
@@ -56,7 +56,7 @@ class VastMachines(Machines):
     """Vast reports daily totals, so rental costs keep their estimated coverage."""
 
     safeguards = Safeguards(machine_timer=True)
-    startup_seconds = 900
+    startup_seconds = RentalTerms.for_provider("vast").startup_seconds
     owned = False
 
     def __init__(

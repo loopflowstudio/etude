@@ -15,7 +15,7 @@ import re
 import shlex
 import subprocess
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -57,13 +57,13 @@ def credentials_refused(reason: str) -> EtudeError:
 class Credentials:
     """Lazily resolve keys, serializing renewal for concurrent readers."""
 
-    def __init__(self) -> None:
+    def __init__(self, read: Callable[[str], str | None] = os.environ.get) -> None:
         self._profile = _profile_name()
         self._lock = Lock()
         keys = _static_keys(
-            os.environ.get("AWS_ACCESS_KEY_ID"),
-            os.environ.get("AWS_SECRET_ACCESS_KEY"),
-            os.environ.get("AWS_SESSION_TOKEN"),
+            read("AWS_ACCESS_KEY_ID"),
+            read("AWS_SECRET_ACCESS_KEY"),
+            read("AWS_SESSION_TOKEN"),
         )
         self._current = None if keys is None else _Lease(keys)
 

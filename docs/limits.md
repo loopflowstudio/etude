@@ -68,38 +68,52 @@ failure recovery requires.
   on first contact. The greatest accepted number owns the live stream, and
   the server rejects pushes from earlier attempts.
   Job child processes never receive `ETUDE_SERVER_*` and publishers refuse
-  HTTP redirects. Pushed files are capped at 32 MiB and
-  exclude weights, `out/`, evaluation `*.parquet` tables and `blobs.zip`.
-  Evaluation tables and packs stay in the run's bucket or, when both the
-  server URL and bind address are loopback, the local run directory. They are
-  recorded by exact key, byte length and SHA256
-  with the block's index; a block commits only after the server verifies each
-  object is readable in storage (one uncached 1-byte range read). A run notes
-  storage read failures until the latest attempt commits a block with objects or
-  a newer attempt starts. Install `etude-sdk[server]` (which inherits DuckDB
-  and the S3/R2 client from the base package) and supply read-only bucket
-  credentials on the server host for bucket-backed evaluation reports. The
-  bucket courier publishes attempt state, console, sealed training metrics and
-  run metadata during uploads; evaluation blocks and outcomes follow successful
-  bucket delivery, with a 5-second closing retry within the delivery allowance.
-  A run without a shared bucket pushing to an HTTPS server omits evaluation
-  tables and says so on its pages while still publishing curves and state.
+  HTTP redirects. Pushed files are capped at 32 MiB and exclude weights, `out/`
+  and `blobs.zip`. Evaluation `*.parquet` tables push before their `block.json`
+  index and are staged from Postgres for sandboxed DuckDB reports (oversized
+  files are skipped with a diagnostic and stay in the portable bucket or run
+  directory). Install `etude-sdk[server]` on the web server host;
+  `etude server run` needs only `ETUDE_SERVER_DATABASE_URL` and
+  `ETUDE_SERVER_ENCRYPTION_KEY`, holding zero cloud provider or bucket
+  credentials. The bucket courier publishes attempt state, console, sealed
+  training metrics and run metadata during uploads; evaluation blocks and
+  outcomes follow successful bucket delivery, with a 5-second closing retry
+  within the delivery allowance.
   Local CLI runs write their console to the terminal. Launched runs stream
   retained console tails. The scheduler posts each settled attempt's exit once
   with a one-second wait allowance. Server outages never block training or
   bucket delivery. `etude push run` (or `etude push run --root PATH_OR_URI`)
   can recover missed pushes from a retained run directory or bucket into a
-  running server. Files over 32 MiB are skipped on push and do not appear in
-  hosted reports. Use `etude report`, `etude.statsdb` or `etude.train.read`
+  running server. Hosted workers' pushes missed while Web is unreachable are
+  not replayed yet, though the provisioner still settles their run state.
+  Files over 32 MiB stay in the retained records and are absent
+  from hosted reports. Use `etude report`, `etude.statsdb` or `etude.train.read`
   to read directly from the retained records.
-  Because the server never reads `launcher.sqlite`,
-  controller rental management and dollar totals stay on the controller
-  (`etude machines`, `etude limits`), and live CPU, GPU and memory utilization
-  samples are unavailable. `/machines` shows static hardware detected by
-  `etude machine join` and live heartbeat/run status (plus hosts seen only
-  through active runs); joining does not dispatch work from the server,
-  and a joined machine killed without `SIGINT`/`SIGTERM` stays `stale` after
-  120 seconds without a heartbeat (or `busy` while a run still pushes from it).
+
+  `etude server run` never reads `launcher.sqlite`; local or SSH controller
+  runs keep their rental management and spending totals in `launcher.sqlite`
+  (`etude machines`, `etude limits`). Server-managed spending limits, queued
+  runs and cloud rentals live in Postgres and are executed by the separate
+  headless `etude server provisioner` process (`etude-sdk[server]`, plus
+  `etude-sdk[controller]` for Google Colab), which reads cloud and bucket
+  credentials fresh on each client build from secret files, environment
+  variables or `etude.aws` credential sources and never writes them to
+  Postgres. Bounded launch source archives (up to 32 MiB per `POST /api/launch`
+  request) are staged in Postgres and uploaded to the target bucket by the
+  provisioner before renting, so neither laptops nor `etude server run` need
+  bucket write keys. When `ETUDE_SERVER_URL` is configured, dispatch fails
+  before creating a rental if the run owner has no active operator key.
+  Browser **Cancel** and **Terminate** buttons on
+  `/experiments/NAME`, `/runs/UID` and `/machines` check same-origin headers.
+  On a shared deployment, anyone who passes the authentication proxy can
+  cancel runs and terminate rentals from the UI. Control-plane API routes
+  require an `operator` issuer key. Live CPU, GPU and memory utilization
+  samples are unavailable.
+  `/machines` shows static hardware detected by `etude machine join`, live
+  heartbeat/run status and active cloud rentals (plus hosts seen only through
+  active runs); joining does not dispatch work from the server yet, and a
+  joined machine killed without `SIGINT`/`SIGTERM` stays `stale` after 120
+  seconds without a heartbeat (or `busy` while a run still pushes from it).
   `etude machine join --token` saves one membership record per host at
   `$ETUDE_HOME/machine.json` (mode `0600`) with a `machine`-scoped key limited
   to heartbeating its pinned name; re-joining mints a new key without
@@ -118,13 +132,18 @@ failure recovery requires.
   label within one launcher database (this computer, or clients sharing one
   `etude controller`). Owned-pool launches add no commitment. Unlabelled runs,
   idle time on hand-rented machines (`etude rent`), and runs in other databases
-  fall outside the limit. A limit spanning separate launcher databases, or one
-  an agent sharing the same shell cannot raise, requires a hosted service.
+  fall outside the limit. A limit spanning separate machines, or one an agent
+  sharing the same shell cannot raise, uses the hosted
+  [Etude Server control plane](tracking.md#control-plane).
   Rental windows cannot outlast scoped storage grants (7 days on R2, 36 hours
   on S3).
   Queues and detached or interrupted `etude run` invocations require a
-  scheduling loop (`etude run`, `etude wait`, or `etude controller run`) to keep
-  advancing; otherwise a rented machine runs to its deadline guardian.
+  scheduling loop (`etude run`, `etude wait`, `etude controller run`, or
+  `etude server provisioner` for the Postgres control plane) to keep advancing;
+  otherwise a rented machine runs to its deadline guardian.
+  On the hosted Status tab, `committed` includes hourly ledger spend and the
+  unspent caps of unfinished rental runs. `in flight` shows the part still
+  reserved. Cancel and Terminate record requests for the provisioner to settle.
 - Etude requires TLS 1.3 for all S3/R2 storage traffic (tracking, reports,
   `etude sync`, `etude push run`, the launcher, workers and guardians),
   Etude's STS calls, provider APIs, log publication and Colab WebSockets. The TLS
@@ -132,8 +151,9 @@ failure recovery requires.
   Signed storage links and grants given to a rented machine end at its deadline.
   See [rental startup](dev/providers.md#rental-startup) for expiry and bucket
   retention.
-- Provider bills are fetched only by a running scheduling loop (`etude wait` or
-  `etude controller run`), at most once an hour per process. An estimated (`~`)
+- Provider bills are fetched only by a running scheduling loop (`etude wait`,
+  `etude controller run`, or `etude server provisioner`), at most once an hour
+  per process. An estimated (`~`)
   RunPod bill for a deleted rental closes on a sweep at least six hours after
   the later of the recorded session end and the end of the last published
   billing hour. Settlement stops billing polls for that rental, so rows

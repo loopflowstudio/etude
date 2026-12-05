@@ -72,6 +72,7 @@ def test_only_evaluation_composers_import_evaluation() -> None:
         SOURCE / "etude/jobs.py",
         SOURCE / "etude/recovery.py",
         SOURCE / "etude/experiment.py",
+        SOURCE / "etude/experiment_state.py",
         SOURCE / "etude/experiment_declaration.py",
         SOURCE / "etude/page.py",
         SOURCE / "etude/reconciler/smoke.py",

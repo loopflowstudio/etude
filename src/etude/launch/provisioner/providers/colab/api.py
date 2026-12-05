@@ -24,7 +24,7 @@ from etude.launch.provisioner.providers.colab.http import (
     execute_in_kernel,
 )
 from etude.launch.provisioner.providers.http import send_to_provider
-from etude.launch.records import CPU, GPU, Hardware, MachineTemplate
+from etude.launch.records import COLAB_GPUS, CPU, GPU, ColabAccelerator, Hardware, MachineTemplate
 from etude.spec import Record
 from etude.transport import Send
 
@@ -38,10 +38,8 @@ class ChannelHandle(Protocol):
 
 WatchKernel = Callable[[str, str, str], ChannelHandle]
 
-AcceleratorName = Literal["NONE", "T4", "L4", "G4", "A100", "H100"]
 VariantName = Literal["DEFAULT", "GPU"]
 
-_GPU_NAMES: tuple[AcceleratorName, ...] = ("T4", "L4", "G4", "A100", "H100")
 # Accelerators with only one machine shape; Colab ignores `shape=hm` for them.
 _SINGLE_SHAPE_ACCELERATORS = frozenset({"L4", "G4"})
 # Standard CPU/T4 memory threshold above which Colab's High-RAM shape is requested.
@@ -51,7 +49,7 @@ _STANDARD_RAM_GB = 16
 class ColabSpec(Record):
     """Resolved Colab assignment parameters for one MachineTemplate."""
 
-    accelerator: AcceleratorName
+    accelerator: ColabAccelerator
     high_mem: bool
 
     @property
@@ -71,30 +69,17 @@ class ColabSpec(Record):
 
 def resolve_template(template: MachineTemplate) -> ColabSpec | str:
     """Map a MachineTemplate to Colab assignment parameters, or return a refusal reason."""
-    if template.spot:
-        return "Etude rents no spot machines from Colab"
-    if template.gpu_count > 1:
-        return "Colab allocates one GPU per runtime"
-    if template.image is not None:
-        return "Colab supplies its own runtime image; omit --image"
-    if template.data_center is not None:
-        return "Colab chooses the runtime region; omit --data-center"
-    if template.vcpus is not None or template.disk_gb is not None:
-        return "Colab does not select vCPU or disk sizes; omit --vcpus and --disk-gb"
+    if problem := template.refusal("colab"):
+        return problem
 
     high_mem = template.memory_gb is not None and template.memory_gb > _STANDARD_RAM_GB
     if template.gpu is None:
         return ColabSpec(accelerator="NONE", high_mem=high_mem)
     name = template.gpu.strip().upper()
-    if name not in _GPU_NAMES:
-        return f"Colab has no GPU {template.gpu!r}; supported: {', '.join(_GPU_NAMES)}"
-    return ColabSpec(accelerator=name, high_mem=high_mem and name not in _SINGLE_SHAPE_ACCELERATORS)
-
-
-def validate_template(template: MachineTemplate) -> str | None:
-    """Offline static template check invoked when adding a Colab on-demand."""
-    result = resolve_template(template)
-    return result if isinstance(result, str) else None
+    accelerator = next(gpu for gpu in COLAB_GPUS if gpu == name)
+    return ColabSpec(
+        accelerator=accelerator, high_mem=high_mem and name not in _SINGLE_SHAPE_ACCELERATORS
+    )
 
 
 def notebook_hash(value: UUID) -> str:

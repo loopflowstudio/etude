@@ -25,7 +25,7 @@ from etude.errors import (
 from etude.eval.records import Match, RoundRobin, TournamentKind
 from etude.eval.tournament import StoredRuns, played
 from etude.eval.worker import _released_import_fix
-from etude.experiment import TrainingRuns, read_tournament_lines, stored_state
+from etude.experiment_state import TrainingRuns, read_tournament_lines, stored_state
 from etude.jobs import Evaluation, ExperimentState, evaluation_group
 from etude.reconciler.declarations import (
     asked,
@@ -194,7 +194,7 @@ def _plan_evaluations(
         pending: Iterable[Sequence[Match] | None]
         if listing is not None:
             tournaments = [job.recorded(state.experiment) for job in jobs]
-            lines = read_tournament_lines(listing, state, tournaments, include_standing=False)
+            lines = read_tournament_lines(listing, state, tournaments)
             pending = (
                 played(
                     recorded.tournament,

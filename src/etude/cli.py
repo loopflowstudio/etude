@@ -502,6 +502,26 @@ def server_run(
         serve(server)
 
 
+@server_app.command("provisioner")
+@kind(Kind.wait)
+def server_provisioner(
+    database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
+    poll_seconds: Annotated[float, typer.Option(help="seconds between completed passes")] = 5,
+    once: Annotated[bool, typer.Option(help="complete one pass and exit")] = False,
+) -> None:
+    """Advance hosted launches and rentals."""
+    # This command loads the optional server dependencies.
+    try:
+        from etude.server.provisioner import run_provisioner
+    except ModuleNotFoundError as error:
+        raise ValueError("install etude-sdk[server] to run the Etude Provisioner") from error
+
+    try:
+        run_provisioner(database_url, poll_seconds=poll_seconds, once=once)
+    except KeyboardInterrupt:
+        raise typer.Exit(130) from None
+
+
 @server_app.command("upgrade")
 @kind(Kind.wait)
 def server_upgrade(

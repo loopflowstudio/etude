@@ -11,7 +11,7 @@ Installed separately from the job environment. Run as
     stop/<attempt>               appears when the attempt should stop
     finish                       appears when no more work will come: end once it is done
     work/<attempt>.json          work added to a kept session after it started
-    sources/<commit>.tar         the source each piece of work runs, placed by its service
+    sources/<name>.tar           the commit archive each piece of work runs
     attempts/<attempt>/claim     start time; created once, so code starts at most once
     attempts/<attempt>/log       everything the job printed
     attempts/<attempt>/outputs/  what the job wrote to ETUDE_OUTPUT_DIR
@@ -206,9 +206,9 @@ def _lay_out(session: Path, home: Path, work: Work) -> tuple[dict[str, str], dic
     ):
         if value is not None:
             environment[name] = value
-    if work.commit is not None:
+    if (archive := work.source_name) is not None:
         # Whoever made the session put the commit's archive beside it.
-        with tarfile.open(session / "sources" / f"{work.commit}.tar") as tar:
+        with tarfile.open(session / "sources" / f"{archive}.tar") as tar:
             tar.extractall(source, filter="data")
     if work.config is not None:
         (home / "config").write_text(work.config)

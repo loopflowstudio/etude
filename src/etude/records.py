@@ -160,6 +160,7 @@ class RunSubmission(Record):
     resume_after: int = 0
     params: dict[str, Param] = Field(default_factory=dict)
     source: SourcePosition | None = None
+    archive: Content | None = Field(default=None, exclude_if=lambda archive: archive is None)
     smoke: Smoke = Smoke()
 
 

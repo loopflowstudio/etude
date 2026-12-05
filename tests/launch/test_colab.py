@@ -31,7 +31,6 @@ from etude.launch.provisioner.machines import MachineRequest
 from etude.launch.provisioner.providers.colab.api import (
     ColabAPI,
     resolve_template,
-    validate_template,
 )
 from etude.launch.provisioner.providers.colab.http import (
     XSSI_PREFIX,
@@ -41,6 +40,7 @@ from etude.launch.provisioner.providers.colab.http import (
     load_credentials,
 )
 from etude.launch.provisioner.providers.colab.machines import (
+    ColabKernels,
     ColabMachines,
     Receipt,
     _kernel_bootstrap_code,
@@ -263,7 +263,6 @@ def _scheduler(
     service = ProviderService(
         compose,
         stock_image=False,
-        validate=validate_template,
         startup_seconds=ColabMachines.startup_seconds,
     )
     scheduler = Scheduler(store, {"colab": service}, clock=clock)
@@ -587,19 +586,27 @@ def test_end_confirms_absence_and_alive_tracks_assignments() -> None:
         def close(self) -> None:
             closed.append(opened[-1][2])
 
-    machines = ColabMachines(
-        TEMPLATE,
-        ColabAPI(_credentials(), send=colab, execute=colab.execute, watch=FakeChannel),
-        bucket,
-        "etude",
-    )
+    kernels = ColabKernels()
+
+    def connect() -> ColabMachines:
+        return ColabMachines(
+            TEMPLATE,
+            ColabAPI(_credentials(), send=colab, execute=colab.execute, watch=FakeChannel),
+            bucket,
+            "etude",
+            kernels=kernels,
+        )
+
+    machines = connect()
     machines.create(_request("s1"))
     assert opened == [(PROXY_URL, PROXY_TOKEN, "fixture-kernel")]
     assert machines.alive("s1") is True
     assert colab.counts["GET /api/kernels"] == 1
-    # Throttled within the kernel refresh interval.
+    # The next provisioner pass has a new API client and the same live channel.
+    machines = connect()
     assert machines.alive("s1") is True
     assert colab.counts["GET /api/kernels"] == 1
+    assert len(opened) == 1
 
     colab.delete_pending = True
     assert machines.end("s1") is None
@@ -608,7 +615,7 @@ def test_end_confirms_absence_and_alive_tracks_assignments() -> None:
 
     # An exited bootstrap cell returns the kernel to idle; alive() detects it immediately.
     colab.kernel_state = "idle"
-    machines._checked_kernel.clear()
+    kernels.checked_at.clear()
     assert machines.alive("s1") is False
     assert len(closed) == 2
 

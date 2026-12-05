@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
@@ -11,7 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Concatenate
 
-from etude.cache import Fetched
+from etude.cache import Content, Fetched
 from etude.carriage import (
     CHECKPOINTS,
     checkpoint_file,
@@ -105,13 +104,14 @@ class BucketJournal:
     """
 
     def __init__(self, storage: Storage, bucket: Bucket) -> None:
+        self._storage = storage
         self._prefix, self._bucket = storage.prefix, bucket
         self._kept: dict[str, bytes] = {}
         # The version last read of each object, by session, most recent last.
         self._versions: OrderedDict[str, dict[str, Fetched]] = OrderedDict()
         self._finished: dict[str, Progress] = {}
         # Staged archives by repository and commit: their key, digest and size.
-        self._sources: dict[tuple[str, str], tuple[str, str, int]] = {}
+        self._sources: dict[tuple[str, str], Content] = {}
         self._state_cleaned: dict[str, dict[str, str]] = {}
 
     def _session_prefix(self, session_id: str) -> str:
@@ -195,11 +195,11 @@ class BucketJournal:
         if (repo, commit) not in self._sources:
             with attribute(purpose="source"):
                 archive = source_archive(repo, commit)
-                digest = hashlib.sha256(archive).hexdigest()
-                key = f"{self._prefix}/sources/{digest}.tar"
+                content = Content.of(archive)
+                key = self._storage.source_key(content.sha256)
                 if key not in self._bucket.list(key):
                     self._bucket.put(key, archive)
-            self._sources[repo, commit] = (key, digest, len(archive))
+            self._sources[repo, commit] = content
 
     def _fetch(self, works: Sequence[Work], until: datetime) -> Fetch:
         """Links to the files this work needs."""
@@ -207,11 +207,18 @@ class BucketJournal:
         inputs: dict[str, Download] = {}
         for work in works:
             # Runs share sources and inputs; link each only once.
-            if work.repo is not None and work.commit is not None and work.commit not in sources:
-                self.stage(work.repo, work.commit)
-                key, digest, size = self._sources[work.repo, work.commit]
-                sources[work.commit] = Download(
-                    url=self._bucket.get_url(key, until), sha256=digest, size_bytes=size
+            name = work.source_name
+            if work.repo is not None and work.commit is not None and name not in sources:
+                assert name is not None
+                archive = work.archive
+                if archive is None:
+                    self.stage(work.repo, work.commit)
+                    archive = self._sources[work.repo, work.commit]
+                key = self._storage.source_key(archive.sha256)
+                sources[name] = Download(
+                    url=self._bucket.get_url(key, until),
+                    sha256=archive.sha256,
+                    size_bytes=archive.size_bytes,
                 )
             for given in work.inputs:
                 # A run's file is where its folder was carried.

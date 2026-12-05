@@ -2022,10 +2022,16 @@ def test_server_suppresses_aborted_client_tracebacks(
     reply = _ServerHandler.send_response
     dropped = [ConnectionResetError, BrokenPipeError]
 
-    def send(self: _ServerHandler, code: int, message: str | None = None) -> None:
+    def send(
+        self: _ServerHandler,
+        code: int,
+        message: str | None = None,
+        *,
+        referrer_policy: str = "no-referrer",
+    ) -> None:
         if dropped:
             raise dropped.pop()  # the browser has dropped the connection before the reply
-        reply(self, code, message)
+        reply(self, code, message, referrer_policy=referrer_policy)
 
     monkeypatch.setattr(_ServerHandler, "send_response", send)
     with _live_server(postgres) as origin:
@@ -2532,11 +2538,16 @@ def test_unknown_keys_refresh_issuer_keys_once_per_interval(
         late = _create_issuer_key("late")
         # The new key becomes visible after the cache refresh interval.
         assert store.issuer_key(late.kid) is None
-        reads = log.read_bytes()[mark:].decode().count("FROM issuer_keys WHERE revoked_at")
+        reads = (
+            log.read_bytes()[mark:].decode().count("SELECT key_id AS kid,owner,role,machine_name,")
+        )
         assert reads == 1
         tick += 5
         assert store.issuer_key(late.kid) == late
-        assert log.read_bytes()[mark:].decode().count("FROM issuer_keys WHERE revoked_at") == 2
+        assert (
+            log.read_bytes()[mark:].decode().count("SELECT key_id AS kid,owner,role,machine_name,")
+            == 2
+        )
 
 
 def test_push_reports_a_failed_issuer_key_refresh(
