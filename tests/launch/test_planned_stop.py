@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from etude.launch import client
+from etude.launch.schemas import Finished
 from etude.launch.worker.attempts import _lay_out
 from etude.spec import Input, Job
 from tests.launch.fake import bench
@@ -99,7 +100,17 @@ def test_failed_input_delivery_retries_the_whole_initial_directory(tmp_path: Pat
     (run,) = b.scheduler.queue(job(inputs=(seed,)), rent="l4")
     b.scheduler.tick()
     first = b.scheduler.attempts(run)[0]
-    b.store.finish(first, b.clock(), "lost", cause="input_undelivered")
+    b.store.finish(
+        first,
+        Finished(
+            finished_at=b.clock(),
+            outcome="lost",
+            cause="input_undelivered",
+            clocks={},
+            outputs=(),
+            exit_code=None,
+        ),
+    )
     # The worker never claimed the first attempt: the second must still seed out.
     retry = first.model_copy(update={"id": "retry", "number": 2})
     handoff = b.scheduler._work(b.store.run(retry.run), retry, b.store.session(retry.session))

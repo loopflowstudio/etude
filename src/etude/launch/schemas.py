@@ -17,7 +17,7 @@ from typing import Annotated, Literal
 from pydantic import ConfigDict, Field, field_validator, model_validator
 
 from etude.cache import Content
-from etude.errors import LauncherError, sanitize
+from etude.errors import sanitize
 from etude.identity import SAFE_NAME
 from etude.launch.logging import LIMIT, TRUNCATED, Console
 from etude.launch.records import (
@@ -35,7 +35,6 @@ from etude.launch.records import (
     Provider,
     Quote,
     Rental,
-    RunAttempt,
     Session,
     Storage,
     Target,
@@ -45,7 +44,6 @@ from etude.launch.storage.files import write
 from etude.launch.usage import Transfer
 from etude.push import (
     AttemptContext,
-    AttemptExit,
     ConsoleObservation,
     ExperimentCapture,
     MachineHardware,
@@ -56,14 +54,13 @@ from etude.records import (
     Cause,
     Outcome,
     RunProgress,
-    RunRecord,
     RunUid,
     RunWriter,
     Tally,
     read_result,
 )
 from etude.s3 import Grant
-from etude.spec import Input, Preparation, Record, RunRequest, Runtime, Until, Variable
+from etude.spec import Input, Job, Preparation, Record, RunRequest, Runtime, Until, Variable
 
 
 class Work(Record):
@@ -236,9 +233,8 @@ class Finished(Record):
         )
 
 
-def describe_attempt(session: Session, run: RunRecord) -> AttemptContext:
-    """Display context shared by the hosted grant and the controller's exit."""
-    spec = run.launch.spec
+def describe_attempt(session: Session, spec: Job) -> AttemptContext:
+    """Display context shared by the hosted grant and the settled exit."""
     return AttemptContext(
         machine=session.machine,
         hardware=str(session.hardware) if session.hardware else None,
@@ -302,30 +298,6 @@ class ConsoleTail:
             complete=complete,
             text_offset=self._offset,
         )
-
-
-def build_exit(
-    attempt: RunAttempt,
-    facts: Finished | RunAttempt,
-    context: AttemptContext,
-    *,
-    started_at: datetime | None = None,
-    console: ConsoleObservation | None = None,
-) -> AttemptExit:
-    """Combine terminal facts with the allocation and any retained console."""
-    if facts.finished_at is None or facts.outcome is None:
-        raise LauncherError(f"{attempt.run} has an active attempt with no recorded exit")
-    return AttemptExit(
-        started_at=attempt.started_at or started_at,
-        finished_at=facts.finished_at,
-        outcome=facts.outcome,
-        cause=facts.cause,
-        exit_code=facts.exit_code,
-        clocks=facts.clocks,
-        tally=facts.tally,
-        context=context,
-        console=console,
-    )
 
 
 def read_progress(home: Path) -> Progress:

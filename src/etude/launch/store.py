@@ -16,9 +16,7 @@ from etude.launch.records import (
     LogStream,
     Machine,
     OnDemand,
-    Output,
     Pool,
-    Prepared,
     Provider,
     Rental,
     RentalSupply,
@@ -28,9 +26,10 @@ from etude.launch.records import (
     Supply,
     Target,
 )
+from etude.launch.schemas import Finished
 from etude.launch.usage import Transfer
 from etude.push import ExperimentCapture
-from etude.records import Cause, Outcome, RunRecord, RunWriter, Tally
+from etude.records import RunRecord, RunWriter, Tally
 
 
 class LauncherStore(Protocol):
@@ -174,20 +173,7 @@ class LauncherStore(Protocol):
         tally: Tally | None,
         writers: tuple[RunWriter, ...] = (),
     ) -> None: ...
-    def finish(
-        self,
-        attempt: RunAttempt,
-        at: datetime,
-        outcome: Outcome,
-        *,
-        cause: Cause | None = None,
-        clocks: dict[str, float] | None = None,
-        outputs: Sequence[Output] = (),
-        exit_code: int | None = None,
-        prepared: Prepared | None = None,
-        tally: Tally | None = None,
-        writers: tuple[RunWriter, ...] = (),
-    ) -> None: ...
+    def finish(self, attempt: RunAttempt, finished: Finished) -> None: ...
     def holding_session(self, run: str, before: int | None = None) -> Session | None: ...
     def attempts(
         self, *, run: str | None = None, session: str | None = None

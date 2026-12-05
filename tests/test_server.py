@@ -118,11 +118,11 @@ from tests.eval.games import play_with_evidence
 from tests.eval.playing import play_tournament
 from tests.eval.test_blocks import deals, pair
 from tests.experiments import authored
-from tests.launch.counting import job_text
+from tests.launch.counting import Counting, job_text
 from tests.launch.fake import L4, bench
 from tests.launch.test_runpod_machines import Storage as BucketTransport
 from tests.launch.test_runpod_machines import cloud, joined_bucket, released, tracked_repository
-from tests.served import KEY, joined_scheduler, live_server, served
+from tests.served import KEY, joined_scheduler, live_server, operating, served
 from tests.test_eval_groups import tournament
 from tests.train.tracking import open_run
 
@@ -135,7 +135,6 @@ def _claims(
     run_uid: str = "fixture",
     attempt: str = "first",
     attempt_number: int | None = 1,
-    repair: bool = False,
 ) -> AttemptGrant:
     now = int(time.time())
     return AttemptGrant(
@@ -148,7 +147,6 @@ def _claims(
         run_uid=run_uid,
         attempt=attempt,
         attempt_number=attempt_number,
-        repair=repair,
     )
 
 
@@ -2360,7 +2358,6 @@ def test_portable_files_accept_additions_and_grants_require_known_claims(postgre
         claims = grant.model_dump(mode="json")
         for invalid in (
             dict(claims, future_claim=True),
-            dict(claims, repair="files"),
             {name: value for name, value in claims.items() if name != "v"},
             {name: value for name, value in claims.items() if name != "iat"},
             dict(claims, v=2),
@@ -3388,9 +3385,13 @@ while not Path({str(finish)!r}).exists():
 
 @pytest.mark.parametrize("queued", [True, False], ids=["bootstrap", "kept-inbox"])
 def test_bucket_delivery_finishes_with_view_offline(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, queued: bool
+    postgres: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    queued: bool,
 ) -> None:
-    account = cloud(tmp_path)
+    account = cloud(tmp_path, postgres=postgres)
     with socket.socket() as offline:
         offline.bind(("127.0.0.1", 0))
         origin = f"http://127.0.0.1:{offline.getsockname()[1]}"
@@ -3423,10 +3424,37 @@ def test_bucket_delivery_finishes_with_view_offline(
         )
         assert not account.provider.pods
 
+    capsys.readouterr()
+    uid = account.store.identify_run(run)
+    with live_server(postgres) as origin:
+        monkeypatch.setenv("ETUDE_SERVER_URL", origin)
+        assert main(["status", run]) == 0
+        assert "succeeded" in capsys.readouterr().out
+        page = _get(f"{origin}/runs/{uid}")
+        assert '<span class="pill">succeeded</span>' in page
+        assert "Attempt 1" in page
+    with psycopg.connect(postgres) as db:
+        assert db.execute(
+            """SELECT a.outcome,e.attempt_state,p.controller_exit->>'outcome',p.producer_seq
+               FROM runs e JOIN attempts p ON p.run_uid=e.uid
+               JOIN launcher_attempts a ON a.id=p.attempt_id WHERE e.uid=%s""",
+            (uid,),
+        ).fetchone() == ("succeeded", "finished", "succeeded", 0)
+        db.execute("SET LOCAL enable_seqscan TO off")
+        for (line,) in db.execute(
+            """EXPLAIN SELECT e.uid,e.latest_attempt_number,r.spec FROM launcher_runs r
+               JOIN runs e ON e.uid=r.run_uid WHERE r.id=%s FOR UPDATE OF e""",
+            (run,),
+        ):
+            if "Index Scan using runs_pkey" in line:
+                break
+        else:
+            pytest.fail("settlement must lock the run by its primary key")
+
 
 @pytest.mark.parametrize("superseded", [False, True])
-def test_scheduler_publishes_a_preempted_attempt_in_one_pass(
-    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, superseded: bool
+def test_settlement_preserves_the_latest_attempt_and_producer_cursor(
+    monkeypatch: pytest.MonkeyPatch, superseded: bool
 ) -> None:
     b = bench()
     b.scheduler.add_ondemand(
@@ -3436,9 +3464,7 @@ def test_scheduler_publishes_a_preempted_attempt_in_one_pass(
             max_machines=1,
         )
     )
-    with live_server(postgres) as origin:
-        monkeypatch.setenv("ETUDE_SERVER_URL", origin)
-        monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
+    with operating(b.url, monkeypatch) as origin:
         job = Job(
             experiment="preempted", command="python train.py", max_hours=1, max_usd=Decimal(2)
         )
@@ -3448,7 +3474,7 @@ def test_scheduler_publishes_a_preempted_attempt_in_one_pass(
         (attempt,) = b.scheduler.attempts(run)
         uid = b.scheduler.record(run).uid
         assert uid is not None and attempt.started_at is not None
-        grant = _claims(origin, run=run, run_uid=uid, attempt=attempt.id, repair=True)
+        grant = _claims(origin, run=run, run_uid=uid, attempt=attempt.id)
         live = AttemptObservation(
             producer_seq=1,
             phase="running",
@@ -3479,19 +3505,33 @@ def test_scheduler_publishes_a_preempted_attempt_in_one_pass(
             assert _post(origin, newer.sign(KEY), None, live.model_dump_json().encode()) == 200
 
         b.service.kill(attempt.session)
-        b.run(1)
+        with Counting(b.store).record() as requests:
+            b.run(1)
+        assert requests.snapshot().http == 0
         ended, *_ = b.scheduler.attempts(run)
         assert (ended.outcome, ended.cause) == ("lost", "spot_machine_lost")
-        state = "running" if superseded else "lost"
-        assert f'<span class="pill">{state}</span>' in _get(page)
-        assert all(
-            "could not publish attempt exit" not in d.message
-            for d in b.scheduler.diagnostics(run=run)
-        )
-        b.scheduler.tick()
-        log = (tmp_path / "sql.log").read_text()
-        assert log.count("UPDATE attempts SET controller_exit=") == (0 if superseded else 1)
-        assert "SELECT body FROM run_files WHERE run_uid=" not in log
+        if not superseded:
+            final = live.model_copy(
+                update={
+                    "producer_seq": 2,
+                    "phase": "done",
+                    "finished_at": b.clock(),
+                    "outcome": "succeeded",
+                    "console": ConsoleObservation(
+                        position=11, body="last line\n", gaps=False, complete=True
+                    ),
+                }
+            )
+            assert _post(origin, grant.sign(KEY), None, final.model_dump_json().encode()) == 200
+            console = _get(page + "?tab=console")
+            assert "last line" in console
+        with psycopg.connect(b.url) as db:
+            assert db.execute(
+                """SELECT a.number,a.producer_seq,a.controller_exit->>'outcome',e.attempt_state
+                   FROM attempts a JOIN runs e ON a.run_uid=e.uid
+                   AND a.number=e.latest_attempt_number WHERE e.uid=%s""",
+                (uid,),
+            ).fetchone() == ((2, 1, None, "running") if superseded else (1, 2, "lost", "lost"))
 
 
 def test_final_publication_records_the_exit_before_a_file_backlog(
@@ -4411,7 +4451,7 @@ def test_a_scheduler_resume_keeps_its_server_address_across_buckets(
     delayed: list[AttemptGrant] = []
 
     def receive(handler: _ServerHandler) -> None:
-        if handler.path not in {"/api/attempts", "/api/attempts/exit", "/api/files"}:
+        if handler.path not in {"/api/attempts", "/api/files"}:
             post(handler)
             return
         token = handler.headers["Authorization"].removeprefix("Bearer ")
@@ -4436,9 +4476,9 @@ def test_a_scheduler_resume_keeps_its_server_address_across_buckets(
         assert prior.uid and prior.uid == c.scheduler.record(address).uid
         with psycopg.connect(postgres) as db:
             assert db.execute("SELECT uid,latest_attempt_number FROM runs").fetchall() == [
-                (prior.uid, 0)
+                (prior.uid, 1)
             ]
-            assert db.execute("SELECT number FROM attempts").fetchall() == []
+            assert db.execute("SELECT number FROM attempts").fetchall() == [(1,)]
         (old,) = delayed
         assert (old.attempt_number, old.run_uid) == (1, prior.uid)
 
@@ -4449,7 +4489,10 @@ def test_a_scheduler_resume_keeps_its_server_address_across_buckets(
         assert (status.outcome, authored(status.clocks)) == ("succeeded", {"steps": 7})
         _, second = scheduler.attempts(address)
         with psycopg.connect(postgres) as db:
-            assert db.execute("SELECT number FROM attempts").fetchall() == [(2,)]
+            assert db.execute("SELECT number FROM attempts ORDER BY number").fetchall() == [
+                (1,),
+                (2,),
+            ]
         root = host / "track" / address
         resumed = RunRecord.model_validate_json((root / "run.json").read_bytes())
         assert resumed.uid == prior.uid
@@ -4471,6 +4514,7 @@ def test_a_scheduler_resume_keeps_its_server_address_across_buckets(
                 (prior.uid, 2)
             ]
             assert db.execute("SELECT attempt_id FROM attempts ORDER BY number").fetchall() == [
+                (old.attempt,),
                 (second.id,),
             ]
 

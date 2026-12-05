@@ -83,9 +83,9 @@ failure recovery requires.
   outcomes follow successful bucket delivery, with a 5-second closing retry
   within the delivery allowance.
   Local CLI runs write their console to the terminal. Launched runs stream
-  retained console tails. The scheduler posts each settled attempt's exit once
-  with a one-second wait allowance. Server outages never block training or
-  bucket delivery. Joined machines keep their session folder on disk and report
+  retained console tails. The provisioner records each settled exit and its
+  billing in one Postgres transaction. A Web outage does not block settlement,
+  training or bucket delivery. Joined machines keep their session folder on disk and report
   the real job exit on the next heartbeat once the server returns, though
   evidence pushes missed while Web was unreachable are not replayed yet.
   Files over 32 MiB stay in the retained records and are absent

@@ -41,7 +41,6 @@ from etude.push import (
     MAX_MACHINE_REQUEST_BYTES,
     MAX_OBSERVATION_BYTES,
     MAX_QUOTE_REQUEST_BYTES,
-    AttemptExit,
     AttemptGrant,
     AttemptObservation,
     ExperimentGrant,
@@ -89,7 +88,6 @@ _EVIDENCE_ROUTES: dict[str, tuple[str, int, _GrantKind]] = {
     "/api/experiments": ("experiment", MAX_FILE_BYTES, ExperimentGrant),
     "/api/files": ("file", MAX_FILE_BYTES, AttemptGrant),
     "/api/attempts": ("attempt", MAX_OBSERVATION_BYTES, AttemptGrant),
-    "/api/attempts/exit": ("exit", MAX_OBSERVATION_BYTES, AttemptGrant),
 }
 
 
@@ -683,10 +681,6 @@ class _ServerHandler(BaseHTTPRequestHandler):
                         grant, MachineHeartbeat.model_validate_json(data)
                     )
                     return self._reply(200, reply.model_dump_json(), "application/json")
-                elif evidence == "exit":
-                    if not grant.repair or grant.attempt_number is None:
-                        raise EtudeError("server_repair_grant_required", 403)
-                    self.server.store.accept_exit(grant, AttemptExit.model_validate_json(data))
                 else:
                     self.server.store.accept_observation(
                         grant, AttemptObservation.model_validate_json(data)

@@ -39,10 +39,8 @@ from etude.launch.schemas import MachineHeartbeat, MachineReply
 from etude.page import DEFAULT_REPORT, build_page, run_chart_data
 from etude.push import (
     CLOCK_SKEW_SECONDS,
-    AttemptExit,
     AttemptGrant,
     AttemptObservation,
-    AttemptStatus,
     ExperimentGrant,
     IssuerKey,
     MachineCredential,
@@ -62,6 +60,8 @@ from etude.server.control import (
     RUN_PLACEMENT_COLUMNS,
     RUN_PLACEMENT_JOIN,
     PostgresLauncherStore,
+    attempt_summary,
+    begin_attempt,
     store_declaration,
 )
 from etude.server.journal import open_outbox
@@ -316,42 +316,8 @@ def _register_attempt(
         if number < latest:
             raise EtudeError("superseded_attempt", 409)
         return number, kind, False
-    if grant.repair and signed is None and latest:
-        raise EtudeError("superseded_attempt", 409)
     number = signed if signed is not None else latest + 1
-    db.execute(
-        "INSERT INTO attempts(run_uid,number,attempt_id) VALUES (%s,%s,%s)",
-        (uid, number, grant.attempt),
-    )
-    # Fence in-flight projections. A root checkpoint descriptor can share the outcome basename.
-    pending = db.execute(
-        """WITH cleared AS (
-               DELETE FROM run_files WHERE run_uid=%s
-               AND (key='outcome.json' OR right(key,13)='/outcome.json')
-               AND key<>'checkpoints/outcome.json'
-           )
-           UPDATE runs SET latest_attempt_number=%s,last_push_at=now(),
-               last_progress_at=NULL,attempt_state=NULL,machine=NULL,attempt_progress=NULL,
-               accepted_rev=accepted_rev+(accepted_rev>0)::int,
-               projection_rev=projection_rev+(projection_rev>published_rev)::int,
-               file_state=NULL WHERE uid=%s
-           RETURNING projection_rev>published_rev""",
-        (uid, number, uid),
-    ).fetchone()
-    assert pending is not None
-    return number, kind, pending[0]
-
-
-def _attempt_summary(number: int, status: AttemptStatus) -> str:
-    context = status.context
-    label = (
-        f"Attempt {number} of {context.max_attempts}"
-        if context.max_attempts is not None
-        else f"Attempt {number}"
-    )
-    return " · ".join(
-        part for part in (label, context.machine, context.hardware, status.cause) if part
-    )
+    return number, kind, begin_attempt(db, uid, number, grant.attempt)
 
 
 @dataclass(frozen=True)
@@ -716,7 +682,7 @@ class ServerStore:
                     observation.producer_seq,
                     position,
                     finished,
-                    _attempt_summary(number, observation),
+                    attempt_summary(number, observation),
                     body,
                     grant.run_uid,
                     number,
@@ -753,37 +719,6 @@ class ServerStore:
                     grant.run_uid,
                 ),
             )
-
-    def accept_exit(self, grant: AttemptGrant, exited: AttemptExit) -> None:
-        """Retain controller facts under the existing fence and leave producer cursors alone."""
-        uid = grant.run_uid
-        # A controller can record a ledger exit before a job starts tracking.
-        with self._attempt(grant) as (db, number, _):
-            body = Jsonb(exited.model_dump(mode="json"))
-            accepted = db.execute(
-                """UPDATE attempts SET controller_exit=%s,summary=%s
-                   WHERE run_uid=%s AND number=%s AND controller_exit IS DISTINCT FROM %s
-                   RETURNING 1""",
-                (
-                    body,
-                    _attempt_summary(number, exited),
-                    uid,
-                    number,
-                    body,
-                ),
-            ).fetchone()
-            if accepted:
-                db.execute(
-                    """UPDATE runs SET attempt_state=%s,machine=%s,attempt_progress=%s,
-                       accepted_rev=accepted_rev+1
-                       WHERE uid=%s""",
-                    (
-                        "finished" if exited.outcome == "succeeded" else exited.outcome,
-                        exited.context.machine,
-                        AttemptProgress.of(exited).model_dump_json(),
-                        uid,
-                    ),
-                )
 
     def accept_file(
         self, grant: AttemptGrant, key: str, digest: str, modified: datetime, body: bytes

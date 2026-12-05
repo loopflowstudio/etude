@@ -10,6 +10,7 @@ import pytest
 from etude.cli import main
 from etude.errors import LauncherError
 from etude.launch import cli
+from etude.launch.schemas import Finished
 from etude.spec import Job
 from tests.launch.counting import Counting, Counts
 from tests.launch.fake import bench
@@ -82,7 +83,17 @@ def test_added_session_reuses_capacity_without_a_paid_window(tmp_path: Path) -> 
     b.scheduler.tick()
     attempt = b.scheduler.attempts(first)[0]
     # Recover after completion was recorded but before session cleanup happened.
-    b.store.finish(attempt, b.clock.now, "succeeded")
+    b.store.finish(
+        attempt,
+        Finished(
+            finished_at=b.clock.now,
+            outcome="succeeded",
+            cause=None,
+            clocks={},
+            outputs=(),
+            exit_code=None,
+        ),
+    )
     (second,) = b.scheduler.queue(Job(command="train", max_hours=1), "bench")
     with b.store.lock("bench", b.clock) as acquired:
         assert acquired

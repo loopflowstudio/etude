@@ -187,8 +187,6 @@ beyond loopback must pin its HTTPS origin with `ETUDE_SERVER_URL`.
 Grants require explicit `v` and `iat` claims and reject unknown claims.
 Version 1 uses HMAC-SHA384.
 Once released, security-sensitive changes to claims require a new protocol version.
-The `repair` claim authorizes a numbered controller exit and prevents an
-unnumbered repair from starting a new attempt on an existing run.
 Only an `ExperimentGrant` authorizes `POST /api/experiments`. Its digest covers
 the capture time `declared_at`, report panels and wanted tournaments,
 including rollup definitions. The server checks the body against the signed
@@ -199,7 +197,6 @@ The server retains the submitted bytes and validates the fields it understands.
 | Route | Body |
 | --- | --- |
 | `POST /api/attempts` | `AttemptObservation` JSON with the producer sequence, execution state, progress, display context and sanitized console tail. Never writes `launcher_attempts`. |
-| `POST /api/attempts/exit` | Scheduler `AttemptExit` JSON for one numbered attempt, authorized by a grant with `repair: true`. |
 | `POST /api/experiments` | Issuer-authorized `ExperimentDeclaration` JSON, up to 32 MiB. The signed body names the experiment. |
 | `POST /api/files` | Bounded binary run files, including `run.json`, outcomes, sealed metrics, checkpoint descriptors and evaluation Parquet tables and indexes. Headers give the run-relative key, SHA256 and modification time. |
 | `POST /api/machines/join` | `MachineJoinRequest` JSON up to 64 KiB, authorized by `Authorization: Bearer etudejoin_…`. Burns the one-time token, binds `join_tokens.pool` onto `machines.pool`, and returns a fresh `MachineCredential` with `Cache-Control: no-store`. An unpinned token cannot claim an existing name, and no token can take over a rental (`409 machine_name_in_use`). |
@@ -264,11 +261,10 @@ replaces the previous one only when its capture time is later. The server
 rejects capture times more than 300 seconds ahead of its clock, using the same
 allowance as grant issuance.
 
-The scheduler in `etude server provisioner` posts the ledger exit once after
-settling an attempt. It gives the request up to one second and records failures
-in the run's diagnostics. The exit can be recorded before the worker has
-published any tracking data. The exit endpoint preserves the worker sequence and
-console cursors. Ownership and attempt fencing apply to run evidence.
+The provisioner can settle an attempt before the worker has published any
+tracking data. Late terminal observations can still add console output without
+changing the settled outcome. Ownership and attempt fencing apply to run
+evidence.
 For a joined session without a bucket journal, operator log reads use the
 allocated attempt's published console and its database receipt time. The
 console's raw byte position fences publication. Its retained text has a
@@ -497,9 +493,12 @@ deadline guardians. It uses supply placement `locks` and versioned
 - **Offer refresh, control asks and billing**: refreshes `ondemands.offer` and
   `ondemands.offer_observed_at` for missing offers or offers at least 60 seconds
   old, acts on `cancel_requested_at` and `terminate_requested_at`, and settles
-  exits and retries. It attributes rental costs to individual runs in
-  UTC hours, including startup and delivery time. Provider bills replace the
-  covered portion of each estimate as they arrive.
+  exits and retries. An attempt's exit, run state and billing ledger commit
+  together in Postgres, even when Web is down. The exit does not advance the
+  worker's producer sequence or console cursor. The provisioner attributes
+  rental costs to individual runs in UTC hours, including startup and
+  delivery time. Provider bills replace the covered portion of each estimate
+  as they arrive.
 
 ## Storage and reads
 
@@ -516,7 +515,7 @@ Hosted reports stage Parquet from Postgres for sandboxed DuckDB reads.
 | `issuer_keys` | Each wrapped issuer key with its owner, role, optional pinned machine name and revocation |
 | `join_tokens` | SHA-384 digests of single-use join tokens with owner, optional machine pin and pool, expiry and burn time |
 | `runs` | Run identity, active attempt, state, liveness and projection diagnostics |
-| `attempts` | Ordered worker observations and controller exits |
+| `attempts` | Ordered worker observations and scheduler-settled exits |
 | `run_files` | Validated run files, sealed training metrics and evaluation files |
 | `run_charts` | Projected training series |
 | `experiments` | Latest issuer-authorized report and wanted tournaments per experiment, with capture time and owner |

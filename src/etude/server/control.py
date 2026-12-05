@@ -43,10 +43,8 @@ from etude.launch.records import (
     Machine,
     Offer,
     OnDemand,
-    Output,
     PlacementWait,
     Pool,
-    Prepared,
     Provider,
     Rental,
     RentalSupply,
@@ -73,6 +71,7 @@ from etude.launch.schemas import (
     ControlRun,
     ControlSpend,
     ControlStatus,
+    Finished,
     LaunchAdmission,
     LaunchOrder,
     Limits,
@@ -82,16 +81,18 @@ from etude.launch.schemas import (
     RentalOrder,
     RentalRequest,
     TerminationRequest,
+    describe_attempt,
 )
 from etude.launch.source import address_runs, resubmitted_run, submitted_run, validate_commit
 from etude.launch.storage.bucket import longest_grant
 from etude.launch.store import LauncherStore
 from etude.launch.usage import Transfer, Usage
-from etude.push import ConsoleObservation, ExperimentCapture
-from etude.records import Cause, Outcome, RunRecord, RunWriter, Tally
+from etude.push import AttemptExit, AttemptStatus, ConsoleObservation, ExperimentCapture
+from etude.records import RunRecord, RunWriter, Tally
 from etude.server.billing import billing_hours
+from etude.server.projection import AttemptProgress
 from etude.server.schema import check
-from etude.spec import Input, Record, RunRequest
+from etude.spec import Input, Job, Record, RunRequest
 
 _LEASE = timedelta(minutes=5)
 _RUNS = """SELECT r.*, e.uid, e.experiment, CASE WHEN a.sha256 IS NOT NULL
@@ -324,6 +325,43 @@ def store_declaration(
                 Jsonb(record["tournaments"]),
             ),
         ).rowcount
+    )
+
+
+def begin_attempt(db: Connection, uid: str, number: int, attempt: str) -> bool:
+    """Register newer evidence under the caller's run lock and fence stale projections."""
+    db.execute(
+        "INSERT INTO attempts(run_uid,number,attempt_id) VALUES (%s,%s,%s)",
+        (uid, number, attempt),
+    )
+    # Fence in-flight projections. A root checkpoint descriptor can share the outcome basename.
+    pending = db.execute(
+        """WITH cleared AS (
+               DELETE FROM run_files WHERE run_uid=%s
+               AND (key='outcome.json' OR right(key,13)='/outcome.json')
+               AND key<>'checkpoints/outcome.json'
+           )
+           UPDATE runs SET latest_attempt_number=%s,last_push_at=now(),
+               last_progress_at=NULL,attempt_state=NULL,machine=NULL,attempt_progress=NULL,
+               accepted_rev=accepted_rev+(accepted_rev>0)::int,
+               projection_rev=projection_rev+(projection_rev>published_rev)::int,
+               file_state=NULL WHERE uid=%s
+           RETURNING projection_rev>published_rev""",
+        (uid, number, uid),
+    ).fetchone()
+    assert pending is not None
+    return bool(pending[0])
+
+
+def attempt_summary(number: int, status: AttemptStatus) -> str:
+    context = status.context
+    label = (
+        f"Attempt {number} of {context.max_attempts}"
+        if context.max_attempts is not None
+        else f"Attempt {number}"
+    )
+    return " · ".join(
+        part for part in (label, context.machine, context.hardware, status.cause) if part
     )
 
 
@@ -1954,37 +1992,74 @@ class PostgresLauncherStore(LauncherStore):
             writers=_writers(attempt, writers),
         )
 
-    def finish(
-        self,
-        attempt: RunAttempt,
-        at: datetime,
-        outcome: Outcome,
-        *,
-        cause: Cause | None = None,
-        clocks: dict[str, float] | None = None,
-        outputs: Sequence[Output] = (),
-        exit_code: int | None = None,
-        prepared: Prepared | None = None,
-        tally: Tally | None = None,
-        writers: tuple[RunWriter, ...] = (),
-    ) -> None:
+    def finish(self, attempt: RunAttempt, finished: Finished) -> None:
         with self._db.transaction():
             session = self._lock_session(attempt.session)
             self._change(
                 "launcher_attempts",
                 attempt.id,
                 attempt.version,
-                finished_at=at,
-                outcome=outcome,
-                cause=cause,
-                clocks=Jsonb(clocks or {}),
-                outputs=Jsonb([output.model_dump(mode="json") for output in outputs]),
-                exit_code=exit_code,
-                prepared=_json(prepared),
-                tally=_json(tally),
-                writers=_writers(attempt, writers),
+                finished_at=finished.finished_at,
+                outcome=finished.outcome,
+                cause=finished.cause,
+                clocks=Jsonb(finished.clocks),
+                outputs=Jsonb([output.model_dump(mode="json") for output in finished.outputs]),
+                exit_code=finished.exit_code,
+                prepared=_json(finished.prepared),
+                tally=_json(finished.tally),
+                writers=_writers(attempt, finished.writers),
             )
             self._record_rental_hours(session, self._clock())
+            self._retain_exit(session, attempt, finished)
+
+    def _retain_exit(self, session: Session, attempt: RunAttempt, finished: Finished) -> None:
+        row = self._db.execute(
+            """SELECT e.uid,e.latest_attempt_number,r.spec
+               FROM launcher_runs r JOIN runs e ON e.uid=r.run_uid WHERE r.id=%s
+               FOR UPDATE OF e""",
+            (attempt.run,),
+        ).fetchone()
+        assert row is not None
+        uid, latest, spec = row
+        if attempt.number < latest:
+            return
+        if attempt.number > latest:
+            # Setup can fail or Web can be down before the worker's first push.
+            begin_attempt(self._db, uid, attempt.number, attempt.id)
+        exited = AttemptExit(
+            started_at=attempt.started_at,
+            finished_at=finished.finished_at,
+            outcome=finished.outcome,
+            cause=finished.cause,
+            exit_code=finished.exit_code,
+            clocks=finished.clocks,
+            tally=finished.tally,
+            context=describe_attempt(session, Job.model_validate(spec)),
+            console=None,
+        )
+        # Keep the producer's sequence and console cursor for late terminal evidence.
+        accepted = self._db.execute(
+            """UPDATE attempts SET controller_exit=%s,summary=%s
+               WHERE run_uid=%s AND number=%s AND attempt_id=%s RETURNING 1""",
+            (
+                _json(exited),
+                attempt_summary(attempt.number, exited),
+                uid,
+                attempt.number,
+                attempt.id,
+            ),
+        ).fetchone()
+        if accepted:
+            self._db.execute(
+                """UPDATE runs SET attempt_state=%s,machine=%s,attempt_progress=%s,
+                   accepted_rev=accepted_rev+1 WHERE uid=%s""",
+                (
+                    "finished" if exited.outcome == "succeeded" else exited.outcome,
+                    session.machine,
+                    AttemptProgress.of(exited).model_dump_json(),
+                    uid,
+                ),
+            )
 
     def holding_session(self, run: str, before: int | None = None) -> Session | None:
         """The latest started attempt's session, optionally below an attempt number."""

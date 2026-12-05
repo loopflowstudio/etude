@@ -124,7 +124,6 @@ from etude.launch.schemas import (
     Packet,
     Progress,
     Work,
-    build_exit,
     describe_attempt,
 )
 from etude.launch.storage.bucket import longest_grant
@@ -132,8 +131,6 @@ from etude.push import (
     ExperimentCapture,
     ServerGrantTarget,
     ServerSigner,
-    SupersededAttempt,
-    post_exit,
 )
 from etude.records import Cause, Outcome, RunRecord
 from etude.spec import Job, RunRequest, expand_runs
@@ -153,7 +150,6 @@ _JOB_LOG_SECONDS = 30.0
 # A log read without a supply's `log_seconds`: one stalled bucket must not hold
 # the pass that ends every other machine at its deadline.
 _LOG_SECONDS = 30.0
-_SERVER_PUSH_SECONDS = 1.0
 _BILL_INTERVAL = timedelta(hours=1)
 _OFFER_TTL = timedelta(seconds=60)
 _RATE_LIMIT_INITIAL = timedelta(minutes=1)
@@ -2512,7 +2508,7 @@ class Scheduler:
             self._store.record_refusal(session, now, sanitize(str(error)) or "no reason given")
             for attempt in self._store.attempts(session=session.id):
                 if attempt.outcome is None:
-                    self._fail_before_start(session, attempt, CAPACITY_REFUSED, now)
+                    self._fail_before_start(attempt, CAPACITY_REFUSED, now)
             return True
         except Exception as error:  # noqa: BLE001
             self._diagnose(
@@ -2725,7 +2721,7 @@ class Scheduler:
             attempt=attempt.id,
             attempt_number=attempt.number,
             expires=int(expires.timestamp()),
-            context=describe_attempt(session, run),
+            context=describe_attempt(session, run.launch.spec),
         )
 
     def _hand(self, session: Session, attempt: RunAttempt) -> bool:
@@ -2768,7 +2764,17 @@ class Scheduler:
                 continue
             run = self._store.run(attempt.run)
             if run.launch.cancel_requested_at is not None:
-                self._store.finish(attempt, self._clock(), "cancelled")
+                self._store.finish(
+                    attempt,
+                    Finished(
+                        finished_at=self._clock(),
+                        outcome="cancelled",
+                        cause=None,
+                        clocks={},
+                        outputs=(),
+                        exit_code=None,
+                    ),
+                )
                 continue  # Nothing can have been delivered before this session is claimed.
             try:
                 if not attempt.added:
@@ -2816,7 +2822,17 @@ class Scheduler:
         self._diagnose(
             "dispatch", "attempt dispatch refused", error, session=session.id, attempt=attempt.id
         )
-        self._store.finish(attempt, self._clock(), "failed")
+        self._store.finish(
+            attempt,
+            Finished(
+                finished_at=self._clock(),
+                outcome="failed",
+                cause=None,
+                clocks={},
+                outputs=(),
+                exit_code=None,
+            ),
+        )
 
     def _read_journal(self, session: Session, service: Execution) -> Observation:
         """Retain both collection traffic and worker events, including final collection."""
@@ -2855,7 +2871,7 @@ class Scheduler:
                     # No machine appeared during the paid window. Release the claim.
                     for attempt in attempts:
                         if attempt.outcome is None:
-                            self._fail_before_start(session, attempt, "create_unconfirmed", now)
+                            self._fail_before_start(attempt, "create_unconfirmed", now)
                     self._store.record_refusal(session, now, None)
                 return
             self._store.record_provider_id(session, provider_id)
@@ -3108,8 +3124,7 @@ class Scheduler:
                             if seen.finished_at >= rental.deadline
                             else "; attempt reached its limit with dollars left to continue"
                         )
-            self._finish_attempt(
-                session,
+            self._store.finish(
                 attempt,
                 Finished(
                     finished_at=seen.finished_at,
@@ -3164,8 +3179,7 @@ class Scheduler:
                     if isinstance(supply, OnDemand) and supply.template.spot:
                         cause = "spot_machine_lost"
                 message = f"attempt lost ({cause}); final exit status not received"
-            self._finish_attempt(
-                session,
+            self._store.finish(
                 attempt,
                 Finished(
                     finished_at=now,
@@ -3186,61 +3200,15 @@ class Scheduler:
             if run.launch.cancel_requested_at is not None or self._remaining(run, now).usd <= 0:
                 self._service(session).stop(session.id, attempt.id)
 
-    def _fail_before_start(
-        self, session: Session, attempt: RunAttempt, cause: Cause, at: datetime
-    ) -> None:
+    def _fail_before_start(self, attempt: RunAttempt, cause: Cause, at: datetime) -> None:
         if attempt.started_at is not None:
             raise LauncherError(f"attempt {attempt.id} already started")
-        self._finish_attempt(
-            session,
+        self._store.finish(
             attempt,
             Finished(
                 finished_at=at, outcome="lost", cause=cause, clocks={}, outputs=(), exit_code=None
             ),
         )
-
-    def _finish_attempt(self, session: Session, attempt: RunAttempt, finished: Finished) -> None:
-        self._store.finish(
-            attempt,
-            finished.finished_at,
-            finished.outcome,
-            cause=finished.cause,
-            clocks=finished.clocks,
-            outputs=finished.outputs,
-            exit_code=finished.exit_code,
-            prepared=finished.prepared,
-            tally=finished.tally,
-            writers=finished.writers,
-        )
-        # The ledger has settled. Publishing its exit is best effort and reads no run files.
-        try:
-            run = self._store.run(attempt.run)
-            signer = ServerSigner.configured() if self._sign_run is None else self._sign_run(run)
-            if signer is None:
-                return
-            if run.uid is None:
-                return
-            context = describe_attempt(session, run)
-            target = signer.issue(
-                run=attempt.run,
-                run_uid=run.uid,
-                attempt=attempt.id,
-                attempt_number=attempt.number,
-                expires=int(time.time()) + 60,
-                context=context,
-                repair=True,
-            )
-            post_exit(target, build_exit(attempt, finished, context), seconds=_SERVER_PUSH_SECONDS)
-        except (DispatchRefused, SupersededAttempt):
-            return
-        except (LauncherError, OSError, ValueError) as error:
-            self._diagnose(
-                "Etude Server",
-                "could not publish attempt exit",
-                error,
-                session=session.id,
-                attempt=attempt.id,
-            )
 
     # Reading the records
 

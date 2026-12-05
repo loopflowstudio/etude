@@ -225,9 +225,6 @@ class AttemptGrant(_Grant):
     attempt_number: int | None = Field(
         default=None, ge=1, le=2**63 - 1, exclude_if=lambda number: number is None
     )
-    # Authorize numbered controller exits and prevent unnumbered repairs from
-    # starting a new attempt on an existing run.
-    repair: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @property
     def experiment(self) -> str:
@@ -376,7 +373,6 @@ class ServerSigner:
         attempt_number: int | None = None,
         expires: int,
         context: AttemptContext,
-        repair: bool = False,
     ) -> ServerGrantTarget:
         now = int(time.time())
         grant = AttemptGrant(
@@ -389,7 +385,6 @@ class ServerSigner:
             attempt=attempt,
             attempt_number=attempt_number,
             exp=min(expires, now + MAX_GRANT_SECONDS),
-            repair=repair,
         )
         return ServerGrantTarget(
             origin=self.origin,
@@ -429,7 +424,7 @@ class AttemptStatus(Record):
 
 
 class AttemptExit(AttemptStatus):
-    """Execution known to the controller, with an optional retained console tail."""
+    """A settled execution, with an optional retained console tail."""
 
     phase: Literal["done"] = "done"
     finished_at: AwareDatetime
@@ -515,18 +510,6 @@ def post_observation(
         target.token,
         "/api/attempts",
         observation.model_dump_json().encode(),
-        seconds=seconds,
-    )
-
-
-def post_exit(target: ServerGrantTarget, exited: AttemptExit, *, seconds: float | None) -> None:
-    """Send one controller exit on the attempt's repair grant."""
-    _send(
-        "POST",
-        target.origin,
-        target.token,
-        "/api/attempts/exit",
-        exited.model_dump_json().encode(),
         seconds=seconds,
     )
 

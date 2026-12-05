@@ -75,7 +75,6 @@ from etude.push import (
     MACHINE_JOIN_ROUTE,
     MAX_MACHINE_REQUEST_BYTES,
     AttemptContext,
-    AttemptExit,
     AttemptObservation,
     ConsoleObservation,
     IssuerKey,
@@ -490,7 +489,9 @@ def test_machine_key_only_accepts_heartbeats_for_its_pin(
     now = datetime.now(UTC)
     heartbeat = MachineHeartbeat(hardware=HARDWARE).model_dump_json().encode()
     experiment = ExperimentDeclaration(experiment="lab", declared_at=now).model_dump_json().encode()
-    exited = AttemptExit(
+    observation = AttemptObservation(
+        phase="done",
+        producer_seq=1,
         started_at=now,
         finished_at=now,
         outcome="succeeded",
@@ -503,7 +504,6 @@ def test_machine_key_only_accepts_heartbeats_for_its_pin(
         ),
         console=None,
     )
-    observation = AttemptObservation.model_validate(exited.model_dump() | {"producer_seq": 1})
     pinned = _grant("mini", key=key).sign(key)
     other = _grant("other", key=key).sign(key)
     with live_server(postgres, audience=_ORIGIN) as url:
@@ -513,13 +513,9 @@ def test_machine_key_only_accepts_heartbeats_for_its_pin(
             "server_machine_scope_refused",
         )
 
-        grant = _claims(_ORIGIN, key=key, repair=True).sign(key)
+        grant = _claims(_ORIGIN, key=key).sign(key)
         assert _post(url, grant, "run.json", _DECLARATION.encode()) == 403
         assert _post(url, grant, None, observation.model_dump_json().encode()) == 403
-        assert (
-            _post(url, grant, None, exited.model_dump_json().encode(), route="/api/attempts/exit")
-            == 403
-        )
         assert (
             _post(
                 url,

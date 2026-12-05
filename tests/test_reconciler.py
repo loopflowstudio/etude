@@ -21,6 +21,7 @@ from etude.experiment import observe
 from etude.jobs import EvalGroup, EvalJob, Evaluation, ExperimentState, TrainingJob
 from etude.launch import client
 from etude.launch.records import Pool
+from etude.launch.schemas import Finished
 from etude.launch.target import ConfiguredTarget
 from etude.out import MEMBERSHIP, OutFile, OutFiles
 from etude.reconciler.advance import advance
@@ -127,7 +128,17 @@ def training_jobs(state: ExperimentState) -> list[TrainingJob]:
             consumer.launch.spec.inputs, tmp_path / "refused", tmp_path / "artifacts", source.root
         )
     # Inject the worker's delivery failure into the scheduler's controlled records.
-    b.store.finish(attempt, b.clock(), "lost", cause="input_undelivered")
+    b.store.finish(
+        attempt,
+        Finished(
+            finished_at=b.clock(),
+            outcome="lost",
+            cause="input_undelivered",
+            clocks={},
+            outputs=(),
+            exit_code=None,
+        ),
+    )
     failed = b.scheduler.read(consumer.id)
     assert (failed.outcome, failed.cause, failed.attempts) == ("lost", "input_undelivered", 1)
     membership = OutFiles(
