@@ -1666,7 +1666,7 @@ def test_thin_cli_configures_and_lists_through_etude_server(
         out = capsys.readouterr().out
         assert "records  r2://b/p  -" in out
         assert "l4  L4 on rp; up to 3 at once; records in records\n" in out
-        assert "mini  mini-host (off)\n" in out
+        assert "mini  mini-host; files stay on each machine (off)\n" in out
         assert "default: pool mini, rent none\n" in out
         assert "demo  limited to $2.00" in out
         assert "demo  $0.00 of $2.00 committed\nread at " in out

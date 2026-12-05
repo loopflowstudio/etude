@@ -237,12 +237,13 @@ class RunPod:
 
     def _delete(self, id: str) -> None:
         with self.lock:
-            self.pods.pop(id, None)
-            self._deleted(id)
+            self._remove_pod(id)
 
-    def _deleted(self, id: str) -> None:
-        with self.storage.lock:  # on the same timeline as storage requests and creates
-            self.storage.asked.append(("TERMINATE", id))
+    def _remove_pod(self, id: str) -> None:
+        # The guardian and provisioner can race to delete one pod.
+        if self.pods.pop(id, None) is not None:
+            with self.storage.lock:
+                self.storage.asked.append(("TERMINATE", id))
 
     def boot(self, id: str, bootstrap_url: str) -> None:
         run_in_pod(
@@ -296,8 +297,7 @@ class RunPod:
             )
         id = path.removeprefix("pods/")
         if method == "DELETE":
-            self.pods.pop(id, None)
-            self._deleted(id)
+            self._remove_pod(id)
             return HTTPReply(200, b"")
         if id not in self.pods:
             return HTTPReply(404, b"")
