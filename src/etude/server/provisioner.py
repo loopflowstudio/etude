@@ -8,7 +8,7 @@ from time import sleep
 
 import psycopg
 
-from etude.errors import LauncherError
+from etude.errors import LauncherError, sanitize
 from etude.launch.client import rental_services
 from etude.launch.executor import Execution, Executor, ProviderService
 from etude.launch.provisioner.machines import OwnedMachine
@@ -59,6 +59,19 @@ def _stage(
                 pass  # The immutable object may have arrived before a lost reply.
         if not store.record_source_upload(digest, storage, key):
             raise Stale(f"storage {storage.name!r} changed during source upload")
+
+
+def rent_requested(
+    store: PostgresLauncherStore, scheduler: Scheduler, clock: Callable[[], datetime]
+) -> None:
+    """Rent what `etude rent` asked of Web, settling each request with its machine or why not."""
+    while (request := store.take_rental_request(clock())) is not None:
+        try:
+            machine = scheduler.rent(request.ondemand, request.hours, request.max_usd)
+        except LauncherError as refused:
+            store.settle_rental_request(request.id, clock(), refusal=sanitize(str(refused)))
+        else:
+            store.settle_rental_request(request.id, clock(), machine=machine)
 
 
 def _now() -> datetime:
@@ -114,8 +127,10 @@ def run_provisioner(
             retain_clients=False,
         )
         billed_at = None
+        store.abandon_rental_requests(clock())
         while True:
             with observe(store.retain_transfer_json):
+                rent_requested(store, scheduler, clock)
                 scheduler.tick()
                 scheduler.refresh_offers(store.offers_due, store.record_ondemand_offer)
                 scheduler.bill()

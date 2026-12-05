@@ -21,4 +21,19 @@ def upgrade() -> None:
             ADD COLUMN outbox bytea,
             ADD COLUMN report jsonb,
             ADD COLUMN reported_at timestamptz;
+        CREATE TABLE rental_requests (
+            id text PRIMARY KEY,
+            ondemand text NOT NULL REFERENCES ondemands(name),
+            hours double precision NOT NULL CHECK (hours > 0),
+            max_usd numeric CHECK (max_usd >= 0),
+            requested_at timestamptz NOT NULL,
+            taken_at timestamptz,
+            machine text REFERENCES machines(name),
+            refusal text,
+            settled_at timestamptz,
+            CHECK (machine IS NULL OR refusal IS NULL),
+            CHECK ((settled_at IS NULL) = (machine IS NULL AND refusal IS NULL))
+        );
+        CREATE INDEX rental_requests_unsettled ON rental_requests(requested_at)
+            WHERE settled_at IS NULL;
     """)

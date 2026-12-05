@@ -77,6 +77,7 @@ from etude.push import (
     post_machine_join,
     put_heartbeat,
 )
+from etude.records import Clock as RecordClock
 from etude.s3 import Bucket
 from etude.server import provisioner
 from etude.server.control import PostgresLauncherStore
@@ -87,9 +88,9 @@ from etude.server.keys import (
     generate_encryption_key,
     run_issuer,
 )
-from etude.server.provisioner import run_provisioner
+from etude.server.provisioner import rent_requested, run_provisioner
 from etude.server.schema import _migrations, head
-from etude.spec import Job, RunRequest, Runtime
+from etude.spec import Job, RunRequest, Runtime, Until
 from tests.launch.fake import L4, Clock, FakeService
 from tests.launch.test_runpod_machines import Storage as BucketFixture
 from tests.test_control_plane import _browser_ask
@@ -106,6 +107,7 @@ from tests.test_server import (
 )
 from tests.test_server import postgres as postgres
 from tests.test_server import postgres_database as postgres_database
+from tests.train.tracking import open_run
 
 _ORIGIN = "https://etude.example"
 _IDLE = MachineReply().model_dump_json()  # the reply to a machine holding no session
@@ -1554,4 +1556,124 @@ def test_thin_cli_reads_and_asks_about_runs_through_etude_server(
             f"GET /api/runs?run={named}&run={quote(waiting, safe='')}",
             f"GET /api/runs?run={named}&run={quote(waiting, safe='')}",
             f"GET /api/outputs?run={named}",
+        ]
+
+
+def test_thin_rent_is_an_ask_the_provisioner_settles_once(
+    postgres: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        pool.scheduler.add_storage(
+            Storage(name="bucket", provider="s3", bucket="b", prefix="p", region="us-west-2")
+        )
+        pool.scheduler.set_provider(
+            Provider(name="fake", kind="runpod", registry="", storage="bucket")
+        )
+        pool.scheduler.add_ondemand(OnDemand(name="l4", template=L4, max_machines=1))
+        store = PostgresLauncherStore(pool.db, owner="fixture")
+
+        def provisioner_pass() -> None:
+            rent_requested(store, pool.scheduler, lambda: datetime.now(UTC))
+
+        requests: list[str] = []
+        exchange = push._response
+
+        def counted(
+            method: OperatorMethod, origin: str, token: str, route: str, *rest: Any
+        ) -> AbstractContextManager[HTTPResponse]:
+            requests.append(f"{method} {route}")
+            return exchange(method, origin, token, route, *rest)
+
+        monkeypatch.setattr(push, "_response", counted)
+        capsys.readouterr()
+        # Web holds no provider key: the ask returns before anything is rented.
+        assert main(["rent", "l4", "--hours", "2"]) == 0
+        assert main(["ondemands"]) == 0
+        out = capsys.readouterr().out
+        assert out.startswith("asked to rent from l4 for 2 hours: ")
+        assert "rent 2 hours asked" in out
+        assert pool.rentals.creates == 0
+
+        provisioner_pass()
+        assert pool.rentals.creates == 1
+        (machine,) = [
+            m.machine.name for m in pool.scheduler.machine_statuses() if m.machine.ondemand == "l4"
+        ]
+        assert main(["rent", "l4", "--hours", "1"]) == 0
+        provisioner_pass()
+        assert main(["ondemands"]) == 0
+        out = capsys.readouterr().out
+        assert f"rented: {machine}; rent 1 hours refused: " in out
+        assert "at its machine limit" in out and "rent 2 hours" not in out
+        assert pool.rentals.creates == 1
+
+        # A provisioner that stopped mid-rental may have rented: its request is never retried.
+        assert main(["rent", "l4", "--hours", "3"]) == 0
+        assert store.take_rental_request(datetime.now(UTC)) is not None
+        store.abandon_rental_requests(datetime.now(UTC))
+        provisioner_pass()
+        assert pool.rentals.creates == 1
+        assert main(["rent", "missing", "--hours", "1"]) == 1
+        assert "ondemand_not_found" in capsys.readouterr().err
+
+        rent = "POST /api/ondemands/l4/rent"
+        assert requests == [
+            rent,
+            "GET /api/status",
+            rent,
+            "GET /api/status",
+            rent,
+            "POST /api/ondemands/missing/rent",
+        ]
+
+
+def test_thin_continue_reads_its_parent_and_queues_its_child_through_etude_server(
+    postgres: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        steps = Until.parse("steps=3")
+        job = Job(command="true", max_hours=1, experiment="demo", name="grow", until=steps)
+        (parent,) = client.launch(job, "mini")
+        _until(pool.step, lambda: pool.scheduler.read(parent).done)
+        # What the parent recorded, as tracking keeps it in a runs directory.
+        weights = tmp_path / "weights.pt"
+        weights.write_bytes(b"weights")
+        tracked = open_run(
+            experiment="demo",
+            clocks=[RecordClock(name="steps", kind="step", meaning="steps")],
+            run=parent.rsplit("/", 1)[-1],
+            uid=pool.scheduler.record(parent).uid,
+            directory=tmp_path / "records",
+        )
+        tracked.checkpoint(weights, steps=3)
+        tracked.finish()
+        capsys.readouterr()
+
+        requests: list[str] = []
+        exchange = push._response
+
+        def counted(
+            method: OperatorMethod, origin: str, token: str, route: str, *rest: Any
+        ) -> AbstractContextManager[HTTPResponse]:
+            requests.append(f"{method} {route}")
+            return exchange(method, origin, token, route, *rest)
+
+        monkeypatch.setattr(push, "_response", counted)
+        source = str(tmp_path / "records")
+        argv = ["continue", "--run", parent, "--until", "steps=7", "--source", source]
+        assert main(argv) == 0
+        child = capsys.readouterr().out.split()[0]
+        record = pool.scheduler.record(child)
+        assert str(record.launch.spec.until) == "steps=7" and record.launch.pool == "mini"
+        named = quote(parent, safe="")
+        assert requests == [
+            f"GET /api/runs?run={named}",
+            "POST /api/launch",
+            f"GET /api/runs?run={quote(child, safe='')}",
         ]

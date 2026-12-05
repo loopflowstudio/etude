@@ -747,8 +747,9 @@ def test_operator_quotes_and_admits_under_the_shared_ceiling(
         mark = log.stat().st_size
         status = operator_request(signer, "GET", "/api/status")
         queries = log.read_bytes()[mark:].decode()
-        # Seven of these read the default target, pools and held machines' statuses.
-        assert queries.count(": SELECT") == 17
+        # Seven of these read the default target, pools and held machines' statuses;
+        # one reads waiting and refused rental requests.
+        assert queries.count(": SELECT") == 18
         assert all(table not in queries for table in ("source_archives", "run_files", "run_charts"))
         assert status["runs"] == admitted["runs"]
         assert isinstance(admitted["runs"], list)

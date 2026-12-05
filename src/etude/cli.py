@@ -877,28 +877,32 @@ def continue_run(
     from etude.carriage import put_back
     from etude.identity import run_address
     from etude.jobs import continue_from, continued_config
+    from etude.launch.client import ServerClient, queue, standing
     from etude.launch.listing import show_runs
-    from etude.launch.records import Standing
     from etude.push import configured_origin
     from etude.reconciler.source import open_source
     from etude.run import RunListing
     from etude.storage import DirectoryStorage
 
-    scheduler = launch_cli.default()
     try:
-        parent = scheduler.record(run_address(run, experiment))
-    except LauncherError as error:
+        (found,) = standing(runs=(run_address(run, experiment),))
+    except (LauncherError, EtudeError) as error:
         raise LauncherError(f"{error}; a changed config needs a new --experiment") from error
+    parent = found.record
     name = parent.id.rsplit("/", 1)[-1]
     listing = RunListing.read(open_source(source), run=name)
     with ExitStack() as relay:
-        if source is None and not any(
-            item.file.id == parent.id
-            and (parent.uid is None or item.file.uid in (None, parent.uid))
-            for item in listing.declarations
+        if (
+            source is None
+            and ServerClient.configured() is None
+            and not any(
+                item.file.id == parent.id
+                and (parent.uid is None or item.file.uid in (None, parent.uid))
+                for item in listing.declarations
+            )
         ):
             # A parent on another owned host can supply its own records.
-            if files := scheduler.held(parent.id):
+            if files := launch_cli.default().held(parent.id):
                 relayed = relay.enter_context(tempfile.TemporaryDirectory())
                 put_back(Path(relayed) / parent.id, files)
                 listing = RunListing.read(DirectoryStorage(relayed), run=name)
@@ -909,11 +913,8 @@ def continue_run(
             ordinal=ordinal,
             config=None if config is None else continued_config(parent, config),
         )
-    (child,) = scheduler.queue(request, parent.launch.pool, rent=parent.launch.rent)
-    show_runs(
-        [Standing(record=scheduler.record(child), status=scheduler.read(child))],
-        origin=configured_origin(),
-    )
+    children = queue(request, parent.launch.pool, rent=parent.launch.rent)
+    show_runs(standing(runs=children), origin=configured_origin())
 
 
 # Each may reach a bucket, so it is a wait rather than a read.

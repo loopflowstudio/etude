@@ -87,6 +87,8 @@ from etude.launch.schemas import (
     MachineStatuses,
     ObservationRequest,
     QuoteRequest,
+    RentalOrder,
+    RentalRequest,
     TerminationRequest,
 )
 from etude.launch.source import freeze, source_archive
@@ -491,6 +493,12 @@ class ServerClient:
     def turn_machine(self, name: str, *, off: bool) -> None:
         path = f"/api/machines/{quote_path(name, safe='')}/{'off' if off else 'on'}"
         operator_request(self.signer, "POST", path)
+
+    def rent(self, ondemand: str, hours: float, max_usd: Decimal | None = None) -> RentalRequest:
+        """Ask the provisioner to hold a machine from the on-demand; returns before it does."""
+        path = f"/api/ondemands/{quote_path(ondemand, safe='')}/rent"
+        order = RentalOrder(hours=hours, max_usd=max_usd)
+        return RentalRequest.model_validate(operator_request(self.signer, "POST", path, body=order))
 
     def terminate(self, machine: str) -> TerminationRequest:
         path = f"/api/machines/{quote_path(machine, safe='')}/terminate"

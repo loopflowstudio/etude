@@ -76,6 +76,8 @@ from etude.launch.schemas import (
     MachineStatuses,
     ObservationRequest,
     QuoteRequest,
+    RentalOrder,
+    RentalRequest,
     TerminationRequest,
 )
 from etude.launch.source import address_runs, resubmitted_run, submitted_run, validate_commit
@@ -948,7 +950,9 @@ class PostgresLauncherStore(LauncherStore):
                    ORDER BY created_at,name"""
             )
         )
-        provisioner = self.provisioner_status(at, work_waiting=bool(runs or rentals))
+        asked = self.rental_requests(at)
+        waiting = any(request.refusal is None for request in asked)
+        provisioner = self.provisioner_status(at, work_waiting=bool(runs or rentals or waiting))
         reader = Scheduler(self, {}, clock=lambda: at)
         return ControlStatus(
             observed_at=at,
@@ -964,6 +968,7 @@ class PostgresLauncherStore(LauncherStore):
             default_target=self.default_target(),
             pools=self.pools(),
             machines=reader.machine_statuses(),
+            rental_requests=asked,
         )
 
     def machine_statuses(self, at: datetime, *, ended: bool) -> MachineStatuses:
@@ -1971,6 +1976,57 @@ class PostgresLauncherStore(LauncherStore):
             return TerminationRequest(
                 cancel_requested_runs=tuple(sorted(uid for (uid,) in cancelled))
             )
+
+    def request_rental(self, ondemand: str, order: RentalOrder, at: datetime) -> RentalRequest:
+        """Record `etude rent` for the provisioner, which alone holds the provider's key."""
+        if self._db.execute("SELECT FROM ondemands WHERE name=%s", (ondemand,)).fetchone() is None:
+            raise EtudeError("ondemand_not_found", 404)
+        request = RentalRequest(
+            id=uuid4().hex, ondemand=ondemand, requested_at=at, **order.model_dump()
+        )
+        self._db.execute(
+            """INSERT INTO rental_requests(id,ondemand,hours,max_usd,requested_at)
+               VALUES (%s,%s,%s,%s,%s)""",
+            (request.id, ondemand, request.hours, request.max_usd, at),
+        )
+        return request
+
+    def rental_requests(self, at: datetime) -> tuple[RentalRequest, ...]:
+        """Requests still waiting, and those refused in the last day."""
+        return self._records(
+            RentalRequest,
+            """SELECT * FROM rental_requests WHERE settled_at IS NULL
+               OR (refusal IS NOT NULL AND settled_at>%s) ORDER BY requested_at""",
+            at - timedelta(days=1),
+        )
+
+    def take_rental_request(self, at: datetime) -> RentalRequest | None:
+        """The oldest waiting request, marked taken so it is never rented twice."""
+        return self._record(
+            RentalRequest,
+            """UPDATE rental_requests SET taken_at=%s WHERE id=(
+                   SELECT id FROM rental_requests WHERE taken_at IS NULL
+                   ORDER BY requested_at LIMIT 1 FOR UPDATE SKIP LOCKED)
+               RETURNING *""",
+            at,
+        )
+
+    def settle_rental_request(
+        self, id: str, at: datetime, *, machine: str | None = None, refusal: str | None = None
+    ) -> None:
+        self._db.execute(
+            """UPDATE rental_requests SET machine=%s,refusal=%s,settled_at=%s
+               WHERE id=%s AND settled_at IS NULL""",
+            (machine, None if refusal is None else bounded(refusal), at, id),
+        )
+
+    def abandon_rental_requests(self, at: datetime) -> None:
+        """Refuse requests a stopped provisioner took: it may have rented, so none is retried."""
+        self._db.execute(
+            """UPDATE rental_requests SET refusal=%s,settled_at=%s
+               WHERE taken_at IS NOT NULL AND settled_at IS NULL""",
+            ("the provisioner stopped while renting; etude machines shows whether it did", at),
+        )
 
     def record_ondemand_offer(self, demand: OnDemand, offer: Offer, at: datetime) -> bool:
         """Discard a quote if configuration changed while the provider was answering."""

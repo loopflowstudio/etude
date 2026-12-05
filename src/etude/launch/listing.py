@@ -18,6 +18,7 @@ from etude.launch.records import (
     Status,
     Target,
 )
+from etude.launch.schemas import RentalRequest
 from etude.launch.source import line
 from etude.push import print_server
 from etude.records import RunRecord
@@ -82,8 +83,11 @@ def show_ondemands(
     machines: Sequence[MachineStatus],
     chosen: Target,
     safeguards: Mapping[str, Sequence[str]],
+    asked: Sequence[RentalRequest],
 ) -> None:
     """One line per on-demand: what it rents, its budget and the machines it holds now.
+
+    `asked` are `etude rent` requests still waiting for the provisioner, or refused.
 
     `safeguards` names what ends each on-demand's machines; an on-demand absent from it
     prints none, since only the process holding its provider driver knows them.
@@ -107,6 +111,14 @@ def show_ondemands(
         ]
         if rented:
             parts.append("rented: " + ", ".join(rented))
+        for request in asked:
+            if request.ondemand == each.name:
+                hours = f"{request.hours:g} hours"
+                parts.append(
+                    f"rent {hours} refused: {request.refusal}"
+                    if request.refusal is not None
+                    else f"rent {hours} asked"
+                )
         if each.name in safeguards:
             parts.append("safeguards: " + ", ".join(safeguards[each.name]))
         if each.storage:

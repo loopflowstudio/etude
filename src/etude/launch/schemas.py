@@ -543,6 +543,23 @@ class TerminationRequest(Record):
     cancel_requested_runs: tuple[str, ...]
 
 
+class RentalOrder(Record):
+    """`etude rent`: hold a machine from an on-demand for `hours`, ending sooner at `max_usd`."""
+
+    hours: float = Field(gt=0)
+    max_usd: Decimal | None = Field(default=None, ge=0)
+
+
+class RentalRequest(RentalOrder):
+    """A rental asked of Etude Server; its provisioner settles it with a machine or a refusal."""
+
+    id: str
+    ondemand: str
+    requested_at: datetime
+    machine: str | None = None
+    refusal: str | None = None
+
+
 class ControlOnDemand(OnDemand):
     offer: Offer | None
     offer_observed_at: datetime | None
@@ -573,6 +590,7 @@ class ControlStatus(Record):
     default_target: Target
     pools: tuple[Pool, ...]
     machines: tuple[MachineStatus, ...]  # held machines; `GET /api/machines?all=1` adds ended ones
+    rental_requests: tuple[RentalRequest, ...]  # waiting, or refused in the last day
 
 
 class MachineStatuses(Record):

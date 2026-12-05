@@ -313,11 +313,20 @@ def rent(
     ] = None,
 ) -> None:
     """Rent a machine for a window of time. It takes queued runs. This costs money."""
+    from etude.launch.client import ServerClient
     from etude.launch.listing import show_machines
 
-    scheduler = default()
-    scheduler.rent(ondemand, hours, Decimal(max_usd) if max_usd else None)
-    show_machines(scheduler.machine_statuses())
+    launcher = _launcher()
+    limit = Decimal(max_usd) if max_usd else None
+    if isinstance(launcher, ServerClient):
+        asked = launcher.rent(ondemand, hours, limit)
+        print(
+            f"asked to rent from {ondemand} for {hours:g} hours: {asked.id}\n"
+            "the provisioner rents it on its next pass; etude ondemands shows if it cannot"
+        )
+        return
+    launcher.rent(ondemand, hours, limit)
+    show_machines(launcher.machine_statuses())
 
 
 @app.command()
@@ -356,7 +365,13 @@ def ondemands() -> None:
     if isinstance(launcher, ServerClient):
         # Web holds no provider driver, so it cannot say what ends a rental.
         overview = launcher.overview()
-        show_ondemands(overview.ondemands, overview.machines, overview.default_target, {})
+        show_ondemands(
+            overview.ondemands,
+            overview.machines,
+            overview.default_target,
+            {},
+            overview.rental_requests,
+        )
     else:
         demands = launcher.ondemands()
         show_ondemands(
@@ -364,6 +379,7 @@ def ondemands() -> None:
             launcher.machine_statuses(),
             launcher.default_target(),
             {each.name: launcher.safeguards(each.name) for each in demands},
+            (),
         )
 
 

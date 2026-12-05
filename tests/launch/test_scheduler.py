@@ -266,6 +266,7 @@ def test_refused_machine_is_only_listed_with_all(
         b.scheduler.machine_statuses(),
         b.scheduler.default_target(),
         {"l4": b.scheduler.safeguards("l4")},
+        (),
     )
     assert "rented:" not in capsys.readouterr().out
     b.clock.advance(61)
@@ -276,6 +277,7 @@ def test_refused_machine_is_only_listed_with_all(
         b.scheduler.machine_statuses(),
         b.scheduler.default_target(),
         {"l4": b.scheduler.safeguards("l4")},
+        (),
     )
     assert f"rented: {rented};" in capsys.readouterr().out
 

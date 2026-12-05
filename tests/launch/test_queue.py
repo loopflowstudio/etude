@@ -16,7 +16,7 @@ from etude.launch.errors import LaunchError, Refused
 from etude.launch.records import Offer, OnDemand, Pool, Stale
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import Packet, Work
-from etude.push import IssuerKey, ServerGrantTarget
+from etude.push import ServerGrantTarget
 from etude.reconciler.declarations import read_training_jobs
 from etude.records import Clock
 from etude.spec import Job, RunRequest, Until
@@ -232,9 +232,6 @@ def test_cli_continue_waits_without_capacity(
     b = bench(tmp_path)
     monkeypatch.setattr(import_module("etude.launch.cli"), "default", lambda: b.scheduler)
     monkeypatch.setattr(import_module("etude.launch.client"), "default", lambda: b.scheduler)
-    monkeypatch.setattr(
-        "etude.launch.client.standing", lambda experiment: b.scheduler.standing(experiment)
-    )
     monkeypatch.setattr(import_module("etude.launch.client"), "_client", lambda: b.scheduler)
     (parent,) = b.scheduler.launch(
         Job(
@@ -272,8 +269,6 @@ def test_cli_continue_waits_without_capacity(
         source = "test"
     argv = ["continue", "--run", parent, "--until", "steps=7", "--source", source]
     monkeypatch.setenv("ETUDE_CONTROLLER_LOCAL", "1")  # A forwarded command.
-    monkeypatch.setenv("ETUDE_SERVER_URL", "http://127.0.0.1:8765")
-    monkeypatch.setenv("ETUDE_SERVER_KEY", IssuerKey.generate().text())
     b.scheduler.set_limit("capacity", Decimal(1))
     assert main(argv) == 1
     assert "limited to $1.00" in capsys.readouterr().err
@@ -283,7 +278,6 @@ def test_cli_continue_waits_without_capacity(
     output = capsys.readouterr().out
     child = output.split()[0]
     record = b.scheduler.record(child)
-    assert f"server: http://127.0.0.1:8765/runs/{record.uid}" in output.splitlines()
     (given,) = record.launch.spec.environment
     handed = ParentRun.model_validate_json(given.value)
     assert handed.checkpoint is not None

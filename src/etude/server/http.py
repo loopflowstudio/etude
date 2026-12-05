@@ -26,7 +26,13 @@ from etude.deadline import limit_time, remaining
 from etude.errors import EtudeError, LauncherError, explain, sanitize
 from etude.identity import SAFE_NAME
 from etude.launch.records import ExperimentCeiling, OnDemand, Pool, Provider, Storage, Target
-from etude.launch.schemas import LaunchOrder, MachineHeartbeat, ObservationRequest, QuoteRequest
+from etude.launch.schemas import (
+    LaunchOrder,
+    MachineHeartbeat,
+    ObservationRequest,
+    QuoteRequest,
+    RentalOrder,
+)
 from etude.push import (
     MACHINE_JOIN_ROUTE,
     MAX_FILE_BYTES,
@@ -64,6 +70,7 @@ _MACHINE_SOURCE_ROUTE = re.compile(r"/api/machines/([^/]+)/sources/([0-9a-f]{64}
 _CANCEL_ROUTE = re.compile(r"/runs/([^/]+)/cancel")
 _TERMINATE_ROUTE = re.compile(r"/machines/([^/]+)/terminate")
 _TURN_ROUTE = re.compile(r"/machines/([^/]+)/(off|on)")
+_RENT_ROUTE = re.compile(r"/api/ondemands/([^/]+)/rent")
 _CONFIG_ROUTE = re.compile(r"/api/(storages|providers|ondemands|limits|pools)/([^/]+)")
 _MACHINE_NAME = TypeAdapter(MachineName)
 # Each read answers one request from one snapshot; its query names its filters.
@@ -374,6 +381,8 @@ class _ServerHandler(BaseHTTPRequestHandler):
             return self._operator("POST", "launch", limit=MAX_LAUNCH_REQUEST_BYTES)
         if path == "/api/observation":
             return self._operator("POST", "observe", limit=MAX_QUOTE_REQUEST_BYTES)
+        if match := _RENT_ROUTE.fullmatch(path):
+            return self._operator("POST", "rent", unquote(match[1]), limit=MAX_QUOTE_REQUEST_BYTES)
         control_path = path.removeprefix("/api")
         if match := _CANCEL_ROUTE.fullmatch(control_path):
             uid = unquote(match[1])
@@ -589,6 +598,8 @@ class _ServerHandler(BaseHTTPRequestHandler):
             case "cancel_run":
                 control.request_cancel(control.run_uid(name), now)
                 return control.standings(now, runs=(name,))
+            case "rent":
+                return control.request_rental(name, RentalOrder.model_validate_json(data), now)
             case "terminate":
                 return control.request_terminate(_MACHINE_NAME.validate_python(name), now)
             case "off" | "on":
