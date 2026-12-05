@@ -28,7 +28,7 @@ from etude.launch.provisioner.machines import (
 )
 from etude.launch.provisioner.providers.lium.api import Create, LiumAPI, LiumOffer, Pod
 from etude.launch.provisioner.providers.startup import Boot, Startup
-from etude.launch.records import STOCK_IMAGE, MachineTemplate, Offer, Session
+from etude.launch.records import STOCK_IMAGE, MachineTemplate, Offer, RentalTerms, Session
 from etude.s3 import Bucket
 from etude.spec import Record
 
@@ -104,8 +104,9 @@ def _start(session: str, pod: Pod, boot: Boot) -> None:
 
 
 class LiumMachines:
-    safeguards = Safeguards(lifetime=True, reservation_hours=1)
-    startup_seconds = 1800
+    _terms = RentalTerms.for_provider("lium")
+    safeguards = Safeguards(lifetime=True, reservation_hours=_terms.reservation_hours)
+    startup_seconds = _terms.startup_seconds
     owned = False
 
     def __init__(

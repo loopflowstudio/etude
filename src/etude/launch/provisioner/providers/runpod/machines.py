@@ -22,7 +22,15 @@ from etude.launch.provisioner.machines import (
 )
 from etude.launch.provisioner.providers.runpod.api import PodFact, PodIdentity, RunPodAPI
 from etude.launch.provisioner.providers.startup import Startup
-from etude.launch.records import GPU, Hardware, MachineTemplate, Offer, Provider, Session
+from etude.launch.records import (
+    GPU,
+    Hardware,
+    MachineTemplate,
+    Offer,
+    Provider,
+    RentalTerms,
+    Session,
+)
 from etude.launch.records import STOCK_IMAGE as DEFAULT_IMAGE
 from etude.s3 import Bucket
 
@@ -31,7 +39,7 @@ _LEDGER_LAG = timedelta(hours=6)
 
 class RunPodMachines:
     safeguards = Safeguards(machine_timer=True)
-    startup_seconds = 900
+    startup_seconds = RentalTerms.for_provider("runpod").startup_seconds
     owned = False
 
     def __init__(

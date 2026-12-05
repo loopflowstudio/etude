@@ -33,7 +33,13 @@ from etude.launch.provisioner.providers.colab.api import (
     resolve_template,
 )
 from etude.launch.provisioner.providers.startup import Boot, Startup
-from etude.launch.records import MachineTemplate, Offer, affordable_seconds, provider_unit
+from etude.launch.records import (
+    MachineTemplate,
+    Offer,
+    RentalTerms,
+    affordable_seconds,
+    provider_unit,
+)
 from etude.s3 import AlreadyThere, Bucket
 from etude.spec import Record
 
@@ -108,7 +114,7 @@ while True:
 
 class ColabMachines(Machines):
     safeguards = Safeguards(lifetime=True)
-    startup_seconds = 900
+    startup_seconds = RentalTerms.for_provider("colab").startup_seconds
     owned = False
 
     def __init__(

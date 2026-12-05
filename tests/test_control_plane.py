@@ -1,11 +1,16 @@
 """Exercise the shared scheduler against both stores and upgrade real Postgres evidence."""
 
+import json
+from base64 import b64encode
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
+from http.client import HTTPConnection
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import psycopg
 import pytest
@@ -14,11 +19,12 @@ from sqlalchemy import create_engine, make_url
 
 from etude.aws import Credentials
 from etude.cli import main
-from etude.errors import LauncherError
+from etude.errors import EtudeError, LauncherError
 from etude.launch.database import launcher_file
 from etude.launch.executor import ProviderService
 from etude.launch.provisioner.machines import Safeguards
 from etude.launch.records import (
+    ExperimentCeiling,
     Launch,
     LaunchRequest,
     Machine,
@@ -33,12 +39,28 @@ from etude.launch.records import (
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.store import LauncherStore
 from etude.launch.usage import Transfer
+from etude.push import (
+    MAX_LAUNCH_REQUEST_BYTES,
+    IssuerKey,
+    OperatorGrant,
+    OperatorMethod,
+    ServerSigner,
+    operator_request,
+)
 from etude.records import RunRecord, RunSubmission
 from etude.server.control import PostgresLauncherStore
+from etude.server.keys import (
+    Issuer,
+    _insert_issuer,
+    configured_encryption_keyring,
+    create_key,
+    revoke_key,
+)
 from etude.server.schema import _migrations
 from etude.server.secrets import read_secret
-from etude.spec import Job
+from etude.spec import Job, RunRequest
 from tests.launch.fake import L4, Clock, FakeService, open_database
+from tests.test_server import _dump_postgres, _live_server
 from tests.test_server import postgres_database as postgres_database
 
 
@@ -151,6 +173,8 @@ def test_postgres_admission_stages_source_and_termination_retains_the_rental(
     clock = Clock()
     now = clock()
     archive = b"opaque archive"
+    key = IssuerKey.generate()
+    create_key(postgres_database, key, owner="fixture")
     with (
         psycopg.connect(postgres_database, autocommit=True) as db,
         psycopg.connect(postgres_database, autocommit=True) as independent,
@@ -202,7 +226,7 @@ def test_postgres_admission_stages_source_and_termination_retains_the_rental(
         web.launch((run,), launch=launch.id, clock=clock, source_archive=archive)
         assert worker.waiting("l4") == (run,)
         assert worker.pending_source_archive(run.id, storage.name, "source.tar") == archive
-        worker.record_source_upload(sha256(archive).hexdigest(), storage.name, "source.tar", now)
+        assert worker.record_source_upload(sha256(archive).hexdigest(), storage, "source.tar", now)
         assert worker.pending_source_archive(run.id, storage.name, "source.tar") is None
         assert worker.pending_source_archive(run.id, storage.name, "other.tar") == archive
 
@@ -249,16 +273,69 @@ def test_postgres_admission_stages_source_and_termination_retains_the_rental(
             with web.lock("l4", clock) as competing:
                 assert not competing
             worker.plan(session, rented=machine, rental=rental)
-        web.request_terminate(machine.name, now)
-        web.request_terminate(machine.name, now + timedelta(seconds=1))
-        requested = worker.session(session.id)
-        assert requested.terminate_requested_at == now and requested.ended_at is None
-        assert worker.rentals(held_only=True) == (rental,)
-        with pytest.raises(Stale):
-            worker.confirm_ended(session, now)
-        worker.confirm_ended(requested, now)
-        assert web.machine(machine.name).deleted_at == now
-        assert web.rentals(held_only=True) == ()
+        web.set_limit(ExperimentCeiling(experiment="demo", max_usd=Decimal(6), set_at=now))
+        with _live_server(postgres_database) as origin:
+            signer = ServerSigner(origin, key)
+            db.execute("INSERT INTO machines(name) VALUES ('joined')")
+            for name, code in {
+                "absent": "machine_not_found",
+                "joined": "machine_not_rented",
+            }.items():
+                with pytest.raises(EtudeError, match=code):
+                    operator_request(signer, "POST", f"/api/machines/{name}/terminate")
+            storage_route = f"/api/storages/{storage.name}"
+            operator_request(signer, "PUT", storage_route, body=storage)
+            change = storage.model_copy(update={"bucket": "moved-bucket"})
+            with pytest.raises(EtudeError, match="storage_in_use"):
+                operator_request(signer, "PUT", storage_route, body=change)
+            route = f"/api/machines/{machine.name}/terminate"
+            assert operator_request(signer, "POST", route) == {}
+            requested = worker.session(session.id)
+            assert requested.terminate_requested_at is not None and requested.ended_at is None
+            operator_request(signer, "POST", route)
+            assert worker.session(session.id) == requested
+            assert worker.rentals(held_only=True) == (rental,)
+            with pytest.raises(Stale):
+                worker.confirm_ended(session, now)
+            worker.confirm_ended(requested, now)
+            operator_request(signer, "POST", route)
+            assert web.machine(machine.name).deleted_at == now
+            assert web.rentals(held_only=True) == ()
+
+            operator_request(signer, "PUT", storage_route, body=change)
+            assert not worker.record_source_upload(
+                sha256(archive).hexdigest(), storage, "source.tar", now
+            )
+            assert worker.pending_source_archive(run.id, storage.name, "source.tar") == archive
+            db.execute(
+                """INSERT INTO billing_hours(rental_machine,hour_start,ondemand_name,provider_kind,
+                       experiment,usd,unit,estimated,source,updated_at)
+                   VALUES (%s,%s,'l4','runpod','demo',2,'usd',false,'provider_bill',%s)""",
+                (machine.name, now, now),
+            )
+            (limit,) = web.experiment_limits("demo")
+            assert limit.committed_usd == 7 and limit.reserved_usd == 5
+            with pytest.raises(EtudeError, match="experiment_limit_exceeded"):
+                operator_request(
+                    signer,
+                    "POST",
+                    "/api/launch",
+                    body={
+                        "experiment": "demo",
+                        "rent": "l4",
+                        "runs": [
+                            RunRequest(
+                                id="other",
+                                job=Job(
+                                    command="train",
+                                    max_hours=1,
+                                    max_usd=Decimal(1),
+                                    experiment="demo",
+                                ),
+                            ).model_dump(mode="json")
+                        ],
+                    },
+                )
 
 
 def test_credential_construction_reads_rotated_files(
@@ -282,3 +359,267 @@ def test_credential_construction_reads_rotated_files(
     explicit.unlink()
     with pytest.raises(LauncherError, match="AWS_SECRET_ACCESS_KEY_FILE"):
         Credentials(read_secret)
+
+
+def _operator_http(
+    origin: str,
+    method: OperatorMethod,
+    route: str,
+    token: str | None,
+    body: bytes = b"",
+    *,
+    content_length: int | None = None,
+) -> tuple[int, dict[str, object]]:
+    url = urlsplit(origin)
+    headers = {"Content-Type": "application/json"}
+    if token is not None:
+        headers["Authorization"] = f"Bearer {token}"
+    if content_length is not None:
+        headers["Content-Length"] = str(content_length)
+    with closing(HTTPConnection(url.hostname or "localhost", url.port, timeout=3)) as http:
+        http.request(method, route, body, headers)
+        with http.getresponse() as response:
+            return response.status, json.loads(response.read())
+
+
+def test_operator_grants_bind_each_request_and_require_an_active_operator(
+    postgres_database: str,
+) -> None:
+    assert main(["server", "upgrade"]) == 0
+    operator, machine, attempt, revoked = (IssuerKey.generate() for _ in range(4))
+    create_key(postgres_database, operator, owner="alice")
+    create_key(postgres_database, machine, owner="hosts", role="machine", machine_name="mini")
+    create_key(postgres_database, revoked, owner="former")
+    revoke_key(postgres_database, revoked.kid)
+    with psycopg.connect(postgres_database) as db:
+        _insert_issuer(
+            db,
+            Issuer(key=attempt, owner="worker", role="attempt", machine_name=None),
+            configured_encryption_keyring(postgres_database),
+        )
+    routes: tuple[tuple[OperatorMethod, str], ...] = (
+        ("GET", "/api/status"),
+        ("POST", "/api/quote"),
+        ("POST", "/api/launch"),
+        ("POST", "/api/runs/id/cancel"),
+        ("POST", "/api/machines/mini/terminate"),
+        ("PUT", "/api/storages/primary"),
+        ("PUT", "/api/providers/cloud"),
+        ("PUT", "/api/pools/owned"),
+        ("PUT", "/api/ondemands/gpu"),
+        ("PUT", "/api/limits/demo"),
+    )
+    with _live_server(postgres_database) as origin:
+        assert _operator_http(origin, "GET", "/api/status", None) == (
+            401,
+            {"code": "missing_server_grant"},
+        )
+        assert _operator_http(origin, "GET", "/api/status", "invalid") == (
+            401,
+            {"code": "invalid_server_grant"},
+        )
+        for key in (machine, attempt):
+            for method, route in routes:
+                body = b"{}" if method == "PUT" or route in {"/api/quote", "/api/launch"} else b""
+                token = ServerSigner(origin, key).operator_grant(method, route, body)
+                assert _operator_http(origin, method, route, token, body) == (
+                    403,
+                    {"code": "server_key_role_refused"},
+                )
+        signer = ServerSigner(origin, operator)
+        route = "/api/quote"
+        mismatches: tuple[tuple[OperatorMethod, str, bytes], ...] = (
+            ("PUT", route, b"{}"),
+            ("POST", "/api/launch", b"{}"),
+            ("POST", route, b'{"changed":true}'),
+        )
+        for method, path, body in mismatches:
+            token = signer.operator_grant(method, path, body)
+            assert _operator_http(origin, "POST", route, token, b"{}") == (
+                403,
+                {"code": "server_grant_refused"},
+            )
+        token = ServerSigner("https://other.example", operator).operator_grant("GET", "/api/status")
+        assert _operator_http(origin, "GET", "/api/status", token) == (
+            403,
+            {"code": "server_grant_refused"},
+        )
+        token = ServerSigner("http://127.0.0.1", operator).operator_grant("GET", "/api/status")
+        assert _operator_http(origin, "GET", "/api/status", token) == (
+            403,
+            {"code": "server_grant_refused"},
+        )
+        expired = OperatorGrant(
+            v=1,
+            kid=operator.kid,
+            origin=origin,
+            method="GET",
+            path="/api/status",
+            sha256=sha256(b"").hexdigest(),
+            iat=0,
+            exp=60,
+        )
+        assert _operator_http(origin, "GET", "/api/status", expired.sign(operator)) == (
+            403,
+            {"code": "server_grant_refused"},
+        )
+        token = signer.operator_grant("POST", "/api/launch")
+        assert _operator_http(
+            origin, "POST", "/api/launch", token, content_length=MAX_LAUNCH_REQUEST_BYTES + 1
+        ) == (413, {"code": "payload_too_large"})
+        for key in (revoked, operator):
+            if key is operator:
+                revoke_key(postgres_database, operator.kid)
+            token = ServerSigner(origin, key).operator_grant("GET", "/api/status")
+            assert _operator_http(origin, "GET", "/api/status", token) == (
+                401,
+                {"code": "server_key_revoked"},
+            )
+
+
+def test_operator_quotes_and_admits_under_the_shared_ceiling(
+    postgres_database: str, tmp_path: Path
+) -> None:
+    assert main(["server", "upgrade"]) == 0
+    key = IssuerKey.generate()
+    create_key(postgres_database, key, owner="alice")
+    with (
+        psycopg.connect(postgres_database, autocommit=True) as db,
+        _live_server(postgres_database) as origin,
+    ):
+        signer = ServerSigner(origin, key)
+        storage = {"provider": "s3", "bucket": "example", "prefix": "runs", "region": "us-east-1"}
+        secret = "fixture-provider-credential"
+        with pytest.raises(EtudeError, match="storage_not_found"):
+            operator_request(
+                signer, "PUT", "/api/providers/cloud", body={"kind": "runpod", "storage": "primary"}
+            )
+        with pytest.raises(EtudeError, match="invalid_server_config"):
+            operator_request(
+                signer, "PUT", "/api/storages/primary", body={**storage, "secret_key": secret}
+            )
+        operator_request(signer, "PUT", "/api/storages/primary", body=storage)
+        template = L4.model_copy(update={"provider": "cloud"})
+        demand = {
+            "template": template.model_dump(mode="json"),
+            "max_machines": 2,
+            "startup_seconds": 1,
+        }
+        with pytest.raises(EtudeError, match="provider_not_found"):
+            operator_request(signer, "PUT", "/api/ondemands/gpu", body=demand)
+        operator_request(
+            signer, "PUT", "/api/providers/cloud", body={"kind": "runpod", "storage": "primary"}
+        )
+        operator_request(
+            signer, "PUT", "/api/providers/notebooks", body={"kind": "colab", "storage": "primary"}
+        )
+        with pytest.raises(EtudeError, match="invalid_server_config"):
+            operator_request(
+                signer,
+                "PUT",
+                "/api/ondemands/notebooks",
+                body={"template": {"provider": "notebooks", "gpu": "L4", "spot": True}},
+            )
+        operator_request(signer, "PUT", "/api/ondemands/gpu", body=demand)
+        operator_request(signer, "PUT", "/api/pools/owned", body={"slots": 1})
+        operator_request(signer, "PUT", "/api/pools/owned", body={"slots": 2})
+        operator_request(signer, "PUT", "/api/limits/demo", body={"max_usd": "5"})
+
+        job = Job(
+            command="train",
+            max_hours=1,
+            max_usd=Decimal(3),
+            experiment="demo",
+            repo="repo",
+            revision="ab123",
+        )
+        request = RunRequest(job=job, id="train@0", seed=0)
+        quote_body = {
+            "experiment": "demo",
+            "rent": "gpu",
+            "runs": [request.model_dump(mode="json")],
+        }
+        db.execute("UPDATE ondemands SET offer_requested_at=NULL WHERE name='gpu'")
+        with pytest.raises(EtudeError, match="ondemand_offer_unavailable"):
+            operator_request(signer, "POST", "/api/quote", body=quote_body)
+        assert db.execute("SELECT offer_requested_at IS NOT NULL FROM ondemands").fetchone() == (
+            True,
+        )
+        now = datetime.now(UTC)
+        launcher = PostgresLauncherStore(db)
+        assert launcher.record_ondemand_offer(
+            launcher.ondemand("gpu"),
+            Offer(available=True, hardware=None, usd_per_hour=Decimal(1)),
+            now,
+        )
+        quote = operator_request(signer, "POST", "/api/quote", body=quote_body)
+        assert quote["ask_usd"] == "3"
+        assert datetime.fromisoformat(str(quote["offer_observed_at"])) == now
+        assert db.execute("SELECT count(*) FROM launches").fetchone() == (0,)
+
+        def submit(seed: int) -> tuple[int, dict[str, object]]:
+            run = RunRequest(job=job, id=f"train@{seed}", seed=seed)
+            raw = json.dumps(
+                {
+                    **quote_body,
+                    "runs": [run.model_dump(mode="json")],
+                    "source_archive": b64encode(f"staged archive {seed}".encode()).decode(),
+                }
+            ).encode()
+            route = "/api/launch"
+            return _operator_http(
+                origin, "POST", route, signer.operator_grant("POST", route, raw), raw
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            replies = sorted(workers.map(submit, (0, 1)), key=lambda reply: reply[0])
+        (admitted_status, admitted), (refused_status, refused) = replies
+        assert admitted_status == 200
+        assert refused_status == 409 and refused == {
+            "code": "experiment_limit_exceeded",
+            "experiment": "demo",
+            "max_usd": "5",
+            "committed_usd": "3",
+            "reserved_usd": "3",
+            "ask_usd": "3",
+        }
+        assert db.execute("SELECT count(*) FROM launches").fetchone() == (1,)
+        (run,) = launcher.waiting("gpu")
+        assert db.execute("SELECT uid,owner,attempt_state FROM runs").fetchall() == [
+            (run.uid, "alice", "queued")
+        ]
+        archive = f"staged archive {run.seed}".encode()
+        assert db.execute("SELECT sha256,body FROM source_archives").fetchall() == [
+            (sha256(archive).hexdigest(), archive)
+        ]
+        assert launcher.pending_source_archive(run.id, "primary", "source.tar") == archive
+        log = tmp_path / "sql.log"
+        mark = log.stat().st_size
+        status = operator_request(signer, "GET", "/api/status")
+        queries = log.read_bytes()[mark:].decode()
+        assert queries.count(": SELECT") == 10
+        assert all(table not in queries for table in ("source_archives", "run_files", "run_charts"))
+        assert status["runs"] == admitted["runs"]
+        assert status["warning"] == "work is waiting and no pass has completed in 30 seconds"
+        assert status["rentals"] == []
+        launcher.record_provisioner_heartbeat(now)
+        status = operator_request(signer, "GET", "/api/status")
+        assert (
+            status["warning"] is None
+            and status["provisioner_last_pass_at"] == quote["offer_observed_at"]
+        )
+
+        with pytest.raises(EtudeError, match="run_not_found"):
+            operator_request(signer, "POST", "/api/runs/absent/cancel")
+        db.execute(
+            "INSERT INTO runs(uid,address,experiment,owner) VALUES ('evidence','demo/other','demo','alice')"
+        )
+        with pytest.raises(EtudeError, match="run_not_managed"):
+            operator_request(signer, "POST", "/api/runs/evidence/cancel")
+        assert operator_request(signer, "POST", f"/api/runs/{run.uid}/cancel") == {}
+        requested = launcher.run(run.id).launch.cancel_requested_at
+        assert requested is not None
+        operator_request(signer, "POST", f"/api/runs/{run.uid}/cancel")
+        assert launcher.run(run.id).launch.cancel_requested_at == requested
+        assert launcher.waiting("gpu") == ()
+        assert secret.encode() not in _dump_postgres(postgres_database)

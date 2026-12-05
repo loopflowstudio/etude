@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -20,8 +21,9 @@ from uuid import uuid4
 from etude.errors import LauncherError
 from etude.home import home
 from etude.identity import run_address
-from etude.records import RunRecord
-from etude.spec import RunRequest, SourcePosition
+from etude.launch.records import Target
+from etude.records import RunRecord, RunSubmission
+from etude.spec import RunRequest, SourcePosition, job_id
 
 _COMMIT = re.compile(r"^[A-Za-z0-9._-]+$")
 
@@ -253,6 +255,31 @@ def freeze(run: RunRequest) -> RunRequest:
     else:
         job = job.model_copy(update={"revision": job.revision or "HEAD"})
     return run.model_copy(update={"job": job, "source": source, "id": id})
+
+
+def submitted_run(
+    run: RunRequest, target: Target, now: datetime, *, queued: bool = False
+) -> RunRecord:
+    """Assign a birth UID to a prepared new run without reading its source."""
+    assert run.id is not None
+    return RunRecord(
+        id=run.id,
+        uid=uuid4().hex,
+        experiment=run.job.experiment or "",
+        submission=RunSubmission(
+            source=run.source,
+            spec=run.job,
+            pool=target.pool,
+            rent=target.rent,
+            created_at=now,
+            autorun=True,
+            queued=queued,
+            params=run.params,
+            smoke=run.smoke,
+        ),
+        job=job_id(run.job),
+        seed=run.seed,
+    )
 
 
 def line(source: SourcePosition | None, commit: str) -> str:

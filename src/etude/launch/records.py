@@ -21,12 +21,14 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import ROUND_FLOOR, Decimal
+from hashlib import sha256
 from pathlib import Path
 from typing import Literal, Self
 
 from pydantic import Field, field_validator, model_validator
 
 from etude.errors import LauncherError as LauncherError
+from etude.errors import sanitize
 from etude.launch.commands import ProviderKind
 from etude.records import Cause, Outcome, RunWriter
 from etude.records import RunRecord as RunRecord
@@ -103,7 +105,7 @@ class Provider(Record):
 
     name: str  # what a machine template's `provider` names
     kind: ProviderKind
-    registry: str  # the provider's id for the credential that pulls private images
+    registry: str = ""  # the provider's id for the credential that pulls private images
     storage: str  # the storage a new pool uses unless it names another
     # Conversion from the provider's native billing unit to USD; None for USD providers.
     usd_per_unit: Decimal | None = Field(default=None, ge=0, allow_inf_nan=False)
@@ -175,6 +177,10 @@ def _image(value: object) -> object:
     return value
 
 
+type ColabAccelerator = Literal["NONE", "T4", "L4", "G4", "A100", "H100"]
+COLAB_GPUS: tuple[ColabAccelerator, ...] = ("T4", "L4", "G4", "A100", "H100")
+
+
 class MachineTemplate(Record):
     """What a rented machine is made from: which provider, what kind, and where."""
 
@@ -182,13 +188,31 @@ class MachineTemplate(Record):
     provider: str  # the name of the provider that supplies them
     gpu: str | None = None  # the provider's name for the GPU, such as "NVIDIA L4"
     gpu_count: int = Field(default=1, ge=1)
-    vcpus: int | None = None
-    memory_gb: int | None = None
-    disk_gb: int | None = None
+    vcpus: int | None = Field(default=None, gt=0)
+    memory_gb: int | None = Field(default=None, gt=0)
+    disk_gb: int | None = Field(default=None, gt=0)
     image: Image | None = None
 
     _parse_image = field_validator("image", mode="before")(_image)
     data_center: str | None = None  # provider location: data center, country, region or zone
+
+    def refusal(self, provider: ProviderKind) -> str | None:
+        """Provider template restrictions that can be checked without credentials."""
+        if provider != "colab":
+            return None
+        if self.spot:
+            return "Etude rents no spot machines from Colab"
+        if self.gpu_count > 1:
+            return "Colab allocates one GPU per runtime"
+        if self.image is not None:
+            return "Colab supplies its own runtime image; omit --image"
+        if self.data_center is not None:
+            return "Colab chooses the runtime region; omit --data-center"
+        if self.vcpus is not None or self.disk_gb is not None:
+            return "Colab does not select vCPU or disk sizes; omit --vcpus and --disk-gb"
+        if self.gpu is not None and self.gpu.strip().upper() not in COLAB_GPUS:
+            return f"Colab has no GPU {self.gpu!r}; supported: {', '.join(COLAB_GPUS)}"
+        return None
 
 
 class GPU(Record):
@@ -263,6 +287,16 @@ class Offer(HourlyRate):
     def unavailable(cls, reason: str) -> Self:
         return cls(available=False, hardware=None, usd_per_hour=Decimal(0), reason=reason)
 
+    def priced(self, account: Provider | None) -> Self:
+        """Convert a provider offer at the account's current USD rate."""
+        if not self.available or self.unit == "usd":
+            return self
+        conversion = account.usd_per_unit if account and account.usd_per_unit else Decimal(0)
+        price = None if conversion else Decimal(0)
+        if self.units_per_hour is not None:
+            price = self.units_per_hour * conversion
+        return self.model_copy(update={"usd_per_hour": price, "usd_per_unit": conversion})
+
 
 class Availability(Record):
     """An on-demand's offer as its provider answered at `observed_at`, beside its budget."""
@@ -313,7 +347,7 @@ class OnDemand(Record):
     name: str
     template: MachineTemplate
     max_machines: int = Field(default=1, ge=0)  # rented machines in use at once
-    max_usd_per_hour: Decimal | None = None  # above this price, no machine is rented
+    max_usd_per_hour: Decimal | None = Field(default=None, ge=0, allow_inf_nan=False)
     # Runs at once on each machine. They share its GPUs and CPUs, not partitioned,
     # and split its cost by the time they occupy it together.
     slots: int = Field(default=1, ge=1)
@@ -326,6 +360,20 @@ class OnDemand(Record):
 
     def startup_reserve(self, provider_seconds: int) -> float:
         return self.startup_seconds or provider_seconds
+
+
+@dataclass(frozen=True)
+class RentalTerms:
+    """Provider timing and billing rules used before making any provider call."""
+
+    startup_seconds: int
+    reservation_hours: int
+
+    @classmethod
+    def for_provider(cls, kind: ProviderKind) -> Self:
+        if kind == "lium":
+            return cls(startup_seconds=1800, reservation_hours=1)
+        return cls(startup_seconds=900, reservation_hours=0)
 
 
 @dataclass(frozen=True)
@@ -772,6 +820,18 @@ class LaunchRequest(Record):
     resume_version: int | None = None  # compare-and-set the existing run at admission
     experiment: str | None = None
     ask_usd: Decimal = Decimal(0)
+
+    @classmethod
+    def for_run(cls, run: RunRequest, target: Target, prior: RunRecord | None = None) -> Self:
+        assert run.id is not None
+        return cls(
+            run=run.id,
+            fingerprint=sha256(run.model_dump_json().encode()).hexdigest(),
+            requested_revision=sanitize(run.job.revision) if run.job.revision else None,
+            resume_version=prior.launch.version if prior is not None else None,
+            experiment=run.job.experiment,
+            ask_usd=target.ask_usd(run.job),
+        )
 
 
 class Launch(Record):

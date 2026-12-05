@@ -29,6 +29,7 @@ from psycopg_pool import ConnectionPool
 from etude.block_file import BlockFile, parse
 from etude.carriage import EVAL_BLOCK_PACK, OUTCOME_FILES, immutable
 from etude.checkpoints import CheckpointRecord
+from etude.deadline import remaining
 from etude.errors import EtudeError, explain
 from etude.eval.block import Block
 from etude.eval.records import Environment, TournamentRun, find_line_experiments
@@ -47,6 +48,7 @@ from etude.push import (
     MachineGrant,
     MachineHeartbeat,
     MachineJoinRequest,
+    OperatorGrant,
     evaluation_table,
     member_folder,
     split_run_key,
@@ -54,6 +56,7 @@ from etude.push import (
 from etude.records import BUILT_IN_NAMES, RunOutcome, RunRecord, RunWriter
 from etude.report import Report
 from etude.run import DeclarationCache, LocatedRun, RunListing
+from etude.server.control import PostgresLauncherStore
 from etude.server.keys import (
     EncryptionKeyring,
     configured_encryption_keyring,
@@ -543,8 +546,10 @@ class ServerStore:
         a failed refresh makes cache misses unavailable for that interval.
         """
         with self._reading_keys:
-            if kid not in self._keys and (
-                time.monotonic() - self._keys_read_at >= _KEY_REFRESH_SECONDS
+            if (
+                kid not in self._keys.active
+                and kid not in self._keys.revoked
+                and (time.monotonic() - self._keys_read_at >= _KEY_REFRESH_SECONDS)
             ):
                 self._keys_read_at = time.monotonic()
                 try:
@@ -560,14 +565,16 @@ class ServerStore:
                 else:
                     self._keys = keys
                     self._keys_unavailable = False
-            issuer = self._keys.get(kid)
+            if kid in self._keys.revoked:
+                raise EtudeError("server_key_revoked", 401)
+            issuer = self._keys.active.get(kid)
             if issuer is None and self._keys_unavailable:
                 raise EtudeError("server_keys_unavailable", 503)
             return issuer.key if issuer else None
 
     def _authorize(self, db: Connection, kid: str, *, machine: str | None = None) -> str:
         # The cached scope was authenticated when unwrapped. Check revocation on every write.
-        issuer = self._keys.get(kid)
+        issuer = self._keys.active.get(kid)
         if (
             issuer is None
             or db.execute(
@@ -585,12 +592,27 @@ class ServerStore:
             raise EtudeError("server_machine_scope_refused", 403)
         return issuer.owner
 
+    @contextmanager
+    def operator(self, grant: OperatorGrant) -> Iterator[PostgresLauncherStore]:
+        """Authorize the issuer and keep one transaction for its control-plane operation."""
+        with self.pool.connection(timeout=remaining()) as db:
+            if grant.method == "GET":
+                db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            if (seconds := remaining()) is not None:
+                db.execute(
+                    "SELECT set_config('statement_timeout', %s, true)",
+                    (f"{max(1, int(seconds * 1000))}ms",),
+                )
+            owner = self._authorize(db, grant.kid)
+            yield PostgresLauncherStore(db, owner=owner)
+            remaining()
+
     def exchange_join_token(self, token: str, request: MachineJoinRequest) -> MachineCredential:
         with self.pool.connection() as db:
             issuer = redeem_join_token(db, self._keyring, token, request)
         # Publish only after commit, and serialize with refreshes of the issuer cache.
         with self._reading_keys:
-            self._keys[issuer.key.kid] = issuer
+            self._keys.active[issuer.key.kid] = issuer
         name = issuer.machine_name
         assert name is not None
         return MachineCredential(name=name, key=issuer.key.text())

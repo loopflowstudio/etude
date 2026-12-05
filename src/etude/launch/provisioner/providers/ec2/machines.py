@@ -19,7 +19,7 @@ from etude.launch.provisioner.machines import (
 from etude.launch.provisioner.providers.ec2.api import EC2API, EC2Offer, Instance
 from etude.launch.provisioner.providers.host import container_boot, fetch_boot, user_data
 from etude.launch.provisioner.providers.startup import Startup
-from etude.launch.records import GPU, STOCK_IMAGE, MachineTemplate
+from etude.launch.records import GPU, STOCK_IMAGE, MachineTemplate, RentalTerms
 from etude.s3 import AlreadyThere, Bucket
 from etude.spec import Record
 from etude.storage_timeout import StorageUnavailable
@@ -48,7 +48,7 @@ class Intent(Record):
 class EC2Machines(Machines):
     owned = False
     safeguards = Safeguards(machine_timer=True)
-    startup_seconds = 900
+    startup_seconds = RentalTerms.for_provider("ec2").startup_seconds
 
     def __init__(
         self, template: MachineTemplate, api: EC2API, zone: str | None, bucket: Bucket, prefix: str

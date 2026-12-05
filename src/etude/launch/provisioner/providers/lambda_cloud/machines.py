@@ -23,7 +23,7 @@ from etude.launch.provisioner.providers.lambda_cloud.api import (
     Launch,
 )
 from etude.launch.provisioner.providers.startup import Startup
-from etude.launch.records import GPU, STOCK_IMAGE, MachineTemplate, Offer
+from etude.launch.records import GPU, STOCK_IMAGE, MachineTemplate, Offer, RentalTerms
 from etude.s3 import AlreadyThere, Bucket
 from etude.spec import Record
 from etude.storage_timeout import StorageUnavailable
@@ -63,7 +63,7 @@ END"""
 
 class LambdaMachines(Machines):
     safeguards = Safeguards(machine_timer=True)
-    startup_seconds = 900
+    startup_seconds = RentalTerms.for_provider("lambda").startup_seconds
     owned = False
 
     def __init__(

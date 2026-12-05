@@ -78,6 +78,7 @@ from etude.launch.records import (
     Rental,
     RentalCost,
     RentalSupply,
+    RentalTerms,
     RunAttempt,
     RunConsole,
     RunObservation,
@@ -131,8 +132,8 @@ from etude.push import (
     post_exit,
     post_experiment,
 )
-from etude.records import Cause, Outcome, RunRecord, RunSubmission
-from etude.spec import Job, Record, RunRequest, expand_runs, job_id
+from etude.records import Cause, Outcome, RunRecord
+from etude.spec import Job, Record, RunRequest, expand_runs
 from etude.storage_timeout import StorageUnavailable
 from etude.transport import attribute, observe
 
@@ -220,18 +221,6 @@ def _additional_usd(requests: Sequence[LaunchRequest], commitments: dict[str, De
         prior = commitments[request.run] if request.resume_version is not None else Decimal(0)
         total += max(Decimal(0), request.ask_usd - prior)
     return total
-
-
-def _launch_request(run: RunRequest, target: Target, prior: RunRecord | None) -> LaunchRequest:
-    assert run.id is not None
-    return LaunchRequest(
-        run=run.id,
-        fingerprint=hashlib.sha256(run.model_dump_json().encode()).hexdigest(),
-        requested_revision=sanitize(run.job.revision) if run.job.revision else None,
-        resume_version=prior.launch.version if prior is not None else None,
-        experiment=run.job.experiment,
-        ask_usd=target.ask_usd(run.job),
-    )
 
 
 def _remaining_budget(
@@ -816,7 +805,7 @@ class Scheduler:
         asks = []
         for index, (run, addressed) in enumerate(zip(runs, requested, strict=True)):
             prior = self._resumed(addressed) if run.resume else None
-            asks.append(_launch_request(addressed, target, prior))
+            asks.append(LaunchRequest.for_run(addressed, target, prior))
             assert addressed.id is not None
             identity = addressed.id
             labels[identity] = (
@@ -852,6 +841,26 @@ class Scheduler:
                 self._store.supply,
                 None if target.rent is None else sum((ask.ask_usd for ask in asks), Decimal(0)),
             )
+
+    def preview(
+        self,
+        records: Sequence[RunRecord],
+        target: Target,
+        *,
+        offer: Offer | None,
+        terms: RentalTerms | None,
+    ) -> Quote:
+        """Quote prepared records using only the caller's database snapshot and cached offer."""
+        if target.rent is not None and (offer is None or terms is None):
+            raise ValueError("a rental preview requires a cached offer and terms")
+        return quote_placements(
+            self._capacity(records, offer=offer, terms=terms),
+            {run.id: run.id for run in records},
+            self._store.supply,
+            None
+            if target.rent is None
+            else sum((target.ask_usd(run.launch.spec) for run in records), Decimal(0)),
+        )
 
     def _submit(
         self,
@@ -907,7 +916,7 @@ class Scheduler:
             created_at=self._clock(),
             target=target,
             requests=tuple(
-                _launch_request(run, target, self._resumed(run) if run.resume else None)
+                LaunchRequest.for_run(run, target, self._resumed(run) if run.resume else None)
                 for run in requested
             ),
         )
@@ -1236,6 +1245,7 @@ class Scheduler:
         excluded_machines: Collection[str] = (),
         excluded_sessions: Collection[str] = (),
         offer: Offer | None = None,
+        terms: RentalTerms | None = None,
     ) -> list[Placement]:
         """Choose the first wave, checking all limits before spending.
 
@@ -1340,18 +1350,23 @@ class Scheduler:
         if pool is not None:
             place_owned(pool, allow_refused=False)
         if ondemand is not None and pending:
-            provider = self._ondemand_service(ondemand.name)
+            if terms is None:
+                provider = self._ondemand_service(ondemand.name)
+                terms = RentalTerms(
+                    startup_seconds=provider.startup_seconds,
+                    reservation_hours=provider.safeguards.reservation_hours,
+                )
             wave = rental_wave(
                 ondemand,
                 pending,
                 now,
-                startup_reserve=ondemand.startup_reserve(provider.startup_seconds),
+                startup_reserve=ondemand.startup_reserve(terms.startup_seconds),
                 offer=lambda additional: self._rentable(
                     ondemand, additional=additional, offer=offer
                 ),
                 in_use=lambda: self._in_use(ondemand),
                 longest=self._longest_rental(ondemand),
-                reservation_hours=provider.safeguards.reservation_hours,
+                reservation_hours=terms.reservation_hours,
             )
             placements.extend(wave.placements)
             if wave.wait is not None and wave.wait.blocked:
@@ -2209,19 +2224,9 @@ class Scheduler:
     def _offer(self, ondemand: OnDemand, *, background: bool = False) -> Offer:
         """Value even a cached provider offer at the account's current conversion."""
         offer = self._background_offer(ondemand) if background else self._reach(ondemand).offer()
-        if not offer.available or offer.unit == "usd":
-            return offer
-        account = self._store.find_provider(ondemand.template.provider)
-        usd_per_unit = (
-            account.usd_per_unit if account and account.usd_per_unit is not None else Decimal(0)
+        return offer.priced(
+            self._store.find_provider(ondemand.template.provider) if offer.unit != "usd" else None
         )
-        if offer.units_per_hour is not None:
-            usd_per_hour: Decimal | None = offer.units_per_hour * usd_per_unit
-        elif usd_per_unit == 0:
-            usd_per_hour = Decimal(0)
-        else:
-            usd_per_hour = None
-        return offer.model_copy(update={"usd_per_hour": usd_per_hour, "usd_per_unit": usd_per_unit})
 
     def _rentable(
         self,
@@ -2289,6 +2294,7 @@ class Scheduler:
             ondemand=ondemand.name,
             kind="rented",
             provider=template.provider,
+            storage=ondemand.storage,
             image=image,
         )
         stored_price = rate.usd_per_hour or Decimal(0)
@@ -2360,6 +2366,7 @@ class Scheduler:
             if (
                 session.provider_id is None
                 or session.finish_requested_at is not None
+                or session.terminate_requested_at is not None
                 or not self._live(session, now)
             ):
                 continue
@@ -3302,23 +3309,7 @@ class Scheduler:
                     )
                 }
             )
-        return RunRecord(
-            id=run.id,
-            uid=uuid4().hex,
-            experiment=job.experiment or "",
-            submission=RunSubmission(
-                source=run.source,
-                spec=job,
-                pool=target.pool,
-                rent=target.rent,
-                created_at=self._clock(),
-                autorun=True,
-                params=dict(run.params),
-                smoke=run.smoke,
-            ),
-            job=job_id(job),
-            seed=run.seed,
-        )
+        return source.submitted_run(run, target, self._clock())
 
     def _latest(self, run: str) -> tuple[RunAttempt, Session]:
         for attempt in reversed(self._store.attempts(run=run)):

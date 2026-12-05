@@ -51,6 +51,7 @@ def upgrade() -> None:
             created_at timestamptz NOT NULL DEFAULT now(),
             updated_at timestamptz NOT NULL DEFAULT now()
         );
+        CREATE INDEX ondemands_by_provider ON ondemands(provider);
         CREATE TABLE limits (
             experiment text PRIMARY KEY,
             max_usd numeric NOT NULL CHECK (max_usd >= 0),
@@ -78,6 +79,7 @@ def upgrade() -> None:
             uploaded_at timestamptz NOT NULL,
             PRIMARY KEY (sha256, storage, key)
         );
+        CREATE INDEX source_uploads_by_storage ON source_uploads(storage);
         CREATE TABLE launches (
             id text PRIMARY KEY,
             body jsonb NOT NULL

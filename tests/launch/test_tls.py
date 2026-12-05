@@ -14,11 +14,12 @@ from websockets.sync.server import ServerConnection, serve
 from etude.aws import Keys
 from etude.cache import Cache
 from etude.deadline import limit_time
-from etude.errors import sanitize
+from etude.errors import EtudeError, sanitize
 from etude.launch.errors import ProviderUnavailable
 from etude.launch.logging import publish
 from etude.launch.provisioner.providers.colab.http import execute_in_kernel
 from etude.launch.provisioner.providers.http import send_to_provider
+from etude.push import IssuerKey, ServerSigner, operator_request
 from etude.s3 import Bucket
 from etude.storage import S3Storage
 from etude.storage_timeout import StorageUnavailable
@@ -70,6 +71,39 @@ def tls_server(
         yield context
     finally:
         tls_context.cache_clear()
+
+
+def test_operator_request_requires_tls_13_and_refuses_redirects(tls_server: ssl.SSLContext) -> None:
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/api/status":
+                self.send_response(302)
+                self.send_header("Location", "/api/redirected")
+                self.end_headers()
+            else:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        server.socket = tls_server.wrap_socket(server.socket, server_side=True)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            signer = ServerSigner(f"https://127.0.0.1:{server.server_port}", IssuerKey.generate())
+            if tls_server.maximum_version == ssl.TLSVersion.TLSv1_2:
+                with pytest.raises(ssl.SSLError):
+                    operator_request(signer, "GET", "/api/status", seconds=3)
+            else:
+                with pytest.raises(EtudeError) as refused:
+                    operator_request(signer, "GET", "/api/status", seconds=3)
+                assert refused.value.status == 302
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 def test_https_provider_storage_and_log_publication(

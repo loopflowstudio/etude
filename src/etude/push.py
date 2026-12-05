@@ -10,11 +10,12 @@ from __future__ import annotations
 import base64
 import binascii
 import hmac
+import json
 import os
 import re
 import ssl
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -37,6 +38,8 @@ from etude.spec import Record, Until
 MAX_OBSERVATION_BYTES = 8 * 1024 * 1024
 MAX_FILE_BYTES = 32 * 1024 * 1024
 MAX_MACHINE_REQUEST_BYTES = 64 * 1024
+MAX_LAUNCH_REQUEST_BYTES = 32 * 1024 * 1024
+MAX_QUOTE_REQUEST_BYTES = 1024 * 1024
 MACHINE_JOIN_ROUTE = "/api/machines/join"
 _WRITER_RECORD = re.compile(r"metrics/[0-9a-f]{12}\.json")
 _BLOCK = r"blocks/[0-9]{20}\.[0-9a-f]+/"
@@ -238,6 +241,24 @@ class ExperimentGrant(_Grant):
     sha256: Digest
 
 
+type OperatorMethod = Literal["GET", "POST", "PUT"]
+
+
+def _operator_path(path: str) -> str:
+    if not re.fullmatch(r"/api/(?:[A-Za-z0-9._~!$&'()*+,;=:@/-]|%[0-9A-F]{2})+", path):
+        raise ValueError("expected an encoded API path without a query or fragment")
+    return path
+
+
+class OperatorGrant(_Grant):
+    """Short-lived authority for one exact control-plane request."""
+
+    _max_seconds = _PUSH_GRANT_SECONDS
+    method: OperatorMethod
+    path: Annotated[str, AfterValidator(_operator_path)]
+    sha256: Digest
+
+
 _MachineText = Annotated[str, Field(min_length=1, pattern=r"^[^\x00-\x1f\x7f]+$")]
 # A machine's name is its key and one URL path segment.
 MachineName = Annotated[str, Field(min_length=1, max_length=255, pattern=r"^[^/\x00-\x1f\x7f]+$")]
@@ -335,6 +356,19 @@ class ServerSigner:
         if origin or text:
             raise LauncherError("set ETUDE_SERVER_URL and ETUDE_SERVER_KEY together")
         return None
+
+    def operator_grant(self, method: OperatorMethod, path: str, body: bytes = b"") -> str:
+        now = int(time.time())
+        return OperatorGrant(
+            v=1,
+            kid=self.key.kid,
+            origin=self.origin,
+            iat=now,
+            exp=now + _PUSH_GRANT_SECONDS,
+            method=method,
+            path=path,
+            sha256=sha256(body).hexdigest(),
+        ).sign(self.key)
 
     def issue(
         self,
@@ -557,11 +591,6 @@ def post_machine_join(
 
 
 def _join_exchange(origin: str, token: str, request: MachineJoinRequest) -> MachineCredential:
-    context = None
-    if urlsplit(origin).scheme == "https":
-        context = ssl.create_default_context()
-        context.minimum_version = ssl.TLSVersion.TLSv1_3
-        context.set_alpn_protocols(["http/1.1"])
     with _response(
         "POST",
         origin,
@@ -569,7 +598,6 @@ def _join_exchange(origin: str, token: str, request: MachineJoinRequest) -> Mach
         MACHINE_JOIN_ROUTE,
         request.model_dump_json().encode(),
         {"Content-Type": "application/json"},
-        context=context,
     ) as response:
         if response.status == 200:
             try:
@@ -586,6 +614,51 @@ def _join_exchange(origin: str, token: str, request: MachineJoinRequest) -> Mach
         if fix := messages.get((response.status, code)):
             raise EtudeError(code, response.status, fix=fix)
         raise LauncherError(f"Etude Server refused machine join (HTTP {response.status})")
+
+
+def operator_request(
+    signer: ServerSigner,
+    method: OperatorMethod,
+    path: str,
+    *,
+    body: Mapping[str, object] | Record | None = None,
+    seconds: float | None = None,
+) -> dict[str, object]:
+    """Sign and send one JSON request within the caller's deadline."""
+    origin = _origin(signer.origin)
+    if isinstance(body, Record):
+        data = body.model_dump_json().encode()
+    elif body is not None:
+        data = json.dumps(dict(body), allow_nan=False).encode()
+    else:
+        data = b""
+    if method == "GET" and data:
+        raise ValueError("GET takes no request body")
+    token = signer.operator_grant(method, path, data)
+
+    def exchange() -> dict[str, object]:
+        with _response(
+            method, origin, token, path, data, {"Content-Type": "application/json"}
+        ) as response:
+            if response.status != 200:
+                try:
+                    error = json.loads(response.read(4096))
+                except ValueError:
+                    error = None
+                code = error.get("code") if isinstance(error, dict) else None
+                if not isinstance(code, str) or not re.fullmatch(r"[a-z][a-z0-9_]*", code):
+                    code = "server_request_refused"
+                raise EtudeError(code, response.status)
+            try:
+                result = json.loads(response.read())
+                if isinstance(result, dict):
+                    return result
+            except ValueError:
+                pass
+            raise LauncherError("Etude Server returned an invalid operator response")
+
+    with limit_time(seconds):
+        return call(exchange)
 
 
 def _send(
@@ -654,23 +727,24 @@ def _exchange(
 
 @contextmanager
 def _response(
-    method: Literal["POST", "PUT"],
+    method: OperatorMethod,
     origin: str,
     token: str,
     route: str,
     body: bytes,
     headers: dict[str, str],
-    *,
-    context: ssl.SSLContext | None = None,
 ) -> Iterator[HTTPResponse]:
     url = urlsplit(origin)
     assert url.hostname is not None
     # A single exchange never follows a redirect carrying the grant.
-    client = (
-        HTTPSConnection(url.hostname, url.port, timeout=remaining(), context=context)
-        if url.scheme == "https"
-        else HTTPConnection(url.hostname, url.port, timeout=remaining())
-    )
+    client: HTTPConnection
+    if url.scheme == "https":
+        context = ssl.create_default_context()
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
+        context.set_alpn_protocols(["http/1.1"])
+        client = HTTPSConnection(url.hostname, url.port, timeout=remaining(), context=context)
+    else:
+        client = HTTPConnection(url.hostname, url.port, timeout=remaining())
     try:
         client.request(method, route, body, {**headers, "Authorization": "Bearer " + token})
         with client.getresponse() as response:

@@ -271,23 +271,26 @@ Missing or malformed headers return `401 missing_server_grant` or
 `machine` keys return `403 server_key_role_refused`; method, path, digest,
 origin or expiry mismatches return `403 server_grant_refused`.
 
-Control-plane requests finish inside bounded Postgres transactions and never
-call cloud providers or buckets. Request bodies are capped at 32 MiB for
-`/api/launch` (structured run requests plus an optional bounded source archive;
-oversized bodies return `413 payload_too_large`), 1 MiB for `/api/quote` and
-64 KiB for configuration and control mutations. `/api/launch` accepts structured
-JSON run requests and opaque archive bytes only; the server never executes
-author `.py` files. Staging the source archive in Postgres (`source_archives`)
-lets `etude server provisioner` upload it to the target bucket before starting a
-rental, so neither laptops nor `etude server run` need bucket write keys.
+Control-plane requests query Postgres and return JSON. Error responses carry a
+`code`. The request limits are 32 MiB for `/api/launch`, 1 MiB for `/api/quote`
+and 64 KiB for configuration writes. Cancel and terminate take an empty body.
+The launch cap covers the entire JSON request, including the base64 encoding
+of the source archive. Larger requests return `413 payload_too_large`.
+
+Every run in an admission names the same experiment as the request. A launch
+with repository-backed jobs supplies one archive and one frozen repository and
+revision for those jobs. Jobs that run in an empty directory need no archive.
+Web stages the opaque bytes in Postgres. The provisioner owns bucket writes
+and uploads the staged archive before renting.
 
 <!-- implementation-reference -->
 ```python
 from base64 import b64encode
+from decimal import Decimal
 
-from etude.launch.source import source_archive
+from etude.launch.source import resolve, source_archive
 from etude.push import ServerSigner, operator_request
-from etude.spec import RunRequest
+from etude.spec import Job, RunRequest
 
 signer = ServerSigner.configured()
 assert signer is not None
@@ -317,7 +320,17 @@ operator_request(
 )
 operator_request(signer, "PUT", "/api/limits/exp-demo", body={"max_usd": "5.00"})
 
-runs = [RunRequest(job=job, seed=0).model_dump(mode="json")]
+repo = "."
+commit = resolve(repo, "HEAD")
+job = Job(
+    command="uv run train.py",
+    max_hours=1,
+    max_usd=Decimal(3),
+    experiment="exp-demo",
+    repo=repo,
+    revision=commit,
+)
+runs = [RunRequest(job=job, id="exp-demo/base@0", seed=0).model_dump(mode="json")]
 quote = operator_request(
     signer,
     "POST",
@@ -343,16 +356,20 @@ admitted = operator_request(
 
 | Route | Auth & Kind | Purpose & key error states |
 | --- | --- | --- |
-| `PUT /api/storages/{name}` | `OperatorGrant` (ask) | Register or update S3/R2 storage metadata (bucket, prefix, region; zero credentials). Changing bucket/provider/prefix while active rentals use it returns `409 storage_in_use`; invalid config returns `422 invalid_server_config`. |
-| `PUT /api/providers/{name}` | `OperatorGrant` (ask) | Register or update a cloud provider account (`kind`, `storage`, optional `registry` or `usd_per_unit`; zero credentials). Missing storage returns `404 storage_not_found`; invalid config returns `422 invalid_server_config`. |
+| `PUT /api/storages/{name}` | `OperatorGrant` (ask) | Register or update S3/R2 storage metadata (bucket, prefix, region). Active rentals prevent a location change (`409 storage_in_use`). A location change clears upload receipts for that storage. |
+| `PUT /api/providers/{name}` | `OperatorGrant` (ask) | Register or update a cloud provider account (`kind`, `storage`, optional `registry` or `usd_per_unit`). Missing storage returns `404 storage_not_found`. On-demands that use the account prevent a change of kind (`409 provider_in_use`). |
 | `PUT /api/pools/{name}` | `OperatorGrant` (ask) | Register or update an owned-machine pool (`slots`, `off`, timing allowances). Invalid config returns `422 invalid_server_config`. |
-| `PUT /api/ondemands/{name}` | `OperatorGrant` (ask) | Register or update a cloud on-demand (`template`, `max_machines`, `max_usd_per_hour`, `slots`, timing allowances, optional `storage`) and set `offer_requested_at` so the provisioner refreshes `ondemands.offer`. Missing provider returns `404 provider_not_found`; invalid config returns `422 invalid_server_config`. |
+| `PUT /api/ondemands/{name}` | `OperatorGrant` (ask) | Register or update a cloud on-demand (`template`, `max_machines`, `max_usd_per_hour`, `slots`, timing allowances, optional `storage`). The template names a registered provider. Changed settings request an offer refresh. Active rentals prevent moving the on-demand to another provider or storage (`409 ondemand_in_use`). |
 | `PUT /api/limits/{experiment}` | `OperatorGrant` (ask) | Store or update the shared spending ceiling (`max_usd`) for `experiment`. |
-| `POST /api/quote` | `OperatorGrant` (read) | Dry-run placement and cost estimate using the provisioner's last cached `ondemands.offer`, returning `offer_observed_at`. Writes nothing to `launcher_runs` or `launches` and makes zero provider calls. Returns `409 ondemand_offer_unavailable` (and sets `offer_requested_at`) when no offer is cached yet. |
+| `POST /api/quote` | `OperatorGrant` (read) | Dry-run placement using the provisioner's last cached offer, returning `offer_observed_at`. A missing offer requests a refresh and returns `409 ondemand_offer_unavailable`. If the cached offer and current capacity cannot place work, the route returns `409 quote_unavailable`. |
 | `POST /api/launch` | `OperatorGrant` (ask) | Admit structured runs and an optional bounded source archive (staged in `source_archives`; `413 payload_too_large` over 32 MiB) into `runs` (`state='queued'`) and `launcher_runs` under a per-experiment `pg_advisory_xact_lock`, enforcing `limits.max_usd` against `billing_hours` plus open reservations (`409 experiment_limit_exceeded` with `experiment`, `max_usd`, `committed_usd`, `reserved_usd`, `ask_usd`). |
 | `GET /api/status` | `OperatorGrant` (read) | Return storages, providers, pools, on-demands, limits (with committed and in-flight spend), queued/active runs, active rentals, and `observed_at` plus the provisioner's last completed pass time. |
 | `POST /api/runs/{uid}/cancel` | `OperatorGrant` (ask) | Record `launcher_runs.cancel_requested_at` for a managed run with zero provider calls (`404 run_not_found`, `409 run_not_managed`, `200` idempotently when already done). |
 | `POST /api/machines/{name}/terminate` | `OperatorGrant` (ask) | Record `sessions.terminate_requested_at` for an active rental by machine name with zero provider calls (`404 machine_not_found`, `409 machine_not_rented`, `200` idempotently when already ended). |
+
+An unfinished rental run reserves its full dollar cap against any stored
+experiment ceiling. Committed spend includes accumulated hourly bills and
+those reservations. The reservation is released when the run settles.
 
 Browser controls mirror the cancellation and termination asks on HTML pages and
 use the same-origin guard (`Origin`/`Referer` plus `Sec-Fetch-Site: same-origin`

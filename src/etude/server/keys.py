@@ -12,6 +12,7 @@ import os
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha384
 from typing import Literal
@@ -94,6 +95,12 @@ class Issuer(_IssuerScope):
     """An active signing key and the scope authenticated with it."""
 
     key: IssuerKey = Field(repr=False, exclude=True)
+
+
+@dataclass(frozen=True)
+class IssuerKeys:
+    active: dict[str, Issuer]
+    revoked: frozenset[str]
 
 
 class EncryptionKeyring:
@@ -294,24 +301,35 @@ def redeem_join_token(
     return issuer
 
 
-def _active_keys(db: Connection[TupleRow], *, lock: bool = False) -> list[_WrappedKey]:
-    query = """SELECT key_id AS kid,owner,role,machine_name,wrapped_key
-               FROM issuer_keys WHERE revoked_at IS NULL"""
-    if lock:
-        query += " ORDER BY key_id FOR UPDATE"
-    with db.cursor(row_factory=class_row(_WrappedKey)) as cursor:
-        return cursor.execute(query).fetchall()
-
-
-def read_issuers(db: Connection[TupleRow], keyring: EncryptionKeyring) -> dict[str, Issuer]:
-    return {row.kid: keyring.unwrap(row) for row in _active_keys(db)}
+def read_issuers(db: Connection[TupleRow], keyring: EncryptionKeyring) -> IssuerKeys:
+    """Read active keys and revoked identifiers from one snapshot."""
+    active = {}
+    revoked = set()
+    for kid, owner, role, machine, wrapped in db.execute(
+        """SELECT key_id AS kid,owner,role,machine_name,
+                  CASE WHEN revoked_at IS NULL THEN wrapped_key END
+           FROM issuer_keys"""
+    ):
+        if wrapped is None:
+            revoked.add(kid)
+        else:
+            active[kid] = keyring.unwrap(
+                _WrappedKey(
+                    kid=kid, owner=owner, role=role, machine_name=machine, wrapped_key=wrapped
+                )
+            )
+    return IssuerKeys(active=active, revoked=frozenset(revoked))
 
 
 def rewrap_keys(url: str | None) -> int:
     """Replace every active key's wrapping in one transaction."""
     keyring = configured_encryption_keyring(url)
     with _connect(url) as db:
-        rows = _active_keys(db, lock=True)
+        with db.cursor(row_factory=class_row(_WrappedKey)) as locked:
+            rows = locked.execute(
+                """SELECT key_id AS kid,owner,role,machine_name,wrapped_key
+                   FROM issuer_keys WHERE revoked_at IS NULL ORDER BY key_id FOR UPDATE"""
+            ).fetchall()
         with db.cursor() as cursor:
             cursor.executemany(
                 "UPDATE issuer_keys SET wrapped_key=%s WHERE key_id=%s",
