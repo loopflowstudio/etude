@@ -48,6 +48,10 @@ to `ETUDE_SERVER_URL`. Standalone local commands (`check`, `smoke`, `train`,
   keys for that name. Use `etude machine off NAME` and `etude machine on NAME`
   (or **Off**/**On** on `/machines`) to stop or restore new placement on a
   joined machine.
+  In a pool without storage, checkpoints stay on the machine that trained
+  them: `etude pools` says so, and a launch from elsewhere names the runs it
+  cannot evaluate. Give the pool storage, or launch on that machine with
+  `--source "$ETUDE_HOME/machine/track"`.
 - **One scheduler for pools and rentals.** `etude server provisioner` drives
   both owned pools and cloud on-demands (placing free joined machines before
   renting). Every read command (`status`, `runs`, `logs`, `machines`, `limits`,
@@ -72,6 +76,7 @@ to `ETUDE_SERVER_URL`. Standalone local commands (`check`, `smoke`, `train`,
   down when that attempt ended.
 - **Wait for rental cleanup over HTTP.** `etude wait --timeout SECONDS`
   bounds the wait for runs and pending shutdowns without cancelling work.
+  It reports an unreachable server once and keeps waiting through a restart.
   Attached `etude run` reports why the provisioner left work queued.
 - **Removed dual-controller stack.** `launcher.sqlite`, `etude controller`
   (`show`, `set`, `unset`, `run`, `upgrade`), `etude machine add`,

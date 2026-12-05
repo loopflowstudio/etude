@@ -16,6 +16,7 @@ authenticated by ETUDE_SERVER_KEY. It can name a pool (`pool=`), an on-demand
 
 from __future__ import annotations
 
+import sys
 import time
 from base64 import b64encode
 from collections.abc import Sequence
@@ -224,14 +225,33 @@ class ServerClient:
     def wait(
         self, *runs: str, every: float | None = None, timeout: float | None = None
     ) -> list[Status]:
-        """Poll until the selected runs and their requested machine shutdowns settle."""
+        """Poll until the selected runs and their requested machine shutdowns settle.
+
+        An unreachable server is reported once on stderr and polled again: the work
+        it tracks goes on without it.
+        """
         pacer = Pacer(every)
+        active: list[Status] = []
+        ending: tuple[str, ...] = ()
+        unreachable: str | None = None
         # A zero-time check reads once and never waits between snapshots.
         with limit_time(None if timeout == 0 else timeout):
             while True:
-                found = RunStandings.model_validate(
-                    self._read("runs", run=runs or None, finishing="1")
-                )
+                try:
+                    found = RunStandings.model_validate(
+                        self._read("runs", run=runs or None, finishing="1")
+                    )
+                except TimeoutError:
+                    raise
+                except OSError as error:
+                    if timeout == 0:
+                        raise
+                    if unreachable != str(error):
+                        unreachable = str(error)
+                        print(f"etude: {unreachable}; still waiting", file=sys.stderr, flush=True)
+                    time.sleep(remaining(pacer.delay(pace_state(active, ending))) or 0.0)
+                    continue
+                unreachable = None
                 statuses = [standing.status for standing in found.runs]
                 active = [status for status in statuses if not status.done]
                 ending = found.finishing_machines

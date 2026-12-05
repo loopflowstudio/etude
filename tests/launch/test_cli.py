@@ -87,7 +87,12 @@ run.finish()
 
 def run(capsys: pytest.CaptureFixture[str], *argv: str) -> list[str]:
     assert main(argv) == 0
-    return [line for line in capsys.readouterr().out.splitlines() if ": state from " not in line]
+    # Reads end with their snapshot time, which these assertions do not pin.
+    return [
+        line
+        for line in capsys.readouterr().out.splitlines()
+        if ": state from " not in line and not line.startswith("read at ")
+    ]
 
 
 @pytest.mark.parametrize(
@@ -138,8 +143,7 @@ def test_a_job_file_launches_runs_and_continues_one_seed_on_its_host(
         # History includes runs even if a quick one finished before the read.
         wait(ids[0], every=0.05, timeout=30)
         history = run(capsys, "runs")
-        assert [line.split()[0] for line in history[:-1]] == ids
-        assert history[-1].startswith("read at ")
+        assert [line.split()[0] for line in history] == ids
         results = wait(*ids, every=0.05, timeout=30)
         for result in results:
             assert result.outcome == "succeeded", live.scheduler.logs(run=result.run)
@@ -149,10 +153,9 @@ def test_a_job_file_launches_runs_and_continues_one_seed_on_its_host(
         assert any(line.startswith("launch ") and line.endswith(": admitted") for line in logs)
         assert logs.count("arm = large seed 2 from 0 to 26000") == 1
 
-        (empty,) = run(capsys, "status")
-        assert empty.startswith("read at ")
+        assert run(capsys, "status") == []
         assert [
-            line.split()[0] for line in run(capsys, "status", "--experiment", "capacity")[:-1]
+            line.split()[0] for line in run(capsys, "status", "--experiment", "capacity")
         ] == ids
 
         source = tmp_path / "machine" / "track"
@@ -251,11 +254,15 @@ def training_jobs(): return TrainingJob(train=train_command, runtime=RUNTIME, co
 """
     )
     with served(tmp_path, monkeypatch):
-        assert run(capsys, "pools") == ["local  local-host (default)"]
-        assert run(capsys, "pool", "off", "local") == ["local  local-host (default) (off)"]
+        assert run(capsys, "pools") == ["local  local-host; files stay on each machine (default)"]
+        assert run(capsys, "pool", "off", "local") == [
+            "local  local-host; files stay on each machine (default) (off)"
+        ]
         assert main(["launch", str(tmp_path / "job.py")]) == 1
         assert "pool 'local' is turned off" in capsys.readouterr().err
-        assert run(capsys, "pools") == ["local  local-host (default) (off)"]
+        assert run(capsys, "pools") == [
+            "local  local-host; files stay on each machine (default) (off)"
+        ]
         assert run(capsys, "machines")[0].startswith("local-host  local  unavailable, owned")
 
 

@@ -10,17 +10,20 @@ from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from etude.aws import Keys
 from etude.cli import launch, main, server_app
 from etude.launch import cli
+from etude.launch import client as client_module
 from etude.launch.client import server
 from etude.launch.commands import Kind
 from etude.launch.provisioner.providers.runpod.http import PodHTTP
 from etude.launch.schemas import Packet
 from etude.launch.usage import Transfer
+from etude.push import operator_request
 from etude.s3 import Bucket
 from etude.spec import Job
 from etude.transport import HTTPReply
@@ -448,3 +451,29 @@ def test_idle_tick_query_count_ignores_finished_run_history(history: int) -> Non
         assert counting.snapshot() == Counts(database=22)
     plan = query_plan(b.store, lambda: b.store.runs(unfinished=True))
     assert not any("Seq Scan on launcher_attempts" in step for step in plan), plan
+
+
+def test_wait_rides_out_an_unreachable_server(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    b = bench()
+    set_ceiling(b.scheduler, "demo", Decimal(1))
+    with operating(b.url, monkeypatch):
+        client = server()
+        (run,) = client.launch(
+            Job(command="true", experiment="demo", max_hours=1, max_usd=Decimal(1)), rent="l4"
+        )
+        client.cancel(run)
+        b.run(1)
+        outage = iter([ConnectionRefusedError(61, "Connection refused")] * 2)
+
+        def unreachable(*args: object, **kwargs: object) -> dict[str, object]:
+            for error in outage:
+                raise error
+            return operator_request(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(client_module, "operator_request", unreachable)
+        monkeypatch.setattr(client_module, "time", SimpleNamespace(sleep=lambda seconds: None))
+        (status,) = client.wait(run)
+    assert status.done
+    assert capsys.readouterr().err.count("still waiting") == 1

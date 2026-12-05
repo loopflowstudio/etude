@@ -174,6 +174,17 @@ def advance(
     )
     # A training selection or resume is a pass over those runs alone.
     evaluate = job is None and seed is None and not resume and until is None
+    # A run on a pool without storage keeps its records on its host; evaluation from
+    # elsewhere sees none of its checkpoints, so say so rather than find nothing to play.
+    elsewhere = [run.address for run in state.runs if run.ended and run.stored is None]
+    if evaluate and experiment.eval is not None and elsewhere:
+        print(
+            f"{experiment.name}: {', '.join(elsewhere)} ended without records in this source; "
+            "its checkpoints cannot be evaluated from here\n"
+            "  fix: pass --source with its host's track ($ETUDE_HOME/machine/track on a "
+            "joined host), or give its pool storage",
+            flush=True,
+        )
     new: list[RunRequest] = []
     requests: list[RunRequest] = []
     refused: list[str] = []

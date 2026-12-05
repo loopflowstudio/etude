@@ -59,12 +59,14 @@ def _marks(chosen: Target, name: str) -> str:
 
 
 def show_pools(pools: Sequence[Pool], machines: Sequence[MachineStatus], chosen: Target) -> None:
-    """One line per pool: the machines you own in it."""
+    """One line per pool: the machines you own in it and where its runs keep their files."""
     for each in pools:
         owned = ", ".join(m.machine.name for m in machines if m.machine.pool == each.name)
         marks = _marks(chosen, each.name) + (" (off)" if each.off else "")
         slots = f"; {each.slots} runs at once on each" if each.slots > 1 else ""
-        print(each.name, (owned or "no machines") + slots + marks, sep="  ")
+        # Without storage a run's checkpoints stay on the machine that wrote them.
+        kept = f"; stores to {each.storage}" if each.storage else "; files stay on each machine"
+        print(each.name, (owned or "no machines") + slots + kept + marks, sep="  ")
 
 
 def show_ondemands(

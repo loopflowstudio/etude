@@ -675,10 +675,10 @@ def test_a_run_from_a_commit_runs_in_a_pod_and_continues_in_another(
     assert {"packet.json", "bootstrap.json", "inbox.json", "receipt.json"} <= set(keys)
     assert {"out/ended", "out/worker-log.json"} <= set(keys)
     # Everything about the run is in its own folder, whichever machine wrote it.
-    attempt = c.scheduler.attempts(second)[0].id
+    attempt_id = c.scheduler.attempts(second)[0].id
     folder = f"etude/t/{second}/"
     keys = [k.removeprefix(folder) for k in c.storage.objects if k.startswith(folder)]
-    assert {f"attempts/{attempt}.json", log_piece(attempt_log(attempt), 0)} <= set(keys)
+    assert {f"attempts/{attempt_id}.json", log_piece(attempt_log(attempt_id), 0)} <= set(keys)
     assert {"run.json", "checkpoints/steps-7.json", "checkpoints/steps-7.pt"} <= set(keys)
 
 

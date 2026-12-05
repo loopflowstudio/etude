@@ -13,6 +13,7 @@ import hmac
 import json
 import os
 import re
+import socket
 import ssl
 import time
 from collections.abc import Callable, Iterator, Mapping
@@ -773,5 +774,9 @@ def _response(
     except HTTPException as error:
         # Protocol errors may quote arbitrary bytes from the peer.
         raise OSError(f"Invalid HTTP response from Etude Server: {type(error).__name__}") from None
+    except (ConnectionError, socket.gaierror) as error:
+        # Still an OSError, so callers that ride out an outage keep doing so.
+        reason = error.strerror or type(error).__name__
+        raise ConnectionError(f"cannot reach Etude Server at ETUDE_SERVER_URL: {reason}") from None
     finally:
         client.close()

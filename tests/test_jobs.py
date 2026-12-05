@@ -287,6 +287,59 @@ def training_jobs(python: str) -> Job:
     assert (tracked / record.id / "out/final.txt").read_text() == "7"
 
 
+def test_a_launch_names_trained_runs_whose_checkpoints_stay_on_a_storageless_pool(
+    tmp_path: Path,
+    job_python: str,
+    capsys: pytest.CaptureFixture[str],
+    joined_pool: Served,
+) -> None:
+    repo = checkout(
+        tmp_path / "lab",
+        {
+            "kept_train.py": """
+from pydantic import BaseModel
+from etude.records import Clock
+from etude.train.tracking import track
+
+class Config(BaseModel):
+    value: int = 7
+
+def train(config: Config) -> None:
+    with track(clocks=[Clock(name='updates', kind='step', meaning='optimizer updates')], strict=True) as run:
+        saved = run.out / "final.txt"
+        saved.write_text(str(config.value))
+        run.checkpoint(saved, updates=1)
+""",
+            "kept.py": """
+from etude.eval.records import Code
+from etude.jobs import EvalJob, ExperimentState, TrainingJob
+from etude.spec import Runtime
+from kept_train import Config, train
+from tests.eval.games import play
+
+def training_jobs(python: str) -> TrainingJob[Config]:
+    return TrainingJob(name="base", train=train, config=Config(), max_hours=0.01, max_attempts=1,
+                       runtime=Runtime(python=python))
+
+def eval_jobs(state: ExperimentState) -> EvalJob:
+    return EvalJob(play=play, checkpoints=state.checkpoints, vs=Code(name="fair"), games=1,
+                   max_hours=0.01)
+""",
+        },
+    )
+    file = str(repo / "kept.py")
+    assert main(["launch", file, "--python", job_python, "--source", str(tmp_path / "laptop")]) == 0
+    (record,) = joined_pool.scheduler.runs()
+    (status,) = client.wait(record.id, every=0.05, timeout=30)
+    assert status.outcome == "succeeded", job_text(client.logs(run=record.id))
+    capsys.readouterr()
+    # The checkpoint stayed on the host: the laptop says why it evaluates nothing.
+    assert main(["launch", file, "--python", job_python, "--source", str(tmp_path / "laptop")]) == 0
+    said = capsys.readouterr().out
+    assert f"{record.id} ended without records in this source" in said
+    assert "eval kept: nothing to play" in said
+
+
 @pytest.mark.filterwarnings("ignore:Pydantic serializer warnings")
 @pytest.mark.parametrize(
     ("config", "refusal"),

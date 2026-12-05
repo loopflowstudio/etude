@@ -134,6 +134,12 @@ ETUDE_SERVER_URL="$ETUDE_SERVER_URL" uv run etude machine join --token "$join_to
 uv run etude run examples/prototype.py --pool mini
 ```
 
+A pool without storage keeps each run's checkpoints on the machine that trained
+it, so your laptop can launch training but cannot see what to evaluate. Either
+give the pool storage (`etude pool add mini --storage west`) or run the same
+command on the joined machine with `--source "$ETUDE_HOME/machine/track"`; its
+evals are then placed on that machine.
+
 If you've synced the compact local run to the delivery bucket, seed 0 can
 reuse that run by job name and seed. A fresh launched run trains at
 `prototype/prototype@0`. Fetch its checkpoint from a storage-backed run (using

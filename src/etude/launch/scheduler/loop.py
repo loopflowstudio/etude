@@ -1892,10 +1892,10 @@ class Scheduler:
             return False
         try:
             self._store.record_provider_id(session, provider_id)
-            self._diagnose("machine create", "machine confirmed", session=session.id)
-            self._creation_facts(
-                self._store.session(session.id), now, self._store.rental_for(session)
-            )
+            rental = self._store.rental_for(session)
+            said = "machine confirmed" if rental is not None else "session started"
+            self._diagnose("machine create", said, session=session.id)
+            self._creation_facts(self._store.session(session.id), now, rental)
         except Stale:
             pass  # another process already found the rental by its identity
         return False
@@ -2395,17 +2395,19 @@ class Scheduler:
                 # An end can take another tick. Never place work on a retiring session.
                 self._store.record_finish(session, self._clock())
                 session = self._store.session(session.id)
+            # An owned machine stays; only its session ends. Its provider id is the session's.
+            what = "session end" if session.provider_id == session.id else "machine deletion"
             try:
                 gone = service.end(session.id)
             except Exception as error:
-                self._diagnose("cleanup", "machine deletion unconfirmed", error, session=session.id)
+                self._diagnose("cleanup", f"{what} unconfirmed", error, session=session.id)
                 self._final_logs(session)
                 raise
             if gone is None:
-                self._diagnose("cleanup", "machine deletion unconfirmed", session=session.id)
+                self._diagnose("cleanup", f"{what} unconfirmed", session=session.id)
                 return
             self._store.confirm_ended(session, gone)
-            self._diagnose("cleanup", "machine deletion confirmed", session=session.id)
+            self._diagnose("cleanup", f"{what} confirmed", session=session.id)
         # Nothing more will be written. Take what the journal holds now and
         # settle any attempt still open.
         self._final_logs(session)
