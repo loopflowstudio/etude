@@ -14,6 +14,7 @@ import typer
 from etude.launch.commands import Kind, ProviderKind, kind
 
 if TYPE_CHECKING:
+    from etude.launch.client import ServerClient
     from etude.launch.scheduler.loop import Scheduler
 
 # Entry points import only the command being run (AGENTS.md): help must not load
@@ -30,6 +31,13 @@ def _writable() -> Scheduler:
     from etude.launch.client import writable
 
     return writable()
+
+
+def _launcher(*, write: bool = False) -> ServerClient | Scheduler:
+    """Etude Server when configured, else the launcher under ETUDE_HOME until it goes."""
+    from etude.launch.client import ServerClient
+
+    return ServerClient.configured() or (_writable() if write else default())
 
 
 def _app(*, help: str | None = None, invoke_without_command: bool = False) -> typer.Typer:
@@ -277,7 +285,7 @@ def rent(
 
     scheduler = default()
     scheduler.rent(ondemand, hours, Decimal(max_usd) if max_usd else None)
-    show_machines(scheduler, ended=False)
+    show_machines(scheduler.machine_statuses())
 
 
 @app.command()
@@ -286,29 +294,45 @@ def terminate(
     machine: Annotated[str, typer.Argument(help="rented machine to delete")],
 ) -> None:
     """End a rented machine's window now. Refused while a run is on it."""
-    from etude.launch.listing import show_machines
-
-    scheduler = default()
-    scheduler.terminate(machine)
-    show_machines(scheduler, ended=False)
+    _launcher().terminate(machine)
+    machines()
 
 
 @app.command()
 @kind(Kind.read)
 def pools() -> None:
     """List pools: the machines you own in each, and the default."""
+    from etude.launch.client import ServerClient
     from etude.launch.listing import show_pools
 
-    show_pools(default())
+    launcher = _launcher()
+    if isinstance(launcher, ServerClient):
+        overview = launcher.overview()
+        show_pools(overview.pools, overview.machines, overview.default_target)
+    else:
+        show_pools(launcher.pools(), launcher.machine_statuses(), launcher.default_target())
 
 
 @app.command()
 @kind(Kind.read)
 def ondemands() -> None:
     """List on-demands: what each rents, its budget and its machines now."""
+    from etude.launch.client import ServerClient
     from etude.launch.listing import show_ondemands
 
-    show_ondemands(default())
+    launcher = _launcher()
+    if isinstance(launcher, ServerClient):
+        # Web holds no provider driver, so it cannot say what ends a rental.
+        overview = launcher.overview()
+        show_ondemands(overview.ondemands, overview.machines, overview.default_target, {})
+    else:
+        demands = launcher.ondemands()
+        show_ondemands(
+            demands,
+            launcher.machine_statuses(),
+            launcher.default_target(),
+            {each.name: launcher.safeguards(each.name) for each in demands},
+        )
 
 
 @app.command()
@@ -316,11 +340,13 @@ def ondemands() -> None:
 def limits() -> None:
     """List experiment spending limits and committed totals from the database."""
     from etude.launch import remote_controller
+    from etude.launch.client import ServerClient
 
-    scheduler = default()
-    for limit in scheduler.limits():
+    launcher = _launcher()
+    for limit in launcher.limits():
         print(f"{limit.experiment}  {limit.format_committed(show_limit=True)}")
-    remote_controller.show_freshness(scheduler)
+    if not isinstance(launcher, ServerClient):
+        remote_controller.show_freshness(launcher)
 
 
 @limit_app.command("set")
@@ -336,7 +362,7 @@ def limit_set(
         amount = Decimal(max_usd)
     except InvalidOperation:
         raise LauncherError("--max-usd must be a dollar amount") from None
-    limit = _writable().set_limit(experiment, amount)
+    limit = _launcher(write=True).set_limit(experiment, amount)
     print(f"{experiment}  limited to {limit.format_usd(limit.max_usd)}; {limit.format_committed()}")
 
 
@@ -344,7 +370,7 @@ def limit_set(
 @kind(Kind.ask)
 def limit_unset(experiment: Annotated[str, typer.Argument(help="the experiment label")]) -> None:
     """Remove the stored spending limit for an experiment label."""
-    default().unset_limit(experiment)
+    _launcher().unset_limit(experiment)
     print(f"{experiment}  no spending limit")
 
 
@@ -371,9 +397,19 @@ def choose_default(
     ] = None,
 ) -> None:
     """Choose where runs go when a launch names neither --pool nor --rent."""
-    scheduler = default()
-    scheduler.set_default(pool, rent=rent)
-    chosen = scheduler.default_target()
+    from etude.errors import LauncherError
+    from etude.launch.client import ServerClient
+    from etude.launch.records import Target
+
+    if pool is None and rent is None:
+        raise LauncherError("a default needs a pool, an on-demand or both")
+    launcher = _launcher()
+    if isinstance(launcher, ServerClient):
+        launcher.set_default(Target(pool=pool, rent=rent))
+        chosen = launcher.overview().default_target
+    else:
+        launcher.set_default(pool, rent=rent)
+        chosen = launcher.default_target()
     print("default:", f"pool {chosen.pool or 'none'},", f"rent {chosen.rent or 'none'}")
 
 
@@ -385,16 +421,29 @@ def machines(
     ] = False,
 ) -> None:
     """List machines: added ones, and rented ones with their window and cost."""
+    from etude.launch.client import ServerClient
     from etude.launch.listing import show_machines
 
-    show_machines(default(), ended=all)
+    launcher = _launcher()
+    if isinstance(launcher, ServerClient):
+        show_machines(launcher.machines(ended=all).machines)
+    else:
+        show_machines(launcher.machine_statuses(ended=all))
 
 
 @app.command()
 @kind(Kind.read)
 def providers() -> None:
     """List the accounts that supply machines."""
-    for known in default().providers():
+    from etude.launch.client import ServerClient
+
+    launcher = _launcher()
+    known_providers = (
+        launcher.overview().providers
+        if isinstance(launcher, ServerClient)
+        else launcher.providers()
+    )
+    for known in known_providers:
         parts = [known.name, known.kind, f"storage {known.storage}"]
         if known.unit != "usd":
             rate = Decimal(0) if known.usd_per_unit is None else known.usd_per_unit
@@ -435,7 +484,7 @@ def provider_set(
         )
     except ValidationError as error:
         raise typer.BadParameter(error.errors()[0]["msg"].removeprefix("Value error, ")) from None
-    _writable().set_provider(account)
+    _launcher(write=True).set_provider(account)
     providers()
 
 
@@ -443,7 +492,13 @@ def provider_set(
 @kind(Kind.read)
 def storages() -> None:
     """List the places in buckets where records are kept."""
-    for place in default().storages():
+    from etude.launch.client import ServerClient
+
+    launcher = _launcher()
+    places = (
+        launcher.overview().storages if isinstance(launcher, ServerClient) else launcher.storages()
+    )
+    for place in places:
         print(place.name, place.uri, place.region or "-", sep="  ")
 
 
@@ -468,7 +523,7 @@ def storage_add(
         place = Storage(name=name, bucket=bucket, prefix=prefix, provider=provider, region=region)
     except ValidationError as error:
         raise typer.BadParameter(error.errors()[0]["msg"].removeprefix("Value error, ")) from None
-    _writable().add_storage(place)
+    _launcher(write=True).add_storage(place)
     storages()
 
 
@@ -502,7 +557,7 @@ def pool_add(
     """Add a pool: a named set of machines you own that runs are sent to."""
     from etude.launch.records import Pool
 
-    _writable().add_pool(
+    _launcher(write=True).add_pool(
         Pool(
             name=name,
             startup_seconds=startup_seconds or None,
@@ -518,7 +573,7 @@ def pool_add(
 @kind(Kind.ask)
 def pool_startup(name: str, seconds: StartupSeconds = 0) -> None:
     """Change the startup allowance for a pool's future sessions."""
-    default().set_startup(name, seconds or None)
+    _launcher().set_startup(name, seconds or None)
     pools()
 
 
@@ -559,7 +614,7 @@ def ondemand_add(
     """Add an on-demand: a machine template to rent and a budget for renting it."""
     from etude.launch.records import Image, MachineTemplate, OnDemand
 
-    _writable().add_ondemand(
+    _launcher(write=True).add_ondemand(
         OnDemand(
             name=name,
             template=MachineTemplate(
@@ -589,7 +644,7 @@ def ondemand_add(
 @kind(Kind.ask)
 def ondemand_max(name: str, maximum: int) -> None:
     """Change how many machines an on-demand may rent at once. Zero means only by hand."""
-    default().set_ondemand_max(name, maximum)
+    _launcher().set_ondemand_max(name, maximum)
     ondemands()
 
 
@@ -597,7 +652,7 @@ def ondemand_max(name: str, maximum: int) -> None:
 @kind(Kind.ask)
 def ondemand_startup(name: str, seconds: RentalStartupSeconds = 0) -> None:
     """Change the startup reserve and cutoff for an on-demand's future machines."""
-    default().set_startup(name, seconds or None)
+    _launcher().set_startup(name, seconds or None)
     ondemands()
 
 
@@ -619,7 +674,7 @@ def ondemand_image(
         if "@sha256:" in image
         else resolve_image(image, timeout=timeout or None)
     )
-    default().set_ondemand_image(name, selected)
+    _launcher().set_ondemand_image(name, selected)
     print(selected.model_dump_json())
 
 
@@ -627,7 +682,7 @@ def ondemand_image(
 @kind(Kind.ask)
 def pool_off(name: str) -> None:
     """Stop sending new runs to a pool. What it holds finishes."""
-    default().turn_pool(name, off=True)
+    _launcher().turn_pool(name, off=True)
     pools()
 
 
@@ -635,7 +690,7 @@ def pool_off(name: str) -> None:
 @kind(Kind.ask)
 def pool_on(name: str) -> None:
     """Send new runs to a pool again."""
-    default().turn_pool(name, off=False)
+    _launcher().turn_pool(name, off=False)
     pools()
 
 

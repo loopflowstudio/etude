@@ -728,7 +728,7 @@ def test_machines_and_status_show_the_hardware_rented(
     assert status.outcome == "succeeded"
     capsys.readouterr()
     show_runs(c.scheduler, [one])
-    show_machines(c.scheduler, ended=True)
+    show_machines(c.scheduler.machine_statuses(ended=True))
     run_line, machine_line = capsys.readouterr().out.splitlines()
     assert f"machine {status.machine} ({shown})" in run_line
     # `wait` returned, so the rented machine is already confirmed deleted.

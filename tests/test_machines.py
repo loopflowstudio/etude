@@ -1408,3 +1408,66 @@ def test_thin_client_launches_cancels_waits_and_reads_limits(
             client.wait(later, every=0.01, timeout=0.05)
         with pytest.raises(LauncherError, match="one experiment"):
             client.launch([greet, greet.model_copy(update={"experiment": "other"})], "mini")
+
+
+def test_thin_cli_configures_and_lists_through_etude_server(
+    postgres: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        requests: list[str] = []
+        exchange = push._response
+
+        def counted(
+            method: OperatorMethod, origin: str, token: str, route: str, *rest: Any
+        ) -> AbstractContextManager[HTTPResponse]:
+            requests.append(f"{method} {route}")
+            return exchange(method, origin, token, route, *rest)
+
+        monkeypatch.setattr(push, "_response", counted)
+        storage = ["--bucket", "b", "--prefix", "p", "--provider", "r2"]
+        assert main(["storage", "add", "records", *storage]) == 0
+        assert main(["provider", "set", "rp", "--kind", "runpod", "--storage", "records"]) == 0
+        assert main(["ondemand", "add", "l4", "--provider", "rp", "--gpu", "L4"]) == 0
+        assert main(["ondemand", "max", "l4", "3"]) == 0
+        assert main(["pool", "startup", "mini", "--seconds", "30"]) == 0
+        assert main(["pool", "off", "mini"]) == 0
+        assert main(["default", "--pool", "mini"]) == 0
+        assert main(["limit", "set", "demo", "--max-usd", "2"]) == 0
+        assert main(["machines"]) == 0
+        out = capsys.readouterr().out
+        assert "records  r2://b/p  -" in out
+        assert "l4  L4 on rp; up to 3 at once; records in records\n" in out
+        assert "mini  mini-host (off)\n" in out
+        assert "default: pool mini, rent none\n" in out
+        assert "demo  limited to $2.00" in out
+        assert out.endswith("mini-host  mini  unavailable, owned, $0.00 committed, never expires\n")
+
+        (stored,) = pool.scheduler.pools()
+        assert (stored.off, stored.startup_seconds) == (True, 30)
+        assert pool.scheduler.ondemands()[0].max_machines == 3
+        status = "GET /api/status"
+        assert requests == [
+            "PUT /api/storages/records",
+            status,
+            "PUT /api/providers/rp",
+            status,
+            "PUT /api/ondemands/l4",
+            status,
+            status,
+            "PUT /api/ondemands/l4",
+            status,
+            status,
+            "PUT /api/pools/mini",
+            status,
+            status,
+            "PUT /api/pools/mini",
+            status,
+            "PUT /api/default",
+            status,
+            "PUT /api/limits/demo",
+            "GET /api/limits?experiment=demo",
+            "GET /api/machines",
+        ]

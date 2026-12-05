@@ -736,7 +736,7 @@ def test_colab_scheduler_lifecycle_updates_cap_and_displays_cu_and_usd(
     assert attempt.limit_seconds == 9000
     assert attempt.limit_kind == "over_budget"
 
-    show_machines(scheduler, ended=False)
+    show_machines(scheduler.machine_statuses(ended=False))
     listed = capsys.readouterr().out
     assert machines[0].name in listed and "CU (" in listed and "L4" in listed
 
@@ -1107,7 +1107,7 @@ def test_colab_manual_rent_respects_max_usd_and_terminate(
     vm_deadline = datetime.fromisoformat(env["ETUDE_DEADLINE"])
     assert abs((vm_deadline - cost.rental.deadline).total_seconds()) < 1.0
 
-    show_machines(scheduler, ended=False)
+    show_machines(scheduler.machine_statuses(ended=False))
     out = capsys.readouterr().out
     assert machine_name in out and "L4" in out and "CU (" in out
     assert colab.counts["POST /tun/m/assign"] == 1
@@ -1270,7 +1270,7 @@ def test_unobserved_burn_rate_reports_unobserved_instead_of_zero_usd(
     assert (
         cost.rental.deadline - scheduler.session(attempt.session).planned_at
     ).total_seconds() == GRANT_LIMIT
-    show_machines(scheduler, ended=False)
+    show_machines(scheduler.machine_statuses(ended=False))
     assert "CU rate unobserved" in capsys.readouterr().out
 
 

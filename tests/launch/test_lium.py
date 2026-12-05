@@ -1111,7 +1111,7 @@ def test_unreadable_created_pod_is_recorded_and_deleted_by_identity(
             and "Lium reply is missing valid required fields" in d.message
             for d in scheduler.diagnostics(machine=name)
         )
-        show_machines(scheduler, ended=False)
+        show_machines(scheduler.machine_statuses(ended=False))
         assert "starting" in capsys.readouterr().out
         if terminate:
             assert scheduler.terminate(name).deleted_at is not None
@@ -1120,7 +1120,7 @@ def test_unreadable_created_pod_is_recorded_and_deleted_by_identity(
             scheduler.tick()
         assert store.rented_session(name).ended_at is not None
         assert store.machine(name).deleted_at is not None
-        show_machines(scheduler, ended=True)
+        show_machines(scheduler.machine_statuses(ended=True))
         listing = capsys.readouterr().out
         assert name in listing and "deleted" in listing and "ended" in listing
         assert market.pod is None and not starts
@@ -1241,7 +1241,7 @@ def test_lost_create_with_no_pod_settles_rental_after_provider_timer(
         assert settled.refused_at == settles and settled.provider_id is None
         assert session.id not in {s.id for s in store.unsettled_sessions()}
         assert scheduler.rentals()[0].usd == 0
-        show_machines(scheduler, ended=True)
+        show_machines(scheduler.machine_statuses(ended=True))
         assert (
             f"unavailable, nothing rented {settles:%Y-%m-%d %H:%M} UTC" in capsys.readouterr().out
         )

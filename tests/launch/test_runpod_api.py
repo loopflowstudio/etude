@@ -329,7 +329,7 @@ def test_deleted_runpod_bill_settles_and_stops_polling(
         for hour in poll_hours[:-1]:
             b.clock.now = day + timedelta(hours=hour)
             b.scheduler.bill()
-            show_machines(b.scheduler, ended=True)
+            show_machines(b.scheduler.machine_statuses(ended=True))
             assert "~" in capsys.readouterr().out
             assert counted.snapshot() == Counts(provider=1)
             counted.reset()
@@ -341,7 +341,7 @@ def test_deleted_runpod_bill_settles_and_stops_polling(
         assert cost.usd == cost.rental.billed_usd == usd
         assert cost.rental.billed_through == day + timedelta(hours=through_hour)
         assert not cost.estimated
-        show_machines(b.scheduler, ended=True)
+        show_machines(b.scheduler.machine_statuses(ended=True))
         assert capsys.readouterr().out.rstrip().endswith(f"${usd:.4f} billed")
         assert counted.snapshot() == Counts(provider=1)
 

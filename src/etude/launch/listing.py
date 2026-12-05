@@ -1,7 +1,7 @@
 """Print runs the way every command and the controller lists them."""
 
 import os
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from decimal import Decimal
 
 from etude.identity import run_address
@@ -10,9 +10,12 @@ from etude.launch.records import (
     HourlyRate,
     Machine,
     MachineStatus,
+    OnDemand,
+    Pool,
     Quote,
     Spend,
     Status,
+    Target,
 )
 from etude.launch.remote_controller import PythonClient
 from etude.launch.scheduler.loop import Scheduler
@@ -85,23 +88,31 @@ def _machine_name(machine: Machine) -> str:
     return _here() if machine.kind == "local" else machine.name
 
 
-def _marks(scheduler: Scheduler, name: str) -> str:
-    chosen = scheduler.default_target()
+def _marks(chosen: Target, name: str) -> str:
     return " (default)" if name in (chosen.pool, chosen.rent) else ""
 
 
-def show_pools(scheduler: Scheduler) -> None:
+def show_pools(pools: Sequence[Pool], machines: Sequence[MachineStatus], chosen: Target) -> None:
     """One line per pool: the machines you own in it."""
-    for each in scheduler.pools():
-        owned = ", ".join(_machine_name(m) for m in scheduler.machines(each.name))
-        marks = _marks(scheduler, each.name) + (" (off)" if each.off else "")
+    for each in pools:
+        owned = ", ".join(_machine_name(m.machine) for m in machines if m.machine.pool == each.name)
+        marks = _marks(chosen, each.name) + (" (off)" if each.off else "")
         slots = f"; {each.slots} runs at once on each" if each.slots > 1 else ""
         print(each.name, (owned or "no machines") + slots + marks, sep="  ")
 
 
-def show_ondemands(scheduler: Scheduler) -> None:
-    """One line per on-demand: what it rents, its budget and the machines it holds now."""
-    for each in scheduler.ondemands():
+def show_ondemands(
+    ondemands: Sequence[OnDemand],
+    machines: Sequence[MachineStatus],
+    chosen: Target,
+    safeguards: Mapping[str, Sequence[str]],
+) -> None:
+    """One line per on-demand: what it rents, its budget and the machines it holds now.
+
+    `safeguards` names what ends each on-demand's machines; an on-demand absent from it
+    prints none, since only the process holding its provider driver knows them.
+    """
+    for each in ondemands:
         template = each.template
         kind = template.gpu or "CPU"
         if template.vcpus or template.memory_gb:
@@ -115,13 +126,16 @@ def show_ondemands(scheduler: Scheduler) -> None:
         parts = [f"{kind} on {source}", f"up to {each.max_machines} at once{ceiling}"]
         if each.slots > 1:
             parts.append(f"{each.slots} runs at once on each")
-        rented = [m.name for m in scheduler.machines(each.name) if m.held]
+        rented = [
+            m.machine.name for m in machines if m.machine.ondemand == each.name and m.machine.held
+        ]
         if rented:
             parts.append("rented: " + ", ".join(rented))
-        parts.append("safeguards: " + ", ".join(scheduler.safeguards(each.name)))
+        if each.name in safeguards:
+            parts.append("safeguards: " + ", ".join(safeguards[each.name]))
         if each.storage:
             parts.append(f"records in {each.storage}")
-        print(each.name, "; ".join(parts) + _marks(scheduler, each.name), sep="  ")
+        print(each.name, "; ".join(parts) + _marks(chosen, each.name), sep="  ")
 
 
 def _describe_machine(status: MachineStatus) -> str:
@@ -165,8 +179,8 @@ def _machine_warning(status: MachineStatus) -> str | None:
     return None
 
 
-def show_machines(scheduler: Scheduler, *, ended: bool) -> None:
-    for status in scheduler.machine_statuses(ended=ended):
+def show_machines(statuses: Sequence[MachineStatus]) -> None:
+    for status in statuses:
         print(status.machine.name, status.machine.supply, _describe_machine(status), sep="  ")
         if warning := _machine_warning(status):
             print(warning)

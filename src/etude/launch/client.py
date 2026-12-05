@@ -23,6 +23,7 @@ import time
 from base64 import b64encode
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from functools import cache, partial
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -51,10 +52,12 @@ from etude.launch.provisioner.providers.vast.api import VastAPI
 from etude.launch.provisioner.providers.vast.machines import VastMachines
 from etude.launch.records import (
     ExperimentLimit,
+    Image,
     LogSnapshot,
     Machine,
     MachineTemplate,
     OnDemand,
+    Pool,
     Provider,
     Quote,
     RunObservation,
@@ -81,6 +84,7 @@ from etude.launch.schemas import (
     MachineStatuses,
     ObservationRequest,
     QuoteRequest,
+    TerminationRequest,
 )
 from etude.launch.source import freeze, source_archive
 from etude.launch.ssh import SSH, SSHJournal, SSHStart
@@ -88,7 +92,7 @@ from etude.launch.storage.bucket import BucketJournal
 from etude.launch.usage import Usage
 from etude.push import ExperimentCapture, ServerSigner, operator_request
 from etude.s3 import Bucket, open_bucket
-from etude.spec import Job, RunRequest, expand_runs
+from etude.spec import Job, Record, RunRequest, expand_runs
 from etude.transport import HTTPReply, Send, observe, send_http
 
 if TYPE_CHECKING:
@@ -448,6 +452,83 @@ class ServerClient:
     def turn_machine(self, name: str, *, off: bool) -> None:
         path = f"/api/machines/{quote_path(name, safe='')}/{'off' if off else 'on'}"
         operator_request(self.signer, "POST", path)
+
+    def terminate(self, machine: str) -> TerminationRequest:
+        path = f"/api/machines/{quote_path(machine, safe='')}/terminate"
+        return TerminationRequest.model_validate(operator_request(self.signer, "POST", path))
+
+    def _put(self, kind: str, name: str, body: Record) -> None:
+        # The route names the record; its body carries the rest.
+        fields = body.model_dump(mode="json", exclude={"name", "experiment"})
+        operator_request(
+            self.signer, "PUT", f"/api/{kind}/{quote_path(name, safe='')}", body=fields
+        )
+
+    def set_provider(self, provider: Provider) -> None:
+        self._put("providers", provider.name, provider)
+
+    def add_storage(self, storage: Storage) -> None:
+        """Record a storage; Etude Server refuses to change one that open sessions use."""
+        self._put("storages", storage.name, storage)
+
+    def add_pool(self, pool: Pool) -> None:
+        self._put("pools", pool.name, pool)
+
+    def add_ondemand(self, ondemand: OnDemand) -> None:
+        self._put("ondemands", ondemand.name, ondemand)
+
+    def set_limit(self, experiment: str, max_usd: Decimal) -> ExperimentLimit:
+        operator_request(
+            self.signer,
+            "PUT",
+            f"/api/limits/{quote_path(experiment, safe='')}",
+            body={"max_usd": str(max_usd)},
+        )
+        (limit,) = self.limits(experiment)
+        return limit
+
+    def _pool(self, name: str) -> Pool:
+        for pool in self.overview().pools:
+            if pool.name == name:
+                return pool
+        raise LauncherError(f"no pool named {name!r}")
+
+    def _ondemand(self, name: str) -> OnDemand:
+        for demand in self.overview().ondemands:
+            if demand.name == name:
+                return OnDemand.model_validate(
+                    demand.model_dump(include=set(OnDemand.model_fields))
+                )
+        raise LauncherError(f"no on-demand named {name!r}")
+
+    # Partial changes read the record and put it back whole: Etude Server's routes upsert.
+    def turn_pool(self, name: str, *, off: bool) -> None:
+        self.add_pool(self._pool(name).model_copy(update={"off": off}))
+
+    def set_startup(self, name: str, seconds: float | None) -> None:
+        overview = self.overview()
+        for pool in overview.pools:
+            if pool.name == name:
+                changed = {**pool.model_dump(), "startup_seconds": seconds}
+                return self.add_pool(Pool.model_validate(changed))
+        for demand in overview.ondemands:
+            if demand.name == name:
+                changed = {
+                    **demand.model_dump(include=set(OnDemand.model_fields)),
+                    "startup_seconds": seconds,
+                }
+                return self.add_ondemand(OnDemand.model_validate(changed))
+        raise LauncherError(f"no pool or on-demand named {name!r}")
+
+    def set_ondemand_max(self, name: str, maximum: int) -> None:
+        if maximum < 0:
+            raise LauncherError("an on-demand's machine limit must be zero or greater")
+        self.add_ondemand(self._ondemand(name).model_copy(update={"max_machines": maximum}))
+
+    def set_ondemand_image(self, name: str, image: Image) -> None:
+        demand = self._ondemand(name)
+        template = demand.template.model_copy(update={"image": image})
+        self.add_ondemand(demand.model_copy(update={"template": template}))
 
 
 def _experiment(runs: Sequence[RunRequest]) -> str:
