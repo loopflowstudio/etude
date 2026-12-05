@@ -2,14 +2,9 @@
 
 from __future__ import annotations
 
-import json
-import subprocess
-import sys
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
 
 import pytest
 
@@ -425,68 +420,6 @@ def test_session_does_not_create_a_launcher_database(
     assert main(["worker", str(directory)]) == 0
     assert (directory / "ended").exists()
     assert not (tmp_path / "launcher").exists()
-
-
-def test_bootstrap_session_carries_records_without_a_launcher(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "launcher"))
-    monkeypatch.delenv("RUNPOD_POD_ID", raising=False)
-    uploads: list[bytes] = []
-    bootstrap: bytes = b""
-
-    class BucketHandler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(bootstrap if self.path == "/bootstrap" else b'{"stop":[],"work":[]}')
-
-        def do_POST(self) -> None:
-            uploads.append(self.rfile.read(int(self.headers["Content-Length"])))
-            self.send_response(204)
-            self.end_headers()
-
-        def log_message(self, format: str, *args: object) -> None:
-            pass
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), BucketHandler)
-    url = f"http://127.0.0.1:{server.server_port}"
-    packet = Packet(
-        session="r", deadline=datetime.now(UTC) + timedelta(seconds=10), work=(), kept=False
-    )
-    bootstrap = json.dumps(
-        {
-            "packet": packet.model_dump(mode="json"),
-            "fetch": {},
-            "inbox_url": url + "/inbox",
-            "out": {"prefix": "out/", "form": {"url": url + "/upload", "fields": {}}},
-        }
-    ).encode()
-    thread = Thread(target=server.serve_forever)
-    thread.start()
-    try:
-        monkeypatch.setenv("ETUDE_BOOTSTRAP_URL", url + "/bootstrap")
-        done = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "etude",
-                "worker",
-                "--root",
-                str(tmp_path / "sessions"),
-            ],
-            capture_output=True,
-            timeout=15,
-        )
-        assert done.returncode == 0, done.stderr
-        assert (tmp_path / "sessions/r/ended").exists()
-        assert any(b"out/receipt" in upload for upload in uploads)
-        assert any(b"out/ended" in upload for upload in uploads)
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join()
 
 
 def test_a_job_file_takes_parameters_and_records_them_on_each_run(

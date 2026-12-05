@@ -43,7 +43,7 @@ def write(path: Path, text: str) -> None:
 
 
 def append_usage(session: Path, raw: str) -> None:
-    """Keep one transfer in the session's usage journal, which its courier delivers.
+    """Keep one transfer in the session's usage journal, which the host reports.
 
     The courier and the session's attempts both append; each line is written whole.
     """

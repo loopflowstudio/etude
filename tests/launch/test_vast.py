@@ -7,7 +7,6 @@ import hashlib
 import io
 import json
 import lzma
-import sys
 import threading
 import zipfile
 from collections import Counter
@@ -27,7 +26,6 @@ from etude.launch.executor import Executor, ProviderService
 from etude.launch.listing import show_availability
 from etude.launch.provisioner.machines import MachineRequest
 from etude.launch.provisioner.providers.bootstrap import guard
-from etude.launch.provisioner.providers.cleanup import command
 from etude.launch.provisioner.providers.vast.api import Create, Instance, VastAPI
 from etude.launch.provisioner.providers.vast.instance import GuardianAPI
 from etude.launch.provisioner.providers.vast.machines import OUTAGE_SECONDS, Outage, VastMachines
@@ -35,20 +33,29 @@ from etude.launch.records import (
     GPU,
     STOCK_IMAGE,
     Availability,
-    BootstrapLinks,
     MachineTemplate,
     OnDemand,
     Provider,
 )
 from etude.launch.records import Storage as Place
 from etude.launch.scheduler.loop import Scheduler
-from etude.launch.storage.bucket import BucketJournal
-from etude.launch.worker.courier import run as run_courier
+from etude.launch.storage.bucket import BucketStorage
 from etude.s3 import Bucket
 from etude.server.control import PostgresLauncherStore
+from etude.server.journal import PostgresJournal
 from etude.spec import Job
 from etude.transport import HTTPReply
-from tests.launch.fake import Clock, claimed_session, open_store, quote_runs, stage_archives, submit
+from tests.launch.fake import (
+    Clock,
+    claimed_session,
+    drive_courier,
+    fixture_join,
+    fixture_journal,
+    open_store,
+    quote_runs,
+    stage_archives,
+    submit,
+)
 from tests.launch.test_runpod_machines import Storage, released, repository, until
 from tests.postgres import fresh_database
 
@@ -161,7 +168,14 @@ def machines(
     bucket = Bucket(
         "journal", "us-west-2", Keys(access_key="fixture", secret_key="fixture"), storage
     )
-    return VastMachines(template, VastAPI("fixture-account-key", market), bucket, "test", now)
+    return VastMachines(
+        template,
+        VastAPI("fixture-account-key", market),
+        bucket,
+        "test",
+        issue_join=fixture_join,
+        now=now,
+    )
 
 
 def request() -> MachineRequest:
@@ -169,11 +183,6 @@ def request() -> MachineRequest:
         session="session",
         deadline=datetime.now(UTC) + timedelta(minutes=5),
         cap_usd=Decimal(1),
-        bootstrap=BootstrapLinks(
-            url="https://fixture/bootstrap",
-            log_url="https://fixture/log",
-            worker_log_url="https://fixture/worker",
-        ),
     )
 
 
@@ -238,16 +247,18 @@ def test_spot_availability_prints_the_bid_and_disk_rate_as_a_price(
 
 def test_rental_keeps_identity_and_package_without_account_credentials() -> None:
     market, storage = Marketplace(), Storage()
-    machine = machines(market, storage)
-    machine.offer()
     # AWS session credentials add the same large token to each signed URL.
     token = base64.urlsafe_b64encode(hashlib.shake_256(b"session token").digest(1450)).decode()
-    links = BootstrapLinks(
-        url=f"https://fixture/bootstrap?token={token}",
-        log_url=f"https://fixture/log?token={token}",
-        worker_log_url=f"https://fixture/worker?token={token}",
+    bucket = Bucket(
+        "journal",
+        "us-west-2",
+        Keys(access_key="fixture", secret_key="fixture", session_token=token),
+        storage,
     )
-    rental = request().model_copy(update={"bootstrap": links})
+    machine = VastMachines(
+        TEMPLATE, VastAPI("fixture-account-key", market), bucket, "test", issue_join=fixture_join
+    )
+    rental = request()
     allocation = machine.create(rental)
     assert allocation.id == "12" and allocation.usd_per_hour == Decimal("0.6")
     assert isinstance(allocation.hardware, GPU) and allocation.hardware.id == "RTX 4090"
@@ -261,7 +272,9 @@ def test_rental_keeps_identity_and_package_without_account_credentials() -> None
     assert "fixture-account-key" not in created.model_dump_json()
     assert len(json.dumps(created.env)) < 32_000
     env = market.boot_environment()
-    assert env["ETUDE_BOOTSTRAP_URL"] == links.url
+    assert len(env["ETUDE_PACKAGE_URL"]) > 2000
+    assert len(env["ETUDE_BOOTSTRAP_LOG_URL"]) > 2000
+    assert env["ETUDE_JOIN_TOKEN"] == "etudejoin_session"
     assert rental.deadline is not None
     assert env["ETUDE_DEADLINE"] == rental.deadline.isoformat()
     with zipfile.ZipFile(io.BytesIO(base64.b64decode(env["ETUDE_GUARDIAN"]))) as archive:
@@ -350,7 +363,9 @@ def _scheduler(
     place = Place(
         name="evidence", bucket="journal", prefix="test", provider="s3", region="us-west-2"
     )
-    executor = Executor(machines(market, storage), None, BucketJournal(place, bucket))
+    executor = Executor(
+        machines(market, storage), fixture_journal(store, BucketStorage(place, bucket))
+    )
     scheduler = Scheduler(
         store,
         {"vast": ProviderService(lambda held: executor, startup_seconds=60)},
@@ -511,18 +526,6 @@ def test_guardian_shortens_budget_and_deletes_after_caller_loss() -> None:
     assert market.counts == {"GET": 1, "DELETE": 1}
 
 
-def test_default_cleanup_uses_only_the_active_instance(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("RUNPOD_POD_ID", raising=False)
-    monkeypatch.setenv("CONTAINER_ID", "12")
-    monkeypatch.setenv("CONTAINER_API_KEY", "fixture")
-    assert command() == [
-        sys.executable,
-        "-m",
-        "etude.launch.provisioner.providers.vast.instance",
-        "delete",
-    ]
-
-
 @pytest.mark.parametrize("cancel", [False, True])
 def test_vast_cohort_uses_the_worker_and_retains_outputs_before_deletion(
     tmp_path: Path,
@@ -538,19 +541,13 @@ def test_vast_cohort_uses_the_worker_and_retains_outputs_before_deletion(
     worker: threading.Thread | None = None
     errors: list[Exception] = []
 
-    def delete() -> None:
-        market.instances.pop(12, None)
-
     def run_worker() -> None:
         assert market.created is not None
         try:
-            run_courier(
-                market.boot_environment()["ETUDE_BOOTSTRAP_URL"],
-                delete,
-                root=tmp_path / "instance",
-                send=storage,
-                every=0.05,
-            )
+            env = market.boot_environment()
+            service = scheduler._service(store.session(env["ETUDE_SESSION"]))
+            assert isinstance(service, Executor) and isinstance(service.journal, PostgresJournal)
+            drive_courier(service.journal, tmp_path / "instance", env, storage)
         except Exception as error:
             errors.append(error)
 

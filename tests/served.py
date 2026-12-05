@@ -105,7 +105,7 @@ def pool_scheduler(
         PostgresLauncherStore(db, owner="fixture"),
         {
             "joined": ProviderService(
-                lambda machine: Executor(OwnedMachine(), journal, journal), startup_seconds=0
+                lambda machine: Executor(OwnedMachine(), journal), startup_seconds=0
             )
         },
         sleep=sleep,

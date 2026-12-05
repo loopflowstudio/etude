@@ -714,8 +714,10 @@ job use separate environments. RunPod/Vast start commands, Lium's SSH start and
 the EC2/Lambda host script carry or fetch the same small standard-library
 bootstrap; no Etude files need to be present in the image. When
 `etude machine join --ephemeral` exits, `bootstrap.py` publishes final
-`bootstrap.log` (`CLOSED`) and runs `delete_self()` in `finally`. On
-`confirm_ended` or `record_refusal`, the provisioner revokes all active
+`bootstrap.log` (`CLOSED`). RunPod and Vast then request self-deletion.
+The provisioner gives the bootstrap log a bounded chance to arrive before
+requesting normal deletion. Explicit termination and the rental deadline do
+not wait for logs. On `confirm_ended` or `record_refusal`, the provisioner revokes all active
 `role='machine'` keys for that rental and marks any unused session join tokens
 used in the same transaction.
 
@@ -784,15 +786,16 @@ A machine rented for queued work ends when no waiting run fits any free slot; a
 manually rented one waits until its deadline or termination. Ending a machine
 rented for queued work sets `outbox.finish = True`: its courier finishes final
 bucket uploads, `etude machine join --ephemeral` sends its final heartbeat
-(`ended=True`) and exits `0`, `bootstrap.py` publishes final `bootstrap.log` and
-deletes the machine, and the provisioner confirms provider deletion and revokes
-the ephemeral machine key. `etude wait` returns after that confirmation.
+(`ended=True`) and exits `0`. `bootstrap.py` publishes final `bootstrap.log`.
+The provisioner confirms provider deletion and revokes the ephemeral machine
+key. `etude wait` returns after that confirmation.
 
 The provisioner needs its provider's keys and the storage's credentials (from
 [AWS credential sources](../tracking.md#storage) or `R2_*` environment
-variables) from the configured secret manager. No secrets enter
-Postgres. An on-demand takes its provider's storage when added and keeps it. A storage
-cannot change; add another name. `ondemand image` affects future machines.
+variables) from the configured secret manager. Account keys stay outside
+Postgres. Outboxes seal only the scoped grants and links a session needs. An
+on-demand takes its provider's storage when added and keeps it. To change
+storage, add another name. `ondemand image` affects future machines.
 
 `--data-center` is the provider's own name for a place:
 

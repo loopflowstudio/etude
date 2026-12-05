@@ -2,7 +2,7 @@
 
 Deterministic `nbh` hashes make assignment idempotent and recoverable across lost
 replies. Account OAuth credentials stay on the launcher; the Colab VM receives
-only signed storage bootstrap links and runs a local deadline watchdog inside an
+a one-time join token and signed client package link and runs a local deadline watchdog inside an
 active Jupyter kernel cell. Colab reports native Compute Units (`cu`) only; the
 scheduler owns USD conversion and budget accounting.
 """
@@ -18,6 +18,7 @@ from etude.deadline import limit_time, remaining
 from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.provisioner.machines import (
     Allocation,
+    JoinIssuer,
     MachineRequest,
     Machines,
     Safeguards,
@@ -148,11 +149,12 @@ class ColabMachines(Machines):
         bucket: Bucket,
         prefix: str,
         *,
+        issue_join: JoinIssuer | None,
         kernels: ColabKernels | None = None,
     ) -> None:
         self._spec = resolve_template(template)
         self._api, self._bucket, self._prefix = api, bucket, prefix
-        self._startup = Startup(bucket, prefix)
+        self._startup = Startup(bucket, prefix, issue_join=issue_join)
         self._kernels = ColabKernels() if kernels is None else kernels
 
     def _key(self, session: str, name: str) -> str:
@@ -220,8 +222,9 @@ class ColabMachines(Machines):
         )
 
     def create(self, request: MachineRequest) -> Allocation:
-        if request.deadline is None or request.bootstrap is None:
-            raise Refused("Colab rentals need a deadline and storage bootstrap")
+        self._startup.join_issuer()  # boot may follow acquisition
+        if request.deadline is None:
+            raise Refused("Colab rentals need a deadline")
         receipt = self._read(request.session, "receipt", Receipt)
         if receipt is not None:
             return self._restore(request.session, receipt, None)

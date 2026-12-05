@@ -223,7 +223,7 @@ _REMOTE_FORBIDDEN = (
         (["pools"], 36, _REMOTE_FORBIDDEN),
         (
             ["worker", "{directory}"],
-            41,
+            35,
             tuple(
                 prefix
                 for prefix in _REMOTE_FORBIDDEN

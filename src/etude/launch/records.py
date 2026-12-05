@@ -995,14 +995,6 @@ class LogSelection(Record):
         return all(s.ended_at is not None or s.refused_at is not None for s in self.sessions)
 
 
-class BootstrapLinks(Record):
-    """Read bootstrap instructions and write exactly the two startup log objects."""
-
-    url: str
-    log_url: str
-    worker_log_url: str
-
-
 class Standing(Record):
     """One run and the scheduler's retained status, without remote observation."""
 

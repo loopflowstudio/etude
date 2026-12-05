@@ -1,11 +1,17 @@
 """Exercise the headless process against the operator API and bounded cloud fixtures."""
 
+import os
+import subprocess
+import sys
 import tarfile
+import threading
+import time
 from base64 import b64encode
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
 from typing import Literal
@@ -18,10 +24,12 @@ import pytest
 from etude.aws import Keys
 from etude.cli import main
 from etude.errors import EtudeError, LauncherError
+from etude.launch import client
 from etude.launch.commands import ProviderKind
 from etude.launch.executor import Executor, ProviderService
 from etude.launch.provisioner.machines import Bill, Safeguards
 from etude.launch.provisioner.providers.colab.machines import ColabKernels
+from etude.launch.provisioner.providers.runpod.api import RunPodAPI
 from etude.launch.records import (
     Diagnostic,
     Machine,
@@ -31,20 +39,27 @@ from etude.launch.records import (
     Session,
     Storage,
 )
-from etude.launch.schemas import Bootstrap, ControlStatus, LaunchAdmission, Packet
-from etude.launch.storage.bucket import BucketJournal
+from etude.launch.schemas import AttemptRecord, ControlStatus, Finished, LaunchAdmission, Packet
+from etude.launch.storage.bucket import BucketStorage
 from etude.launch.store import LauncherStore
 from etude.launch.worker.attempts import _lay_out
 from etude.push import AttemptGrant, IssuerKey, ServerGrantTarget, ServerSigner, operator_request
-from etude.s3 import Bucket
+from etude.s3 import Bucket, Grant, PostForm
 from etude.server import provisioner
 from etude.server.control import PostgresLauncherStore
-from etude.server.keys import create_key, revoke_key
+from etude.server.keys import (
+    EncryptionKeyring,
+    configured_encryption_keyring,
+    create_key,
+    revoke_key,
+)
 from etude.server.provisioner import rental_services, run_provisioner
 from etude.server.secrets import read_secret
 from etude.spec import Job, RunRequest
 from etude.transport import HTTPReply
 from tests.launch.fake import L4, Clock, FakeService, open_store
+from tests.launch.test_runpod_machines import RunPod
+from tests.launch.test_runpod_machines import Storage as BucketFixture
 from tests.run.storage import MemoryBucket
 from tests.served import live_server
 from tests.test_control_plane import _browser_ask
@@ -241,6 +256,209 @@ def _order(*, source: bool = True) -> dict[str, object]:
     }
 
 
+def test_ephemeral_rental_boots_through_machine_join_and_exits_cleanly(
+    postgres_database: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert main(["server", "upgrade"]) == 0
+    objects = BucketFixture()
+    provider = RunPod(objects, tmp_path / "provider", boot_on_create=False)
+    monkeypatch.setattr(provisioner, "RunPodAPI", lambda key: RunPodAPI(key, provider))
+    monkeypatch.setenv("RUNPOD_API_KEY", "fixture-account-key")
+    key = IssuerKey.generate()
+    create_key(postgres_database, key, owner="alice")
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.respond("GET")
+
+        def do_POST(self) -> None:
+            self.respond("POST")
+
+        def respond(self, method: str) -> None:
+            size = int(self.headers.get("Content-Length", "0"))
+            reply = objects(method, self.path, self.rfile.read(size), dict(self.headers.items()))
+            self.send_response(reply.status)
+            for name, value in reply.headers.items():
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(reply.body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as http:
+        bucket_origin = f"http://127.0.0.1:{http.server_port}"
+        thread = threading.Thread(target=http.serve_forever)
+        thread.start()
+
+        class LocalBucket(Bucket):
+            """The paid side effects and bucket signing are replaced at their boundaries."""
+
+            def get_url(self, key: str, until: datetime) -> str:
+                return f"{bucket_origin}/{quote_path(key)}"
+
+            def grant(self, prefix: str, until: datetime, name: str) -> Grant:
+                return Grant(prefix=prefix, form=PostForm(url=bucket_origin + "/", fields={}))
+
+        bucket = LocalBucket(
+            "example", "us-east-1", Keys(access_key="fixture", secret_key="fixture"), objects
+        )
+        monkeypatch.setattr(provisioner, "open_bucket", lambda *args, **kwargs: bucket)
+        monkeypatch.setattr(client, "open_bucket", lambda *args, **kwargs: bucket)
+        try:
+            with (
+                live_server(postgres_database) as origin,
+                psycopg.connect(postgres_database, autocommit=True) as db,
+            ):
+                store = PostgresLauncherStore(db)
+                monkeypatch.setenv("ETUDE_SERVER_URL", origin)
+                monkeypatch.setenv("ETUDE_SERVER_KEY", key.text())
+                signer = ServerSigner(origin, key)
+                _configure(signer, L4.model_copy(update={"data_center": "EU-RO-1"}))
+                order = {
+                    "experiment": "demo",
+                    "rent": "gpu",
+                    "runs": [
+                        RunRequest(
+                            id="train@0",
+                            seed=0,
+                            job=Job(
+                                experiment="demo",
+                                max_hours=0.05,
+                                max_usd=Decimal(1),
+                                command='printf "kept" > "$ETUDE_OUTPUT_DIR/weights.bin"; '
+                                'test -z "$ETUDE_JOIN_TOKEN$ETUDE_SERVER_KEY" && echo rental-console',
+                            ),
+                        ).model_dump(mode="json"),
+                    ],
+                }
+                admission = LaunchAdmission.model_validate(
+                    operator_request(signer, "POST", "/api/launch", body=order)
+                )
+                (run,) = admission.runs
+                run_provisioner(postgres_database, once=True)
+                (env,) = provider.envs
+                session = env["ETUDE_SESSION"]
+                root = tmp_path / "rental"
+                assert env["ETUDE_SERVER_URL"] == origin
+                assert env["ETUDE_JOIN_TOKEN"].startswith("etudejoin_")
+                log = tmp_path / "join.log"
+                with (
+                    log.open("wb") as output,
+                    subprocess.Popen(
+                        [sys.executable, "-m", "etude", "machine", "join", "--ephemeral"],
+                        env={**os.environ, **env, "ETUDE_HOME": str(root)},
+                        stdout=output,
+                        stderr=subprocess.STDOUT,
+                    ) as joined,
+                ):
+                    try:
+                        until = time.monotonic() + 25
+                        while joined.poll() is None and time.monotonic() < until:
+                            run_provisioner(postgres_database, once=True)
+                            time.sleep(0.05)
+                        assert joined.poll() == 0, log.read_text()
+                    finally:
+                        if joined.poll() is None:
+                            joined.terminate()
+                            try:
+                                joined.wait(timeout=6)
+                            except subprocess.TimeoutExpired:
+                                joined.kill()
+                assert not (root / "machine.json").exists()
+                assert store.session(session).ended_at is None
+                assert provider.pods, "a final heartbeat alone is not permission to delete"
+                run_provisioner(postgres_database, once=True)
+                assert provider.pods
+                log_key = f"runs/sessions/{session}/out/bootstrap.log"
+                objects.objects[log_key] = (
+                    f"{datetime.now(UTC).isoformat()} bootstrap: [producer closed]\n".encode()
+                )
+                run_provisioner(postgres_database, once=True)
+                assert not provider.pods and store.session(session).ended_at is not None
+                (attempt,) = store.attempts(run=run.address)
+                assert attempt.outcome == "succeeded"
+                assert client.fetch(run.address, "weights.bin", tmp_path).read_bytes() == b"kept"
+                streams = client.logs(run=run.address).streams
+                assert any(s.producer == "job" and "rental-console" in s.text for s in streams)
+                assert any(s.producer == "bootstrap" and s.complete for s in streams)
+                assert not any(
+                    k.endswith(("bootstrap.json", "inbox.json")) for k in objects.objects
+                )
+                assert db.execute(
+                    "SELECT revoked_at IS NOT NULL FROM issuer_keys WHERE role='machine'"
+                ).fetchall() == [(True,)]
+        finally:
+            http.shutdown()
+            thread.join()
+
+
+def test_dead_rental_recovers_its_delivered_exit_without_polling_bucket_receipts(
+    postgres_database: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert main(["server", "upgrade"]) == 0
+    objects = BucketFixture()
+    provider = RunPod(objects, tmp_path / "provider", boot_on_create=False)
+    bucket = Bucket(
+        "example", "us-east-1", Keys(access_key="fixture", secret_key="fixture"), objects
+    )
+    monkeypatch.setattr(provisioner, "RunPodAPI", lambda key: RunPodAPI(key, provider))
+    monkeypatch.setattr(provisioner, "open_bucket", lambda *args, **kwargs: bucket)
+    monkeypatch.setenv("RUNPOD_API_KEY", "fixture-account-key")
+    key = IssuerKey.generate()
+    create_key(postgres_database, key, owner="alice")
+    with (
+        live_server(postgres_database) as origin,
+        psycopg.connect(postgres_database, autocommit=True) as db,
+    ):
+        store = PostgresLauncherStore(db)
+        monkeypatch.setenv("ETUDE_SERVER_URL", origin)
+        signer = ServerSigner(origin, key)
+        _configure(signer, L4.model_copy(update={"data_center": "EU-RO-1"}))
+        (run,) = LaunchAdmission.model_validate(
+            operator_request(signer, "POST", "/api/launch", body=_order(source=False))
+        ).runs
+        run_provisioner(postgres_database, once=True)
+        (attempt,) = store.attempts(run=run.address)
+        (pod,) = provider.pods
+        receipt = f"runs/{run.address}/attempts/{attempt.id}.json"
+        now = datetime.now(UTC)
+        objects.objects[receipt] = (
+            AttemptRecord(
+                started_at=now,
+                exited=Finished(
+                    finished_at=now,
+                    outcome="succeeded",
+                    cause=None,
+                    clocks={},
+                    outputs=(),
+                    exit_code=0,
+                ),
+                delivered=True,
+            )
+            .model_dump_json()
+            .encode()
+        )
+
+        def receipt_reads() -> int:
+            return sum(
+                method == "GET" and name.partition("?")[0] == receipt
+                for method, name in objects.asked
+            )
+
+        run_provisioner(postgres_database, once=True)
+        assert receipt_reads() == 0
+        assert store.attempts(run=run.address)[0].outcome is None
+
+        provider.pods.pop(pod)
+        run_provisioner(postgres_database, once=True)
+        assert receipt_reads() == 1
+        assert store.attempts(run=run.address)[0].outcome == "succeeded"
+        assert store.session(attempt.session).ended_at is not None
+        run_provisioner(postgres_database, once=True)
+        assert receipt_reads() == 1 and provider.creates == 1
+
+
 def test_provisioner_delivers_source_retries_and_settles_browser_requests(
     postgres_database: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -289,12 +507,11 @@ def test_provisioner_delivers_source_retries_and_settles_browser_requests(
         ) -> str:
             assert self.credential == "rotated-fixture-key"
             assert bucket.get(storage.source_key(digest)) == archive
-            links = BucketJournal(storage, bucket).prepare(packet, server_grants=server_grants)
-            raw = bucket.get(urlsplit(links.url).path.removeprefix("/"))
-            assert raw is not None
-            bootstrap = Bootstrap.model_validate_json(raw)
-            (work,) = bootstrap.packet.work
-            source = bootstrap.fetch.sources[digest]
+            delivery = BucketStorage(storage, bucket).prepare(
+                packet.session, packet.work, packet.deadline
+            )
+            (work,) = packet.work
+            source = delivery.fetch.sources[digest]
             assert source.sha256 == digest and source.size_bytes == len(archive)
             assert urlsplit(source.url).path == f"/{storage.source_key(digest)}"
             session = tmp_path / "sessions" / packet.session
@@ -307,7 +524,8 @@ def test_provisioner_delivers_source_retries_and_settles_browser_requests(
             env, _ = _lay_out(session, home, work)
             assert env["ETUDE_COMMIT"] == "ab123"
             assert (Path(env["ETUDE_SOURCE_DIR"]) / "train.txt").read_bytes() == source_file
-            target = bootstrap.server_grants[work.attempt]
+            assert server_grants is not None
+            target = server_grants[work.attempt]
             grant = AttemptGrant.verify(target.token, {key.kid: key}.get, origin)
             assert (grant.run_uid, grant.attempt, grant.attempt_number) == (
                 work.run_uid,
@@ -331,7 +549,13 @@ def test_provisioner_delivers_source_retries_and_settles_browser_requests(
     cloud = Cloud(clock, usd_per_hour="3.60")
 
     def services(
-        store: LauncherStore, *, read: Callable[[str], str | None], colab_kernels: ColabKernels
+        store: LauncherStore,
+        db: psycopg.Connection,
+        keyring: Callable[[], EncryptionKeyring],
+        *,
+        origin: str | None,
+        read: Callable[[str], str | None],
+        colab_kernels: ColabKernels,
     ) -> dict[str, ProviderService]:
         def reach(demand: Machine | OnDemand) -> FakeService:
             cloud.credential = read("RUNPOD_API_KEY")
@@ -632,7 +856,9 @@ def test_all_cloud_drivers_can_construct_from_mounted_secrets(
     store.add_storage(
         Storage(name="test", provider="s3", bucket="example", prefix="runs", region="us-east-1")
     )
-    services = rental_services(store, read=read_secret)
+    services = rental_services(
+        store, store._db, lambda: configured_encryption_keyring(None), origin=None, read=read_secret
+    )
     kinds: tuple[ProviderKind, ...] = ("runpod", "vast", "lium", "lambda", "ec2", "colab")
     assert set(services) == set(kinds)
     for kind in kinds:

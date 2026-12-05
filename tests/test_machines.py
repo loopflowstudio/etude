@@ -45,11 +45,9 @@ from etude.home import home
 from etude.launch import client
 from etude.launch.errors import DispatchRefused, Refused
 from etude.launch.executor import Executor, ProviderService
-from etude.launch.logging import log_to
 from etude.launch.logs import LogCursor
-from etude.launch.provisioner.machines import Allocation, OwnedMachine, Safeguards
+from etude.launch.provisioner.machines import OwnedMachine, Safeguards
 from etude.launch.records import (
-    BootstrapLinks,
     LogStream,
     Offer,
     OnDemand,
@@ -61,6 +59,7 @@ from etude.launch.records import (
 from etude.launch.rental import AutomaticRental
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import (
+    OUTBOX_PATH,
     ConsoleTail,
     ControlQuote,
     LaunchAdmission,
@@ -72,6 +71,7 @@ from etude.launch.schemas import (
     Packet,
     QuoteRequest,
     SessionReport,
+    StorageDelivery,
     Work,
 )
 from etude.launch.usage import Transfer
@@ -718,8 +718,8 @@ def test_rental_join_is_scoped_to_its_open_session(
         deadline = now + timedelta(hours=1)
         packet = Packet(session="rental", deadline=deadline, work=(), kept=True)
         keyring = configured_encryption_keyring(postgres)
-        journal = PostgresJournal(db, lambda: keyring)
-        journal.start(Allocation(id="fixture", address=None, created_at=now), packet, None)
+        journal = PostgresJournal(db, lambda: keyring, owned=False)
+        journal.prepare(packet)
         assert not journal.observe("rental").start_unknown
         token = create_rental_join_token(db, "rental", deadline)
         retry = create_rental_join_token(db, "rental", deadline)
@@ -761,6 +761,10 @@ def test_rental_join_is_scoped_to_its_open_session(
         sent = report_body.model_dump_json().encode()
         assert _put(url, "gpu", grant, sent, length=str(len(sent)))[0] == 200
         assert journal.started("rental")
+        db.execute("UPDATE sessions SET reported_at=now() - interval '3 minutes' WHERE id='rental'")
+        assert journal.observe(
+            "rental"
+        ).alive  # the provider, not machine heartbeat age, owns liveness
         assert _put(url, "other", signed("other", key), body, length=size) == (
             403,
             "server_machine_scope_refused",
@@ -810,6 +814,9 @@ def test_rental_join_is_scoped_to_its_open_session(
             assert host.heartbeat(heartbeat) == MachineReply()  # lost final reply
             assert store.usage(machine="gpu").supplied_bytes == 256
             assert journal.ended("rental") == finished
+            assert not journal.claimed("rental")
+            with pytest.raises(Refused, match="session 'rental' is closed"):
+                journal.prepare(packet)
             assert store.session("rental").ended_at is None
             assert db.execute(
                 "SELECT ended_at IS NOT NULL FROM machines WHERE name='gpu'"
@@ -841,7 +848,6 @@ def test_heartbeat_repeats_a_dispatch_only_until_applied(
             (pool.joined.name, now),
         )
         journal = PostgresJournal(db, lambda: configured_encryption_keyring(postgres))
-        allocation = Allocation(id="fixture", address=None, created_at=now)
 
         def poll(body: MachineHeartbeat) -> bytes:
             return put_heartbeat(
@@ -865,9 +871,9 @@ def test_heartbeat_repeats_a_dispatch_only_until_applied(
             small.setattr("etude.server.journal.MAX_MACHINE_REPLY_BYTES", 2048)
             with pytest.raises(Refused, match="exp/run: session outbox exceeds 4 MiB"):
                 large = packet.model_copy(update={"work": (work,)})
-                journal.start(allocation, large, None)
+                journal.prepare(large)
             assert MachineReply.model_validate_json(poll(beat)) == MachineReply()
-            journal.start(allocation, packet, None)
+            journal.prepare(packet)
             first = poll(beat)
             with pytest.raises(DispatchRefused, match="exp/run: session outbox exceeds 4 MiB"):
                 journal.add("change", work)
@@ -1380,7 +1386,7 @@ def _joined_pool(
             PostgresLauncherStore(db, owner="fixture"),
             {
                 "joined": ProviderService(
-                    lambda machine: Executor(OwnedMachine(), journal, journal),
+                    lambda machine: Executor(OwnedMachine(), journal),
                     startup_seconds=0,
                 ),
                 "runpod": ProviderService(lambda demand: rentals, Safeguards(), startup_seconds=0),
@@ -1549,11 +1555,7 @@ def test_joined_host_does_not_end_a_session_while_its_courier_delivers(
     session = tmp_path / "sessions" / "held"
     outbox = Outbox(
         packet=Packet(session="held", slots=1, deadline=None, work=()),
-        bootstrap=BootstrapLinks(
-            url="https://bucket.example/bootstrap",
-            log_url="https://bucket.example/boot-log",
-            worker_log_url="https://bucket.example/worker-log",
-        ),
+        storage=StorageDelivery(),
     )
     # Hold the courier at its final delivery boundary without reaching a bucket.
     with subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as courier:
@@ -1750,21 +1752,24 @@ def test_a_pool_with_storage_runs_its_work_through_a_courier(
                 put_heartbeat(pool.joined.signer, "mini-host", beat, seconds=5)
             )
 
-        # The host is handed links to storage; the work itself waits there.
+        # The host gets work and its data-plane links in the same reply.
         (outbox,) = reply().sessions
-        assert outbox.bootstrap is not None and not outbox.grants and not outbox.work
+        assert outbox.storage is not None and outbox.grants and not outbox.work
+        assert digest in outbox.storage.fetch.sources
+        assert not any(key.endswith(("bootstrap.json", "inbox.json")) for key in objects.objects)
         with pytest.raises(EtudeError) as busy:
             operator_request(signer, "PUT", "/api/pools/mini", body={"slots": 1})
         assert (busy.value.status, busy.value.code) == (409, "pool_in_use")
 
-        # The courier `_start_courier` spawns runs here instead, against the fixture bucket.
-        root = tmp_path / "machine/sessions"
-        (root / outbox.packet.session).mkdir(parents=True)
-        (root / outbox.packet.session / "start-claim").touch()
-        with log_to(tmp_path / "courier.log"):
-            courier._serve(
-                outbox.bootstrap.url, root, objects, lambda _: None, 0.01, root / "log", ""
-            )
+        # Use the actual local outbox and subprocess, with the fixture bucket transport.
+        def start_courier(host: join._Host, session: Path, packet: Packet) -> None:
+            if not (session / "start-claim").exists():
+                (session / "start-claim").touch()
+                assert Outbox.model_validate_json((session / OUTBOX_PATH).read_bytes()) == outbox
+                courier.run(session, objects, every=0.01)
+
+        monkeypatch.setattr(join._Host, "_start_courier", start_courier)
+        pool.joined.heartbeat()
         run, scheduler = admitted.address, pool.scheduler
 
         def step() -> None:

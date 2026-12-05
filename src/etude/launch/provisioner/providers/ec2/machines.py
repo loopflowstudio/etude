@@ -11,6 +11,7 @@ from etude.errors import sanitize
 from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.provisioner.machines import (
     Allocation,
+    JoinIssuer,
     MachineRequest,
     Machines,
     Safeguards,
@@ -51,11 +52,18 @@ class EC2Machines(Machines):
     startup_seconds = RentalTerms.for_provider("ec2").startup_seconds
 
     def __init__(
-        self, template: MachineTemplate, api: EC2API, zone: str | None, bucket: Bucket, prefix: str
+        self,
+        template: MachineTemplate,
+        api: EC2API,
+        zone: str | None,
+        bucket: Bucket,
+        prefix: str,
+        *,
+        issue_join: JoinIssuer | None,
     ) -> None:
         self.template, self.api, self.zone = template, api, zone
         self.bucket, self.prefix = bucket, prefix
-        self._startup = Startup(bucket, prefix)
+        self._startup = Startup(bucket, prefix, issue_join=issue_join)
         self._quote: EC2Offer | None = None
 
     def offer(self) -> EC2Offer:
@@ -70,8 +78,8 @@ class EC2Machines(Machines):
         return None if raw is None else Intent.model_validate_json(raw)
 
     def _prepare(self, request: MachineRequest) -> tuple[Intent, dict[str, str], tuple[str, ...]]:
-        if request.deadline is None or request.bootstrap is None:
-            raise Refused("EC2 needs a deadline and storage bootstrap")
+        if request.deadline is None:
+            raise Refused("EC2 needs a deadline")
         quote = self._quote or self.offer()
         self._quote = None
         gpu = quote.hardware
@@ -153,6 +161,7 @@ class EC2Machines(Machines):
         return intent.allocation(self.api.launch(fields))
 
     def create(self, request: MachineRequest) -> Allocation:
+        self._startup.join_issuer()
         prior = self.allocation(request.session)
         if prior is not None:
             return prior

@@ -157,8 +157,8 @@ Only the owning producer closes a stream, after its captured children exit and
 final console collection succeeds. Courier shutdown and final delivery share one
 monotonic allowance capped by the provider deadline; uncertain exit or collection
 leaves the stream incomplete while parent cleanup still runs.
-An explicit empty worker cleanup command leaves deletion to its parent; omitted
-cleanup selects the provider's command.
+Rental bootstrap and the provider deadline guardian own machine deletion.
+`etude worker DIRECTORY` runs jobs without provider credentials.
 Out membership (`out.json`) carries each key, SHA256 and byte length, published
 after its files using the delivery fingerprints. Continuation reads membership
 without out bytes; sources without membership are hashed. Recovery selects

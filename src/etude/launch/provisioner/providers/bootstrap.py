@@ -142,6 +142,7 @@ def boot(
     start_ssh: Callable[[], None] | None,
 ) -> int:
     # A readiness handshake makes the guardian precede every download/install.
+    join_token = os.environ.pop("ETUDE_JOIN_TOKEN", "")
     env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[4])}
     marker = GUARDIAN_MARKER
     marker.unlink(missing_ok=True)
@@ -154,6 +155,7 @@ def boot(
     url = os.environ.get("ETUDE_BOOTSTRAP_LOG_URL", "")
     publishing = start_publication(log, url)
     with log_to(log):
+        collected = True
         try:
             timer = subprocess.Popen([sys.executable, "-m", module, "guard"], env=env)
             seconds = startup_timeout()
@@ -179,31 +181,33 @@ def boot(
             # Keep this producer open across spawn, imports and courier exit.
             # The child leaves deletion to us so its final stderr is collected first.
             with subprocess.Popen(
-                [
-                    python,
-                    "-m",
-                    "etude",
-                    "worker",
-                    "--bootstrap",
-                    os.environ["ETUDE_BOOTSTRAP_URL"],
-                    "--cleanup",
-                    "[]",
-                ],
+                [python, "-m", "etude", "machine", "join", "--ephemeral"],
                 env={
-                    key: value
-                    for key, value in os.environ.items()
-                    if key not in {"PYTHONPATH", "ETUDE_LOG_PATH"}
+                    **{
+                        key: value
+                        for key, value in os.environ.items()
+                        if key
+                        not in {
+                            "PYTHONPATH",
+                            "ETUDE_LOG_PATH",
+                            "RUNPOD_API_KEY",
+                            "CONTAINER_API_KEY",
+                        }
+                    },
+                    "ETUDE_JOIN_TOKEN": join_token,
                 },
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 bufsize=0,
             ) as worker:
+                collected = False
                 assert worker.stdout is not None
                 console = Console("worker console")
                 while body := worker.stdout.read(65536):
                     console.write(body)
                 console.write(b"", final=True)
                 status = worker.wait()
+                collected = True
             write_log("worker exit", f"exit status {status}")
             return status
         except Exception as error:
@@ -217,7 +221,8 @@ def boot(
                 if delete_self is not None
                 else "provider timer and server own machine deletion",
             )
-            write_log("bootstrap", CLOSED)
+            if collected:
+                write_log("bootstrap", CLOSED)
             publishing.set()
             # Publication inherits the explicit log/rental allowance.
             try:

@@ -9,6 +9,7 @@ from etude.errors import sanitize
 from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.provisioner.machines import (
     Allocation,
+    JoinIssuer,
     MachineRequest,
     Machines,
     Safeguards,
@@ -74,12 +75,13 @@ class LambdaMachines(Machines):
         bucket: Bucket,
         prefix: str,
         *,
+        issue_join: JoinIssuer | None,
         ssh_key_name: str | None = None,
     ) -> None:
         self.template, self.api, self.key = template, api, key
         self.bucket, self.prefix = bucket, prefix
         self._ssh_key_name = ssh_key_name
-        self._startup = Startup(bucket, prefix)
+        self._startup = Startup(bucket, prefix, issue_join=issue_join)
         self._quote: LambdaOffer | None = None
 
     def offer(self) -> Offer:
@@ -106,8 +108,8 @@ class LambdaMachines(Machines):
         return instance_id
 
     def _prepare(self, request: MachineRequest) -> tuple[Intent, Launch]:
-        if not request.deadline or not request.bootstrap:
-            raise Refused("Lambda needs a deadline and storage bootstrap")
+        if not request.deadline:
+            raise Refused("Lambda needs a deadline")
         if not self.key:
             raise Refused("LAMBDA_TERMINATE_KEY is not set")
         quote = self._quote or self.api.offer(self.template)
@@ -157,6 +159,7 @@ class LambdaMachines(Machines):
         return intent, launch
 
     def create(self, request: MachineRequest) -> Allocation:
+        self._startup.join_issuer()
         prior = self.allocation(request.session)
         if prior:
             return prior

@@ -13,7 +13,9 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Protocol
 
-from etude.launch.records import BootstrapLinks, Hardware, Offer, Session
+from pydantic import Field
+
+from etude.launch.records import Hardware, Offer, Session
 from etude.spec import Record
 
 _creation_check: ContextVar[Callable[[], None] | None] = ContextVar("creation_check", default=None)
@@ -59,6 +61,16 @@ class Bill(Record):
     through: datetime  # Billed coverage ends here. A final bill returns through=now.
 
 
+class JoinBootstrap(Record):
+    """A one-time admission to the rental's assigned session."""
+
+    origin: str
+    token: str = Field(repr=False)
+
+
+type JoinIssuer = Callable[[str, datetime], JoinBootstrap]
+
+
 class MachineRequest(Record):
     log_seconds: float | None = None
     startup_deadline: datetime | None = None
@@ -67,7 +79,6 @@ class MachineRequest(Record):
     cap_usd: Decimal
     cap_units: Decimal | None = None
     max_units_per_hour: Decimal | None = None
-    bootstrap: BootstrapLinks | None = None
 
     @property
     def rental_startup_deadline(self) -> datetime:

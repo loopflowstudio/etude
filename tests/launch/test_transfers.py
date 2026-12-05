@@ -36,18 +36,15 @@ from etude.launch.logging import log_to
 from etude.launch.provisioner.providers import bootstrap
 from etude.launch.records import Output, Storage
 from etude.launch.schemas import (
-    WORKER_LOG,
     AttemptRecord,
-    Delivery,
     Fetch,
     Finished,
-    Inbox,
-    WorkerLog,
-    attempt_log,
-    log_piece,
+    Observation,
+    Progress,
+    read_progress,
 )
 from etude.launch.storage import download as downloads
-from etude.launch.storage.bucket import BucketJournal
+from etude.launch.storage.bucket import BucketStorage
 from etude.launch.storage.download import Download, download
 from etude.launch.storage.files import select_output
 from etude.launch.usage import Transfer, Usage
@@ -379,12 +376,7 @@ def test_download_inherits_caller_allowance(http: HTTP, tmp_path: Path) -> None:
     home = tmp_path / "sessions" / "session-one"
     home.mkdir(parents=True)
     with limit_time(600):
-        courier = Courier(
-            home,
-            Grant(prefix="out/", form=PostForm(url=http.url + "/upload", fields={})),
-            "unused",
-            send,
-        )
+        courier = Courier(home, {}, send)
         courier.fetch(Fetch(sources={"source": http.source()}))
     assert allowances[0] is None
     assert all(left is not None and 300 < left <= 600 for left in allowances[1:])
@@ -538,11 +530,12 @@ def test_runtime_bootstrap_failure_reaches_retained_session_usage(
         bootstrap.ensure_uv()
     assert (http.requests, http.received) == (2, 12)
     http.objects[f"/p/sessions/{session}/out/bootstrap.log"] = log.read_bytes()
-    journal = BucketJournal(
+    journal = BucketStorage(
         Storage(name="test", bucket="test", provider="s3", region="r", prefix="p"),
         Bucket("test", "r", Keys(access_key="a", secret_key="s"), http.send),
     )
-    monkeypatch.setattr(b.service, "observe", journal.observe)
+    with observe(b.store.retain_transfer_json):
+        assert journal.bootstrap_log(session).received
     with operating(b.url, monkeypatch):
         b.run(1)
         report = client.usage(run=run)
@@ -564,12 +557,7 @@ def test_usage_reports_collected_transfers_without_reaching_the_worker(
     b.scheduler.tick()
     first = b.scheduler.attempts(runs[0])[0]
     session = first.session
-    packet = b.service.sessions[session].packet.model_copy(
-        update={"work": tuple(w for w, _ in b.service.sessions[session].work())}
-    )
     root = f"p/sessions/{session}/"
-    http.objects["/" + root + "packet.json"] = packet.model_dump_json().encode()
-    http.objects["/" + root + "out/receipt"] = b"started"
     source, input_bytes, payload = b"fixture source", b"fixture checkpoint", b"fixture result"
     http.objects["/source"] = source
     http.objects["/checkpoint"] = input_bytes
@@ -600,9 +588,7 @@ def test_usage_reports_collected_transfers_without_reaching_the_worker(
     home.mkdir(parents=True)
     courier = Courier(
         home,
-        Grant(prefix=root + "out/", form=PostForm(url=http.url + "/upload", fields={})),
-        http.url + "/inbox",
-        runs={
+        {
             run: Grant(prefix=f"p/{run}/", form=PostForm(url=http.url + "/upload", fields={}))
             for run in runs
         },
@@ -610,11 +596,22 @@ def test_usage_reports_collected_transfers_without_reaching_the_worker(
     http.fault = "denied"
     with pytest.raises(StorageUnavailable):
         courier.fetch(Fetch(sources={"shared": http.source("/source")}))
-    journal = BucketJournal(
+    journal = BucketStorage(
         Storage(name="test", bucket="test", provider="s3", region="r", prefix="p"),
         Bucket("test", "r", Keys(access_key="a", secret_key="s"), http.send),
     )
-    monkeypatch.setattr(b.service, "observe", journal.observe)
+    reports: list[Progress] = []
+
+    def report(session_id: str) -> Observation:
+        events = tuple(
+            Transfer.model_validate_json(line)
+            for line in (home / "usage.jsonl").read_text().splitlines()
+        )
+        with observe(b.store.retain_transfer_json):
+            journal.bootstrap_log(session_id)
+        return Observation(alive=True, progress=tuple(reports), transfers=events)
+
+    monkeypatch.setattr(b.service, "observe", report)
     b.run(1)
     failed = b.store.usage()
     assert [(e.status, e.received_bytes) for e in failed.events if e.purpose == "source"] == [
@@ -626,23 +623,6 @@ def test_usage_reports_collected_transfers_without_reaching_the_worker(
         a = b.scheduler.attempts(run)[0]
         attempts.append(a)
         assert a.session == session
-        # The kept worker receives the next allocation through its control inbox.
-        http.objects["/" + root + "inbox.json"] = (
-            Inbox(
-                work=tuple(
-                    Delivery(
-                        work=work,
-                        access=Grant(
-                            prefix=f"p/{work.run}/",
-                            form=PostForm(url=http.url + "/upload", fields={}),
-                        ),
-                    )
-                    for work, _ in b.service.sessions[session].added
-                )
-            )
-            .model_dump_json(round_trip=True)
-            .encode()
-        )
         checkpoint = http.source("/checkpoint")
         courier.fetch(Fetch(sources={"shared": http.source("/source")}, inputs=(checkpoint,)))
         assert (home / "sources/shared.tar").read_bytes() == http.objects["/source"]
@@ -671,8 +651,9 @@ def test_usage_reports_collected_transfers_without_reaching_the_worker(
         )
         (outputs.parent / "finished.json").write_text(finished.model_dump_json())
         courier.carry_out()
+        reports.append(read_progress(outputs.parent, require_delivered=True))
         b.run(1)
-    published = http.objects["/" + root + "out/usage.jsonl"]
+    published = (home / "usage.jsonl").read_bytes()
     # Collection must cross the ordinary scheduler observation path, twice.
     b.run(1)
     collected = b.store.usage()
@@ -726,8 +707,7 @@ def test_usage_reports_collected_transfers_without_reaching_the_worker(
     assert bulk.requests == 6  # runtime, failed source, source, input and two output uploads
     assert sum(e.operation == "GET" for e in after.events) == http.requests
     assert after.received_bytes == http.received
-    # Usage-journal deliveries do not record themselves.
-    assert http.posts - sum(e.operation == "POST" for e in after.events) == 5
+    assert http.posts == sum(e.operation == "POST" for e in after.events)
     assert first_run.shared_events == second_run.shared_events
     shared = {e.id: e for e in first_run.shared_events}
     own = {e.id: e for report in (first_run, second_run) for e in report.events}
@@ -749,19 +729,9 @@ def test_fetch_reads_the_bucket_on_the_client_and_verifies_outputs(
     b.scheduler.tick()
     attempt = b.scheduler.attempts(run)[0]
     session = attempt.session
-    root = f"prefix/sessions/{session}/"
-    given = b.service.sessions[session]
-    packet = given.packet.model_copy(update={"work": tuple(w for w, _ in given.work())})
-    http.objects["/" + root + "packet.json"] = packet.model_dump_json().encode()
-    http.objects["/" + root + "out/receipt"] = b"started"
     upload = PostForm(url=http.url + "/upload", fields={})
     home = tmp_path / "worker" / session
-    courier = Courier(
-        home,
-        Grant(prefix=root + "out/", form=upload),
-        http.url + "/inbox",
-        runs={run: Grant(prefix=f"prefix/{run}/", form=upload)},
-    )
+    courier = Courier(home, {run: Grant(prefix=f"prefix/{run}/", form=upload)})
     payload = b"0123456789" * 4  # three parts
     outputs = home / "attempts" / attempt.id / "outputs"
     outputs.mkdir(parents=True)
@@ -783,11 +753,12 @@ def test_fetch_reads_the_bucket_on_the_client_and_verifies_outputs(
     (outputs.parent / "finished.json").write_text(finished.model_dump_json())
     courier.carry_out()
     bucket = Bucket("bucket", "us-west-2", Keys(access_key="a", secret_key="s"), http.send)
-    journal = BucketJournal(b.store.storage("test"), bucket)
-    monkeypatch.setattr(b.service, "observe", journal.observe)
+    progress = read_progress(outputs.parent, require_delivered=True)
+    monkeypatch.setattr(
+        b.service, "observe", lambda session_id: Observation(alive=True, progress=(progress,))
+    )
     b.run(1)
     assert b.scheduler.read(run).outcome == "succeeded"
-    del http.objects["/" + root + "packet.json"]  # fetch needs no session control objects
 
     out_payload = b"published checkpoint"
     members = tuple(
@@ -1151,9 +1122,7 @@ def test_worker_source_and_input_share_verified_transport_bytes(
     target = home / "sources/source.tar"
     target.parent.mkdir(parents=True)
     target.write_bytes(b"unverified stale input")
-    courier = Courier(
-        home, Grant(prefix="out/", form=PostForm(url=http.url + "/upload", fields={})), "unused"
-    )
+    courier = Courier(home, {})
     weights = http.source()
     courier.fetch(Fetch(sources={"source": http.source()}, inputs=(weights,)))
     assert target.read_bytes() == b"abcdefghijkl"
@@ -1167,93 +1136,6 @@ def test_worker_source_and_input_share_verified_transport_bytes(
     assert sum(e.received_bytes for e in events if e.purpose == "source") == 12
     assert sum(e.reused_bytes for e in events if e.purpose == "input") == 12
     assert (http.requests, http.received) == (1, 12)
-
-
-def test_unchanged_inbox_polls_leave_no_log_lines_or_usage(http: HTTP, tmp_path: Path) -> None:
-    home = tmp_path / "sessions" / "polled"
-    (home / "stop").mkdir(parents=True)
-    http.objects["/inbox"] = Inbox().model_dump_json().encode()
-    form = Grant(prefix="out/", form=PostForm(url=http.url + "/upload", fields={}))
-    courier = Courier(home, form, http.url + "/inbox")
-    log = tmp_path / "worker.log"
-    with log_to(log):
-        for _ in range(5):
-            courier.bring_in()
-        http.objects["/inbox"] = Inbox(stop=("attempt",)).model_dump_json().encode()
-        for _ in range(5):
-            courier.bring_in()
-    assert http.requests == 10
-    # Unchanged polls are answered without a body: each version's bytes arrive once.
-    assert http.received == len(Inbox().model_dump_json()) + len(
-        Inbox(stop=("attempt",)).model_dump_json()
-    )
-    lines = [line.split(" ", 1)[1] for line in log.read_text().splitlines()]
-    assert lines == ["inbox: 0 work, 0 to stop", "inbox: 0 work, 1 to stop"]  # changes only
-    events = [
-        Transfer.model_validate_json(line)
-        for line in (home / "usage.jsonl").read_text().splitlines()
-    ]
-    assert [(e.operation, e.status) for e in events] == [("GET", 200), ("GET", 200)]
-    assert (home / "stop" / "attempt").exists()
-
-
-def test_polling_a_session_reads_each_version_of_its_files_once(http: HTTP, tmp_path: Path) -> None:
-    b = bench()
-    (run,) = submit(
-        b.scheduler, Job(command="true", max_hours=1, max_usd=Decimal(1)), rent="l4", place=True
-    )
-    attempt = b.scheduler.attempts(run)[0]
-    b.scheduler.tick()
-    fake = b.service.sessions[attempt.session]
-    packet = fake.packet.model_copy(update={"work": tuple(w for w, _ in fake.work())})
-    session = f"/p/sessions/{attempt.session}/"
-    http.objects[session + "packet.json"] = packet.model_dump_json().encode()
-    http.objects[session + "inbox.json"] = Inbox().model_dump_json().encode()
-    http.objects[session + "out/receipt"] = b"1234"
-    lines = b"worker log line\n" * 100
-    http.objects[session + "out/" + log_piece(WORKER_LOG, 0)] = lines
-    http.objects[session + "out/worker-log.json"] = (
-        WorkerLog(ends=(len(lines),)).model_dump_json().encode()
-    )
-    http.objects[session + "out/usage.jsonl"] = b""
-    record = f"/p/{run}/attempts/{attempt.id}.json"
-    started = AttemptRecord(started_at=datetime.now(UTC))
-    first = b"step 1\n" * 1000
-    http.objects[f"/p/{run}/" + log_piece(attempt_log(attempt.id), 0)] = first
-    http.objects[record] = (
-        started.model_copy(update={"log_ends": (len(first),)}).model_dump_json().encode()
-    )
-    journal = BucketJournal(
-        Storage(name="test", bucket="test", provider="s3", region="r", prefix="p"),
-        Bucket("test", "r", Keys(access_key="a", secret_key="s"), http.send),
-    )
-    written = sum(len(body) for key, body in http.objects.items() if key.startswith("/p/"))
-
-    def poll() -> None:
-        for _ in range(10):
-            journal.observe(attempt.session)
-            journal.logs(attempt.session, attempt.id)
-            journal.logs(attempt.session, producer="worker")
-
-    poll()
-    assert http.received == written  # ten polls read each file once
-    second = b"step 2\n" * 1000
-    http.objects[f"/p/{run}/" + log_piece(attempt_log(attempt.id), len(first))] = second
-    http.objects[record] = (
-        started.model_copy(update={"log_ends": (len(first), len(first) + len(second))})
-        .model_dump_json()
-        .encode()
-    )
-    more = b"worker log line\n" * 10
-    http.objects[session + "out/" + log_piece(WORKER_LOG, len(lines))] = more
-    worker_record = WorkerLog(ends=(len(lines), len(lines) + len(more))).model_dump_json()
-    http.objects[session + "out/worker-log.json"] = worker_record.encode()
-    poll()
-    # Only the new records and the new pieces; the first pieces are never read again.
-    added = len(http.objects[record]) + len(second) + len(worker_record) + len(more)
-    assert http.received == written + added
-    assert journal.logs(attempt.session, attempt.id).text == (first + second).decode()
-    assert journal.logs(attempt.session, producer="worker").text == (lines + more).decode()
 
 
 def test_a_failed_delivery_leaves_how_the_job_ended_and_says_why(
@@ -1273,13 +1155,7 @@ def test_a_failed_delivery_leaves_how_the_job_ended_and_says_why(
     )  # fmt: skip
     worker_log = tmp_path / "worker.log"
     upload = http.url + "/upload"
-    courier = Courier(
-        home,
-        Grant(prefix="sessions/stuck/out/", form=PostForm(url=upload, fields={})),
-        "unused",
-        runs={"pass": Grant(prefix="pass/", form=PostForm(url=upload, fields={}))},
-        worker_log=worker_log,
-    )
+    courier = Courier(home, {"pass": Grant(prefix="pass/", form=PostForm(url=upload, fields={}))})
 
     def stalled(run: str, done: bool) -> None:
         raise StorageUnavailable("PUT: no reply")
@@ -1290,14 +1166,8 @@ def test_a_failed_delivery_leaves_how_the_job_ended_and_says_why(
     record = AttemptRecord.model_validate_json(http.objects["/pass/attempts/a1.json"])
     assert not record.delivered and record.exited is not None
     assert record.exited.exit_code == 0
-    # The worker's log and usage still go out, carrying the reason.
-    told = b"".join(
-        body
-        for key, body in http.objects.items()
-        if key.startswith("/sessions/stuck/out/worker.log/")
-    )
-    assert b"output delivery" in told
-    assert "/sessions/stuck/out/usage.jsonl" in http.objects
+    assert "output delivery" in worker_log.read_text()
+    assert not any("/sessions/" in key for key in http.objects)
 
     # Delivered at last, its record stays delivered: no later pass sends it again.
     monkeypatch.undo()
@@ -1346,7 +1216,7 @@ def test_courier_delivers_retained_files_after_socket_timeout(
     payload = track / "run.json"
     payload.write_bytes(b'{"retained":true}')
     grant = Grant(prefix="run/", form=PostForm(url=http.url + "/upload", fields={}))
-    courier = Courier(home, grant, "unused", runs={"run": grant})
+    courier = Courier(home, {"run": grant})
     http.fault = "silent-upload"
     log = tmp_path / "delivery.log"
     with log_to(log):
@@ -1354,11 +1224,11 @@ def test_courier_delivers_retained_files_after_socket_timeout(
             courier.carry_out()
         assert payload.read_bytes() == b'{"retained":true}'
         assert "/run/run.json" not in http.objects
-        assert http.posts == 2  # one run upload, then the retained usage journal
+        assert http.posts == 1  # only the run upload
         http.fault = ""
         courier.carry_out(final=final)
     assert http.objects["/run/run.json"] == payload.read_bytes()
-    assert http.posts == 5  # retained file, attempt record, usage
+    assert http.posts == 3  # retained file and attempt record
     assert "has not succeeded for" in log.read_text()
     assert ("recovered after" in log.read_text()) is (not final)
 

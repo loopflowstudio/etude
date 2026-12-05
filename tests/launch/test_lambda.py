@@ -13,9 +13,10 @@ from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.provisioner.machines import MachineRequest
 from etude.launch.provisioner.providers.lambda_cloud.api import LambdaAPI
 from etude.launch.provisioner.providers.lambda_cloud.machines import LambdaMachines
-from etude.launch.records import BootstrapLinks, MachineTemplate
+from etude.launch.records import MachineTemplate
 from etude.s3 import Bucket
 from etude.transport import HTTPReply
+from tests.launch.fake import fixture_join
 from tests.launch.test_runpod_machines import Storage
 
 
@@ -118,12 +119,12 @@ def test_lost_launch_reply_recovers_by_name_and_waits_for_absence(
         "guardian",
         bucket,
         "test",
+        issue_join=fixture_join,
     )
     request = MachineRequest(
         session="test",
         deadline=datetime.now(UTC) + timedelta(minutes=4),
         cap_usd=Decimal("1"),
-        bootstrap=BootstrapLinks(url="read", log_url="log", worker_log_url="worker"),
     )
     with pytest.raises(Refused, match="exceeds the reserved budget"):
         machines.create(request.model_copy(update={"cap_usd": Decimal("0.01")}))
@@ -138,7 +139,9 @@ def test_lost_launch_reply_recovers_by_name_and_waits_for_absence(
     assert "curl --tlsv1.3 " in workspace.user_data
     assert "https://cloud.lambda.ai/api/v1/instance-operations/terminate" in workspace.user_data
     # The account key can still end an acquired rental when the guardian credential is removed.
-    machines = LambdaMachines(machines.template, machines.api, None, bucket, "test")
+    machines = LambdaMachines(
+        machines.template, machines.api, None, bucket, "test", issue_join=fixture_join
+    )
     assert machines.offer().reason == "LAMBDA_TERMINATE_KEY is not set"
     assert machines.end("test") is None
     assert workspace.state == "terminating"

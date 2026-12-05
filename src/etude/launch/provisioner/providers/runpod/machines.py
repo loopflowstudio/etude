@@ -11,11 +11,11 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 from etude.deadline import limit_time
-from etude.errors import LauncherError
 from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.provisioner.machines import (
     Allocation,
     Bill,
+    JoinIssuer,
     MachineRequest,
     Safeguards,
     check_creation,
@@ -49,10 +49,12 @@ class RunPodMachines:
         api: RunPodAPI,
         bucket: Bucket,
         prefix: str,
+        *,
+        issue_join: JoinIssuer | None,
     ) -> None:
         self._provider, self._template, self._api = provider, template, api
         self._bucket, self._prefix = bucket, prefix
-        self._startup = Startup(bucket, prefix, guardian="runpod.pod")
+        self._startup = Startup(bucket, prefix, issue_join=issue_join, guardian="runpod.pod")
 
     def offer(self) -> Offer:
         template = self._template
@@ -90,6 +92,7 @@ class RunPodMachines:
         return pod
 
     def create(self, request: MachineRequest) -> Allocation:
+        self._startup.join_issuer()
         assert request.deadline is not None
         template = self._template
         offer = self.offer()
@@ -101,8 +104,6 @@ class RunPodMachines:
                 f" {template.data_center or 'any data center'}"
             )
         assert hardware is not None  # RunPod prices only hardware it names
-        if request.bootstrap is None:
-            raise LauncherError("a rented machine needs a storage bootstrap link")
         image = template.image or DEFAULT_IMAGE
         boot = self._startup.prepare(request, image)
         creation_deadline = request.rental_startup_deadline

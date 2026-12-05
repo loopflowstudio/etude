@@ -22,12 +22,12 @@ from etude.launch.provisioner.machines import MachineRequest
 from etude.launch.provisioner.providers.http import MAX_ERROR_BYTES, send_to_provider
 from etude.launch.provisioner.providers.runpod.api import PodFact, RunPodAPI
 from etude.launch.provisioner.providers.runpod.machines import STOCK_IMAGE, RunPodMachines
-from etude.launch.records import CPU, GPU, BootstrapLinks, MachineTemplate
+from etude.launch.records import CPU, GPU, MachineTemplate
 from etude.launch.records import Provider as Account
 from etude.s3 import Bucket
 from etude.transport import HTTPReply
 from tests.launch.counting import Counting, Counts
-from tests.launch.fake import bench, claimed_session, open_store
+from tests.launch.fake import bench, claimed_session, fixture_join, open_store
 from tests.launch.test_runpod_machines import RunPod, Storage, signed_url_expiry
 
 POD = {
@@ -262,6 +262,7 @@ def _billing_machines(counted: Counting, ledger: Provider) -> RunPodMachines:
             counted.transport("bucket", Storage()),
         ),
         "test",
+        issue_join=fixture_join,
     )
 
 
@@ -370,16 +371,11 @@ def test_stock_create_counts_package_reuse_without_waiting_for_ssh(
         name="runpod", kind="runpod", registry="unused-private-registry", storage="west"
     )
     template = MachineTemplate(provider="runpod", gpu="NVIDIA L4")
-    machines = RunPodMachines(account, template, api, bucket, "test")
+    machines = RunPodMachines(account, template, api, bucket, "test", issue_join=fixture_join)
     request = MachineRequest(
         session="7f3a",
         deadline=datetime.now(UTC) + timedelta(hours=14),
         cap_usd=Decimal(10),
-        bootstrap=BootstrapLinks(
-            url="https://fixture/bootstrap",
-            log_url="https://fixture/bootstrap.log",
-            worker_log_url="https://fixture/worker.log",
-        ),
     )
     with counting.record():
         machines.create(request)
@@ -389,7 +385,9 @@ def test_stock_create_counts_package_reuse_without_waiting_for_ssh(
         assert counting.snapshot() == Counts(provider=2, bucket=1)
     # A new command also reuses the same digest object, after one existence read.
     with counting.record():
-        RunPodMachines(account, template, api, bucket, "test").create(request)
+        RunPodMachines(account, template, api, bucket, "test", issue_join=fixture_join).create(
+            request
+        )
         assert counting.snapshot() == Counts(provider=2, bucket=2)
     # Receipt lookup neither polls for an SSH address nor rewrites frozen facts.
     receipt_key = "test/sessions/7f3a/receipt.json"
@@ -457,6 +455,7 @@ def test_unreadable_inventory_facts_do_not_block_owned_pod_deletion(
             counts.transport("bucket", storage),
         ),
         "test",
+        issue_join=fixture_join,
     )
     with counts.record():
         assert machines.find("7f3a") == "abc123"
@@ -505,16 +504,11 @@ def test_one_cpu_rental_quotes_creates_and_deletes_with_pinned_provider_calls(
     api = RunPodAPI("key", counting.transport("provider", provider))
     account = Account(name="runpod", kind="runpod", registry="unused", storage="west")
     template = MachineTemplate(provider="runpod", vcpus=8, memory_gb=16)
-    machines = RunPodMachines(account, template, api, bucket, "test")
+    machines = RunPodMachines(account, template, api, bucket, "test", issue_join=fixture_join)
     request = MachineRequest(
         session="7f3a",
         deadline=datetime.now(UTC) + timedelta(minutes=5),
         cap_usd=Decimal(1),
-        bootstrap=BootstrapLinks(
-            url="https://fixture/bootstrap",
-            log_url="https://fixture/bootstrap.log",
-            worker_log_url="https://fixture/worker.log",
-        ),
     )
     with counting.record():
         assert machines.offer().usd_per_hour == Decimal("0.24")

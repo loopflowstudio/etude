@@ -164,7 +164,7 @@ def test_stock_boot_requires_guardian_before_download_and_install(
     monkeypatch.setenv(
         "ETUDE_PACKAGE_SHA256", "wrong" if failure == "digest" else hashlib.sha256(code).hexdigest()
     )
-    monkeypatch.setenv("ETUDE_BOOTSTRAP_URL", "https://fixture/bootstrap")
+    monkeypatch.setenv("ETUDE_JOIN_TOKEN", "etudejoin_fixture")
 
     class Timer:
         def __init__(self, *args: Any, **kwargs: Any) -> None:

@@ -24,8 +24,8 @@ owned machines, while keeping each rental's independent standard-library
 deadline guardian.
 
 - **Renting now requires a rental-reachable `ETUDE_SERVER_URL`.**
-  `etude server provisioner` refuses to rent before calling any provider API if
-  `ETUDE_SERVER_URL` is unset, and rented cloud machines must be able to reach
+  `etude server provisioner` refuses acquisition if `ETUDE_SERVER_URL` is
+  unset, and rented cloud machines must be able to reach
   that HTTPS origin to exchange their one-time session join token. A loopback
   server (`http://127.0.0.1:8765`) continues to work for local runs and
   same-host pools.
@@ -49,14 +49,16 @@ deadline guardian.
 
 ### Upgrade
 
-1. **Let running cloud rentals finish before upgrading.** Rentals started by a
-   previous release poll `inbox.json`, which the new provisioner no longer
-   writes; they will receive no `finish`, `stop` or new work and will run to
-   their deadline (any delivered exits are still recovered from bucket attempt
-   records).
+1. **Let running cloud rentals and storage-backed pool sessions finish before
+   upgrading.** The previous release polls `inbox.json`, which the new
+   provisioner no longer writes. Those workers will receive no `finish`,
+   `stop` or new work. Rentals can still run to their deadline, and their
+   delivered exits remain recoverable from bucket attempt records.
 2. Run `uv run --extra server etude server upgrade` to apply the Postgres
    migration before starting `etude server run` and `etude server provisioner`.
-3. Ensure `ETUDE_SERVER_URL` is set on both `etude server run` and
+3. Upgrade the `etude machine join` client on storage-backed pool machines
+   before giving them new work.
+4. Ensure `ETUDE_SERVER_URL` is set on both `etude server run` and
    `etude server provisioner` to an HTTPS origin reachable from rented GPUs.
 
 See [Running on machines](../docs/launcher.md),

@@ -22,6 +22,7 @@ from etude.deadline import limit_time
 from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.provisioner.machines import (
     Allocation,
+    JoinIssuer,
     MachineRequest,
     Machines,
     Safeguards,
@@ -65,12 +66,14 @@ class VastMachines(Machines):
         api: VastAPI,
         bucket: Bucket,
         prefix: str,
+        *,
+        issue_join: JoinIssuer | None,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._template, self._api, self._bucket, self._prefix = template, api, bucket, prefix
         self._now = now
         self._offers: tuple[VastOffer, ...] | None = None
-        self._startup = Startup(bucket, prefix, guardian="vast.instance")
+        self._startup = Startup(bucket, prefix, issue_join=issue_join, guardian="vast.instance")
 
     def offer(self) -> Offer:
         self._offers = self._api.offers(self._template)
@@ -99,8 +102,9 @@ class VastMachines(Machines):
         self._bucket.put(self._key(session, "receipt"), instance.model_dump_json().encode())
 
     def create(self, request: MachineRequest) -> Allocation:
-        if request.deadline is None or request.bootstrap is None:
-            raise Refused("Vast rentals need a deadline and a storage bootstrap link")
+        self._startup.join_issuer()
+        if request.deadline is None:
+            raise Refused("Vast rentals need a deadline")
         if self._bucket.get(self._key(request.session, "offer")) is not None:
             existing = self.allocation(request.session)
             if existing is not None:

@@ -60,10 +60,9 @@ from etude.eval.result import Result, Row
 from etude.eval.tournament import StoredRuns, _open_evaluation
 from etude.experiment_declaration import ExperimentDeclaration
 from etude.launch.records import OnDemand
-from etude.launch.schemas import Bootstrap, Delivery, Finished, Inbox, Packet, Work
+from etude.launch.schemas import Finished, Outbox, Packet, StorageDelivery, Work
 from etude.launch.worker.attempts import _attempt, publish_attempt
 from etude.launch.worker.courier import Courier
-from etude.launch.worker.courier import run as run_in_pod
 from etude.page import DEFAULT_REPORT, CardChart, Page, RunCharts, build_page, run_chart_data
 from etude.push import (
     CLOCK_SKEW_SECONDS,
@@ -394,85 +393,6 @@ def _work(address: str, attempt: str, command: str) -> Work:
     )
 
 
-def test_courier_does_not_publish_replacement_when_receipt_fails(
-    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    transport = BucketTransport()
-    bucket = "https://journals.s3.amazonaws.com"
-    form = PostForm(url=bucket, fields={})
-    address = "lab/coin@0"
-    member = "lab/matches@0"
-    prefix = f"runs/{address}/"
-    keys = ("run.json", "outcome.json", member + "/outcome.json")
-    transport.objects[prefix + "run.json"] = (
-        RunRecord(id=address, experiment="lab", kind="evaluation", members=(member,))
-        .model_dump_json()
-        .encode()
-    )
-    for key in keys[1:]:
-        transport.objects[prefix + key] = b'{"state":"finished","counters":{}}'
-    work = _work(address, "replacement", "echo ran").model_copy(update={"resumes": True})
-    post = ServerStore.accept_observation
-    replacement = threading.Event()
-
-    def observe(view: ServerStore, grant: AttemptGrant, observation: AttemptObservation) -> None:
-        post(view, grant, observation)
-        if grant.attempt == work.attempt:
-            replacement.set()
-
-    def send(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
-        if body and b"\r\n\r\nsessions/s/out/receipt\r\n" in body:
-            replacement.wait(1)  # The failed receipt can stay in flight while the view is up.
-            return HTTPReply(status=503, body=b"")
-        return transport(method, url, body, headers)
-
-    monkeypatch.setattr(ServerStore, "accept_observation", observe)
-    monkeypatch.setenv("ETUDE_LOG_SECONDS", "")
-    with live_server(postgres) as origin:
-        first = _claims(origin, run=address)
-        assert (
-            _post(origin, first.sign(KEY), "outcome.json", b'{"state":"finished","counters":{}}')
-            == 200
-        )
-        grant = first.model_copy(update={"attempt": work.attempt, "attempt_number": 2})
-        target = ServerGrantTarget(
-            origin=origin,
-            token=grant.sign(KEY),
-            context=AttemptContext(
-                machine="pod", hardware=None, max_attempts=2, until=None, source=None, config=None
-            ),
-        )
-        transport.objects["sessions/s/bootstrap.json"] = (
-            Bootstrap(
-                packet=Packet(session="s", deadline=None, delivery_seconds=5, work=(work,)),
-                out=Grant(prefix="sessions/s/out/", form=form),
-                runs={address: Grant(prefix=prefix, form=form)},
-                inbox_url=bucket + "/sessions/s/inbox.json",
-                restore={f"{address}/{key}": f"{bucket}/{prefix}{key}" for key in keys},
-                server_grants={work.attempt: target},
-            )
-            .model_dump_json()
-            .encode()
-        )
-        released = threading.Event()
-        with pytest.raises(StorageUnavailable, match="receipt"):
-            run_in_pod(
-                bucket + "/sessions/s/bootstrap.json",
-                released.set,
-                tmp_path / "sessions",
-                send=send,
-            )
-        assert released.is_set()
-        root = tmp_path / "track" / address
-        assert (root / "run.json").is_file()
-        assert (root / member).is_dir()
-        assert all(not (root / key).exists() for key in keys[1:])
-        assert not replacement.is_set()
-        assert not (tmp_path / "sessions/s/attempts").exists()
-        run = _get(origin + "/runs/fixture")
-        assert '<span class="pill">finished</span> · Attempt 1' in run
-
-
 def test_courier_publishes_eval_tables_before_bucket_delivery(
     postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -548,13 +468,7 @@ def test_courier_publishes_eval_tables_before_bucket_delivery(
     prefix = f"runs/{address}/"
     transport = BucketTransport()
     form = PostForm(url="https://journals.s3.amazonaws.com", fields={})
-    courier = Courier(
-        session,
-        Grant(prefix="sessions/s/out/", form=form),
-        "unused",
-        transport,
-        {address: Grant(prefix=prefix, form=form)},
-    )
+    courier = Courier(session, {address: Grant(prefix=prefix, form=form)}, transport)
     with live_server(postgres) as origin, ExitStack() as lifecycle:
         lifecycle.callback(courier.close_publishers)
         post_experiment(ServerSigner(origin, KEY), declared.capture(), seconds=5)
@@ -648,7 +562,6 @@ def test_courier_publishes_a_live_tail_during_upload_and_flushes_a_reaped_attemp
     prefix = f"runs/{address}/"
     transport = BucketTransport()
     form = PostForm(url="https://journals.s3.amazonaws.com", fields={})
-    inbox_key = "sessions/s/inbox.json"
     uploading, release_upload = threading.Event(), threading.Event()
 
     def send(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
@@ -657,13 +570,7 @@ def test_courier_publishes_a_live_tail_during_upload_and_flushes_a_reaped_attemp
             assert release_upload.wait(10)
         return transport(method, url, body, headers)
 
-    courier = Courier(
-        session,
-        Grant(prefix="sessions/s/out/", form=form),
-        f"{form.url}/{inbox_key}",
-        send,
-        {address: Grant(prefix=prefix, form=form)},
-    )
+    courier = Courier(session, {address: Grant(prefix=prefix, form=form)}, send)
     observing, release_observation = threading.Event(), threading.Event()
     accept = ServerStore.accept_observation
     tail_received = threading.Event()
@@ -726,25 +633,22 @@ def test_courier_publishes_a_live_tail_during_upload_and_flushes_a_reaped_attemp
 
         second = _work("lab/coin@1", "b", "echo Second slot is live")
         expired = _work(address, "expired", "echo Unstarted replacement")
-        transport.objects[inbox_key] = (
-            Inbox(
-                work=(
-                    Delivery(
-                        work=second,
-                        server_grant=target(second.run, second.attempt),
-                        access=Grant(prefix=f"runs/{second.run}/", form=form),
-                    ),
-                    Delivery(
-                        work=expired,
-                        server_grant=target(address, expired.attempt, 2),
-                        access=Grant(prefix=prefix, form=form),
-                    ),
-                )
+        courier.apply(
+            Outbox(
+                packet=Packet(session="s", deadline=None, work=()),
+                work=(second, expired),
+                grants={
+                    second.attempt: target(second.run, second.attempt),
+                    expired.attempt: target(address, expired.attempt, 2),
+                },
+                storage=StorageDelivery(
+                    runs={
+                        second.run: Grant(prefix=f"runs/{second.run}/", form=form),
+                        address: Grant(prefix=prefix, form=form),
+                    }
+                ),
             )
-            .model_dump_json()
-            .encode()
         )
-        courier.bring_in()
         _attempt(session, Packet(session="s", deadline=datetime.now(UTC), work=()), expired)
         assert not (session / "attempts/expired/run").exists()
 
@@ -824,13 +728,7 @@ def test_courier_catches_up_after_a_view_outage_at_exit(
             assert finish_upload.wait(10)
         return transport(method, url, body, headers)
 
-    courier = Courier(
-        session,
-        Grant(prefix="sessions/s/out/", form=form),
-        "unused",
-        send,
-        {address: Grant(prefix=prefix, form=form)},
-    )
+    courier = Courier(session, {address: Grant(prefix=prefix, form=form)}, send)
     post = _ServerHandler.do_POST
     elapsed = 0.0
 
@@ -1508,7 +1406,7 @@ def test_server_serves_health_while_startup_reconciles(
 
 
 @pytest.mark.parametrize("restored_writer", [None, "abcdef123456"], ids=["legacy", "other-writer"])
-def test_courier_inbox_retry_closes_only_with_its_own_outcome(
+def test_courier_outbox_retry_closes_only_with_its_own_outcome(
     postgres: str, tmp_path: Path, restored_writer: str | None
 ) -> None:
     run = "lab/coin@0"
@@ -1521,7 +1419,6 @@ def test_courier_inbox_retry_closes_only_with_its_own_outcome(
     bucket = "https://journals.s3.amazonaws.com"
     form = PostForm(url=bucket, fields={})
     prefix = f"runs/{run}/"
-    inbox = "sessions/new/inbox.json"
     inherited = RunOutcome(state="failed", counters=RunCounters(), writer=restored_writer)
     transport.objects[prefix + "outcome.json"] = inherited.model_dump_json().encode()
     transport.objects[prefix + "run.json"] = (
@@ -1529,9 +1426,7 @@ def test_courier_inbox_retry_closes_only_with_its_own_outcome(
         .model_dump_json()
         .encode()
     )
-    courier = Courier(
-        session, Grant(prefix="sessions/new/out/", form=form), f"{bucket}/{inbox}", transport
-    )
+    courier = Courier(session, {}, transport)
     work = _work(run, "retry", "true").model_copy(update={"resumes": True, "run_uid": "fixture"})
     with live_server(postgres) as origin, ExitStack() as lifecycle:
         lifecycle.callback(courier.close_publishers)
@@ -1543,24 +1438,20 @@ def test_courier_inbox_retry_closes_only_with_its_own_outcome(
                 machine="pod", hardware=None, max_attempts=2, until=None, source=None, config=None
             ),
         )
-        transport.objects[inbox] = (
-            Inbox(
-                work=(
-                    Delivery(
-                        work=work,
-                        server_grant=target,
-                        access=Grant(prefix=prefix, form=form),
-                        restore={
-                            f"{run}/{key}": f"{bucket}/{prefix}{key}"
-                            for key in ("run.json", "outcome.json")
-                        },
-                    ),
-                )
+        courier.apply(
+            Outbox(
+                packet=Packet(session="new", deadline=None, work=()),
+                work=(work,),
+                grants={work.attempt: target},
+                storage=StorageDelivery(
+                    runs={run: Grant(prefix=prefix, form=form)},
+                    restore={
+                        f"{run}/{key}": f"{bucket}/{prefix}{key}"
+                        for key in ("run.json", "outcome.json")
+                    },
+                ),
             )
-            .model_dump_json()
-            .encode()
         )
-        courier.bring_in()
         assert (session / "work/retry.json").is_file()
         assert (root / "run.json").is_file() and not outcome.exists()
         assert transport.objects[prefix + "outcome.json"] == inherited.model_dump_json().encode()

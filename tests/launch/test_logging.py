@@ -2,25 +2,17 @@
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import io
-import json
-import os
-import select
-import signal
 import subprocess
 import sys
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import IO
-from urllib.parse import urlsplit
 from urllib.request import Request
 
 import pytest
 
-from etude.aws import Keys
 from etude.launch import logging
 from etude.launch.environment import install
 from etude.launch.logging import CLOSED, LIMIT, bound, bounded
@@ -29,33 +21,20 @@ from etude.launch.provisioner.providers import bootstrap
 from etude.launch.provisioner.providers.package import program_archive
 from etude.launch.provisioner.providers.runpod import pod
 from etude.launch.records import Diagnostic, LogSnapshot, LogStream
-from etude.launch.records import Storage as StorageRecord
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import (
-    WORKER_LOG,
-    AttemptRecord,
-    Bootstrap,
-    Finished,
-    Inbox,
+    OUTBOX_PATH,
+    Outbox,
     Packet,
-    Work,
-    WorkerLog,
-    attempt_log,
-    log_piece,
+    StorageDelivery,
 )
-from etude.launch.storage.bucket import BucketJournal
 from etude.launch.storage.files import write
 from etude.launch.worker import courier as courier_module
 from etude.launch.worker.courier import Courier
-from etude.launch.worker.main import work
-from etude.push import AttemptContext, ServerGrantTarget
-from etude.s3 import Bucket, Grant, PostForm
 from etude.spec import RunRequest
 from etude.transport import HTTPReply
 from tests.launch.counting import Counting, Counts, job_text
 from tests.launch.fake import bench, open_store, submit
-from tests.launch.test_runpod_machines import Storage as MemoryStorage
-from tests.launch.test_runpod_machines import signed_url_expiry
 from tests.launch.test_scheduler import job
 from tests.launch.test_source import repository  # noqa: F401
 
@@ -129,72 +108,6 @@ def test_missing_and_silent_streams_render_distinct_states() -> None:
             assert state in text and "session=s" in text
             assert f"collected={stream.observed_at}" in text
         assert cursor.render(snapshot) == ""
-
-
-def test_bucket_completion_during_log_read_keeps_cached_output_refreshable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    b = bench()
-    (run,) = submit(b.scheduler, job(), rent="l4", place=True)
-    attempt = b.scheduler.attempts(run)[0]
-    session = b.service.sessions[attempt.session]
-    packet = session.packet.model_copy(update={"work": tuple(w for w, _ in session.work())})
-    storage = MemoryStorage()
-    folder = f"p/{run}/"
-    record_key = f"{folder}attempts/{attempt.id}.json"
-    storage.objects[f"p/sessions/{attempt.session}/packet.json"] = packet.model_dump_json().encode()
-    first, last = b"early output\n", b"final output\n"
-    storage.objects[folder + log_piece(attempt_log(attempt.id), 0)] = first
-    storage.objects[record_key] = AttemptRecord(log_ends=(len(first),)).model_dump_json().encode()
-
-    def send(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
-        reply = storage(method, url, body, headers)
-        if method == "GET" and urlsplit(url).path == f"/{record_key}":
-            # The attempt finishes while its earlier record is on the way.
-            storage.objects[folder + log_piece(attempt_log(attempt.id), len(first))] = last
-            storage.objects[record_key] = (
-                AttemptRecord(
-                    exited=Finished(
-                        finished_at=datetime.now(UTC),
-                        outcome="succeeded",
-                        cause=None,
-                        clocks={},
-                        outputs=(),
-                        exit_code=0,
-                    ),
-                    delivered=True,
-                    log_ends=(len(first), len(first) + len(last)),
-                )
-                .model_dump_json()
-                .encode()
-            )
-        return reply
-
-    journal = BucketJournal(
-        StorageRecord(
-            name="fixture", bucket="fixture", prefix="p", provider="s3", region="us-east-1"
-        ),
-        Bucket("fixture", "us-east-1", Keys(access_key="fixture", secret_key="fixture"), send),
-    )
-    original = b.service.logs
-
-    def read(session_id: str, attempt: str | None = None, *, producer: str = "job") -> LogStream:
-        if producer == "job":
-            return journal.logs(session_id, attempt, producer=producer)
-        return original(session_id, attempt, producer=producer)
-
-    monkeypatch.setattr(b.service, "logs", read)
-    early = b.scheduler.logs(refresh=True, run=run)
-    assert job_text(early) == "early output\n"
-    assert not next(s for s in early.streams if s.producer == "job").complete
-    final = b.scheduler.logs(refresh=True, run=run)
-    assert job_text(final) == "early output\nfinal output\n"
-    assert next(s for s in final.streams if s.producer == "job").complete
-    # Four reads, then three: the packet and the first piece are never read again.
-    assert len(storage.asked) == 7
-    storage.objects.clear()
-    assert job_text(b.scheduler.logs(refresh=True, run=run)) == job_text(final)
-    assert len(storage.asked) == 7  # Final evidence needs no further bucket reads.
 
 
 @pytest.mark.parametrize("timeout", [False, True])
@@ -288,7 +201,7 @@ def test_courier_redacts_across_console_refreshes_before_retention(
     monkeypatch.setenv("FIXTURE_TOKEN", "fixture-sensitive-value")
     console = tmp_path / "session.log"
     retained = tmp_path / "worker.log"
-    courier = Courier(tmp_path, Grant(prefix="", form=PostForm(url="unused", fields={})), "unused")
+    courier = Courier(tmp_path, {})
     with logging.log_to(retained):
         console.write_bytes((b"x" * LIMIT if oversized else b"error ") + b"fixture-sensitive-")
         courier.carry_out()
@@ -305,32 +218,6 @@ def test_courier_redacts_across_console_refreshes_before_retention(
     assert "fixture-sensitive" not in text and "value" not in text
     assert text.count("last line without newline") == 1
     assert ("oversized console line omitted" if oversized else "error [redacted]") in text
-
-
-@pytest.mark.parametrize("cleanup", [None, "[]"])
-def test_worker_leaves_cleanup_to_parent_only_when_explicit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cleanup: str | None
-) -> None:
-    monkeypatch.setenv("RUNPOD_POD_ID", "fixture-pod")
-    monkeypatch.delenv("ETUDE_WORKER_LOG_URL", raising=False)
-    deleted = tmp_path / "deleted"
-
-    class _Response(io.BytesIO):
-        status = 200
-        headers: dict[str, str] = {}
-
-    def read(request: Request, *, timeout: float | None, redirect: bool, proxy: bool) -> _Response:
-        return _Response(b"{}")  # malformed bootstrap fails before a receipt or user code
-
-    def delete(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
-        deleted.touch()
-        return subprocess.CompletedProcess([], 0)
-
-    monkeypatch.setattr("etude.transport.open_http", read)
-    monkeypatch.setattr(subprocess, "run", delete)
-    with pytest.raises(ValueError, match="Bootstrap"):
-        work(None, "https://fixture/bootstrap", tmp_path, cleanup)
-    assert deleted.exists() is (cleanup is None)
 
 
 def test_follow_positions_survive_truncation_without_repeating_text() -> None:
@@ -544,7 +431,7 @@ def test_bootstrap_failure_remains_readable_after_deletion_and_restart(
         "ETUDE_PACKAGE_URL": "https://fixture/package",
         "ETUDE_PACKAGE_SHA256": hashlib.sha256(b"package").hexdigest(),
         "ETUDE_BOOTSTRAP_LOG_URL": "https://fixture/bootstrap.log",
-        "ETUDE_BOOTSTRAP_URL": "https://fixture/bootstrap",
+        "ETUDE_JOIN_TOKEN": "etudejoin_fixture",
         "FIXTURE_TOKEN": "fixture-sensitive-value",
     }.items():
         monkeypatch.setenv(name, value)
@@ -703,302 +590,22 @@ def test_expired_log_read_uses_cache_without_starting_another_request(
     assert count.provider == 0 and count.bucket == 0
 
 
-def test_initial_and_added_capabilities_share_the_rental_deadline() -> None:
-    now = datetime(2026, 10, 17, tzinfo=UTC)
-
-    storage = MemoryStorage()
-    bucket = Bucket(
-        "fixture",
-        "us-east-1",
-        Keys(access_key="fixture", secret_key="fixture"),
-        storage,
-        clock=lambda: now,
-    )
-    place = StorageRecord(
-        name="fixture", bucket="fixture", prefix="p", provider="s3", region="us-east-1"
-    )
-    journal = BucketJournal(place, bucket)
-    until = now + timedelta(seconds=120)
-    work = Work(
-        attempt="a",
-        run="r",
-        command="true",
-        limit_seconds=60,
-        limit_kind="out_of_time",
-        seed=None,
-        until=None,
-        config=None,
-        repo=None,
-        commit=None,
-    )
-    initial_grant = ServerGrantTarget(
-        origin="https://fixture.invalid",
-        token="initial-fixture-token",
-        context=AttemptContext(
-            machine="fixture",
-            hardware=None,
-            max_attempts=None,
-            until=None,
-            source=None,
-            config=None,
-        ),
-    )
-    packet = Packet(
-        session="s",
-        deadline=until,
-        # A short rental may have less time than the configured delivery buffer.
-        delivery_seconds=150,
-        work=(work,),
-    )
-    links = journal.prepare(packet, server_grants={work.attempt: initial_grant})
-    key = "p/sessions/s/packet.json"
-    assert Packet.model_validate_json(storage.objects[key]) == packet
-    for url in (links.url, links.log_url, links.worker_log_url):
-        assert signed_url_expiry(url) == until
-    # Two storage grants, packet, inbox and bootstrap. Signing makes no requests.
-    assert len(storage.asked) == 5
-    bootstrap = Bootstrap.model_validate_json(storage.objects["p/sessions/s/bootstrap.json"])
-    assert bootstrap.server_grants == {work.attempt: initial_grant}
-    assert signed_url_expiry(bootstrap.inbox_url) == until
-    added_work = work.model_copy(update={"attempt": "b", "run": "r2"})
-    added_grant = initial_grant.model_copy(update={"token": "added-fixture-token"})
-    BucketJournal(place, bucket).add("s", added_work, added_grant)
-    inbox = Inbox.model_validate_json(storage.objects["p/sessions/s/inbox.json"])
-    (added,) = inbox.work
-    assert added.work == added_work
-    assert added.server_grant == added_grant
-    for grant in (bootstrap.out, bootstrap.runs[work.run], added.access):
-        assert grant.form is not None
-        policy = json.loads(base64.b64decode(grant.form.fields["policy"]))
-        assert datetime.fromisoformat(policy["expiration"]) == until
-
-
-@pytest.mark.parametrize("failure", ["pid", "loop", "console", "none"])
-def test_courier_owns_child_through_failure_cleanup_and_cached_restart(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    failure: str,
-) -> None:
-    b = bench()
-    (identity,) = submit(
-        b.scheduler,
-        RunRequest(id="courier-failure", job=job(max_attempts=1)),
-        rent="l4",
-        place=True,
-    )
-    session = b.scheduler.session(b.scheduler.attempts(identity)[0].session)
-    root = tmp_path / "sessions"
-    home = root / session.id
-    log = home / "worker.log"
-    packet = Packet(session=session.id, deadline=None, work=(), log_seconds=2)
-    bootstrap = Bootstrap.model_validate(
-        {
-            "packet": packet,
-            "out": Grant(prefix="", form=PostForm(url="unused", fields={})),
-            "inbox_url": "unused",
-        }
-    )
-    monkeypatch.setenv("ETUDE_SESSION", session.id)
-    monkeypatch.setenv("ETUDE_WORKER_LOG_URL", "https://fixture/worker.log")
-    monkeypatch.setenv("FIXTURE_TOKEN", "fixture-sensitive-value")
-    monkeypatch.delenv("ETUDE_DEADLINE", raising=False)
-    uploaded: list[bytes] = []
-    posted: dict[str, bytes] = {}
-    monkeypatch.setenv("ETUDE_LOG_SECONDS", "2")
-    allowances: list[float] = []
-
-    def upload(request: Request, *, timeout: float) -> io.BytesIO:
-        assert isinstance(request.data, bytes)
-        uploaded.append(request.data)
-        allowances.append(timeout)
-        return io.BytesIO()
-
-    def read(url: str, send: object) -> bytes:
-        return bootstrap.model_dump_json(round_trip=True).encode() if url == "bootstrap" else b"{}"
-
-    def post(form: PostForm, key: str, body: bytes, send: object) -> None:
-        posted[key] = body
-
-    def receipts() -> list[str]:
-        return [key for key in posted if not key.startswith((WORKER_LOG, "worker-log.json"))]
-
-    def worker_log() -> bytes | None:
-        """The worker's log as a reader finds it: its pieces, else the whole log uploaded."""
-        if "worker-log.json" in posted:
-            record = WorkerLog.model_validate_json(posted["worker-log.json"])
-            return b"".join(posted[piece] for piece in record.pieces())
-        return uploaded[-1] if uploaded else None
-
-    def logs(session_id: str, attempt: str | None = None, *, producer: str = "job") -> LogStream:
-        raw = worker_log() if producer == "worker" else None
-        return snapshot_stream(session_id, attempt, producer, raw, False)
-
-    popen = subprocess.Popen
-    children: list[subprocess.Popen[bytes]] = []
-    cursor = LogCursor()
-    earlier: list[str] = []
-
-    def start(
-        command: list[str],
-        *,
-        cwd: Path,
-        env: dict[str, str],
-        stdin: int,
-        stdout: IO[bytes],
-        stderr: int,
-    ) -> subprocess.Popen[bytes]:
-        # Readiness precedes the failing pid file: the real child is alive and
-        # able to emit its final unterminated line when its owner stops it.
-        ready, announce = os.pipe()
-        code = """
-import os, signal, sys
-from pathlib import Path
-
-def finish(signum, frame):
-    sys.stderr.write('late session evidence fixture-sensitive-value')
-    if sys.argv[2] == 'console':
-        Path('session.log').unlink()
-    sys.exit(23)
-
-signal.signal(signal.SIGTERM, finish)
-signal.signal(signal.SIGUSR1, finish)
-os.write(int(sys.argv[1]), b'R')
-os.close(int(sys.argv[1]))
-signal.pause()
-"""
-        try:
-            child = popen(
-                [sys.executable, "-S", "-c", code, str(announce), failure],
-                cwd=cwd,
-                env=env,
-                stdin=stdin,
-                stdout=stdout,
-                stderr=stderr,
-                pass_fds=(announce,),
-            )
-            children.append(child)
-            assert select.select([ready], [], [], 5)[0], "child did not become ready"
-            assert os.read(ready, 1) == b"R"
-        finally:
-            os.close(ready)
-            os.close(announce)
-        return child
-
-    original = OSError("local pid failed fixture-sensitive-value")
-
-    def persist(path: Path, text: str) -> None:
-        if path.name == "pid":
-            assert receipts() == ["receipt"]  # durable start intent precedes child execution
-            logging.publish(log, "https://fixture/worker.log")
-            snapshot = b.scheduler.logs(refresh=True, run=identity)
-            assert not next(s for s in snapshot.streams if s.producer == "worker").complete
-            earlier.append(cursor.render(snapshot))
-            if failure in {"pid", "console"}:
-                raise original
-            if failure == "none":
-                children[0].send_signal(signal.SIGUSR1)
-        write(path, text)
-
-    def bring_in(self: Courier) -> None:
-        if failure == "loop":
-            raise RuntimeError("courier loop failed fixture-sensitive-value")
-
-    def delete() -> None:
-        assert children[0].returncode == 23
-        local = log.read_text()
-        if failure == "console":
-            assert CLOSED not in local and "collection incomplete" in local
-        else:
-            assert "late session evidence [redacted]" in local
-            assert "exit status 23" in local and local.rstrip().endswith(CLOSED)
-        b.service.kill(session.id)
-        if failure == "pid":
-            raise OSError("cleanup reply unavailable")  # cannot replace the pid error
-
-    monkeypatch.setattr(logging, "open_http", upload)
-    monkeypatch.setattr(courier_module, "read", read)
-    monkeypatch.setattr(courier_module, "post", post)
-    monkeypatch.setattr(courier_module, "write", persist)
-    monkeypatch.setattr(Courier, "bring_in", bring_in)
-    monkeypatch.setattr(subprocess, "Popen", start)
-    monkeypatch.setattr(b.service, "logs", logs)
-    try:
-        if failure in {"pid", "console"}:
-            with pytest.raises(OSError) as caught:
-                courier_module.run("bootstrap", delete, root, every=0.1)
-            assert caught.value is original
-        elif failure == "loop":
-            with pytest.raises(RuntimeError, match="courier loop failed"):
-                courier_module.run("bootstrap", delete, root, every=0.1)
-        else:
-            courier_module.run("bootstrap", delete, root, every=0.1)
-    finally:
-        for child in children:
-            if child.poll() is None:
-                child.kill()
-            child.wait(timeout=5)
-    assert receipts() == (["receipt"] if failure == "console" else ["receipt", "ended"])
-    # Its log went as pieces with the grant it read; nothing more went whole by its link.
-    assert len(uploaded) == 1 and all(0 < allowance <= 2 for allowance in allowances)
-    assert worker_log() == log.read_bytes()
-    # Restart with the earlier open snapshot still cached, then refresh final output.
-    store = open_store(b.url)
-    scheduler = Scheduler(store, {"runpod": lambda held: b.service}, clock=b.clock)
-    after = scheduler.logs(refresh=True, run=identity)
-    worker = next(s for s in after.streams if s.producer == "worker")
-    assert worker.complete is (failure != "console")
-    output = render(after)
-    assert "exit status 23" in output and "fixture-sensitive-value" not in output
-    if failure in {"pid", "console"}:
-        assert "local pid failed [redacted]" in output
-    elif failure == "loop":
-        assert "courier loop failed [redacted]" in output
-    if failure == "console":
-        assert "collection incomplete" in output
-    else:
-        assert "late session evidence [redacted]" in output
-        fresh = cursor.render(after)
-        assert "late session evidence" in fresh
-        assert "client ready" in earlier[0] and "client ready" not in fresh
-    scheduler.tick()
-    assert store.machine(session.machine).deleted_at is not None
-    store = open_store(b.url)
-    scheduler = Scheduler(store, {"runpod": lambda held: b.service}, clock=b.clock)
-
-    def unavailable(*args: object, **kwargs: object) -> LogStream:
-        raise OSError("storage unavailable after cleanup")
-
-    monkeypatch.setattr(b.service, "logs", unavailable)
-    retained = scheduler.logs(refresh=True, run=identity)
-    assert "exit status 23" in render(retained)
-    assert next(s for s in retained.streams if s.producer == "worker").complete is (
-        failure != "console"
-    )
-    assert b.service.creates == 1
-
-
 def test_courier_leaves_collection_incomplete_when_child_exit_is_unconfirmed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     packet = Packet(session="unconfirmed", deadline=None, work=())
-    bootstrap = Bootstrap.model_validate(
-        {
-            "packet": packet,
-            "out": Grant(prefix="", form=PostForm(url="unused", fields={})),
-            "inbox_url": "unused",
-        }
-    )
+    home = tmp_path / packet.session
+    outbox = home / OUTBOX_PATH
+    outbox.parent.mkdir(parents=True)
+    outbox.write_text(Outbox(packet=packet, storage=StorageDelivery()).model_dump_json())
     monkeypatch.setenv("ETUDE_SESSION", packet.session)
     monkeypatch.setenv("ETUDE_DEADLINE", (datetime.now(UTC) + timedelta(seconds=1)).isoformat())
     monotonic = time.monotonic
     elapsed = 0.0
     monkeypatch.setattr(time, "monotonic", lambda: monotonic() + elapsed)
-    monkeypatch.delenv("ETUDE_WORKER_LOG_URL", raising=False)
     waits: list[float] = []
     signals: list[str] = []
-    receipts: list[str] = []
-    cleaned: list[bool] = []
 
     class Unconfirmed:
         pid = 123
@@ -1024,12 +631,6 @@ def test_courier_leaves_collection_incomplete_when_child_exit_is_unconfirmed(
         )
         return Unconfirmed()
 
-    def read(url: str, send: object) -> bytes:
-        return bootstrap.model_dump_json(round_trip=True).encode()
-
-    def post(form: PostForm, key: str, body: bytes, send: object) -> None:
-        receipts.append(key)
-
     original = OSError("local pid unavailable")
 
     def persist(path: Path, text: str) -> None:
@@ -1038,23 +639,14 @@ def test_courier_leaves_collection_incomplete_when_child_exit_is_unconfirmed(
         write(path, text)
 
     monkeypatch.setattr(subprocess, "Popen", start)
-    monkeypatch.setattr(courier_module, "read", read)
-    monkeypatch.setattr(courier_module, "post", post)
     monkeypatch.setattr(courier_module, "write", persist)
-    with pytest.raises(OSError) as caught:
-        courier_module.run("bootstrap", lambda: cleaned.append(True), tmp_path)
+    log = home / "courier.log"
+    with logging.log_to(log), pytest.raises(OSError) as caught:
+        courier_module.run(home)
     assert caught.value is original
-    assert cleaned == [True] and receipts == ["receipt"]
     assert signals == ["terminate", "kill"] and waits == [0, 0]
-    stream = snapshot_stream(
-        packet.session,
-        None,
-        "worker",
-        (tmp_path / packet.session / "worker.log").read_bytes(),
-        False,
-    )
-    assert not stream.complete
-    assert "collection incomplete" in stream.text and "exit status" not in stream.text
-    assert "last available line" in stream.text and "pending credential fragment" not in stream.text
-    assert "fixture-sensitive-argv" not in stream.text
-    assert "local pid unavailable" in (tmp_path / packet.session / "worker.log").read_text()
+    assert not (home / "ended").exists()
+    text = log.read_text()
+    assert "final collection" in text and "exit status" not in text
+    assert "last available line" in text and "pending credential fragment" not in text
+    assert "fixture-sensitive-argv" not in text

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
+import sys
 import threading
 from datetime import UTC, datetime, timedelta
 from email import policy
@@ -16,8 +18,16 @@ from etude.aws import Keys
 from etude.deadline import limit_time, remaining
 from etude.launch.records import Output
 from etude.launch.records import Storage as Place
-from etude.launch.schemas import AttemptRecord, Finished, Packet, Work, read_progress
-from etude.launch.storage.bucket import BucketJournal
+from etude.launch.schemas import (
+    OUTBOX_PATH,
+    AttemptRecord,
+    Finished,
+    Outbox,
+    Packet,
+    Work,
+    read_progress,
+)
+from etude.launch.storage.bucket import BucketStorage
 from etude.launch.worker import courier as delivery
 from etude.launch.worker.courier import Courier
 from etude.s3 import Bucket, Grant, PostForm
@@ -113,13 +123,7 @@ def _courier(tmp_path: Path, files: _Files) -> tuple[Courier, Path]:
     )
     (attempt / "finished.json").write_text(finished.model_dump_json())
     form = PostForm(url="https://fixture.invalid/upload", fields={})
-    return Courier(
-        home,
-        Grant(prefix="out/", form=form),
-        "unused",
-        files.send,
-        runs={"study": Grant(prefix="runs/study/", form=form)},
-    ), outputs
+    return Courier(home, {"study": Grant(prefix="runs/study/", form=form)}, files.send), outputs
 
 
 def test_failed_output_keeps_completion_absent_and_retry_keeps_delivered_bytes(
@@ -231,11 +235,8 @@ def test_confirmed_final_delivery_cleans_session_while_failed_delivery_keeps_fil
     files.failed = "/b"
     assert not delivery._deliver(
         courier,
-        lambda _: None,
         0.01,
         lambda: 0.0,
-        closed=True,
-        ended=True,
     )
     assert outputs.is_dir()
     assert (home / "sources/commit.tar").is_file()
@@ -246,11 +247,8 @@ def test_confirmed_final_delivery_cleans_session_while_failed_delivery_keeps_fil
     files.failed = ""
     assert delivery._deliver(
         courier,
-        lambda _: None,
         0.01,
         lambda: 60.0,
-        closed=True,
-        ended=True,
     )
     assert not outputs.exists()
     courier.clean_session()
@@ -275,7 +273,7 @@ def test_serve_cleans_session_only_after_confirmed_final_delivery(
     storage = Storage()
     place = Place(name="s", bucket="b", prefix="test", provider="s3", region="us-east-1")
     bucket = Bucket("b", "us-east-1", Keys(access_key="AKIA", secret_key="secret"), storage)
-    journal = BucketJournal(place, bucket)
+    journal = BucketStorage(place, bucket)
     work = Work(
         attempt="a1",
         run="exp/job@0",
@@ -293,29 +291,23 @@ def test_serve_cleans_session_only_after_confirmed_final_delivery(
         deadline=datetime.now(UTC) + timedelta(minutes=2),
         work=(work,),
     )
-    bootstrap = journal.prepare(packet)
+    outbox = Outbox(
+        packet=packet, storage=journal.prepare(packet.session, packet.work, packet.deadline)
+    )
+    session_dir = tmp_path / "sessions" / packet.session
+    path = session_dir / OUTBOX_PATH
+    path.parent.mkdir(parents=True)
+    path.write_text(outbox.model_dump_json())
+    attempts = session_dir / "attempts"
 
     def transport(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
-        if fail_final and method in ("PUT", "POST") and "/out/ended" in url:
-            raise StorageUnavailable("final ended upload failed")
-        if fail_final and method == "POST" and body and b"out/ended" in body:
-            raise StorageUnavailable("final ended upload failed")
+        if fail_final and method == "PUT" and "/attempts/a1/model.pt" in url:
+            raise StorageUnavailable("final model upload failed")
         return storage(method, url, body, headers)
 
-    root = tmp_path / "sessions"
-    worker_log = root / "s-clean" / "worker.log"
-    delivery._serve(
-        bootstrap.url,
-        root,
-        transport,
-        lambda _: None,
-        0.01,
-        worker_log,
-        "",
-    )
-    session_dir = root / "s-clean"
+    delivery.run(session_dir, transport, every=0.01)
     if fail_final:
-        assert (session_dir / "attempts").is_dir()
+        assert (attempts / "a1/outputs/model.pt").read_text() == "hi\n"
     else:
         assert read_progress(session_dir / "attempts/a1", require_delivered=True).delivered
         assert not (session_dir / "attempts/a1/outputs").exists()
@@ -324,3 +316,18 @@ def test_serve_cleans_session_only_after_confirmed_final_delivery(
         assert (session_dir / "packet.json").is_file()
         assert (session_dir / "ended").is_file()
         assert (session_dir / "pid").is_file()
+
+
+def test_private_courier_refuses_invalid_dispatch_without_echoing_grants(tmp_path: Path) -> None:
+    path = tmp_path / OUTBOX_PATH
+    path.parent.mkdir()
+    path.write_text('{"grants":{"attempt":{"token":"fixture-secret-do-not-log"}}}')
+    child = subprocess.run(
+        [sys.executable, "-m", "etude.launch.worker.courier", str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert child.returncode == 1
+    assert "invalid session record" in child.stderr
+    assert "fixture-secret-do-not-log" not in child.stderr

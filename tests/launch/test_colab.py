@@ -42,7 +42,6 @@ from etude.launch.provisioner.providers.startup import Boot
 from etude.launch.records import (
     CPU,
     GPU,
-    BootstrapLinks,
     Image,
     Machine,
     MachineTemplate,
@@ -52,17 +51,27 @@ from etude.launch.records import (
 )
 from etude.launch.records import Storage as Place
 from etude.launch.scheduler.loop import Scheduler
-from etude.launch.schemas import AttemptRecord, Bootstrap, Finished, Inbox, Work
-from etude.launch.storage.bucket import BucketJournal
+from etude.launch.schemas import Finished, Observation, Progress, SessionReport, Work, read_progress
+from etude.launch.storage.bucket import BucketStorage
 from etude.launch.worker import attempts as worker_attempts
 from etude.launch.worker.courier import Courier
-from etude.launch.worker.courier import run as run_courier
-from etude.records import Outcome
+from etude.records import Outcome, RunProgress
 from etude.s3 import GRANT_LIMIT, Bucket
 from etude.server.control import PostgresLauncherStore
+from etude.server.journal import PostgresJournal
 from etude.spec import Job
 from etude.transport import HTTPReply
-from tests.launch.fake import open_store, quote_runs, stage_archives, submit
+from tests.launch.fake import (
+    dispatch,
+    drive_courier,
+    fixture_join,
+    fixture_journal,
+    open_store,
+    quote_runs,
+    report_session,
+    stage_archives,
+    submit,
+)
 from tests.launch.test_runpod_machines import Storage, released, repository
 
 ENDPOINT = "gpu-l4-s-demo-123456"
@@ -218,11 +227,6 @@ def _request(session: str = "s1", *, hours: float = 1.0) -> MachineRequest:
         deadline=now + timedelta(hours=hours),
         startup_deadline=now + timedelta(minutes=15),
         cap_usd=Decimal("1.00"),
-        bootstrap=BootstrapLinks(
-            url="https://bucket.example/bootstrap",
-            log_url="https://bucket.example/bootstrap.log",
-            worker_log_url="https://bucket.example/worker.log",
-        ),
     )
 
 
@@ -246,12 +250,13 @@ def _scheduler(
     bucket = _bucket(storage)
     api = ColabAPI(_credentials(), send=colab, execute=colab.execute)
 
+    journal = fixture_journal(store, BucketStorage(place, bucket))
+
     def compose(held: Machine | OnDemand) -> Execution:
         assert isinstance(held, OnDemand)
         return Executor(
-            ColabMachines(held.template, api, bucket, place.prefix),
-            None,
-            BucketJournal(place, bucket),
+            ColabMachines(held.template, api, bucket, place.prefix, issue_join=fixture_join),
+            journal,
         )
 
     service = ProviderService(
@@ -443,7 +448,11 @@ def test_offer_rejects_paid_gpu_without_balance_and_allows_cpu() -> None:
     bucket = _bucket(Storage())
     empty = FakeColab(balance=0.0)
     machines = ColabMachines(
-        TEMPLATE, ColabAPI(_credentials(), send=empty, execute=empty.execute), bucket, "etude"
+        TEMPLATE,
+        ColabAPI(_credentials(), send=empty, execute=empty.execute),
+        bucket,
+        "etude",
+        issue_join=fixture_join,
     )
     offer = machines.offer()
     assert not offer.available and offer.reason and "compute units" in offer.reason
@@ -454,6 +463,7 @@ def test_offer_rejects_paid_gpu_without_balance_and_allows_cpu() -> None:
         ColabAPI(_credentials(), send=empty, execute=empty.execute),
         bucket,
         "etude",
+        issue_join=fixture_join,
     )
     cpu_offer = cpu_machines.offer()
     assert cpu_offer.available and cpu_offer.unit == "cu" and cpu_offer.usd_per_hour is None
@@ -468,6 +478,7 @@ def test_live_burn_rate_observed_with_lag_and_concurrent_sessions_guarded() -> N
         ColabAPI(_credentials(), send=colab, execute=colab.execute),
         bucket,
         "etude",
+        issue_join=fixture_join,
     )
     alloc = machines.create(_request("s1"))
     assert alloc.unit == "cu"
@@ -492,6 +503,7 @@ def test_live_burn_rate_observed_with_lag_and_concurrent_sessions_guarded() -> N
         ColabAPI(_credentials(), send=racy, execute=racy.execute),
         bucket2,
         "etude",
+        issue_join=fixture_join,
     )
     alloc2 = machines2.create(_request("s2"))
     assert alloc2.units_per_hour is None
@@ -503,7 +515,7 @@ def test_create_lost_reply_recovers_via_deterministic_nbh_rate_and_bootstraps_on
     colab = FakeColab(burn_rate=1.94)
     colab.lost_create_reply = True
     api = ColabAPI(_credentials(), send=colab, execute=colab.execute)
-    machines = ColabMachines(TEMPLATE, api, bucket, "etude")
+    machines = ColabMachines(TEMPLATE, api, bucket, "etude", issue_join=fixture_join)
 
     with pytest.raises(ProviderUnavailable):
         machines.create(_request("s1"))
@@ -538,6 +550,7 @@ def test_lost_assignment_reply_checks_recovered_rate_before_bootstrap() -> None:
         ColabAPI(_credentials(), colab, execute=colab.execute),
         _bucket(Storage()),
         "etude",
+        issue_join=fixture_join,
     )
     request = _request().model_copy(update={"max_units_per_hour": Decimal("1")})
     with pytest.raises(ProviderUnavailable):
@@ -563,7 +576,11 @@ def test_create_refusal_412_and_400_record_no_machine() -> None:
         colab = FakeColab()
         colab.refuse_status = status
         machines = ColabMachines(
-            TEMPLATE, ColabAPI(_credentials(), send=colab, execute=colab.execute), bucket, "etude"
+            TEMPLATE,
+            ColabAPI(_credentials(), send=colab, execute=colab.execute),
+            bucket,
+            "etude",
+            issue_join=fixture_join,
         )
         with pytest.raises(Refused, match=fragment):
             machines.create(_request(f"s-refused-{status}"))
@@ -596,6 +613,7 @@ def test_end_confirms_absence_and_alive_tracks_assignments() -> None:
             bucket,
             "etude",
             kernels=kernels,
+            issue_join=fixture_join,
         )
 
     machines = connect()
@@ -747,21 +765,12 @@ def test_colab_scheduler_lifecycle_updates_cap_and_displays_cu_and_usd(
     env = _bootstrap_env(colab.executed[0])
     vm_deadline = datetime.fromisoformat(env["ETUDE_DEADLINE"])
     assert abs((vm_deadline - rental.deadline).total_seconds()) < 1.0
-    bootstrap_url = env["ETUDE_BOOTSTRAP_URL"]
-
-    def leave_deletion_to_server() -> None:
-        pass
-
     errors: list[Exception] = []
 
     def worker() -> None:
         try:
-            run_courier(
-                bootstrap_url,
-                leave_deletion_to_server,
-                root=tmp_path / "colab-vm",
-                send=storage,
-                every=0.05,
+            drive_courier(
+                _colab_journal(scheduler, env["ETUDE_SESSION"]), tmp_path / "colab-vm", env, storage
             )
         except Exception as error:
             errors.append(error)
@@ -827,21 +836,21 @@ def test_colab_records_the_limit_that_ended_the_run(
         assert not colab.executed
         colab.lost_create_reply = False
         scheduler.tick()  # find the assignment whose create reply was lost
-    scheduler.tick()  # deliver the priced work through the inbox
+    scheduler.tick()  # deliver the priced work through the outbox
 
     (attempt,) = scheduler.attempts(run)
     (cost,) = scheduler.rentals()
     (code,) = colab.executed
     environment = _bootstrap_env(code)
     packet_deadline = datetime.fromisoformat(environment["ETUDE_DEADLINE"]) - timedelta(seconds=120)
-    bootstrap_key = urlsplit(environment["ETUDE_BOOTSTRAP_URL"]).path.lstrip("/")
-    bootstrap = Bootstrap.model_validate_json(storage.objects[bootstrap_key])
-    assert not bootstrap.packet.work
+    outbox = dispatch(_colab_journal(scheduler, attempt.session), attempt.session)
+    assert not outbox.packet.work
     home = tmp_path / "vm" / "sessions" / attempt.session
     for folder in ("stop", "work"):
         (home / folder).mkdir(parents=True)
-    courier = Courier(home, bootstrap.out, bootstrap.inbox_url, storage, bootstrap.runs)
-    courier.bring_in()
+    assert outbox.storage is not None
+    courier = Courier(home, outbox.storage.runs, storage)
+    courier.apply(outbox)
     work = Work.model_validate_json((home / "work" / f"{attempt.id}.json").read_text())
     assert work.limit_seconds == attempt.limit_seconds == (3600 if hours == 1 else 9000)
 
@@ -858,10 +867,18 @@ def test_colab_records_the_limit_that_ended_the_run(
 
     monkeypatch.setattr(worker_attempts, "_now", lambda: now)
     monkeypatch.setattr(worker_attempts, "_execute", reach_deadline)
-    packet = bootstrap.packet.model_copy(update={"deadline": packet_deadline})
+    packet = outbox.packet.model_copy(update={"deadline": packet_deadline})
     worker_attempts._attempt(home, packet, work)
     courier.carry_out()
-    storage.objects[bootstrap.out.prefix + "receipt"] = b"1"
+    report = read_progress(home / "attempts" / attempt.id, require_delivered=True)
+    report_session(
+        _colab_journal(scheduler, attempt.session)._db,
+        attempt.session,
+        SessionReport(
+            observation=Observation(alive=True, progress=(report,)),
+            started=True,
+        ),
+    )
     scheduler.tick()
 
     (finished,) = scheduler.attempts(run)
@@ -875,29 +892,34 @@ def test_colab_records_the_limit_that_ended_the_run(
     assert colab.counts[f"POST /tun/m/unassign/{ENDPOINT}"] == 1
 
 
+def _colab_journal(scheduler: Scheduler, session: str) -> PostgresJournal:
+    service = scheduler._service(scheduler.session(session))
+    assert isinstance(service, Executor) and isinstance(service.journal, PostgresJournal)
+    return service.journal
+
+
 def _finish_colab_job(
-    storage: Storage,
+    scheduler: Scheduler,
     attempt: RunAttempt,
     started_at: datetime,
     finished_at: datetime,
     outcome: Outcome,
 ) -> None:
-    storage.objects[f"etude/launch/sessions/{attempt.session}/out/receipt"] = b"1"
-    storage.objects[f"etude/launch/{attempt.run}/attempts/{attempt.id}.json"] = (
-        AttemptRecord(
-            started_at=started_at,
-            exited=Finished(
-                finished_at=finished_at,
-                outcome=outcome,
-                cause=None,
-                clocks={},
-                outputs=(),
-                exit_code=0 if outcome == "succeeded" else -15,
-            ),
-            delivered=True,
-        )
-        .model_dump_json()
-        .encode()
+    report = Finished(
+        finished_at=finished_at,
+        outcome=outcome,
+        cause=None,
+        clocks={},
+        outputs=(),
+        exit_code=0 if outcome == "succeeded" else -15,
+    ).progress(attempt.id, started_at)
+    report_session(
+        _colab_journal(scheduler, attempt.session)._db,
+        attempt.session,
+        SessionReport(
+            observation=Observation(alive=True, progress=(report,)),
+            started=True,
+        ),
     )
 
 
@@ -916,7 +938,7 @@ def test_colab_without_job_hours_reuses_the_same_rental(tmp_path: Path) -> None:
     assert attempt.limit_seconds == GRANT_LIMIT
 
     now += timedelta(hours=1)
-    _finish_colab_job(storage, attempt, began, now, "succeeded")
+    _finish_colab_job(scheduler, attempt, began, now, "succeeded")
     (second,) = submit(scheduler, job, rent="colab-l4")
     scheduler.tick()
     (next_attempt,) = scheduler.attempts(second)
@@ -925,11 +947,23 @@ def test_colab_without_job_hours_reuses_the_same_rental(tmp_path: Path) -> None:
 
     second_started = now
     now += timedelta(minutes=10)
-    _finish_colab_job(storage, next_attempt, second_started, now, "succeeded")
+    _finish_colab_job(scheduler, next_attempt, second_started, now, "succeeded")
     scheduler.tick()
     prefix = f"etude/launch/sessions/{attempt.session}/"
-    assert Inbox.model_validate_json(storage.objects[prefix + "inbox.json"]).finish
-    storage.objects[prefix + "out/ended"] = now.isoformat().encode()
+    journal = _colab_journal(scheduler, attempt.session)
+    assert dispatch(journal, attempt.session).finish
+    storage.objects[prefix + "out/bootstrap.log"] = (
+        f"{now.isoformat()} bootstrap: [producer closed]\n".encode()
+    )
+    report_session(
+        journal._db,
+        attempt.session,
+        SessionReport(
+            observation=Observation(alive=False, progress=()),
+            started=True,
+            ended_at=now,
+        ),
+    )
     scheduler.tick()
     assert scheduler.read(first).outcome == scheduler.read(second).outcome == "succeeded"
     assert scheduler.read(second).rental_ended
@@ -989,7 +1023,7 @@ def test_colab_without_job_hours_retries_after_the_rental_deadline(
     assert attempt.limit_seconds == window
 
     now = cost.rental.deadline
-    _finish_colab_job(storage, attempt, began, now, "out_of_time")
+    _finish_colab_job(scheduler, attempt, began, now, "out_of_time")
     scheduler.tick()
     first, retry = scheduler.attempts(run)
     assert (first.outcome, first.cause) == ("lost", "machine_lost")
@@ -998,7 +1032,7 @@ def test_colab_without_job_hours_retries_after_the_rental_deadline(
 
     retry_started = now
     now += timedelta(seconds=GRANT_LIMIT)
-    _finish_colab_job(storage, retry, retry_started, now, "out_of_time")
+    _finish_colab_job(scheduler, retry, retry_started, now, "out_of_time")
     scheduler.tick()
     status = scheduler.read(run)
     assert (status.phase, status.outcome, status.attempts) == ("done", "lost", 2)
@@ -1101,9 +1135,15 @@ def test_colab_multi_attempt_sums_cu_and_marks_estimated_at_zero_usd(tmp_path: P
         place=True,
     )
     (first,) = scheduler.attempts(run_id)
-    storage.objects[f"etude/launch/sessions/{first.session}/out/receipt"] = b"1"
-    storage.objects[f"etude/launch/{run_id}/attempts/{first.id}.json"] = (
-        AttemptRecord(started_at=now[0]).model_dump_json().encode()
+    report_session(
+        _colab_journal(scheduler, first.session)._db,
+        first.session,
+        SessionReport(
+            observation=Observation(
+                alive=True, progress=(Progress.running(first.id, now[0], RunProgress()),)
+            ),
+            started=True,
+        ),
     )
     scheduler.tick()
     # Attempt 1 runs for 30 minutes (1.00 CU), then Colab reclaims the runtime.
@@ -1226,13 +1266,7 @@ def test_courier_bounds_packet_deadline_by_trimmed_etude_deadline(
     vm_root = tmp_path / "colab-vm"
 
     def worker() -> None:
-        run_courier(
-            env["ETUDE_BOOTSTRAP_URL"],
-            lambda: None,
-            root=vm_root,
-            send=storage,
-            every=0.05,
-        )
+        drive_courier(_colab_journal(scheduler, env["ETUDE_SESSION"]), vm_root, env, storage)
 
     thread = threading.Thread(target=worker, daemon=True)
     thread.start()
@@ -1243,7 +1277,7 @@ def test_courier_bounds_packet_deadline_by_trimmed_etude_deadline(
         thread.join(timeout=10)
         assert not thread.is_alive()
 
-    written = json.loads((vm_root / env["ETUDE_SESSION"] / "packet.json").read_text())
+    written = json.loads((vm_root / "sessions" / env["ETUDE_SESSION"] / "packet.json").read_text())
     packet_deadline = datetime.fromisoformat(written["deadline"])
     # packet.json deadline must be bounded by trimmed ETUDE_DEADLINE - delivery_seconds (120s).
     assert abs((vm_deadline - packet_deadline).total_seconds() - 120.0) < 1.0

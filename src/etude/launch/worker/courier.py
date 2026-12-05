@@ -1,4 +1,4 @@
-"""Copy a session's inbox and evidence, independent of its machine supplier.
+"""Apply a session's local outbox and deliver its bucket files, independent of its machine supplier.
 
 Courier publishes tracked files in order and final outputs with bounded parallel
 I/O. Its invoking thread owns transfer retention, the sent cache and completion.
@@ -16,8 +16,9 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import contextmanager, suppress
 from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -25,7 +26,9 @@ from pathlib import Path
 from types import FrameType
 from typing import IO
 
-from etude.cache import Cache, Fetched
+from pydantic import ValidationError
+
+from etude.cache import Cache
 from etude.carriage import (
     OUT_PRESENT,
     STORED,
@@ -50,20 +53,9 @@ from etude.carriage import (
 from etude.deadline import limit_time
 from etude.errors import explain
 from etude.launch.environment import startup_timeout
-from etude.launch.logging import CLOSED, Console, bounded, log_to, publish, write_log
+from etude.launch.logging import Console, bounded, write_log
 from etude.launch.records import Diagnostic
-from etude.launch.schemas import (
-    WORKER_LOG,
-    AttemptRecord,
-    Bootstrap,
-    Fetch,
-    Finished,
-    Inbox,
-    Work,
-    WorkerLog,
-    attempt_log,
-    log_piece,
-)
+from etude.launch.schemas import OUTBOX_PATH, AttemptRecord, Fetch, Finished, Outbox, Work
 from etude.launch.storage.download import Download, MissingDownload, StoredContentMismatch, download
 from etude.launch.storage.files import append_usage, write
 from etude.launch.worker.attempts import (
@@ -78,23 +70,15 @@ from etude.out import MEMBERSHIP, OutFile, OutFiles, recovery
 from etude.publisher import AttemptPublisher
 from etude.records import RESULT, read_result
 from etude.s3 import (
-    PART_BYTES,
     Denied,
     Grant,
     open_granted,
     post,
     read,
-    read_version,
 )
 from etude.storage_timeout import StorageUnavailable
 from etude.transport import Send, attribute, deliver, observe, send_http
 
-ROOT = Path("/run/etude/sessions")
-# A log piece waits about a twentieth of its log's age, between 15 seconds and
-# 5 minutes, before it is sealed: new output reaches storage within that, and
-# a 12-hour attempt or session leaves about two hundred pieces, not one per poll.
-_PIECE_LEAST_SECONDS = 15.0
-_PIECE_MOST_SECONDS = 300.0
 # Small independent evidence objects are latency-bound; cap in-flight files.
 _OUTPUT_UPLOADS = 8
 
@@ -116,7 +100,9 @@ class _Uploaded:
 
 
 def _diagnose(operation: str, error: BaseException, attempt: str | None = None) -> None:
-    message = bounded(explain(error))
+    message = (
+        "invalid session record" if isinstance(error, ValidationError) else bounded(explain(error))
+    )
     session = os.environ.get("ETUDE_SESSION")
     diagnostic = Diagnostic(
         id=hashlib.sha256(f"{session}:{attempt}:{operation}:{message}".encode()).hexdigest(),
@@ -144,7 +130,7 @@ class _Folder:
     """Where one granted folder's files go, and with what this machine may write them."""
 
     def __init__(self, grant: Grant, send: Send) -> None:
-        self.prefix, self.form, self._send = grant.prefix, grant.form, send
+        self.grant, self._send = grant, send
         granted = grant.bucket
         self.bucket = None if granted is None else open_granted(granted, send)
 
@@ -153,15 +139,15 @@ class _Folder:
         bucket = self.bucket
         if bucket is not None:
             try:
-                bucket.put_file(self.prefix + key, stream)
+                bucket.put_file(self.grant.prefix + key, stream)
                 return
             except Denied:
-                if self.form is None:
+                if self.grant.form is None:
                     raise  # R2: the keys were all there was
                 self.bucket = None  # the keys have run out; the form has not
-        assert self.form is not None  # a grant holds keys or a form
+        assert self.grant.form is not None  # a grant holds keys or a form
         stream.seek(0)
-        post(self.form, self.prefix + key, stream.read(), self._send)
+        post(self.grant.form, self.grant.prefix + key, stream.read(), self._send)
 
     def write_bytes(self, key: str, body: bytes) -> None:
         self.write(key, io.BytesIO(body))
@@ -171,69 +157,25 @@ class _Folder:
         if self.bucket is None:
             return False
         try:
-            self.bucket.delete(self.prefix + key)
+            self.bucket.delete(self.grant.prefix + key)
         except Denied:
             self.bucket = None
             return False
         return True
 
 
-class _Log:
-    """One log as carried, an attempt's or the worker's: where its sealed pieces end, and when."""
-
-    def __init__(self, now: float) -> None:
-        self.ends: tuple[int, ...] = ()
-        self.opened = now
-        self.sealed: float | None = None  # the first output is sent at once
-
-    @property
-    def sent(self) -> int:
-        return self.ends[-1] if self.ends else 0
-
-    def due(self, now: float) -> bool:
-        if self.sealed is None:
-            return True
-        wait = (now - self.opened) / 20
-        return now - self.sealed >= min(_PIECE_MOST_SECONDS, max(_PIECE_LEAST_SECONDS, wait))
-
-
 class Courier:
-    """Carries one session's files between its directory and storage.
+    """Fetch verified work, then publish files and each run's delivery receipt."""
 
-    Each attempt's files go to its run's folder (see `BucketJournal`): its log,
-    in appended pieces each sent once, and a record of the attempt naming them,
-    under `attempts/`, and the run's tracked folder as it is, by the rules the
-    tracker's own shipper follows (`etude.carriage`), so every checkpoint the
-    tracker records is in storage while the attempt still runs. The worker's
-    own log, `worker_log`, goes to the session's `out/` the same way, named by
-    `WorkerLog`. Large files go in parts, and replaced tracking files are
-    deleted, where the run's grant includes keys; with a form alone, neither
-    happens.
-    """
-
-    def __init__(
-        self,
-        home: Path,
-        out: Grant,
-        inbox_url: str,
-        send: Send = send_http,
-        runs: dict[str, Grant] | None = None,
-        worker_log: Path | None = None,
-    ) -> None:
-        self._home, self._inbox_url, self._send = home, inbox_url, send
-        self._worker_log = worker_log
-        self._worker_log_carried: _Log | None = None  # from its first output
-        self._out = _Folder(out, send)  # the session's own folder
-        self._runs = {run: _Folder(grant, send) for run, grant in (runs or {}).items()}
+    def __init__(self, home: Path, runs: dict[str, Grant], send: Send = send_http) -> None:
+        self._home, self._send = home, send
+        self._runs = {run: _Folder(grant, send) for run, grant in runs.items()}
         # What this courier stored or restored, by run and key. Out files and
         # membership by content; other files by their size and mtime then.
         self._sent: dict[tuple[str, str], str | tuple[int, float]] = {}
-        self._logs: dict[str, _Log] = {}
         self._publishers: dict[str, AttemptPublisher] = {}
         self._console_position = 0
         self._console = Console("worker output")
-        self._inbox: Fetched | None = None  # the inbox as last read
-        self._usage_sent = -1  # bytes of the usage journal last delivered
         self._cache = _cache()
         # Monotonic time of the last pass that left every file delivered, or the
         # courier's start: a stall is reported from here, not from its first failure.
@@ -247,45 +189,31 @@ class Courier:
         """
         append_usage(self._home, raw)
 
-    def _carry_usage(self) -> None:
-        path = self._home / "usage.jsonl"
-        if path.exists() and path.stat().st_size != self._usage_sent:
-            body = path.read_bytes()
-            # Delivering the journal is not itself journaled: each delivery would
-            # change it and need another. A failed delivery raises to the caller.
-            with limit_time(_until_deadline()), observe(lambda raw: None):
-                self._out.write_bytes("usage.jsonl", body)
-            self._usage_sent = len(body)
-
     def fetch(self, fetch: Fetch) -> None:
         """Verify transport bytes before exposing inputs, including existing paths."""
         with observe(self._retain_transfer), attribute(session=self._home.name):
-            try:
-                with limit_time(_until_deadline()):
-                    for name, source in fetch.sources.items():
-                        with attribute(purpose="source"):
+            with limit_time(_until_deadline()):
+                for name, source in fetch.sources.items():
+                    with attribute(purpose="source"):
+                        download(
+                            source,
+                            self._home / "sources" / f"{name}.tar",
+                            send=self._send,
+                            cache=self._cache,
+                        )
+                for given in fetch.inputs:
+                    with attribute(purpose="input"):
+                        try:
                             download(
-                                source,
-                                self._home / "sources" / f"{name}.tar",
+                                given,
+                                self._home / "inputs" / given.sha256,
                                 send=self._send,
                                 cache=self._cache,
+                                holder=self._home.name,
                             )
-                    for given in fetch.inputs:
-                        with attribute(purpose="input"):
-                            try:
-                                download(
-                                    given,
-                                    self._home / "inputs" / given.sha256,
-                                    send=self._send,
-                                    cache=self._cache,
-                                    holder=self._home.name,
-                                )
-                            except (MissingDownload, StoredContentMismatch) as error:
-                                # The worker checks every input before running the job.
-                                _diagnose("input verification", error)
-            finally:
-                # Recovery evidence is outside the discretionary input allowance.
-                self._carry_usage()
+                        except (MissingDownload, StoredContentMismatch) as error:
+                            # The worker checks every input before running the job.
+                            _diagnose("input verification", error)
 
     def release(self) -> None:
         """Let the cache evict this session's inputs; attempts' links keep their bytes."""
@@ -304,16 +232,15 @@ class Courier:
             observe(self._retain_transfer),
             attribute(session=self._home.name, run=work.run, attempt=work.attempt, purpose="input"),
         ):
-            try:
-                files = {
-                    given.name: input_path(self._home, self._track_root, given) for given in inputs
-                }
-                seed_out(self._track_root / work.run / "out", inputs, files)
-                self._track(work.run, done=False)
-            finally:
-                self._carry_usage()
+            files = {
+                given.name: input_path(self._home, self._track_root, given) for given in inputs
+            }
+            seed_out(self._track_root / work.run / "out", inputs, files)
+            self._track(work.run, done=False)
 
-    def restore(self, links: dict[str, str], works: Sequence[Work]) -> None:
+    def restore(
+        self, links: dict[str, str], works: Sequence[Work], *, known: Sequence[Work] = ()
+    ) -> None:
         """Put back what storage holds of a resumed run's folder, before its job starts.
 
         `links` are read links by RUN/KEY. A mutable out file may be newer
@@ -329,22 +256,20 @@ class Courier:
         by_run: dict[str, dict[str, str]] = {}
         # Run addresses may themselves contain slashes; the assigned work owns
         # the boundary, including when compact and nested runs share a prefix.
-        runs = sorted({work.run for work in works}, key=len, reverse=True)
+        wanted = {work.run for work in works if work.resumes}
+        runs = sorted({work.run for work in (*works, *known)}, key=len, reverse=True)
         foreign = {work.run for work in works if work.run in work.read_from}
         for name, url in links.items():
             run = next((run for run in runs if name.startswith(run + "/")), None)
             if run is None:
                 raise StorageUnavailable("restore path does not belong to assigned work")
             key = name[len(run) + 1 :]
-            if run not in held:
+            if run in wanted and run not in held:
                 by_run.setdefault(run, {})[key] = url
         with observe(self._retain_transfer), attribute(session=self._home.name):
-            try:
-                with limit_time(_until_deadline()):
-                    for run, keys in sorted(by_run.items()):
-                        self._restore(run, keys, already_sent=run not in foreign)
-            finally:
-                self._carry_usage()
+            with limit_time(_until_deadline()):
+                for run, keys in sorted(by_run.items()):
+                    self._restore(run, keys, already_sent=run not in foreign)
 
     def _restore(self, run: str, listed: dict[str, str], *, already_sent: bool) -> None:
         folder = self._track_root / run
@@ -422,13 +347,10 @@ class Courier:
                 observe(self._retain_transfer),
                 attribute(session=self._home.name, run=work.run, attempt=work.attempt),
             ):
-                try:
-                    self._track(work.run, done=False)
-                    if (folder / STORED).is_file():
-                        with attribute(purpose="checkpoint"):
-                            self._put(folder / STORED, work.run, STORED)
-                finally:
-                    self._carry_usage()
+                self._track(work.run, done=False)
+                if (folder / STORED).is_file():
+                    with attribute(purpose="checkpoint"):
+                        self._put(folder / STORED, work.run, STORED)
         try:
             self.initialize_out(work)
         except Undelivered:
@@ -443,55 +365,54 @@ class Courier:
         """Where jobs on this machine keep their runs' tracked folders (`ETUDE_TRACK_DIR`)."""
         return self._home.parent.parent / "track"
 
-    def bring_in(self) -> None:
-        """Apply the inbox: mark attempts to stop, and hand over work added since.
-
-        A poll asks with the ETag of the inbox last read, so an unchanged inbox
-        sends no body, and leaves no record; a changed or failed read keeps its
-        transfer, and a change is logged.
-        """
-        polled: list[str] = []
-        try:
-            with observe(polled.append), attribute(session=self._home.name):
-                found = read_version(self._inbox_url, self._inbox, self._send)
-        except (StorageUnavailable, OSError, ValueError) as error:
-            for event in polled:
-                self._retain_transfer(event)
-            _diagnose("inbox read", error)
-            raise
-        before, self._inbox = self._inbox, found
-        unchanged = (found is None and before is None) or (
-            found is not None and before is not None and found.body == before.body
+    def apply(self, outbox: Outbox, *, initial: bool = False) -> None:
+        """Stage only unplaced work. Stop files precede work, and finish follows it."""
+        storage = outbox.storage
+        if storage is None:
+            raise ValueError("courier outbox has no storage delivery")
+        for attempt in outbox.stop:
+            (self._home / "stop" / attempt).touch()
+        works = (
+            *(outbox.packet.work if initial else ()),
+            *(
+                work
+                for work in outbox.work
+                if not (self._home / "work" / f"{work.attempt}.json").exists()
+            ),
         )
-        if unchanged:
-            return
-        for event in polled:
-            self._retain_transfer(event)
-        if found is None:
-            return
-        inbox = Inbox.model_validate_json(found.body)
-        finish = ", finish when done" if inbox.finish else ""
-        write_log("inbox", f"{len(inbox.work)} work, {len(inbox.stop)} to stop{finish}")
-        for attempt in inbox.stop:
-            (self._home / "stop" / str(attempt)).touch()
-        for entry in inbox.work:
-            attempt = entry.work.attempt
-            target = self._home / "work" / f"{attempt}.json"
-            if not target.exists():
-                self._runs.setdefault(entry.work.run, _Folder(entry.access, self._send))
-                try:
-                    with attribute(run=entry.work.run, attempt=attempt):
-                        self.fetch(entry.fetch)
-                    self.restore(entry.restore, [entry.work])
-                    self.prepare_work(entry.work)
-                except (StorageUnavailable, OSError, ValueError) as error:
-                    self._inbox = before  # the same inbox still contains un-applied work
-                    _diagnose("source fetch", error, attempt)
-                    raise
-                entry.work.place(self._home, entry.server_grant)
-                self.start_publication(attempt, entry.work.run)
-        if inbox.finish:
-            (self._home / "finish").touch()  # after any work, so the session runs it first
+        if works:
+            for work in works:
+                grant = storage.runs[work.run]
+                if work.run not in self._runs or self._runs[work.run].grant != grant:
+                    self._runs[work.run] = _Folder(grant, self._send)
+            only = works[0] if len(works) == 1 else None
+            sources = {work.source_name for work in works}
+            inputs = {given.sha256 for work in works for given in work.inputs}
+            with attribute(
+                run=None if only is None else only.run,
+                attempt=None if only is None else only.attempt,
+            ):
+                self.fetch(
+                    Fetch(
+                        sources={
+                            name: link
+                            for name, link in storage.fetch.sources.items()
+                            if name in sources
+                        },
+                        inputs=tuple(
+                            link for link in storage.fetch.inputs if link.sha256 in inputs
+                        ),
+                    )
+                )
+            self.restore(storage.restore, works, known=(*outbox.packet.work, *outbox.work))
+            for work in works:
+                self.prepare_work(work)
+            for work in outbox.work:
+                if work in works:
+                    work.place(self._home, outbox.grants.get(work.attempt))
+                    self.start_publication(work.attempt, work.run)
+        if outbox.finish:
+            (self._home / "finish").touch()
 
     def start_publication(self, attempt: str, run: str) -> None:
         if publisher := start_publisher(self._home, attempt, run, courier=True):
@@ -662,13 +583,7 @@ class Courier:
         return snapshot
 
     def carry_out(self, final: bool = False) -> None:
-        """Send changed files before their attempt's completion record, and the worker's log.
-
-        `final` seals every tail now. The session's console is read only as far
-        as complete lines; its owner collects the rest once the session exits.
-        An attempt that cannot be carried raises after the others, the worker's
-        log and usage are: that log is where its failure is told.
-        """
+        """Send changed files before their attempt's completion record."""
         try:
             self._carry_files(final)
         except (StorageUnavailable, OSError, ValueError) as error:
@@ -679,8 +594,6 @@ class Courier:
                 f" ({type(error).__name__}); local files retained",
             )
             raise
-        # Final delivery belongs to a producer that has already closed its log.
-        # Its end receipt confirms recovery; append no output after EOF.
         if self._pending and not final:
             write_log("output delivery", f"recovered after {self._stalled_minutes():.1f} minutes")
         self._pending = False
@@ -704,26 +617,8 @@ class Courier:
                 except (StorageUnavailable, OSError, ValueError) as error:
                     _diagnose("output delivery", error, home.name)
                     failure = failure or error
-            with attribute(purpose="control"):
-                self._carry_worker_log(final)
-        self._carry_usage()
         if failure is not None:
             raise failure
-
-    def _carry_worker_log(self, final: bool) -> None:
-        """Seal the worker's new output as pieces, then the record naming them."""
-        log = self._worker_log
-        if log is None or not log.exists():
-            return
-        carried = self._worker_log_carried = self._worker_log_carried or _Log(time.monotonic())
-        if not (final or carried.due(time.monotonic())):
-            return
-        before = carried.ends
-        self._seal_pieces(log, self._out, WORKER_LOG, carried)
-        if carried.ends != before:
-            self._out.write_bytes(
-                "worker-log.json", WorkerLog(ends=carried.ends).model_dump_json().encode()
-            )
 
     def carry_console(self, final: bool = False) -> None:
         """Retain the session's console in the worker's log, sanitized line by line.
@@ -747,22 +642,23 @@ class Courier:
         done = (home / "finished.json").exists()
         claim, outputs = home / "claim", home / "outputs"
         entry = Finished.model_validate_json((home / "finished.json").read_text()) if done else None
-        carried = self._logs.get(attempt)
         record = AttemptRecord(
             started_at=datetime.fromisoformat(claim.read_text()) if claim.exists() else None,
             result=read_result(outputs),
             exited=entry,
-            log_ends=None if carried is None else carried.ends,
         )
         if done:
             # Before any file: what fails below must not hide how the job ended.
             self._note(run, attempt, record)
         delivery = self._track(run, done or final)
-        if (home / "log").exists():
-            log = self._logs.setdefault(attempt, _Log(time.monotonic()))
-            if done or final or log.due(time.monotonic()):
-                self._seal_pieces(home / "log", self._runs[run], attempt_log(attempt), log)
-            record = record.model_copy(update={"log_ends": log.ends})
+        membership = self._sent.get((run, MEMBERSHIP))
+        if delivery.pointers and self._runs[run].bucket is None and isinstance(membership, str):
+            # Upload-only keys cannot remove earlier saves. The provisioner verifies
+            # this acknowledgement against membership using its own bucket access.
+            mark = home / "prune-state"
+            digest = hashlib.sha256(membership.encode()).hexdigest()
+            if not mark.exists() or mark.read_text() != digest:
+                write(mark, digest)
         if done:
             self._put_outputs(outputs, run, attempt)
             record = record.model_copy(update={"delivered": True})
@@ -786,7 +682,7 @@ class Courier:
             if not (attempt / "delivered").exists():
                 continue
             for entry in attempt.iterdir():
-                if entry.name not in {"claim", "finished.json", "delivered", "run"}:
+                if entry.name not in {"claim", "finished.json", "delivered", "run", "prune-state"}:
                     remove_tree(entry)
 
     def close_publishers(self) -> None:
@@ -805,203 +701,139 @@ class Courier:
             self._runs[run].write_bytes(key, body)
         self._sent[run, key] = digest
 
-    def _seal_pieces(self, path: Path, folder: _Folder, name: str, log: _Log) -> None:
-        """Store what was written to `path` since the last piece, as new pieces of `name`.
 
-        A log is only appended to, so the bytes before `log.sent` are stored
-        already. A piece is at most one part, so each is one request. A failed
-        write leaves the piece unsealed; it is written again whole, under the
-        same name, and no record has named it yet.
-        """
-        with path.open("rb") as stream:
-            # Up to what is there now: output printed during the upload waits
-            # for the next piece instead of making a small one of its own.
-            size = os.fstat(stream.fileno()).st_size
-            stream.seek(log.sent)
-            while body := stream.read(min(PART_BYTES, size - log.sent)):
-                folder.write_bytes(log_piece(name, log.sent), body)
-                log.ends = (*log.ends, log.sent + len(body))
-                log.sealed = time.monotonic()
+def run(home: Path, send: Send = send_http, every: float = 3.0) -> None:
+    """Apply local dispatch independently of the join's heartbeat and reap our worker."""
+    path = home / OUTBOX_PATH
+    outbox, version = _read_outbox(path, None)
+    assert outbox is not None
+    packet = outbox.packet
+    seconds = _until_deadline()
+    deadline = None if seconds is None else time.monotonic() + seconds
+    if seconds is not None:
+        # Colab can shorten the provider deadline after the scheduler writes the packet.
+        work_deadline = _now() + timedelta(seconds=seconds - (packet.delivery_seconds or 0))
+        if packet.deadline is None or work_deadline < packet.deadline:
+            packet = packet.model_copy(update={"deadline": work_deadline})
+    outbox = outbox.model_copy(update={"packet": packet})
+    stopping = False
+
+    def stop(signum: int, frame: FrameType | None) -> None:
+        nonlocal stopping
+        stopping = True
+
+    with _on_stop(stop):
+        _serve(home, outbox, path, version, deadline, send, every, lambda: stopping)
+
+
+@contextmanager
+def _on_stop(stop: Callable[[int, FrameType | None], None]) -> Iterator[None]:
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    previous = signal.signal(signal.SIGTERM, stop)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def _read_outbox(
+    path: Path, version: tuple[int, int] | None
+) -> tuple[Outbox | None, tuple[int, int]]:
+    # The fingerprint and bytes refer to the same inode even across a replacement.
+    with path.open("rb") as source:
+        stat = os.fstat(source.fileno())
+        stamp = (stat.st_ino, stat.st_mtime_ns)
+        return (None if stamp == version else Outbox.model_validate_json(source.read()), stamp)
 
 
 def _serve(
-    bootstrap_url: str,
-    root: Path,
+    home: Path,
+    outbox: Outbox,
+    path: Path,
+    version: tuple[int, int],
+    deadline: float | None,
     send: Send,
-    sleep: Callable[[float], None],
     every: float,
-    worker_log: Path,
-    log_url: str,
+    stopping: Callable[[], bool],
 ) -> None:
+    packet = outbox.packet
     process: subprocess.Popen[bytes] | None = None
-    courier: Courier | None = None
-    deadline: float | None = None
-    delivery_seconds: float | None = None
-    rental_deadline: datetime | None = None
-    # Until start intent is published nothing has run, so an owned host's `end`
-    # may stop setup at once; its log is still published below. Only the main
-    # thread can install process signal handlers.
-    owned_setup = bool(os.environ.get("ETUDE_STARTUP_CANCEL")) and (
-        threading.current_thread() is threading.main_thread()
-    )
+    with (home / "courier-claim").open("x"):
+        pass  # losing the courier cannot run the same work twice
+    for folder in ("stop", "work"):
+        (home / folder).mkdir(exist_ok=True)
+    if outbox.storage is None:
+        raise ValueError("courier outbox has no storage delivery")
+    courier = Courier(home, outbox.storage.runs, send)
     try:
-        if owned_setup:
-            signal.signal(signal.SIGTERM, _abort_setup)
-        if until := os.environ.get("ETUDE_DEADLINE"):
-            rental_deadline = datetime.fromisoformat(until)
-            deadline = time.monotonic() + (rental_deadline - _now()).total_seconds()
-        raw = None
-        while raw is None:  # startup allowance and the independent rental guardian both apply
-            startup_timeout()
-            try:
-                with limit_time(startup_timeout()):
-                    raw = read(bootstrap_url, send)
-            except StorageUnavailable as error:
-                _diagnose("bootstrap read", error)
-                raise  # GET owns retries; only a missing object remains pending here.
-            if raw is None:
-                sleep(every)
-        write_log("bootstrap read", "received")
-        bootstrap = Bootstrap.model_validate_json(raw)
-        packet = bootstrap.packet
-        delivery_seconds = packet.delivery_seconds
-        if rental_deadline is not None:
-            # Work stops delivery_seconds before the rental ends, leaving that time
-            # for final delivery. The rental's own deadline is used because a
-            # provider may shorten it after the packet was written (Colab on assign).
-            work_deadline = rental_deadline - timedelta(seconds=delivery_seconds or 0)
-            if packet.deadline is None or work_deadline < packet.deadline:
-                packet = packet.model_copy(update={"deadline": work_deadline})
-        os.environ["ETUDE_LOG_SECONDS"] = (
-            str(packet.log_seconds) if packet.log_seconds is not None else ""
-        )
-        home = root.resolve() / packet.session
-        home.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with (home / "courier-claim").open("x"):
-            pass  # a restarted container must not run the session again
-        courier = Courier(
-            home, bootstrap.out, bootstrap.inbox_url, send, bootstrap.runs, worker_log
-        )
-        for folder in ("stop", "work"):
-            (home / folder).mkdir(exist_ok=True)
         write_log("source fetch", "starting")
-        # A packet of one work's files is that run's usage; shared machine bytes stay shared.
-        only = packet.work[0] if len(packet.work) == 1 else None
         with limit_time(startup_timeout()):
-            with attribute(
-                run=None if only is None else only.run,
-                attempt=None if only is None else only.attempt,
-            ):
-                courier.fetch(bootstrap.fetch)
-            courier.restore(bootstrap.restore, packet.work)
-            for work in packet.work:
-                courier.prepare_work(work)
+            courier.apply(outbox, initial=True)
+        startup_timeout()
+        if stopping():
+            return
         write_log("source fetch", "completed")
-        packet.place(home, bootstrap.server_grants)
-        # Persist start intent before user code can run. A lost write reply must not
-        # leave running code with no durable evidence that it might have started.
-        startup_timeout()
-        # From start intent until `pid` names the worker, a stop must wait for
-        # that pid: ending here could leave a worker no journal can see.
-        if owned_setup:
-            signal.signal(signal.SIGTERM, _hold_setup)
-        write_log("receipt upload", "publishing start intent")
-        with limit_time(startup_timeout()):
-            courier._out.write_bytes("receipt", str(os.getpid()).encode())
-        startup_timeout()
-        write_log("receipt upload", "confirmed")
-        package_root = str(Path(__file__).resolve().parents[3])
+        packet.place(
+            home,
+            {
+                w.attempt: outbox.grants[w.attempt]
+                for w in packet.work
+                if w.attempt in outbox.grants
+            },
+        )
         with (home / "session.log").open("wb") as log:
             process = subprocess.Popen(
                 [sys.executable, "-m", "etude", "worker", str(home)],
                 cwd=home,
-                env={
-                    **{
-                        key: value
-                        for key, value in os.environ.items()
-                        if key != "ETUDE_BOOTSTRAP_URL"
-                    },
-                    "PYTHONPATH": package_root,
-                },
                 stdin=subprocess.DEVNULL,
                 stdout=log,
                 stderr=subprocess.STDOUT,
             )
         write(home / "pid", str(process.pid))
-        if owned_setup:
-            signal.signal(signal.SIGTERM, signal.SIG_DFL)
         for work in packet.work:
             courier.start_publication(work.attempt, work.run)
-        while process.poll() is None:
-            for step in (courier.bring_in, courier.carry_out):
+        pending: Outbox | None = None
+        while not stopping() and process.poll() is None:
+            seconds = None if deadline is None else deadline - time.monotonic()
+            if seconds is not None and seconds <= 0:
+                raise TimeoutError("rental deadline reached")
+            with limit_time(seconds):
                 try:
-                    with limit_time(_until_deadline()):
-                        step()
+                    updated, version = _read_outbox(path, version)
+                    if updated is not None:
+                        pending = updated
+                    if pending is not None:
+                        courier.apply(pending)
+                        pending = None
                 except (StorageUnavailable, OSError, ValueError) as error:
-                    write_log(
-                        "work delivery",
-                        f"pending after {type(error).__name__}; see retained diagnostics",
-                    )
-            sleep(every)
-    except BaseException as error:
-        _diagnose("worker", error)
-        raise
+                    _diagnose("work delivery", error)
+                try:
+                    courier.carry_out()
+                except (StorageUnavailable, OSError, ValueError):
+                    pass  # already diagnosed, retry only within the rental window
+            time.sleep(every)
     finally:
-        if owned_setup and process is None:
-            signal.signal(signal.SIGTERM, _hold_setup)
         original_error = sys.exception()
-        left = _allowance(deadline, delivery_seconds)
-        collected, failure = False, None
+        left = _allowance(deadline, packet.delivery_seconds)
         try:
             if process is not None:
-                assert courier is not None
                 _reap(courier, process, left)
-                courier.release()
-            write_log("cleanup", "finalizing worker output before cleanup")
-            write_log("worker", CLOSED)
-            collected = True
-        except Exception as error:
-            failure = error
-            _diagnose("final collection", error)
-            if courier is not None:
-                try:
-                    # Keep complete lines already available, without inventing EOF.
-                    courier.carry_console()
-                except Exception as console_error:
-                    _diagnose("console collection", console_error)
-            write_log("worker", "collection incomplete; final output unconfirmed")
-        try:
-            if courier is not None:
-                ended = collected and process is not None  # a session ran, and its output is in
-                if (
-                    _deliver(courier, sleep, every, left, closed=collected, ended=ended)
-                    and collected
-                ):
+                if _deliver(courier, every, left):
                     courier.clean_session()
-            elif log_url:
-                publish(worker_log, log_url)  # no grant was read: the log goes whole, by its link
-        except Exception as error:
-            _diagnose("final delivery", error)
-            failure = failure or error
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            _diagnose("final collection", error)
+            with suppress(OSError):
+                courier.carry_console()  # retain complete lines, without claiming EOF
+            if original_error is None:
+                raise
         finally:
-            if courier is not None:
-                courier.close_publishers()
-            if owned_setup:
-                signal.signal(signal.SIGTERM, signal.SIG_DFL)
-        if failure is not None and original_error is None:
-            raise failure
-
-
-def _abort_setup(signum: int, frame: FrameType | None) -> None:
-    signal.signal(signal.SIGTERM, _hold_setup)  # end may signal again during final delivery
-    raise SystemExit(128 + signum)
-
-
-def _hold_setup(signum: int, frame: FrameType | None) -> None:
-    """Defer stops while assigning a worker PID or delivering setup diagnostics.
-
-    A handler rather than `SIG_IGN`, which the worker would inherit across exec.
-    """
+            courier.release()
+            courier.close_publishers()
+            if process is None or process.poll() is not None:
+                if not (home / "ended").exists():
+                    write(home / "ended", _now().isoformat())
 
 
 def _cache() -> Cache:
@@ -1048,67 +880,27 @@ def _reap(
     courier.carry_console(final=True)
 
 
-def _deliver(
-    courier: Courier,
-    sleep: Callable[[float], None],
-    every: float,
-    left: Callable[[], float | None],
-    *,
-    closed: bool,
-    ended: bool,
-) -> bool:
-    """Deliver the session's last files and the tail of its log, then its end receipt.
-
-    A machine may be deleted as soon as its end receipt is seen, so the
-    receipt goes last, and only for a session that ran. A failed try is
-    diagnosed in the log, which is closed again after it when its producer
-    had closed it, and tried again within the allowance; an end receipt
-    never sent leaves the end to the machine's cleanup or its deadline.
-    Returns True only when final delivery (and the end receipt when `ended`)
-    is confirmed.
-    """
-    note = courier._home / "ended"
+def _deliver(courier: Courier, every: float, left: Callable[[], float | None]) -> bool:
+    """Retry final file delivery within the worker's remaining allowance."""
     for _ in range(40):
         allowance = left()
         if allowance is not None and allowance <= 0:
             break
         try:
-            # S3 transports already share this monotonic request allowance.
             with limit_time(allowance):
                 courier.carry_out(final=True)
-                if ended:
-                    at = (note.read_text().strip() if note.exists() else "") or _now().isoformat()
-                    courier._out.write_bytes("ended", at.encode())
             return True
         except (StorageUnavailable, OSError, ValueError) as error:
             _diagnose("final delivery", error)
-            if closed:
-                write_log("worker", CLOSED)
             pause = left()
-            sleep(every if pause is None else min(every, pause))
-    write_log("final delivery", "incomplete; final files or end receipt not confirmed")
+            time.sleep(every if pause is None else min(every, pause))
+    write_log("final delivery", "incomplete; local files retained")
     return False
 
 
-def run(
-    bootstrap_url: str,
-    delete_self: Callable[[], None],
-    root: Path = ROOT,
-    send: Send = send_http,  # the bucket transport: the boundary fixtures replace
-    every: float = 3.0,
-) -> None:
-    session = os.environ.get("ETUDE_SESSION")
-    log = root / session / "worker.log" if session else root / "worker.log"
-    url = os.environ.get("ETUDE_WORKER_LOG_URL", "")
-    with log_to(log):
-        try:
-            write_log("worker entry", "client ready")
-            _serve(bootstrap_url, root, send, time.sleep, every, log, url)
-        finally:
-            original_error = sys.exception()
-            try:
-                delete_self()
-            except Exception as error:
-                print("cleanup unconfirmed: " + explain(error), file=sys.stderr)
-                if original_error is None:
-                    raise
+if __name__ == "__main__":
+    try:
+        run(Path(sys.argv[1]))
+    except Exception as error:
+        _diagnose("courier", error)
+        raise SystemExit(1) from None

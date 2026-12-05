@@ -34,8 +34,8 @@ from etude.hardware import Accelerator, Device, available_cpus, detect_accelerat
 from etude.home import home
 from etude.identity import machine_name
 from etude.launch.environment import startup_timeout
-from etude.launch.records import BootstrapLinks
 from etude.launch.schemas import (
+    OUTBOX_PATH,
     MachineHeartbeat,
     MachineReply,
     Observation,
@@ -217,13 +217,17 @@ class _Host:
             return {}
         reports: dict[str, SessionReport] = {}
         for session in sorted(self._sessions.iterdir()):
+            if not session.is_dir():
+                continue
             courier = (session / "start-claim").exists()
-            if not courier and not (session / "packet.json").exists():
+            if not courier and not (session / "packet.json").exists() and _ended(session) is None:
                 continue
             if session.name not in self._open and _ended(session) is not None:
                 continue
             # Check the process before reading progress so dead processes report a final journal.
             alive = self._alive(session)
+            if courier and not alive and _ended(session) is None:
+                write(session / "ended", datetime.now(UTC).isoformat())
             attempts = session / "attempts"
             names = sorted(attempts.iterdir()) if attempts.is_dir() else []
             reports[session.name] = SessionReport(
@@ -299,23 +303,29 @@ class _Host:
         return tuple(events), position
 
     def _alive(self, session: Path) -> bool:
-        if (child := self._children.get(session.name)) is not None:
-            return child.poll() is None
-        courier = _pid(session, "courier-pid")
-        if courier is None and _ended(session) is not None:
-            return False
-        return _running(courier or _pid(session, "pid"))
+        child = self._children.get(session.name)
+        if child is not None and child.poll() is None:
+            return True
+        return _running(_pid(session, "courier-pid")) or (
+            _ended(session) is None and _running(_pid(session, "pid"))
+        )
 
     def _end(self, session: Path) -> None:
         if not self._alive(session):
             if _ended(session) is None:
                 write(session / "ended", datetime.now(UTC).isoformat())
             return
-        if _ended(session) is not None:
-            return  # the worker has exited and its courier still owns delivery
-        # Once a worker has started, only it receives a stop, even on later heartbeats.
+        pid = _pid(session, "courier-pid")
         child = self._children.get(session.name)
-        pid = _pid(session, "pid") or (child.pid if child else _pid(session, "courier-pid"))
+        if pid is None and child is not None and (session / "start-claim").exists():
+            pid = child.pid
+        if _running(pid):
+            if _ended(session) is not None:
+                return  # let the courier finish delivery after its worker has exited
+            if not (session / "pid").exists():
+                (session / "cancel-start").touch()
+        else:
+            pid = _pid(session, "pid") or (None if child is None else child.pid)
         if pid is not None:
             with suppress(ProcessLookupError):
                 os.kill(pid, signal.SIGTERM)
@@ -349,12 +359,14 @@ class _Host:
         packet = outbox.packet
         session = self._sessions / packet.session
         if outbox.end:
-            if session.is_dir():
-                self._end(session)
+            session.mkdir(parents=True, mode=0o700, exist_ok=True)
+            self._end(session)
             return
-        if outbox.bootstrap is not None:
-            # Storage carries work, stops and finish to its courier.
-            self._start_courier(session, packet, outbox.bootstrap)
+        if outbox.storage is not None:
+            path = session / OUTBOX_PATH
+            path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            write(path, outbox.model_dump_json())
+            self._start_courier(session, packet)
             return
         if not (session / "packet.json").exists():
             session.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -388,9 +400,9 @@ class _Host:
         limits = [d for d in (packet.deadline, packet.startup_deadline) if d is not None]
         if limits and datetime.now(UTC) >= min(limits):
             raise TimeoutError("startup or rental deadline reached before worker entry")
-        self._spawn(session, [str(session)], "session.log")
+        self._spawn(session, ["etude", "worker", str(session)], "session.log")
 
-    def _start_courier(self, session: Path, packet: Packet, links: BootstrapLinks) -> None:
+    def _start_courier(self, session: Path, packet: Packet) -> None:
         """Run the session's courier once: it reads the packet and runs the worker."""
         session.mkdir(parents=True, mode=0o700, exist_ok=True)
         try:
@@ -398,16 +410,23 @@ class _Host:
                 pass
         except FileExistsError:
             return
-        deadline = packet.startup_deadline
+        provider_cutoff = os.environ.get("ETUDE_STARTUP_DEADLINE") if self._ephemeral else None
+        limits = [
+            d
+            for d in (
+                packet.startup_deadline,
+                datetime.fromisoformat(provider_cutoff) if provider_cutoff else None,
+            )
+            if d is not None
+        ]
+        deadline = min(limits) if limits else None
         try:
             self._spawn(
                 session,
-                # An empty cleanup leaves this host as it is: nothing here is rented.
-                ["--root", str(self._sessions), "--cleanup", "[]"],
+                ["etude.launch.worker.courier", str(session)],
                 "courier.log",
-                ETUDE_BOOTSTRAP_URL=links.url,
                 ETUDE_SESSION=packet.session,
-                ETUDE_WORKER_LOG_URL=links.worker_log_url,
+                ETUDE_DEADLINE=os.environ.get("ETUDE_DEADLINE", "") if self._ephemeral else "",
                 ETUDE_STARTUP_DEADLINE="" if deadline is None else deadline.isoformat(),
                 ETUDE_STARTUP_CANCEL=str(session / "cancel-start"),
             )
@@ -424,16 +443,24 @@ class _Host:
             and name
             not in {
                 "ETUDE_DEADLINE",
-                "ETUDE_BOOTSTRAP_URL",
                 "ETUDE_BOOTSTRAP_LOG_URL",
                 "ETUDE_GUARDIAN",
                 "ETUDE_JOIN_TOKEN",
+                "ETUDE_LOG_PATH",
+                "RUNPOD_API_KEY",
+                "CONTAINER_API_KEY",
                 "ETUDE_PACKAGE_URL",
             }
         }
-        with (session / log_name).open("wb") as log:
+        with ExitStack() as scope:
+            # Rental courier diagnostics belong to the bootstrap's captured console.
+            log = (
+                None
+                if self._ephemeral and log_name == "courier.log"
+                else scope.enter_context((session / log_name).open("wb"))
+            )
             self._children[session.name] = Popen(
-                [sys.executable, "-m", "etude", "worker", *args],
+                [sys.executable, "-m", *args],
                 cwd=session,
                 env={
                     **environment,
@@ -443,7 +470,8 @@ class _Host:
                 stdin=DEVNULL,
                 stdout=log,
                 stderr=STDOUT,
-                start_new_session=True,
+                # The independent watchdog owns the entire rental process group.
+                start_new_session=not self._ephemeral,
             )
 
     def _place_source(self, session: Path, work: Work) -> None:
@@ -521,7 +549,9 @@ def join_machine(
     host = _Host(
         signer,
         local_name,
-        Path("/run/etude") if ephemeral else home() / "machine",
+        Path(os.environ.get("ETUDE_HOME", "/run/etude")).expanduser()
+        if ephemeral
+        else home() / "machine",
         ephemeral=ephemeral,
     )
     closed = False

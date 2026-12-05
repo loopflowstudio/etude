@@ -61,18 +61,11 @@ for name, sub in (
 
 @app.command()
 @kind(Kind.wait)
-def worker(
-    directory: Annotated[Path | None, typer.Argument()] = None,
-    bootstrap: Annotated[str | None, typer.Option(envvar="ETUDE_BOOTSTRAP_URL")] = None,
-    root: Path = Path("/run/etude/sessions"),
-    cleanup: Annotated[str | None, typer.Option(hidden=True)] = None,
-) -> None:
+def worker(directory: Annotated[Path, typer.Argument()]) -> None:
     """Run a working session on this machine."""
-    from etude.launch.worker.main import work
+    from etude.launch.worker.attempts import run
 
-    if bool(directory) == bool(bootstrap):
-        raise typer.BadParameter("worker needs DIRECTORY or --bootstrap URL")
-    raise typer.Exit(work(directory, bootstrap, root, cleanup))
+    raise typer.Exit(run(directory))
 
 
 def _selected(runs: Sequence[str], experiment: str | None, job: str | None) -> list[str]:
