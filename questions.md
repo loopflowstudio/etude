@@ -45,3 +45,6 @@ The server's scheduler shares Etude Server's database, so `PostgresLauncherStore
 
 ## 32. Spending freshness is the server's read time (3d)
 `etude limits` prints `read at … UTC` in its one request. A stale provisioner is separate from the freshness of the spending read and stays on the server's status surfaces. The listing keeps the shared cents/three-significant-digit formatter rather than rounding ledger spend a second way. Reversible.
+
+## 33. Count bounded real paths instead of carrying the SQLite scale suite (3e)
+Assumed: one and ten active simulated rentals are enough to pin fixed and per-run SQL costs; compare one and 128 historical rows to check indexed probes. Removed the opt-in 1,000-worker baseline and the unused marker. Count explicit SQL in the request handler (including authorization), not the background projector or psycopg transaction plumbing. Keep the exact observed import baseline (36 for pools, 41 for worker) and the forbidden dependency checks. Reversible: add a larger counting fixture if it would check a distinct boundary.
