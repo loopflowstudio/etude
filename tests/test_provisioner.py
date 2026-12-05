@@ -351,9 +351,16 @@ def test_provisioner_delivers_source_retries_and_settles_browser_requests(
         assert b"fixture-session" not in dump
 
 
-@pytest.mark.parametrize("via", ["browser", "api"])
+@pytest.mark.parametrize(
+    ("via", "receipt"),
+    [("browser", None), ("api", "lost"), ("api", "succeeded")],
+    ids=["browser-no-receipt", "api-loss", "api-success"],
+)
 def test_terminate_cancels_running_rental_attempts(
-    postgres_database: str, monkeypatch: pytest.MonkeyPatch, via: Literal["browser", "api"]
+    postgres_database: str,
+    monkeypatch: pytest.MonkeyPatch,
+    via: Literal["browser", "api"],
+    receipt: Literal["lost", "succeeded"] | None,
 ) -> None:
     assert main(["server", "upgrade"]) == 0
     clock = Clock()
@@ -366,9 +373,9 @@ def test_terminate_cancels_running_rental_attempts(
                 return None
             return super().end(session_id)
 
-    # Exercise both a disappearance without a receipt and a final loss receipt.
-    cloud = Cloud(clock, seconds=25 if via == "api" else 600)
-    cloud.outcome = lambda work: "lost"
+    cloud = Cloud(clock, seconds=22 if receipt is not None else 600)
+    if receipt == "lost":
+        cloud.outcome = lambda work: "lost"
     reach = ProviderService(lambda demand: cloud, Safeguards(), startup_seconds=0)
     monkeypatch.setattr(provisioner, "rental_services", lambda *a, **kw: {"runpod": reach})
     key = IssuerKey.generate()
@@ -428,6 +435,7 @@ def test_terminate_cancels_running_rental_attempts(
         assert "Termination requested" in _get(origin + "/machines/status")
 
         clock.advance(10)
+        unconfirmed_at = clock()
         run_provisioner(postgres_database, once=True, clock=clock)
         assert store.session(session.id).ended_at is None
         assert store.attempts(session=session.id) == (first, second)
@@ -439,11 +447,17 @@ def test_terminate_cancels_running_rental_attempts(
         run_provisioner(postgres_database, once=True, clock=clock)
         assert store.session(session.id).ended_at == ended
         assert store.rentals(held_only=True) == ()
+        outcome = "succeeded" if receipt == "succeeded" else "cancelled"
+        exit_code = {None: None, "lost": 1, "succeeded": 0}[receipt]
         for run in admitted.runs:
             (attempt,) = store.attempts(run=run.address)
-            assert attempt.outcome == "cancelled"
-            assert attempt.exit_code == (1 if via == "api" else None)
-            assert ">cancelled</span>" in _get(origin + f"/runs/{run.uid}")
+            assert attempt.outcome == outcome
+            assert attempt.exit_code == exit_code
+            if receipt == "succeeded":
+                assert attempt.finished_at is not None
+                assert unconfirmed_at < attempt.finished_at < ended
+                assert tuple(output.name for output in attempt.outputs) == ("weights.pt",)
+            assert f">{outcome}</span>" in _get(origin + f"/runs/{run.uid}")
         assert cloud.creates == 1
         assert operator_request(signer, "POST", "/api" + route) == {"cancel_requested_runs": []}
 

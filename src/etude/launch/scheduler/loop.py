@@ -3190,10 +3190,11 @@ class Scheduler:
             outcome, cause = seen.outcome, seen.cause
             stop_detail = ""
             if (
-                session.terminate_requested_at is not None
+                outcome not in ("succeeded", "failed")
+                and session.terminate_requested_at is not None
                 and run.launch.cancel_requested_at is not None
             ):
-                # Termination cancels open allocations even when a final receipt arrives.
+                # A worker stopped by termination can report a loss or limit.
                 outcome, cause = "cancelled", None
             elif outcome == "cancelled" and run.launch.cancel_requested_at is None:
                 outcome = "over_budget"

@@ -384,8 +384,10 @@ provisioner settles the request on later passes.
 
 Web records `sessions.terminate_requested_at` and
 `launcher_runs.cancel_requested_at` together. The provisioner retires the
-rental and settles its open allocations as cancelled, fencing them from
-retry. It records the session's end time only from dated provider confirmation.
+rental and settles its open allocations. It preserves final success and failure
+receipts and settles the remaining allocations as cancelled. The cancellation
+request prevents retries. The session's end time comes from dated provider
+confirmation.
 The laptop command `etude terminate` still requires an idle rental. The
 HTTPS CLI cutover is planned for Slice 4.
 
