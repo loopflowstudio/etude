@@ -105,3 +105,7 @@ Assumed: `Scheduler.launch`, `queue`, `prepare_launch`, `submit_launch` and `_ad
 
 ## 50. Admission evidence is final on commit (implemented #49)
 Keep historical preparation and linked-rental reads for retained Postgres data, but no new preparation or acquisition evidence is written by admission. An archived launch in a provider fixture needs the same upload receipt as a real launch. Give formerly unlabelled fixtures the `fixture` experiment when they have no authored label. Cached quotes price a requested timed horizon while the live placer can shorten it at full rate; kept both existing behaviors and made tests assert the path they use. No API, CLI or schema expansion.
+
+## 51. Compress the former controller paths
+
+Use the shared termination request for the CLI and Web, including busy rentals. Keep the published Python quote keyword `refresh` for outside callers and remove it from internal target selection. Provider fixtures verify delivered bytes in their buckets, while the client fetch fixture verifies retrieval and its request counts.

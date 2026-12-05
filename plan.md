@@ -222,21 +222,26 @@ Deletes all replaced SQLite, SSH, `DirectoryJournal`, `[controller]`, and `recov
 
 **Built and verified.** Settlement commits the ledger, bill and run-page exit together (5d6c1ae2); `etude launch` is the single public submission ask (b867654e).
 
-**One admission (57c1b311).** Postgres alone checks ceilings and commits queued runs with launch evidence; `Scheduler.tick` alone places them. Scheduler fixtures submit a `LaunchOrder` and use the provisioner's archive upload receipts. Network-denied checks pinned refusals, in-flight dollars, two submitters, resume, an unknown create, and five fewer SQL statements per served admission with the same single HTTP request. Touched-file mypy and Ruff passed. Full pytest and the wheel build stay with CI.
+**One admission (57c1b311), verified by concept review pass 3.** Postgres alone checks ceilings and commits queued runs with launch evidence; `Scheduler.tick` alone places them. Scheduler fixtures submit a `LaunchOrder` and use the provisioner's archive upload receipts. Network-denied checks pinned refusals, in-flight dollars, two submitters, resume, an unknown create, and five fewer SQL statements per served admission with the same single HTTP request. Touched-file mypy and Ruff passed. Full pytest and the wheel build stay with CI.
 
 ## Deferred findings
 
 For `ship-review`; none blocks the outcome.
 
+- **The controller's command surface on `Scheduler`** (concept review, built
+  pass 3). These public methods have no caller under `src/`; only tests use them:
+  `set_provider`, `providers`, `add_storage`, `storages`, `add_pool`,
+  `add_ondemand`, `set_startup`, `set_ondemand_max`, `set_ondemand_image`,
+  `set_default`, `default_target`, `machines`, `session`, `rentals`,
+  `now`, `turn_pool`, `availability`, `runs`, `wait`, `cancel`, `diagnostics`,
+  `attempts`. Most pass
+  straight to the store. `availability` still probes the provider and `wait` drives ticks in these fixtures. Production uses cached offers and client polling. Check
+  when done: every public `Scheduler` method is called from `src/etude/server/`
+  or `loop.py`; fixtures configure through the store and wait with the bench's tick loop. No
+  wire, schema or CLI change.
 - **Laptop-scheduler remnants.** `Scheduler._work` falls back to
   `ServerSigner.configured()` with an "attempt will run without publication" branch
-  (`loop.py:2635`); make `sign_run` required. (The same fallback in `prepare_launch`
-  leaves with the review target.) `environment.install(controller=True)`
-  passes the removed `--extra controller` and has no caller. `client.quote(refresh=)`
-  is accepted and ignored.
-- **Stale prose.** `docs/dev/launcher.md:348` and `:968` ("launcher database");
-  module notes in `src/etude/cli.py:3`, `src/etude/launch/listing.py:1`,
-  and `src/etude/run.py:413` still say controller.
+  (`loop.py:2635`); make `sign_run` required.
 - **Separate outcomes, one Task each:** replay a worker's unpushed metrics and
   console after an outage; one command for a local server, provisioner and joined
   machine on loopback.
