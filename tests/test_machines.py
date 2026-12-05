@@ -41,8 +41,8 @@ from etude.aws import Keys
 from etude.cli import main
 from etude.errors import EtudeError, LauncherError
 from etude.experiment_declaration import ExperimentDeclaration
-from etude.home import CONTROLLER_FILE, home
-from etude.launch import client, remote_controller
+from etude.home import home
+from etude.launch import client
 from etude.launch.executor import Executor, ProviderService
 from etude.launch.logging import log_to
 from etude.launch.provisioner.machines import OwnedMachine, Safeguards
@@ -64,10 +64,8 @@ from etude.push import (
     AttemptContext,
     AttemptExit,
     AttemptObservation,
-    ExperimentCapture,
     IssuerKey,
     MachineCredential,
-    MachineGPU,
     MachineGrant,
     MachineHardware,
     MachineJoinRequest,
@@ -75,7 +73,6 @@ from etude.push import (
     ServerSigner,
     decode_base64url,
     operator_request,
-    post_machine_join,
     put_heartbeat,
 )
 from etude.records import Clock as RecordClock
@@ -94,15 +91,14 @@ from etude.server.schema import _migrations, head
 from etude.spec import Job, RunRequest, Runtime, Until
 from tests.launch.fake import L4, Clock, FakeService
 from tests.launch.test_runpod_machines import Storage as BucketFixture
+from tests.served import HARDWARE, KEY, JoinedHost, join_host, live_server
 from tests.test_control_plane import _browser_ask
 from tests.test_server import (
     _DECLARATION,
-    KEY,
     _claims,
     _dump_postgres,
     _experiment_token,
     _get,
-    _live_server,
     _post,
     _wait_for,
 )
@@ -112,9 +108,6 @@ from tests.train.tracking import open_run
 
 _ORIGIN = "https://etude.example"
 _IDLE = MachineReply().model_dump_json()  # the reply to a machine holding no session
-_HARDWARE = MachineHardware(
-    cpus=16, memory_gb=128, accelerator="metal", gpus=(MachineGPU(name="Apple M4 Max"),)
-)
 
 
 def _grant(name: str, *, key: IssuerKey = KEY) -> MachineGrant:
@@ -165,8 +158,8 @@ def _stop_process(process: subprocess.Popen[str]) -> None:
 def test_machines_page_joins_inventory_and_active_runs(postgres: str, tmp_path: Path) -> None:
     sql_log = tmp_path / "sql.log"
     name = "mini <home>"
-    heartbeat = MachineHeartbeat(labels=("apple-silicon", "<test>"), hardware=_HARDWARE)
-    with _live_server(postgres) as url:
+    heartbeat = MachineHeartbeat(labels=("apple-silicon", "<test>"), hardware=HARDWARE)
+    with live_server(postgres) as url:
         page = url + "/machines"
         assert "No machines yet." in _get(page)
         assert '<a href="/machines">Machines</a>' in _get(url + "/")
@@ -341,14 +334,14 @@ def test_machines_upgrade_preserves_existing_evidence_and_key(
 
     new = generate_encryption_key()
     monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", f"{new},{old}")
-    with _live_server(postgres_database) as url:
+    with live_server(postgres_database) as url:
         token = _claims(url).sign(KEY)
         assert _post(url, token, "run.json", _DECLARATION.encode()) == 200
         assert main(["server", "encryption-key", "rewrap"]) == 0
         assert _post(url, token, "run.json", _DECLARATION.encode()) == 200
 
     monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", new)
-    with _live_server(postgres_database) as url:
+    with live_server(postgres_database) as url:
         assert _post(url, _claims(url).sign(KEY), "run.json", _DECLARATION.encode()) == 200
 
 
@@ -356,7 +349,7 @@ def test_machine_upsert_replaces_the_heartbeat_and_recovers_after_deletion(
     postgres: str, tmp_path: Path
 ) -> None:
     name = "mini at home"
-    heartbeat = MachineHeartbeat(labels=("apple", "owned"), hardware=_HARDWARE)
+    heartbeat = MachineHeartbeat(labels=("apple", "owned"), hardware=HARDWARE)
     ended = MachineHeartbeat(hardware=MachineHardware(), ended=True)
 
     def times(db: psycopg.Connection) -> list[tuple[bool, bool, bool | None]]:
@@ -366,7 +359,7 @@ def test_machine_upsert_replaces_the_heartbeat_and_recovers_after_deletion(
         return rows.fetchall()
 
     first = datetime(2000, 1, 1, tzinfo=UTC)
-    with _live_server(postgres) as url:
+    with live_server(postgres) as url:
         _send_heartbeat(url, name, heartbeat)
         with psycopg.connect(postgres) as db:
             assert db.execute("SELECT name,labels,hardware,ended_at FROM machines").fetchall() == [
@@ -402,7 +395,7 @@ def test_machine_write_rejects_invalid_grants_and_bodies(postgres: str) -> None:
     size = str(len(body))
     token = grant.sign(KEY)
     unknown = IssuerKey.generate()
-    with _live_server(postgres, audience=_ORIGIN) as url:
+    with live_server(postgres, audience=_ORIGIN) as url:
         for signed, machine, expected in (
             (None, "mini", (401, "missing_server_grant")),
             (
@@ -478,7 +471,7 @@ def test_machine_key_only_accepts_heartbeats_for_its_pin(
     assert f"{key.kid}  alice  machine  mini  active" in listed and key.text() not in listed
 
     now = datetime.now(UTC)
-    heartbeat = MachineHeartbeat(hardware=_HARDWARE).model_dump_json().encode()
+    heartbeat = MachineHeartbeat(hardware=HARDWARE).model_dump_json().encode()
     experiment = ExperimentDeclaration(experiment="lab", declared_at=now).model_dump_json().encode()
     exited = AttemptExit(
         started_at=now,
@@ -496,7 +489,7 @@ def test_machine_key_only_accepts_heartbeats_for_its_pin(
     observation = AttemptObservation.model_validate(exited.model_dump() | {"producer_seq": 1})
     pinned = _grant("mini", key=key).sign(key)
     other = _grant("other", key=key).sign(key)
-    with _live_server(postgres, audience=_ORIGIN) as url:
+    with live_server(postgres, audience=_ORIGIN) as url:
         assert _put(url, "mini", pinned, heartbeat, length=str(len(heartbeat))) == (200, _IDLE)
         assert _put(url, "other", other, heartbeat, length=str(len(heartbeat))) == (
             403,
@@ -526,7 +519,7 @@ def test_machine_key_only_accepts_heartbeats_for_its_pin(
     monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", f"{new},{old}")
     assert main(["server", "encryption-key", "rewrap"]) == 0
     monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", new)
-    with _live_server(postgres, audience=_ORIGIN) as url:
+    with live_server(postgres, audience=_ORIGIN) as url:
         assert _put(url, "mini", pinned, heartbeat, length=str(len(heartbeat))) == (200, _IDLE)
         assert main(["server", "key", "revoke", key.kid]) == 0
         assert _put(url, "other", other, heartbeat, length=str(len(heartbeat))) == (
@@ -597,7 +590,7 @@ def test_join_token_states_and_atomic_exchange(
     bearer = "Bearer " + token
     # A newly exchanged key must work before an issuer cache refresh is possible.
     monkeypatch.setattr("etude.server.store._KEY_REFRESH_SECONDS", float("inf"))
-    with _live_server(postgres, audience=_ORIGIN) as url:
+    with live_server(postgres, audience=_ORIGIN) as url:
         for authorization, code in (
             (None, "missing_join_token"),
             ("Basic data", "missing_join_token"),
@@ -630,7 +623,7 @@ def test_join_token_states_and_atomic_exchange(
         membership = MachineCredential.model_validate_json(accepted[1])
         assert membership.name == "mini"
         key = IssuerKey.parse(membership.key)
-        heartbeat = MachineHeartbeat(hardware=_HARDWARE).model_dump_json().encode()
+        heartbeat = MachineHeartbeat(hardware=HARDWARE).model_dump_json().encode()
         grant = _grant("mini", key=key).sign(key)
         assert _put(url, "mini", grant, heartbeat, length=str(len(heartbeat))) == (200, _IDLE)
         grant = _grant("other", key=key).sign(key)
@@ -677,14 +670,14 @@ def test_machine_join_saves_restarts_and_replaces_membership(
     replacement = _create_join_token(capsys)
     monkeypatch.setenv("ETUDE_SERVER_URL", _ORIGIN)
     monkeypatch.setenv("ETUDE_MACHINE", "different-hostname")
-    monkeypatch.setattr(join, "_probe_hardware", lambda: _HARDWARE)
+    monkeypatch.setattr(join, "_probe_hardware", lambda: HARDWARE)
     path = home() / "machine.json"
 
     def stop_after_heartbeat(*args: object) -> None:
         signal.raise_signal(signal.SIGTERM)
 
     monkeypatch.setattr(join, "select", stop_after_heartbeat)
-    with _live_server(postgres, audience=_ORIGIN) as url:
+    with live_server(postgres, audience=_ORIGIN) as url:
         address = urlsplit(url)
         assert address.hostname is not None
         loopback = address.hostname
@@ -769,7 +762,7 @@ def test_machine_join_override_heartbeats_through_restart_and_ends_on_term(
                 FOR EACH ROW EXECUTE FUNCTION record_machine_change();
             """)
         server = scope.enter_context(ExitStack())
-        url = server.enter_context(_live_server(postgres))
+        url = server.enter_context(live_server(postgres))
         process = scope.enter_context(
             subprocess.Popen(
                 [
@@ -819,7 +812,7 @@ def test_machine_join_override_heartbeats_through_restart_and_ends_on_term(
         db.execute("DELETE FROM machines WHERE name = %s", (name,))
         port = urlsplit(url).port
         assert port is not None
-        with _live_server(postgres, port=port) as restarted:
+        with live_server(postgres, port=port) as restarted:
             assert restarted == url
 
             def recovered() -> bool:
@@ -849,7 +842,7 @@ def test_machine_join_and_local_run_share_one_machine(
     recipe = tmp_path / "machine_inventory_run.py"
     source = tmp_path / "track"
     source.mkdir()
-    with _live_server(postgres) as url, ExitStack() as scope:
+    with live_server(postgres) as url, ExitStack() as scope:
         monkeypatch.setenv("ETUDE_SERVER_URL", url)
         monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
         if configured_name is not None:
@@ -894,21 +887,18 @@ def test_machine_join_rejects_an_oversized_live_heartbeat(
 ) -> None:
     monkeypatch.setenv("ETUDE_SERVER_URL", _ORIGIN)
     monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
-    monkeypatch.setattr(join, "_probe_hardware", lambda: _HARDWARE)
+    monkeypatch.setattr(join, "_probe_hardware", lambda: HARDWARE)
     monkeypatch.setattr("etude.push._exchange", lambda *args: pytest.fail("unexpected push"))
     # JSON false takes one more byte than true. Only the clean stop fits.
-    sample = MachineHeartbeat(labels=("x",), hardware=_HARDWARE, ended=True)
+    sample = MachineHeartbeat(labels=("x",), hardware=HARDWARE, ended=True)
     label = "x" * (MAX_MACHINE_REQUEST_BYTES - len(sample.model_dump_json().encode()) + 1)
     assert main(["machine", "join", "mini", "--label", label]) == 1
     assert "machine heartbeat exceeds 64 KiB" in capsys.readouterr().err
 
 
-def test_machine_join_uses_local_server_configuration_with_a_remote_controller(
+def test_machine_join_without_a_server_says_how_to_configure_one(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    (home() / CONTROLLER_FILE).write_text("user@controller")
-    monkeypatch.delenv("ETUDE_CONTROLLER_LOCAL", raising=False)
-    monkeypatch.setattr(remote_controller, "forward", lambda address, argv: 0)
     monkeypatch.delenv("ETUDE_SERVER_URL", raising=False)
     monkeypatch.delenv("ETUDE_SERVER_KEY", raising=False)
     assert main(["machine", "join", "mini"]) == 1
@@ -940,17 +930,15 @@ class _JoinedPool:
     """One pool's scheduler, its host, a rental service it may also use, and the database."""
 
     scheduler: Scheduler
-    host: join._Host
+    joined: JoinedHost
     rentals: FakeService
     db: psycopg.Connection
-    heartbeat: Callable[[], None]
     url: str
-    member: ServerSigner  # the joined host's own credential
 
     def step(self) -> None:
         """One scheduler pass, as `etude server provisioner` runs it, and one heartbeat."""
         self.scheduler.tick()
-        self.heartbeat()
+        self.joined.heartbeat()
 
 
 @contextmanager
@@ -958,7 +946,7 @@ def _joined_pool(
     postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[_JoinedPool]:
     """A one-machine pool whose host joined with a token, seen once before anything is queued."""
-    with _live_server(postgres) as url, psycopg.connect(postgres, autocommit=True) as db:
+    with live_server(postgres) as url, psycopg.connect(postgres, autocommit=True) as db:
         # The joined host strips this before running work.
         monkeypatch.setenv("ETUDE_SERVER_URL", url)
         monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
@@ -977,20 +965,8 @@ def _joined_pool(
             sign_run=lambda run: ServerSigner(url, run_issuer(db, keyring, str(run.uid))),
         )
         scheduler.add_pool(Pool(name="mini", slots=1))
-        token = create_join_token(
-            postgres, owner="fixture", machine_name="mini-host", pool="mini", hours=1
-        )
-        member = post_machine_join(url, token, MachineJoinRequest(name="ignored"), seconds=5)
-        signer = ServerSigner(url, IssuerKey.parse(member.key))
-        host = join._Host(signer, member.name, tmp_path / "machine")
-
-        def heartbeat() -> None:
-            sent = MachineHeartbeat(hardware=_HARDWARE, sessions=host.reports())
-            reply = put_heartbeat(signer, member.name, sent.model_dump_json().encode(), seconds=5)
-            host.apply(MachineReply.model_validate_json(reply))
-
-        heartbeat()
-        yield _JoinedPool(scheduler, host, rentals, db, heartbeat, url, signer)
+        joined = join_host(postgres, url, "mini", tmp_path / "machine")
+        yield _JoinedPool(scheduler, joined, rentals, db, url)
 
 
 def _until(step: Callable[[], None], done: Callable[[], bool]) -> None:
@@ -1110,7 +1086,7 @@ def test_a_job_that_ends_while_the_server_is_unreachable_reports_its_exit(
         _until(pool.step, lambda: scheduler.read(run).phase == "running")
 
         def exited() -> bool:
-            reports = pool.host.reports().values()
+            reports = pool.joined.host.reports().values()
             return any(p.outcome for r in reports for p in r.observation.progress)
 
         # No heartbeat reaches the server; the provisioner keeps passing.
@@ -1205,9 +1181,9 @@ def test_a_pool_with_storage_runs_its_work_through_a_courier(
         assert [k for k in objects.objects if "/sources/" in k] == [storage.source_key(digest)]
 
         def reply() -> MachineReply:
-            beat = MachineHeartbeat(hardware=_HARDWARE).model_dump_json().encode()
+            beat = MachineHeartbeat(hardware=HARDWARE).model_dump_json().encode()
             return MachineReply.model_validate_json(
-                put_heartbeat(pool.member, "mini-host", beat, seconds=5)
+                put_heartbeat(pool.joined.signer, "mini-host", beat, seconds=5)
             )
 
         # The host is handed links to storage; the work itself waits there.
@@ -1229,7 +1205,7 @@ def test_a_pool_with_storage_runs_its_work_through_a_courier(
 
         def step() -> None:
             run_provisioner(postgres, once=True)
-            pool.heartbeat()
+            pool.joined.heartbeat()
 
         _until(step, lambda: scheduler.read(run).done)
         assert scheduler.read(run).outcome == "succeeded"
@@ -1271,8 +1247,8 @@ def test_operators_quote_launch_and_resume_pool_runs_over_http(
                 signer, "POST", "/api/quote", body=order.model_copy(update={"runs": (unbounded,)})
             )
 
-        declared = ExperimentCapture(experiment="demo", declared_at=datetime.now(UTC), body="{}")
-        launch = LaunchOrder(**dict(order), declaration=declared)
+        declared = ExperimentDeclaration(experiment="demo", declared_at=datetime.now(UTC))
+        launch = LaunchOrder(**dict(order), declaration=declared.capture())
         (admitted,) = LaunchAdmission.model_validate(
             operator_request(signer, "POST", "/api/launch", body=launch)
         ).runs
@@ -1280,8 +1256,8 @@ def test_operators_quote_launch_and_resume_pool_runs_over_http(
         run = admitted.address
         _until(pool.step, lambda: scheduler.read(run).done)
         assert scheduler.read(run).outcome == "failed"
-        stored = pool.db.execute("SELECT experiment FROM launcher_experiment_declarations")
-        assert stored.fetchall() == [("demo",)]
+        stored = pool.db.execute("SELECT experiment,owner FROM experiments")
+        assert stored.fetchall() == [("demo", "fixture")]
 
         fixed = Job(command="true", max_hours=1, max_attempts=2, experiment="demo")
         resume = RunRequest(job=fixed, id=run, resume=True)

@@ -147,7 +147,7 @@ def test_folder_rules() -> None:
             )
         ), module
 
-    forbidden = {"scheduler", "database", "client", "cli", "remote_controller"}
+    forbidden = {"scheduler", "client", "cli"}
     for module in modules:
         if module.startswith("etude.launch.worker."):
             assert not any(
@@ -196,9 +196,7 @@ def test_launch_levels_import_only_downward() -> None:
     above_machines = {
         "scheduler",
         "executor",
-        "database",
         "client",
-        "remote_controller",
         "cli",
         "listing",
         "source",
@@ -227,14 +225,13 @@ def test_launch_levels_import_only_downward() -> None:
                     )
                 if scheduler:
                     assert module.split(".")[:3] not in [
-                        ["etude", "launch", name] for name in ("client", "remote_controller", "cli")
+                        ["etude", "launch", name] for name in ("client", "cli")
                     ], path
                     assert not module.startswith("etude.launch.provisioner.providers"), path
                     if path.stem in {"costs", "placement"}:
                         assert module.split(".")[:3] not in [
                             ["etude", "launch", name]
                             for name in (
-                                "database",
                                 "executor",
                                 "ssh",
                                 "startup",

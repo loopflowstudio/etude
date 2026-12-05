@@ -24,6 +24,7 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
 
 from etude.errors import EtudeError, LauncherError
+from etude.experiment_declaration import ExperimentDeclaration
 from etude.identity import SAFE_NAME
 from etude.launch.logging import bounded
 from etude.launch.records import (
@@ -233,6 +234,32 @@ def _json(record: BaseModel | None) -> Jsonb | None:
 
 def _writers(attempt: RunAttempt, writers: tuple[RunWriter, ...]) -> Jsonb:
     return Jsonb([writer.model_dump(mode="json") for writer in attempt.merge_writers(writers)])
+
+
+def store_declaration(
+    db: Connection[TupleRow], declaration: ExperimentDeclaration, owner: str, digest: str
+) -> bool:
+    """Keep the latest declaration of an experiment's report; False when a later one is kept."""
+    record = declaration.model_dump(mode="json")
+    return bool(
+        db.execute(
+            """INSERT INTO experiments(experiment,declared_at,owner,sha256,report,origin,tournaments)
+               VALUES (%s,%s,%s,%s,%s,%s,%s)
+               ON CONFLICT(experiment) DO UPDATE SET declared_at=excluded.declared_at,
+               owner=excluded.owner,sha256=excluded.sha256,report=excluded.report,origin=excluded.origin,
+               tournaments=excluded.tournaments
+               WHERE experiments.declared_at<excluded.declared_at""",
+            (
+                declaration.experiment,
+                declaration.declared_at,
+                owner,
+                digest,
+                Jsonb(record["report"]) if declaration.report is not None else None,
+                declaration.origin,
+                Jsonb(record["tournaments"]),
+            ),
+        ).rowcount
+    )
 
 
 class PostgresLauncherStore(LauncherStore):
@@ -1813,31 +1840,15 @@ class PostgresLauncherStore(LauncherStore):
         )
 
     def retain_experiment(self, declaration: ExperimentCapture) -> bool:
-        return (
-            self._db.execute(
-                """INSERT INTO launcher_experiment_declarations(experiment,declared_at,body)
-               VALUES (%s,%s,%s)
-               ON CONFLICT(experiment) DO UPDATE SET declared_at=excluded.declared_at,
-                   body=excluded.body,pushed_at=NULL
-               WHERE launcher_experiment_declarations.declared_at < excluded.declared_at""",
-                (declaration.experiment, declaration.declared_at, declaration.body),
-            ).rowcount
-            == 1
-        )
-
-    def pending_experiment(self, *, after: str) -> ExperimentCapture | None:
-        return self._record(
-            ExperimentCapture,
-            """SELECT experiment,declared_at,body FROM launcher_experiment_declarations
-               WHERE pushed_at IS NULL AND experiment>%s ORDER BY experiment LIMIT 1""",
-            after,
-        )
-
-    def mark_experiment_pushed(self, declaration: ExperimentCapture, at: datetime) -> None:
-        self._db.execute(
-            """UPDATE launcher_experiment_declarations SET pushed_at=%s
-               WHERE experiment=%s AND declared_at=%s AND pushed_at IS NULL""",
-            (at, declaration.experiment, declaration.declared_at),
+        """Store a launch's declaration for its report; False when a later one is kept."""
+        if self._owner is None:
+            raise LauncherError("an experiment declaration needs an owner")
+        body = declaration.body.encode()
+        return store_declaration(
+            self._db,
+            ExperimentDeclaration.model_validate_json(body),
+            self._owner,
+            sha256(body).hexdigest(),
         )
 
     def retain_transfer_json(self, raw: str) -> None:

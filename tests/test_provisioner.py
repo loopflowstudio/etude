@@ -46,8 +46,9 @@ from etude.spec import Job, RunRequest
 from etude.transport import HTTPReply
 from tests.launch.fake import L4, Clock, FakeService, open_store
 from tests.run.storage import MemoryBucket
+from tests.served import live_server
 from tests.test_control_plane import _browser_ask
-from tests.test_server import _dump_postgres, _get, _live_server
+from tests.test_server import _dump_postgres, _get
 from tests.test_server import postgres_database as postgres_database
 
 
@@ -72,7 +73,7 @@ def test_queued_run_explains_a_missing_secret_and_quotes_only_read_cached_offers
         return cloud
 
     monkeypatch.setattr(provisioner, "rental_services", lambda *a, **kw: {"runpod": reach})
-    with _live_server(postgres_database) as origin:
+    with live_server(postgres_database) as origin:
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
         signer = ServerSigner(origin, key)
         _configure(signer)
@@ -152,7 +153,7 @@ def test_hosted_machine_limit_wait_clears_when_the_first_run_finishes(
     key = IssuerKey.generate()
     create_key(postgres_database, key, owner="alice")
     with (
-        _live_server(postgres_database) as origin,
+        live_server(postgres_database) as origin,
         psycopg.connect(postgres_database, autocommit=True) as db,
     ):
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
@@ -341,7 +342,7 @@ def test_provisioner_delivers_source_retries_and_settles_browser_requests(
     monkeypatch.setattr(provisioner, "rental_services", services)
     monkeypatch.setattr(provisioner, "open_bucket", lambda *args, **kwargs: bucket)
     with (
-        _live_server(postgres_database) as origin,
+        live_server(postgres_database) as origin,
         psycopg.connect(postgres_database, autocommit=True) as db,
     ):
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
@@ -469,7 +470,7 @@ def test_terminate_cancels_running_rental_attempts(
     key = IssuerKey.generate()
     create_key(postgres_database, key, owner="alice")
     with (
-        _live_server(postgres_database) as origin,
+        live_server(postgres_database) as origin,
         psycopg.connect(postgres_database, autocommit=True) as db,
     ):
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
@@ -567,7 +568,7 @@ def test_provisioner_settles_refused_dispatch_without_renting(
 
     monkeypatch.setattr(provisioner, "rental_services", lambda *a, **kw: {"runpod": reach})
     with (
-        _live_server(postgres_database) as origin,
+        live_server(postgres_database) as origin,
         psycopg.connect(postgres_database, autocommit=True) as db,
     ):
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)

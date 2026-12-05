@@ -27,6 +27,7 @@ from etude.errors import EtudeError, LauncherError, explain, sanitize
 from etude.identity import SAFE_NAME
 from etude.launch.records import ExperimentCeiling, OnDemand, Pool, Provider, Storage, Target
 from etude.launch.schemas import (
+    LaunchAdmission,
     LaunchOrder,
     MachineHeartbeat,
     ObservationRequest,
@@ -513,6 +514,10 @@ class _ServerHandler(BaseHTTPRequestHandler):
                     if limit and self.headers.get_content_type() != "application/json":
                         raise EtudeError("expected_json", 415)
                     result = self._control(control, action, name, data)
+                if isinstance(result, LaunchAdmission):
+                    # After commit: the launch may have declared the experiment's report.
+                    for experiment in sorted({run.experiment for run in result.runs}):
+                        store.redraw_experiment(experiment)
         except SpendingRefused as error:
             details = error.limit.model_dump(mode="json", exclude={"estimated", "set_at"})
             return self._reply(

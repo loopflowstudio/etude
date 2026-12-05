@@ -61,6 +61,7 @@ from etude.server.control import (
     RUN_PLACEMENT_COLUMNS,
     RUN_PLACEMENT_JOIN,
     PostgresLauncherStore,
+    store_declaration,
 )
 from etude.server.journal import open_outbox
 from etude.server.keys import (
@@ -908,30 +909,15 @@ class ServerStore:
             raise EtudeError("server_experiment_grant_mismatch", 403)
         if declaration.declared_at.timestamp() > time.time() + CLOCK_SKEW_SECONDS:
             raise EtudeError("server_experiment_declaration_in_future", 422)
-        record = declaration.model_dump(mode="json")
         with self.pool.connection() as db:
-            owner = self._authorize(db, grant.kid)
-            changed = db.execute(
-                """INSERT INTO experiments(experiment,declared_at,owner,sha256,report,origin,tournaments)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s)
-                   ON CONFLICT(experiment) DO UPDATE SET declared_at=excluded.declared_at,
-                   owner=excluded.owner,sha256=excluded.sha256,report=excluded.report,origin=excluded.origin,
-                   tournaments=excluded.tournaments
-                   WHERE experiments.declared_at<excluded.declared_at""",
-                (
-                    declaration.experiment,
-                    declaration.declared_at,
-                    owner,
-                    digest,
-                    Jsonb(record["report"]) if declaration.report is not None else None,
-                    declaration.origin,
-                    Jsonb(record["tournaments"]),
-                ),
-            )
-            redraw = bool(changed.rowcount)
+            redraw = store_declaration(db, declaration, self._authorize(db, grant.kid), digest)
         if redraw:
-            self._queue_projection(declaration.experiment, scope="experiment")
-            self._queue_projection(declaration.experiment, scope="report")
+            self.redraw_experiment(declaration.experiment)
+
+    def redraw_experiment(self, experiment: str) -> None:
+        """Rebuild an experiment's index and report after its declaration changed."""
+        self._queue_projection(experiment, scope="experiment")
+        self._queue_projection(experiment, scope="report")
 
     @staticmethod
     def _panels(db: Connection, experiment: str) -> Report:

@@ -23,7 +23,6 @@ from etude.aws import Credentials
 from etude.cache import Content
 from etude.cli import main
 from etude.errors import EtudeError, LauncherError
-from etude.launch.database import launcher_file
 from etude.launch.executor import ProviderService
 from etude.launch.provisioner.machines import Safeguards
 from etude.launch.records import (
@@ -63,21 +62,17 @@ from etude.server.keys import (
 from etude.server.schema import _migrations, head
 from etude.server.secrets import read_secret
 from etude.spec import Job, RunRequest
-from tests.launch.fake import L4, Clock, FakeService, open_database
-from tests.test_server import _dump_postgres, _get, _live_server
+from tests.launch.fake import L4, Clock, FakeService
+from tests.postgres import fresh_database
+from tests.served import live_server
+from tests.test_server import _dump_postgres, _get
 from tests.test_server import postgres_database as postgres_database
 
 
-@pytest.fixture(params=("sqlite", "postgres"))
-def launcher_store(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[LauncherStore]:
-    if request.param == "sqlite":
-        with closing(open_database(launcher_file(tmp_path))) as store:
-            yield store
-    else:
-        url = str(request.getfixturevalue("postgres_database"))
-        assert main(["server", "upgrade"]) == 0
-        with psycopg.connect(url, autocommit=True) as db:
-            yield PostgresLauncherStore(db, owner="fixture")
+@pytest.fixture
+def launcher_store() -> Iterator[LauncherStore]:
+    with psycopg.connect(fresh_database(), autocommit=True) as db:
+        yield PostgresLauncherStore(db, owner="fixture")
 
 
 def test_shared_scheduler_recovers_a_lost_create_and_settles_the_rental(
@@ -281,7 +276,7 @@ def test_postgres_admission_stages_source_and_termination_retains_the_rental(
                 assert not competing
             worker.plan(session, rented=machine, rental=rental)
         web.set_limit(ExperimentCeiling(experiment="demo", max_usd=Decimal(5), set_at=now))
-        with _live_server(postgres_database) as origin:
+        with live_server(postgres_database) as origin:
             signer = ServerSigner(origin, key)
             db.execute("INSERT INTO machines(name) VALUES ('joined')")
             for name, code in {
@@ -449,7 +444,7 @@ def test_operator_grants_bind_each_request_and_require_an_active_operator(
         ("PUT", "/api/ondemands/gpu"),
         ("PUT", "/api/limits/demo"),
     )
-    with _live_server(postgres_database) as origin:
+    with live_server(postgres_database) as origin:
         assert _operator_http(origin, "GET", "/api/status", None) == (
             401,
             {"code": "missing_server_grant"},
@@ -529,7 +524,7 @@ def test_operator_quotes_and_admits_under_the_shared_ceiling(
     create_key(postgres_database, key, owner="alice")
     with (
         psycopg.connect(postgres_database, autocommit=True) as db,
-        _live_server(postgres_database) as origin,
+        live_server(postgres_database) as origin,
     ):
         signer = ServerSigner(origin, key)
         storage = {"provider": "s3", "bucket": "example", "prefix": "runs", "region": "us-east-1"}

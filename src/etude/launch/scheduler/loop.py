@@ -137,7 +137,6 @@ from etude.push import (
     ServerSigner,
     SupersededAttempt,
     post_exit,
-    post_experiment,
 )
 from etude.records import Cause, Outcome, RunRecord
 from etude.spec import Job, Record, RunRequest, expand_runs
@@ -439,21 +438,6 @@ class Scheduler:
         return self.submit_launch(
             launch.id, launch.addressed(runs), queued=queued, declaration=declaration
         )
-
-    def push_experiment(self, declaration: ExperimentCapture, *, timeout: float | None) -> str:
-        """Retain the capture, send it now, and leave failed delivery pending."""
-        signer = ServerSigner.configured()
-        if signer is None:
-            raise LauncherError("configure ETUDE_SERVER_URL and ETUDE_SERVER_KEY on the controller")
-        experiment = declaration.experiment
-        with limit_time(timeout):
-            remaining()
-            if not self._store.retain_experiment(declaration):
-                raise LauncherError(
-                    f"the controller has a declaration for {experiment} with the same or a later capture time"
-                )
-            self._push_experiment(signer, declaration)
-        return experiment
 
     def rental_counts(self) -> Counter[str]:
         """Unsettled rentals by supply, for choosing among automatic targets."""
@@ -1858,32 +1842,6 @@ class Scheduler:
                         self._trouble.pop(supply.name, None)
                         continue
         self._store.expire_launches(self._clock)
-        if self._sign_run is None:
-            self._push_experiments()
-
-    def _push_experiments(self) -> None:
-        try:
-            signer = ServerSigner.configured()
-        except LauncherError as error:
-            self._diagnose("Etude Server", "could not push experiment declarations", error)
-            return
-        if signer is None:
-            return
-        # Declarations share one small allowance after machine work has settled.
-        after = ""
-        with limit_time(_SERVER_PUSH_SECONDS):
-            while declaration := self._store.pending_experiment(after=after):
-                after = declaration.experiment
-                try:
-                    self._push_experiment(signer, declaration)
-                except (OSError, ValueError) as error:
-                    self._diagnose("Etude Server", f"could not push experiment {after}", error)
-                    if isinstance(error, TimeoutError):
-                        break
-
-    def _push_experiment(self, signer: ServerSigner, declaration: ExperimentCapture) -> None:
-        post_experiment(signer, declaration, seconds=None)
-        self._store.mark_experiment_pushed(declaration, self._clock())
 
     def _tick_supply(self, supply: Supply, now: datetime) -> None:
         for session in self._store.unsettled_sessions(supply=supply.name):
