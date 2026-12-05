@@ -14,7 +14,7 @@ from etude.launch import cli, client
 from etude.launch.errors import ProviderRejected
 from etude.launch.executor import Execution
 from etude.launch.provisioner.machines import Allocation, Bill
-from etude.launch.records import Machine, MachineTemplate, Offer, OnDemand, Session, Storage
+from etude.launch.records import Machine, MachineTemplate, Offer, OnDemand, Session
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import Observation
 from etude.spec import Job
@@ -200,52 +200,17 @@ def test_actual_create_price_replaces_quote_without_raising_cap(tmp_path: Path) 
     )
 
 
-def test_rented_machine_requires_storage_but_not_a_private_image(tmp_path: Path) -> None:
+def test_rented_machine_needs_no_private_image(tmp_path: Path) -> None:
     b = bench()
     job = Job(command="train", max_hours=1, max_usd=Decimal(1))
     b.scheduler.add_ondemand(
-        OnDemand(name="stock", template=MachineTemplate(provider="ssh"), max_machines=2)
+        OnDemand(name="stock", template=MachineTemplate(provider="fake"), max_machines=2)
     )
-    with pytest.raises(LauncherError, match="needs a storage"):
-        b.scheduler.launch(job, rent="stock")
-    with pytest.raises(LauncherError, match="needs a storage"):
-        b.scheduler.rent("stock", hours=2)
-    assert not b.store.runs()
-    b.scheduler.add_storage(
-        Storage(
-            name="stock-store", bucket="journal", provider="s3", region="us-west-2", prefix="test"
-        )
-    )
-    b.scheduler.add_ondemand(
-        OnDemand(
-            name="stock-ready",
-            template=MachineTemplate(provider="ssh"),
-            storage="stock-store",
-            max_machines=2,
-        )
-    )
-    machine = b.scheduler.rent("stock-ready", hours=2)
+    machine = b.scheduler.rent("stock", hours=2)
     held = b.store.rented_session(machine).id
-    (run,) = b.scheduler.launch(job, rent="stock-ready")
+    (run,) = b.scheduler.launch(job, rent="stock")
     assert b.scheduler.attempts(run)[0].session == held
     assert b.store.session(held).autorun
-
-
-def test_missing_autorun_setup_does_not_exclude_an_owned_host(tmp_path: Path) -> None:
-    b = bench()
-    b.scheduler.add_ondemand(
-        OnDemand(name="unstored", template=MachineTemplate(provider="ssh"), max_machines=1)
-    )
-    b.join("host")
-    job = Job(command="train", max_hours=1, max_usd=Decimal(1))
-    (first,) = b.scheduler.launch(job, "host", rent="unstored")
-    (second,) = b.scheduler.queue(job, "host", rent="unstored")
-    b.scheduler.tick()
-    assert not b.store.session(b.scheduler.attempts(first)[0].session).autorun
-    assert "needs a storage" in str(b.scheduler.read(second))
-    assert b.service.creates == 0
-    b.run(601)
-    assert b.scheduler.read(second).phase == "setting_up"
 
 
 def test_unreported_start_intent_prevents_retry_after_machine_loss(tmp_path: Path) -> None:

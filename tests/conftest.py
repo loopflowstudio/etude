@@ -8,8 +8,6 @@ from pathlib import Path
 
 import pytest
 
-from etude.launch.database import upgrade
-
 
 @pytest.fixture(autouse=True)
 def _etude_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -18,7 +16,6 @@ def _etude_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.Mo
         "PYTHONPATH", os.pathsep.join(filter(None, (root, os.environ.get("PYTHONPATH"))))
     )
     home = tmp_path_factory.mktemp("etude-home")
-    upgrade(home, development=True)
     monkeypatch.setenv("ETUDE_HOME", str(home))
 
 

@@ -420,7 +420,7 @@ def execute_in_kernel(base_url: str, proxy_token: str, kernel_id: str, code: str
                         return
         raise ProviderUnavailable("Colab kernel did not acknowledge bootstrap execution")
     except ImportError as error:
-        raise LauncherError("install etude-sdk[controller] to launch on Colab") from error
+        raise LauncherError("install etude-sdk[server] to rent from Colab") from error
     except ssl.SSLError as error:
         raise ProviderUnavailable(f"Colab kernel: {describe_tls_error(error)}") from None
     except (OSError, WebSocketException, ValueError):

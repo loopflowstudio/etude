@@ -581,41 +581,6 @@ class Scheduler:
             raise LauncherError("no default; name a pool with --pool or an on-demand with --rent")
         return target
 
-    def add_machine(
-        self,
-        name: str,
-        address: str,
-        *,
-        pool: str | None = None,
-        storage: str | None = None,
-        cost_usd: Decimal = Decimal(0),
-        expires_at: datetime | None = None,
-    ) -> None:
-        """Add an owned SSH host, with what it cost and when it stops being yours.
-
-        This computer is already the local pool. Without a pool, the host gets
-        a pool of its own name.
-        """
-        if name == "local":
-            raise LauncherError("this computer is already the local pool; use pool on/off local")
-        if cost_usd < 0:
-            raise LauncherError("a machine's cost must be zero or more")
-        if storage is not None:
-            self._store.storage(storage)
-        if pool is None:
-            self._store.add_pool(Pool(name=name))
-        self._store.add_machine(
-            Machine(
-                name=name,
-                pool=pool or name,
-                kind="ssh",
-                address=address,
-                storage=storage,
-                cost_usd=cost_usd,
-                expires_at=expires_at,
-            )
-        )
-
     def machines(self, supply: str) -> tuple[Machine, ...]:
         """A pool's machines, or every machine rented from an on-demand so far."""
         return self._store.machines(supply)
@@ -1161,7 +1126,7 @@ class Scheduler:
                             session = _new_session(_id(), supply, machine, now)
                         self._store.plan(session, (), rented, rental, launch=launch)
                         made.append(session)
-                        if rented is not None or (machine is not None and machine.kind == "ssh"):
+                        if rented is not None:
                             # Boot an empty inbox. No executable work leaves before
                             # the entire first wave has confirmed capacity.
                             self._create(session, now, idle=True)
@@ -2614,10 +2579,9 @@ class Scheduler:
         try:
             self._store.record_provider_id(session, provider_id)
             self._diagnose("machine create", "machine confirmed", session=session.id)
-            if session.autorun or self._store.machine(session.machine).kind != "ssh":
-                self._creation_facts(
-                    self._store.session(session.id), now, self._store.rental_for(session)
-                )
+            self._creation_facts(
+                self._store.session(session.id), now, self._store.rental_for(session)
+            )
         except Stale:
             pass  # another process already found the rental by its identity
         return False

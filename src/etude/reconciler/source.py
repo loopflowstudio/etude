@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING
 
 import etude.storage
 from etude.errors import LauncherError
-from etude.home import CONTROLLER_FILE, LAUNCHER_DATABASE, home
 from etude.storage import DirectoryStorage, Storage, default_root
 
 if TYPE_CHECKING:
@@ -22,7 +21,6 @@ def _resolve_source(source: Source, *, launching: bool) -> Source:
     """Resolve bare names on the selected launcher before they can be used as paths."""
     if not isinstance(source, str) or "/" in source or source in (".", ".."):
         return source
-    root = home()
     named: BucketLocation | None = None
     if os.environ.get("ETUDE_SERVER_URL"):
         # The launcher is optional for tracking commands; only a name needs its records.
@@ -30,10 +28,6 @@ def _resolve_source(source: Source, *, launching: bool) -> Source:
 
         found = [item for item in server().overview().storages if item.name == source]
         named = found[0] if found else None
-    elif (root / CONTROLLER_FILE).is_file() or (root / LAUNCHER_DATABASE).is_file():
-        from etude.launch.remote_controller import StorageRequest  # noqa: PLC0415
-
-        named = StorageRequest(name=source).read()
     if named is not None:
         named.require_unambiguous_source()
         return named

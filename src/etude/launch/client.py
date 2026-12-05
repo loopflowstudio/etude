@@ -9,54 +9,28 @@
     runs = launch(job.runs(1, 2, 3))
     print(wait(*runs))
 
-Each function uses the selected SSH controller, or a launcher under ETUDE_HOME
-(default ~/.etude). It can name a pool (`pool=`), an on-demand (`rent=`), or
-both. The scheduler and automatic discovery use the same provider table.
-`etude launch FILE --smoke` first smokes the file on this computer.
+Each function is a signed request to the Etude Server at ETUDE_SERVER_URL,
+authenticated by ETUDE_SERVER_KEY. It can name a pool (`pool=`), an on-demand
+(`rent=`), or both; the server's provisioner places and rents.
 """
 
 from __future__ import annotations
 
-import os
-import threading
 import time
 from base64 import b64encode
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal
-from functools import cache, partial
 from pathlib import Path
-from typing import TYPE_CHECKING
 from urllib.parse import quote as quote_path
 from urllib.parse import urlencode
 
-from etude.aws import Credentials
 from etude.errors import LauncherError
-from etude.home import home
-from etude.launch.commands import ProviderKind
-from etude.launch.database import launcher_file, open_home, upgrade
-from etude.launch.executor import Execution, Executor, ProviderService, local
-from etude.launch.provisioner.machines import Machines, OwnedMachine, Safeguards
-from etude.launch.provisioner.providers.colab.api import ColabAPI
-from etude.launch.provisioner.providers.colab.http import load_credentials
-from etude.launch.provisioner.providers.colab.machines import ColabKernels, ColabMachines
-from etude.launch.provisioner.providers.ec2.api import EC2API, location
-from etude.launch.provisioner.providers.ec2.machines import EC2Machines
-from etude.launch.provisioner.providers.lambda_cloud.api import LambdaAPI
-from etude.launch.provisioner.providers.lambda_cloud.machines import LambdaMachines
-from etude.launch.provisioner.providers.lium.api import LiumAPI
-from etude.launch.provisioner.providers.lium.machines import LiumMachines
-from etude.launch.provisioner.providers.runpod.api import RunPodAPI
-from etude.launch.provisioner.providers.runpod.machines import RunPodMachines
-from etude.launch.provisioner.providers.vast.api import VastAPI
-from etude.launch.provisioner.providers.vast.machines import VastMachines
 from etude.launch.records import (
     Availability,
     ExperimentLimit,
     Image,
     LogSnapshot,
-    Machine,
-    MachineTemplate,
     OnDemand,
     Pool,
     Provider,
@@ -70,14 +44,7 @@ from etude.launch.records import (
     Target,
     refusal,
 )
-from etude.launch.remote_controller import (
-    LimitsRequest,
-    PythonClient,
-    read_limit,
-    retained_scheduler,
-    selected,
-)
-from etude.launch.scheduler.loop import Pacer, Scheduler, pace_state
+from etude.launch.scheduler.loop import Pacer, pace_state
 from etude.launch.schemas import (
     ControlQuote,
     ControlStatus,
@@ -92,16 +59,11 @@ from etude.launch.schemas import (
     TerminationRequest,
 )
 from etude.launch.source import freeze, source_archive
-from etude.launch.ssh import SSH, SSHJournal, SSHStart
 from etude.launch.storage.bucket import BucketJournal
 from etude.launch.usage import Usage
 from etude.push import ExperimentCapture, ServerSigner, operator_request
-from etude.s3 import Bucket, open_bucket
+from etude.s3 import open_bucket
 from etude.spec import Job, Record, RunRequest, expand_runs
-from etude.transport import HTTPReply, Send, observe, send_http
-
-if TYPE_CHECKING:
-    from etude.launch.store import LauncherStore
 
 __all__ = (
     "queue",
@@ -112,227 +74,11 @@ __all__ = (
     "cancel",
     "logs",
     "fetch",
-    "default",
     "usage",
     "standing",
     "limit",
     "limits",
 )
-
-
-_RUNPOD_KEY = "RUNPOD_API_KEY"
-_VAST_KEY = "VAST_API_KEY"
-_LIUM_KEY = "LIUM_API_KEY"
-_LAMBDA_KEY = "LAMBDA_API_KEY"
-_LAMBDA_TERMINATE = "LAMBDA_TERMINATE_KEY"
-
-
-def _key(read: Callable[[str], str | None], name: str) -> str:
-    if key := read(name):
-        return key
-    raise LauncherError(f"{name} is not set")
-
-
-@dataclass(frozen=True)
-class RentalProvider:
-    machines: Callable[
-        [Provider, MachineTemplate, Bucket, Storage, Send, Callable[[str], str | None]], Machines
-    ]
-    safeguards: Safeguards
-    startup_seconds: int
-    required: tuple[str, ...] = ()
-    spot: bool = False
-    stock_image: bool = True
-
-    def missing(self) -> str | None:
-        """The first missing variable needed to choose and rent from this provider."""
-        return next((name for name in self.required if not os.environ.get(name)), None)
-
-
-def _ec2(
-    account: Provider,
-    template: MachineTemplate,
-    bucket: Bucket,
-    storage: Storage,
-    send: Send,
-    read: Callable[[str], str | None],
-) -> Machines:
-    region, zone = location(template, storage.region)
-    return EC2Machines(
-        template,
-        EC2API(Credentials(read), region, send),
-        zone,
-        bucket,
-        storage.prefix,
-    )
-
-
-def _colab(
-    account: Provider,
-    template: MachineTemplate,
-    bucket: Bucket,
-    storage: Storage,
-    send: Send,
-    read: Callable[[str], str | None],
-    *,
-    kernels: ColabKernels | None = None,
-) -> Machines:
-    return ColabMachines(
-        template, ColabAPI(load_credentials(read)), bucket, storage.prefix, kernels=kernels
-    )
-
-
-RENTAL_PROVIDERS: dict[ProviderKind, RentalProvider] = {
-    "runpod": RentalProvider(
-        lambda account, template, bucket, storage, send, read: RunPodMachines(
-            account, template, RunPodAPI(_key(read, _RUNPOD_KEY)), bucket, storage.prefix
-        ),
-        RunPodMachines.safeguards,
-        RunPodMachines.startup_seconds,
-        (_RUNPOD_KEY,),
-    ),
-    "vast": RentalProvider(
-        lambda _, template, bucket, storage, send, read: VastMachines(
-            template, VastAPI(_key(read, _VAST_KEY)), bucket, storage.prefix
-        ),
-        VastMachines.safeguards,
-        VastMachines.startup_seconds,
-        (_VAST_KEY,),
-        spot=True,
-    ),
-    "lium": RentalProvider(
-        lambda _, template, bucket, storage, send, read: LiumMachines(
-            template,
-            LiumAPI(_key(read, _LIUM_KEY)),
-            bucket,
-            storage.prefix,
-            public_key=read("LIUM_SSH_PUBLIC_KEY") or "",
-        ),
-        LiumMachines.safeguards,
-        LiumMachines.startup_seconds,
-        (_LIUM_KEY, "LIUM_SSH_PUBLIC_KEY"),
-        spot=True,
-    ),
-    "lambda": RentalProvider(
-        lambda _, template, bucket, storage, send, read: LambdaMachines(
-            template,
-            LambdaAPI(_key(read, _LAMBDA_KEY)),
-            read(_LAMBDA_TERMINATE),
-            bucket,
-            storage.prefix,
-            ssh_key_name=read("LAMBDA_SSH_KEY_NAME") or "",
-        ),
-        LambdaMachines.safeguards,
-        LambdaMachines.startup_seconds,
-        (_LAMBDA_KEY, _LAMBDA_TERMINATE),
-    ),
-    "ec2": RentalProvider(_ec2, EC2Machines.safeguards, EC2Machines.startup_seconds, spot=True),
-    "colab": RentalProvider(
-        _colab,
-        ColabMachines.safeguards,
-        ColabMachines.startup_seconds,
-        stock_image=False,
-    ),
-}
-
-
-def rental_services(
-    store: LauncherStore,
-    *,
-    read: Callable[[str], str | None] = os.environ.get,
-    send: Send = send_http,
-    colab_kernels: ColabKernels | None = None,
-) -> dict[str, ProviderService]:
-    """Compose the same cloud services for either launcher store."""
-
-    def for_provider(kind: ProviderKind, service: RentalProvider) -> ProviderService:
-        machines = (
-            partial(_colab, kernels=colab_kernels)
-            if kind == "colab" and colab_kernels is not None
-            else service.machines
-        )
-
-        def rented(held: Machine | OnDemand) -> Execution:
-            if not isinstance(held, OnDemand) or held.storage is None:
-                raise LauncherError("rentals need an on-demand with storage")
-            name = held.template.provider
-            account = store.find_provider(name)
-            if account is None:
-                raise LauncherError(f"no provider named {name!r}")
-            storage = store.storage(held.storage)
-            bucket = open_bucket(
-                storage.bucket, storage.provider, region=storage.region, send=send, read=read
-            )
-            return Executor(
-                machines(account, held.template, bucket, storage, send, read),
-                None,
-                BucketJournal(storage, bucket),
-            )
-
-        return ProviderService(
-            rented,
-            service.safeguards,
-            stock_image=service.stock_image,
-            startup_seconds=service.startup_seconds,
-        )
-
-    return {kind: for_provider(kind, service) for kind, service in RENTAL_PROVIDERS.items()}
-
-
-@cache
-def _open(home: Path) -> Scheduler:
-    store = open_home(home)
-    here = local(home / "sessions")
-    owner = threading.get_ident()
-
-    def send(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
-        # The store's SQLite connection belongs to the opening thread. A request on
-        # another thread, such as a download part, keeps the sink its caller set there.
-        if threading.get_ident() != owner:
-            return send_http(method, url, body, headers)
-        with observe(store.retain_transfer_json):
-            return send_http(method, url, body, headers)
-
-    def ssh(machine: Machine | OnDemand) -> Execution:
-        if not isinstance(machine, Machine) or machine.address is None:
-            raise LauncherError("an SSH machine needs an address")
-        connection = SSH(machine.address)
-        journal = SSHJournal(connection)
-        if machine.storage:
-            storage = store.storage(machine.storage)
-            bucket = open_bucket(storage.bucket, storage.provider, region=storage.region, send=send)
-            return Executor(
-                OwnedMachine(machine.address),
-                SSHStart(connection),
-                BucketJournal(storage, bucket),
-                control=journal,
-            )
-        return Executor(OwnedMachine(machine.address), SSHStart(connection), journal)
-
-    scheduler = Scheduler(
-        store,
-        {
-            "local": lambda machine: here,
-            "ssh": ssh,
-            **rental_services(store, send=send),
-        },
-    )
-    if os.environ.get("ETUDE_CONTROLLER_LOCAL"):
-        store.name_server_pool()
-    return scheduler
-
-
-def default() -> Scheduler:
-    return _open(home())
-
-
-def writable() -> Scheduler:
-    root = home()
-    if not launcher_file(root).exists():
-        initialized = upgrade(root, initialize_only=True)
-        if initialized.applied:
-            print(f"initialized {initialized.path}", flush=True)
-    return default()
 
 
 @dataclass(frozen=True)
@@ -612,11 +358,6 @@ def _experiment(runs: Sequence[RunRequest]) -> str:
     return experiment
 
 
-def _client() -> Scheduler | PythonClient:
-    address = selected()
-    return PythonClient(address) if address else default()
-
-
 def queue(
     runs: RunRequest | Job | Sequence[RunRequest | Job],
     pool: str | None = None,
@@ -624,10 +365,8 @@ def queue(
     rent: str | None = None,
     declaration: ExperimentCapture | None = None,
 ) -> tuple[str, ...]:
-    """Record runs to start when their target has room; Etude Server always queues."""
-    if server := ServerClient.configured():
-        return server.launch(runs, pool, rent=rent, declaration=declaration)
-    return _client().queue(runs, pool, rent=rent, declaration=declaration)
+    """Record runs to start when their target has room."""
+    return server().launch(runs, pool, rent=rent, declaration=declaration)
 
 
 def launch(
@@ -637,9 +376,8 @@ def launch(
     rent: str | None = None,
     declaration: ExperimentCapture | None = None,
 ) -> tuple[str, ...]:
-    if server := ServerClient.configured():
-        return server.launch(runs, pool, rent=rent, declaration=declaration)
-    return _client().launch(runs, pool, rent=rent, declaration=declaration)
+    """Etude Server admits every launch as an ask, so this queues like `queue`."""
+    return server().launch(runs, pool, rent=rent, declaration=declaration)
 
 
 def quote(
@@ -649,124 +387,72 @@ def quote(
     rent: str | None = None,
     refresh: bool = True,
 ) -> Quote:
-    """Quote first-wave placements and rental costs without renting.
+    """Quote first-wave placements and rental costs from the provisioner's cached offer.
 
-    Etude Server quotes from its provisioner's cached offer whatever `refresh` says.
+    `refresh` is accepted for callers that ask for it; Etude Server never probes here.
     """
-    if server := ServerClient.configured():
-        return server.quote(runs, pool, rent=rent)
-    return _client().quote(runs, pool, rent=rent, refresh=refresh)
+    return server().quote(runs, pool, rent=rent)
 
 
 def status(run: str) -> Status:
-    if server := ServerClient.configured():
-        return server.status(run)
-    return _client().status(run)
+    return server().status(run)
 
 
 def wait(*runs: str, every: float | None = None, timeout: float | None = None) -> list[Status]:
-    if server := ServerClient.configured():
-        return server.wait(*runs, every=every, timeout=timeout)
-    return _client().wait(*runs, every=every, timeout=timeout)
+    return server().wait(*runs, every=every, timeout=timeout)
 
 
 def cancel(run: str) -> Status:
-    if server := ServerClient.configured():
-        return server.cancel(run)
-    return _client().cancel(run)
+    return server().cancel(run)
 
 
-def logs(
-    *,
-    run: str | None = None,
-    machine: str | None = None,
-    refresh: bool = False,
-    timeout: float | None = None,
-) -> LogSnapshot:
-    """Retained evidence; `refresh` first collects from machines within `timeout`."""
-    if server := ServerClient.configured():
-        if refresh or timeout is not None:
-            raise LauncherError(
-                "Etude Server's provisioner collects logs; read them without --refresh"
-            )
-        return server.logs(run=run, machine=machine)
-    return _client().logs(run=run, machine=machine, refresh=refresh, timeout=timeout)
+def logs(*, run: str | None = None, machine: str | None = None) -> LogSnapshot:
+    """Evidence Etude Server retains; its provisioner collects it from machines."""
+    return server().logs(run=run, machine=machine)
 
 
 def fetch(run: str, name: str, destination: Path) -> Path:
     """Copy one of a run's output files, verified against its recorded digest."""
-    if server := ServerClient.configured():
-        return server.fetch(run, name, destination)
-    return _client().fetch(run, name, destination)
+    return server().fetch(run, name, destination)
 
 
 def usage(*, run: str | None = None, machine: str | None = None) -> Usage:
     """Read retained transfer usage without polling machines or storage."""
-    if server := ServerClient.configured():
-        return server.usage(run=run, machine=machine)
-    return _client().usage(run=run, machine=machine)
+    return server().usage(run=run, machine=machine)
 
 
 def standing(
     experiment: str | None = None,
     *,
-    local: bool = False,
     job: str | None = None,
     runs: Sequence[str] = (),
     done: bool = True,
 ) -> tuple[Standing, ...]:
     """Named runs, or the selected ones; finished ones only when named or with `done`.
 
-    A page can explicitly read only this computer.
+    Without a configured Etude Server nothing has been launched, so nothing stands.
     """
-    if not local and (server := ServerClient.configured()):
-        return server.standing(experiment, job=job, runs=runs, done=done)
-    if runs:
-        reader = _client()
-        return tuple(Standing(record=reader.record(run), status=reader.read(run)) for run in runs)
-    address = None if local else selected()
-    if address:
-        found = PythonClient(address).standing(experiment, job=job)
-    else:
-        with retained_scheduler() as retained:
-            found = retained.standing(experiment, job=job) if retained is not None else ()
-    return tuple(item for item in found if done or not item.status.done)
+    if client := ServerClient.configured():
+        return client.standing(experiment, job=job, runs=runs, done=done)
+    return ()
 
 
 def observe_runs(
-    experiment: str, positions: dict[str, dict[str, int]] | None = None, *, refresh: bool = False
+    experiment: str, positions: dict[str, dict[str, int]] | None = None
 ) -> RunObservation:
-    """Read the experiment's standing and watched consoles, optionally after a tick.
-
-    Etude Server's provisioner advances runs on its own, so `refresh` only reads.
-    """
-    if server := ServerClient.configured():
-        return server.observe_runs(experiment, positions)
-    if address := selected():
-        return PythonClient(address).observe_runs(experiment, positions, refresh=refresh)
-    if refresh:
-        return default().observe_runs(experiment, positions, refresh=True)
-    with retained_scheduler() as reader:
-        return (
-            reader.observe_runs(experiment, positions, refresh=False)
-            if reader is not None
-            else RunObservation()
-        )
+    """Read the experiment's standing and watched consoles."""
+    return server().observe_runs(experiment, positions)
 
 
 def limit(experiment: str) -> ExperimentLimit | None:
     """Read an experiment's spending ceiling and commitments."""
-    if server := ServerClient.configured():
-        found = server.limits(experiment)
-        return found[0] if found else None
-    return read_limit(experiment)
+    found = server().limits(experiment)
+    return found[0] if found else None
 
 
 def limits() -> tuple[ExperimentLimit, ...]:
     """Read all configured spending ceilings and commitments."""
-    if server := ServerClient.configured():
-        return server.limits()
-    return LimitsRequest().read()
+    return server().limits()
 
 
 def server() -> ServerClient:

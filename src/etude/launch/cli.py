@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import os
 import sys
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Literal
@@ -16,29 +15,16 @@ from etude.launch.commands import Kind, ProviderKind, kind
 
 if TYPE_CHECKING:
     from etude.launch.client import ServerClient
-    from etude.launch.scheduler.loop import Scheduler
 
 # Entry points import only the command being run (AGENTS.md): help must not load
 # the scheduler, worker or tracking stack. Imports below these entries stay at top.
 
 
-def default() -> Scheduler:
-    from etude.launch.client import default as open_scheduler
+def _server() -> ServerClient:
+    """Etude Server at ETUDE_SERVER_URL, or guidance to configure one."""
+    from etude.launch.client import server
 
-    return open_scheduler()
-
-
-def _writable() -> Scheduler:
-    from etude.launch.client import writable
-
-    return writable()
-
-
-def _launcher(*, write: bool = False) -> ServerClient | Scheduler:
-    """Etude Server when configured, else the launcher under ETUDE_HOME until it goes."""
-    from etude.launch.client import ServerClient
-
-    return ServerClient.configured() or (_writable() if write else default())
+    return server()
 
 
 def _app(*, help: str | None = None, invoke_without_command: bool = False) -> typer.Typer:
@@ -55,11 +41,7 @@ app = _app(help="Launch runs on your own or rented machines, and track what they
 pool_app = _app(help="Add a pool of machines you own, or change whether it takes runs.")
 ondemand_app = _app(help="Add an on-demand to rent from: a machine template and a budget.")
 limit_app = _app(help="Set or remove a stored spending limit for an experiment label.")
-machine_app = _app(help="Add a machine you own or join it to the Etude Server.")
-controller_app = _app(
-    help="Show or choose the machine that holds the database, or run its loop.",
-    invoke_without_command=True,
-)
+machine_app = _app(help="Join a machine you own to Etude Server, or turn it off or on.")
 provider_app = _app(help="Record an account that supplies machines.")
 storage_app = _app(help="Add a place in a bucket for records.")
 for name, sub in (
@@ -67,7 +49,6 @@ for name, sub in (
     ("ondemand", ondemand_app),
     ("limit", limit_app),
     ("machine", machine_app),
-    ("controller", controller_app),
     ("provider", provider_app),
     ("storage", storage_app),
 ):
@@ -111,19 +92,13 @@ def _show(
 ) -> None:
     """Print the named runs, or the selected ones, from one read and say how fresh it is."""
     from etude.identity import run_address
-    from etude.launch import remote_controller
-    from etude.launch.client import ServerClient, standing
     from etude.launch.listing import show_runs
 
+    server = _server()
     named = [run_address(name, experiment) for name in runs]
-    if server := ServerClient.configured():
-        found = server.runs(experiment, job=job, runs=named, done=done)
-        show_runs(found.runs, origin=server.signer.origin if linked else None)
-        print(f"read at {found.observed_at.astimezone(UTC):%Y-%m-%d %H:%M:%S} UTC")
-        return
-    origin = remote_controller.server_url() if linked else None
-    show_runs(standing(experiment, job=job, runs=named, done=done), origin=origin)
-    remote_controller.show_freshness(default())
+    found = server.runs(experiment, job=job, runs=named, done=done)
+    show_runs(found.runs, origin=server.signer.origin if linked else None)
+    print(f"read at {found.observed_at.astimezone(UTC):%Y-%m-%d %H:%M:%S} UTC")
 
 
 @app.command()
@@ -139,15 +114,6 @@ def status(
     job: Annotated[str | None, typer.Option(help="select a job")] = None,
 ) -> None:
     """Show where runs stand, as of the scheduler's last pass."""
-    from etude.launch import remote_controller
-
-    if address := remote_controller.selected():
-        args = ["status", *(runs or [])]
-        if experiment is not None:
-            args += ["--experiment", experiment]
-        if job is not None:
-            args += ["--job", job]
-        raise typer.Exit(remote_controller.forward(address, args))
     done = experiment is not None or job is not None
     _show(runs or [], experiment=experiment, job=job, done=done, linked=bool(runs))
 
@@ -230,9 +196,7 @@ def logs(
     job_only: Annotated[bool, typer.Option(help="only job stdout/stderr")] = False,
     follow: Annotated[
         bool,
-        typer.Option(
-            help="wait on machines and buckets for new evidence until complete, without scheduling"
-        ),
+        typer.Option(help="reread the evidence Etude Server retains until it is complete"),
     ] = False,
     timeout: Annotated[
         float, typer.Option(min=0, help="total seconds to --follow; 0 means no timeout")
@@ -242,8 +206,8 @@ def logs(
     import time
 
     from etude.identity import run_address
-    from etude.launch.client import ServerClient, standing
     from etude.launch.client import logs as read_logs
+    from etude.launch.client import standing
     from etude.launch.logs import LogCursor, render
 
     if machine is not None and any(value is not None for value in (run, experiment, job)):
@@ -261,10 +225,9 @@ def logs(
         snapshots = [read_logs(run=identity, machine=machine) for identity in runs]
         sys.stdout.write("".join(render(snapshot, job_only=job_only) for snapshot in snapshots))
         if not all(snapshot.complete for snapshot in snapshots):
-            print("retained evidence only; --follow collects new evidence from machines")
+            print("retained evidence only; --follow waits for the rest")
         return
     # Etude Server's provisioner collects evidence; following it rereads what it retained.
-    collect = ServerClient.configured() is None
     cursors = {identity: LogCursor() for identity in runs}
     deadline = time.monotonic() + timeout if timeout else None
     while True:
@@ -274,11 +237,7 @@ def logs(
             if left is not None and left <= 0:
                 print("log time limit reached; incomplete")
                 return
-            snapshot = (
-                read_logs(run=identity, machine=machine, refresh=True, timeout=left)
-                if collect
-                else read_logs(run=identity, machine=machine)
-            )
+            snapshot = read_logs(run=identity, machine=machine)
             complete = complete and snapshot.complete
             sys.stdout.write(cursors[identity].render(snapshot, job_only=job_only))
         sys.stdout.flush()
@@ -313,20 +272,12 @@ def rent(
     ] = None,
 ) -> None:
     """Rent a machine for a window of time. It takes queued runs. This costs money."""
-    from etude.launch.client import ServerClient
-    from etude.launch.listing import show_machines
-
-    launcher = _launcher()
     limit = Decimal(max_usd) if max_usd else None
-    if isinstance(launcher, ServerClient):
-        asked = launcher.rent(ondemand, hours, limit)
-        print(
-            f"asked to rent from {ondemand} for {hours:g} hours: {asked.id}\n"
-            "the provisioner rents it on its next pass; etude ondemands shows if it cannot"
-        )
-        return
-    launcher.rent(ondemand, hours, limit)
-    show_machines(launcher.machine_statuses())
+    asked = _server().rent(ondemand, hours, limit)
+    print(
+        f"asked to rent from {ondemand} for {hours:g} hours: {asked.id}\n"
+        "the provisioner rents it on its next pass; etude ondemands shows if it cannot"
+    )
 
 
 @app.command()
@@ -335,7 +286,7 @@ def terminate(
     machine: Annotated[str, typer.Argument(help="rented machine to delete")],
 ) -> None:
     """End a rented machine's window now. Refused while a run is on it."""
-    _launcher().terminate(machine)
+    _server().terminate(machine)
     machines()
 
 
@@ -343,58 +294,35 @@ def terminate(
 @kind(Kind.read)
 def pools() -> None:
     """List pools: the machines you own in each, and the default."""
-    from etude.launch.client import ServerClient
     from etude.launch.listing import show_pools
 
-    launcher = _launcher()
-    if isinstance(launcher, ServerClient):
-        overview = launcher.overview()
-        show_pools(overview.pools, overview.machines, overview.default_target)
-    else:
-        show_pools(launcher.pools(), launcher.machine_statuses(), launcher.default_target())
+    overview = _server().overview()
+    show_pools(overview.pools, overview.machines, overview.default_target)
 
 
 @app.command()
 @kind(Kind.read)
 def ondemands() -> None:
     """List on-demands: what each rents, its budget and its machines now."""
-    from etude.launch.client import ServerClient
     from etude.launch.listing import show_ondemands
 
-    launcher = _launcher()
-    if isinstance(launcher, ServerClient):
-        # Web holds no provider driver, so it cannot say what ends a rental.
-        overview = launcher.overview()
-        show_ondemands(
-            overview.ondemands,
-            overview.machines,
-            overview.default_target,
-            {},
-            overview.rental_requests,
-        )
-    else:
-        demands = launcher.ondemands()
-        show_ondemands(
-            demands,
-            launcher.machine_statuses(),
-            launcher.default_target(),
-            {each.name: launcher.safeguards(each.name) for each in demands},
-            (),
-        )
+    # Web holds no provider driver, so it cannot say what ends a rental.
+    overview = _server().overview()
+    show_ondemands(
+        overview.ondemands,
+        overview.machines,
+        overview.default_target,
+        {},
+        overview.rental_requests,
+    )
 
 
 @app.command()
 @kind(Kind.read)
 def limits() -> None:
     """List experiment spending limits and committed totals from the database."""
-    from etude.launch import remote_controller
-    from etude.launch.client import ServerClient
-
-    launcher = _launcher()
-    for limit in launcher.limits():
+    for limit in _server().limits():
         print(f"{limit.experiment}  {limit.format_committed(show_limit=True)}")
-    if not isinstance(launcher, ServerClient):
-        remote_controller.show_freshness(launcher)
 
 
 @limit_app.command("set")
@@ -410,7 +338,7 @@ def limit_set(
         amount = Decimal(max_usd)
     except InvalidOperation:
         raise LauncherError("--max-usd must be a dollar amount") from None
-    limit = _launcher(write=True).set_limit(experiment, amount)
+    limit = _server().set_limit(experiment, amount)
     print(f"{experiment}  limited to {limit.format_usd(limit.max_usd)}; {limit.format_committed()}")
 
 
@@ -418,29 +346,22 @@ def limit_set(
 @kind(Kind.ask)
 def limit_unset(experiment: Annotated[str, typer.Argument(help="the experiment label")]) -> None:
     """Remove the stored spending limit for an experiment label."""
-    _launcher().unset_limit(experiment)
+    _server().unset_limit(experiment)
     print(f"{experiment}  no spending limit")
 
 
 @app.command()
-@kind(Kind.wait)
+@kind(Kind.read)
 def availability(
     ondemand: Annotated[str, typer.Argument(help="the on-demand to ask about")],
-    timeout: Annotated[
-        float, typer.Option(min=0, help="total seconds; 0 disables the timeout")
-    ] = 0,
 ) -> None:
-    """Say what an on-demand would rent now, and at what price. Rents nothing.
+    """Say what an on-demand would rent now, and at what price, from the provisioner's last offer.
 
-    Etude Server answers from its provisioner's last offer; without one this asks the provider.
+    Rents nothing.
     """
-    from etude.launch.client import ServerClient
     from etude.launch.listing import show_availability
 
-    if server := ServerClient.configured():
-        show_availability(server.availability(ondemand))
-    else:
-        show_availability(default().availability(ondemand, timeout=timeout or None))
+    show_availability(_server().availability(ondemand))
 
 
 @app.command("default")
@@ -453,18 +374,13 @@ def choose_default(
 ) -> None:
     """Choose where runs go when a launch names neither --pool nor --rent."""
     from etude.errors import LauncherError
-    from etude.launch.client import ServerClient
     from etude.launch.records import Target
 
     if pool is None and rent is None:
         raise LauncherError("a default needs a pool, an on-demand or both")
-    launcher = _launcher()
-    if isinstance(launcher, ServerClient):
-        launcher.set_default(Target(pool=pool, rent=rent))
-        chosen = launcher.overview().default_target
-    else:
-        launcher.set_default(pool, rent=rent)
-        chosen = launcher.default_target()
+    server = _server()
+    server.set_default(Target(pool=pool, rent=rent))
+    chosen = server.overview().default_target
     print("default:", f"pool {chosen.pool or 'none'},", f"rent {chosen.rent or 'none'}")
 
 
@@ -476,28 +392,16 @@ def machines(
     ] = False,
 ) -> None:
     """List machines: added ones, and rented ones with their window and cost."""
-    from etude.launch.client import ServerClient
     from etude.launch.listing import show_machines
 
-    launcher = _launcher()
-    if isinstance(launcher, ServerClient):
-        show_machines(launcher.machines(ended=all).machines)
-    else:
-        show_machines(launcher.machine_statuses(ended=all))
+    show_machines(_server().machines(ended=all).machines)
 
 
 @app.command()
 @kind(Kind.read)
 def providers() -> None:
     """List the accounts that supply machines."""
-    from etude.launch.client import ServerClient
-
-    launcher = _launcher()
-    known_providers = (
-        launcher.overview().providers
-        if isinstance(launcher, ServerClient)
-        else launcher.providers()
-    )
+    known_providers = _server().overview().providers
     for known in known_providers:
         parts = [known.name, known.kind, f"storage {known.storage}"]
         if known.unit != "usd":
@@ -539,7 +443,7 @@ def provider_set(
         )
     except ValidationError as error:
         raise typer.BadParameter(error.errors()[0]["msg"].removeprefix("Value error, ")) from None
-    _launcher(write=True).set_provider(account)
+    _server().set_provider(account)
     providers()
 
 
@@ -547,12 +451,7 @@ def provider_set(
 @kind(Kind.read)
 def storages() -> None:
     """List the places in buckets where records are kept."""
-    from etude.launch.client import ServerClient
-
-    launcher = _launcher()
-    places = (
-        launcher.overview().storages if isinstance(launcher, ServerClient) else launcher.storages()
-    )
+    places = _server().overview().storages
     for place in places:
         print(place.name, place.uri, place.region or "-", sep="  ")
 
@@ -578,7 +477,7 @@ def storage_add(
         place = Storage(name=name, bucket=bucket, prefix=prefix, provider=provider, region=region)
     except ValidationError as error:
         raise typer.BadParameter(error.errors()[0]["msg"].removeprefix("Value error, ")) from None
-    _launcher(write=True).add_storage(place)
+    _server().add_storage(place)
     storages()
 
 
@@ -615,7 +514,7 @@ def pool_add(
     """Add a pool: a named set of machines you own that runs are sent to."""
     from etude.launch.records import Pool
 
-    _launcher(write=True).add_pool(
+    _server().add_pool(
         Pool(
             name=name,
             storage=storage,
@@ -632,7 +531,7 @@ def pool_add(
 @kind(Kind.ask)
 def pool_startup(name: str, seconds: StartupSeconds = 0) -> None:
     """Change the startup allowance for a pool's future sessions."""
-    _launcher().set_startup(name, seconds or None)
+    _server().set_startup(name, seconds or None)
     pools()
 
 
@@ -673,7 +572,7 @@ def ondemand_add(
     """Add an on-demand: a machine template to rent and a budget for renting it."""
     from etude.launch.records import Image, MachineTemplate, OnDemand
 
-    _launcher(write=True).add_ondemand(
+    _server().add_ondemand(
         OnDemand(
             name=name,
             template=MachineTemplate(
@@ -703,7 +602,7 @@ def ondemand_add(
 @kind(Kind.ask)
 def ondemand_max(name: str, maximum: int) -> None:
     """Change how many machines an on-demand may rent at once. Zero means only by hand."""
-    _launcher().set_ondemand_max(name, maximum)
+    _server().set_ondemand_max(name, maximum)
     ondemands()
 
 
@@ -711,7 +610,7 @@ def ondemand_max(name: str, maximum: int) -> None:
 @kind(Kind.ask)
 def ondemand_startup(name: str, seconds: RentalStartupSeconds = 0) -> None:
     """Change the startup reserve and cutoff for an on-demand's future machines."""
-    _launcher().set_startup(name, seconds or None)
+    _server().set_startup(name, seconds or None)
     ondemands()
 
 
@@ -733,7 +632,7 @@ def ondemand_image(
         if "@sha256:" in image
         else resolve_image(image, timeout=timeout or None)
     )
-    _launcher().set_ondemand_image(name, selected)
+    _server().set_ondemand_image(name, selected)
     print(selected.model_dump_json())
 
 
@@ -741,7 +640,7 @@ def ondemand_image(
 @kind(Kind.ask)
 def pool_off(name: str) -> None:
     """Stop sending new runs to a pool. What it holds finishes."""
-    _launcher().turn_pool(name, off=True)
+    _server().turn_pool(name, off=True)
     pools()
 
 
@@ -749,37 +648,7 @@ def pool_off(name: str) -> None:
 @kind(Kind.ask)
 def pool_on(name: str) -> None:
     """Send new runs to a pool again."""
-    _launcher().turn_pool(name, off=False)
-    pools()
-
-
-@machine_app.command("add")
-@kind(Kind.ask)
-def machine_add(
-    name: str,
-    address: Annotated[str, typer.Argument(help="anything your ssh accepts, such as user@host")],
-    storage: Annotated[
-        str | None, typer.Option(help="keep its records in this storage, not on its disk")
-    ] = None,
-    pool: Annotated[
-        str | None,
-        typer.Option(help="an existing pool to add it to; a pool of its own when omitted"),
-    ] = None,
-    cost_usd: Annotated[str, typer.Option(help="what it cost you, already committed")] = "0",
-    expires_at: Annotated[
-        datetime | None,
-        typer.Option(help="when it stops being yours, in UTC; never when omitted"),
-    ] = None,
-) -> None:
-    """Add a machine you own, reached by SSH."""
-    _writable().add_machine(
-        name,
-        address,
-        pool=pool,
-        storage=storage,
-        cost_usd=Decimal(cost_usd),
-        expires_at=None if expires_at is None else expires_at.replace(tzinfo=UTC),
-    )
+    _server().turn_pool(name, off=False)
     pools()
 
 
@@ -787,18 +656,14 @@ def machine_add(
 @kind(Kind.ask)
 def machine_off(name: str) -> None:
     """Send a joined machine no new work. What it holds finishes."""
-    from etude.launch.client import server
-
-    server().turn_machine(name, off=True)
+    _server().turn_machine(name, off=True)
 
 
 @machine_app.command("on")
 @kind(Kind.ask)
 def machine_on(name: str) -> None:
     """Send a joined machine new work again."""
-    from etude.launch.client import server
-
-    server().turn_machine(name, off=False)
+    _server().turn_machine(name, off=False)
 
 
 @machine_app.command("join")
@@ -821,76 +686,13 @@ def machine_join(
     join_machine(name=name, labels=tuple(label or ()), token=token)
 
 
-@controller_app.callback()
-@kind(Kind.read)
-def controller_show(ctx: typer.Context) -> None:
-    """Show which machine holds the database, its schema and its last loop time."""
-    if ctx.invoked_subcommand is not None:
-        return
-    from etude.home import home
-    from etude.launch.database import inspect
-    from etude.launch.remote_controller import retained_scheduler, show_freshness
-
-    if not os.environ.get("ETUDE_CONTROLLER_LOCAL"):
-        print("controller: this machine")
-    state = inspect(home())
-    if state.pending or state.problem:
-        show_freshness()
-    else:
-        with retained_scheduler() as scheduler:
-            show_freshness(scheduler)
-    print(f"database {state.path}")
-    print("applied: " + (", ".join(state.applied) or "none"))
-    print("pending: " + (", ".join(state.pending) or "none"))
-    if state.problem:
-        print(state.problem)
-    elif state.pending:
-        print("run etude controller upgrade")
-    else:
-        print("compatible")
-
-
-@controller_app.command("set")
-@kind(Kind.ask)
-def controller_set(
-    address: str,
-    startup_seconds: Annotated[
-        float, typer.Option(min=0, help="install allowance; 0 disables it")
-    ] = 0,
-) -> None:
-    """Select another machine as the controller over SSH."""
-    from etude.launch import remote_controller
-
-    remote_controller.set_address(address, startup_seconds=startup_seconds or None)
-    print("controller: " + address)
-
-
-@controller_app.command("unset")
-@kind(Kind.ask)
-def controller_unset() -> None:
-    """Use this machine's own database again."""
-    from etude.launch.remote_controller import unset
-
-    unset()
-    print("controller: this machine")
-
-
-@controller_app.command("run")
-@kind(Kind.wait)
-def controller_run() -> None:
-    """Keep matching waiting runs to machines on the controller until stopped."""
-    from etude.launch.remote_controller import loop
-
-    loop(_writable())
-
-
 @app.command()
 @kind(Kind.read)
 def usage(
     run: str | None = typer.Option(None, help="Run, including its shared session traffic."),
     machine: str | None = typer.Option(None, help="Machine name."),
 ) -> None:
-    """Read retained transfer usage offline; does not refresh remote evidence."""
+    """Read the transfer usage Etude Server retains; does not refresh remote evidence."""
     from etude.launch.client import usage as read_usage
 
     report = read_usage(run=run, machine=machine)
@@ -906,30 +708,3 @@ def usage(
         received = sum(event.received_bytes for event in these)
         reused = sum(event.reused_bytes for event in these)
         print(f"{purpose}: received {received} bytes, reused {reused} bytes")
-
-
-@controller_app.command("upgrade")
-@kind(Kind.wait)
-def controller_upgrade(
-    timeout: Annotated[
-        float | None, typer.Option(help="total upgrade allowance in seconds")
-    ] = None,
-    development: Annotated[
-        bool, typer.Option(help="unmerged SQL in an empty fixture home only")
-    ] = False,
-) -> None:
-    """Explicitly initialize or upgrade the controller's database."""
-    from etude.home import home
-    from etude.launch.database import upgrade
-
-    result = upgrade(home(), timeout=timeout, development=development)
-    print(f"database {result.path}")
-    print("applied: " + (", ".join(result.applied) or "none"))
-    for backup in result.backups:
-        print(f"recovery snapshot: {backup}")
-    for exported in result.exports:
-        print(f"retired facts: {exported}")
-    if result.required:
-        print("requires build containing: " + ", ".join(result.required))
-    if result.floor:
-        print(f"reader floor: etude >= {result.floor}")

@@ -448,7 +448,7 @@ class Machine(Record):
     """
 
     name: str
-    kind: Literal["local", "ssh", "joined", "rented"]
+    kind: Literal["joined", "rented"]
     pool: str | None = None  # an owned machine's pool
     ondemand: str | None = None  # the on-demand a rented machine came from
     cost_usd: Decimal = Decimal(0)  # an owned machine's committed cost

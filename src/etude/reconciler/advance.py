@@ -36,9 +36,8 @@ from etude.jobs import (
 from etude.launch import client
 from etude.launch.listing import show_quote
 from etude.launch.records import Standing
-from etude.launch.remote_controller import server_url
 from etude.launch.target import LaunchTarget
-from etude.push import ServerSigner, print_server
+from etude.push import ServerSigner, configured_origin, print_server
 from etude.reconciler.declarations import (
     asked,
     capture_for_submission,
@@ -382,7 +381,7 @@ def advance(
                 if decision.launched:
                     decision.state = "would launch" if decision.launched in wave else "would queue"
         else:
-            origin = server_url()
+            origin = configured_origin()
             captured = (
                 capture_for_submission(
                     experiment, state, tournaments=tournaments if evaluate else None
@@ -413,7 +412,7 @@ def advance(
             or any(d.launched is not None for d in decisions)
         )
         if target is not None and has_links and not planned:
-            origin = server_url()
+            origin = configured_origin()
         for line, address in lines.values():
             print(line)
             if not quote and address is not None:

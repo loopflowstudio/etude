@@ -32,7 +32,6 @@ from etude.launch.errors import SchemaAdvanced
 from etude.launch.listing import describe_status
 from etude.launch.logs import LogCursor
 from etude.launch.records import RunObservation, Standing
-from etude.launch.remote_controller import selected, server_url
 from etude.launch.rental import AutomaticRental
 from etude.launch.scheduler.loop import Pacer, pace_state
 from etude.launch.target import ConfiguredTarget
@@ -105,11 +104,6 @@ def complete(
         raise BadParameter("--resume cannot be combined with --quote")
     if detach and not launched:
         raise BadParameter("--detach needs --gpu, --rent or --pool")
-    if gpu is not None and selected():
-        raise LauncherError(
-            "--gpu uses this computer's launcher; configure an on-demand on the server "
-            "and use --rent NAME"
-        )
     if source is None and gpu is not None:
         source = os.environ.get("ETUDE_STORAGE")
 
@@ -425,7 +419,7 @@ def _finish(
     if summary:
         print(f"{experiment}: {', '.join(summary)}", flush=True)
     result.require_eval_delivery()
-    _show_report_location(definition, server_url(), report_source)
+    _show_report_location(definition, configured_origin(), report_source)
     return int(
         bool(
             result.refused
@@ -455,7 +449,7 @@ def _refresh(
     previous_error: str | None = None
     while True:
         try:
-            return client.observe_runs(experiment, positions, refresh=True)
+            return client.observe_runs(experiment, positions)
         except (TimeoutError, SchemaAdvanced):
             raise
         except (OSError, StorageUnavailable, LauncherError) as failure:

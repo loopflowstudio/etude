@@ -14,8 +14,15 @@ def upgrade() -> None:
     # the outbox is written, so a host that never answers reads as gone.
     # A pool's `storage` holds its runs' folders, so they can move between its
     # machines; its machines then speak the bucket journal as rentals do.
+    # A machine enters a pool only by joining, so a `local` or `ssh` row (only
+    # development fixtures made them) becomes a joined machine that has not yet
+    # sent a heartbeat.
     op.execute("""
-        ALTER TABLE machines ADD COLUMN off boolean NOT NULL DEFAULT false;
+        UPDATE machines SET kind = 'joined' WHERE kind IN ('local', 'ssh');
+        ALTER TABLE machines
+            DROP CONSTRAINT machines_kind_check,
+            ADD CONSTRAINT machines_kind_check CHECK (kind IN ('joined', 'rented')),
+            ADD COLUMN off boolean NOT NULL DEFAULT false;
         ALTER TABLE pools ADD COLUMN storage text REFERENCES storages(name);
         ALTER TABLE sessions
             ADD COLUMN outbox bytea,

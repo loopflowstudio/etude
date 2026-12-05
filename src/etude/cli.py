@@ -540,7 +540,7 @@ def server_upgrade(
         print(f"created local Postgres at {database.path}")
 
 
-push_app = launch_cli._app(help="Send an experiment declaration or recover one run's evidence.")
+push_app = launch_cli._app(help="Send an experiment declaration to Etude Server.")
 app.add_typer(push_app, name="push")
 
 
@@ -558,24 +558,6 @@ def push_experiment(
 
     experiment = send(file, name=name, source=source, timeout=timeout)
     print(f"{experiment}  pushed")
-
-
-@push_app.command("run")
-@kind(Kind.wait)
-def push_run(
-    run: Annotated[
-        str | None, typer.Argument(help="run address in this controller's database")
-    ] = None,
-    root: Annotated[str | None, typer.Option(help="one run's directory or bucket URI")] = None,
-    timeout: Annotated[float | None, typer.Option(min=0, help="wait allowance in seconds")] = None,
-) -> None:
-    """Recover one run's retained evidence from this controller or storage."""
-    # Entry points load only the command being run.
-    from etude.push import configured_origin, print_server
-    from etude.recovery import push_run as send
-
-    uid = send(run, root=root, timeout=timeout)
-    print_server(uid, origin=configured_origin())
 
 
 encryption_key_app = launch_cli._app(help="Generate or rotate the server's encryption key.")
@@ -871,50 +853,30 @@ def continue_run(
 ) -> None:
     """Go past a run's target from its out. This makes a new run with a parent."""
     # Continuation joins the launcher's runs with tracking's checkpoints.
-    import tempfile
-    from contextlib import ExitStack
-
-    from etude.carriage import put_back
     from etude.identity import run_address
     from etude.jobs import continue_from, continued_config
-    from etude.launch.client import ServerClient, queue, standing
+    from etude.launch.client import queue, server
     from etude.launch.listing import show_runs
     from etude.push import configured_origin
     from etude.reconciler.source import open_source
     from etude.run import RunListing
-    from etude.storage import DirectoryStorage
 
+    launcher = server()
     try:
-        (found,) = standing(runs=(run_address(run, experiment),))
+        (found,) = launcher.standing(runs=(run_address(run, experiment),))
     except (LauncherError, EtudeError) as error:
         raise LauncherError(f"{error}; a changed config needs a new --experiment") from error
     parent = found.record
-    name = parent.id.rsplit("/", 1)[-1]
-    listing = RunListing.read(open_source(source), run=name)
-    with ExitStack() as relay:
-        if (
-            source is None
-            and ServerClient.configured() is None
-            and not any(
-                item.file.id == parent.id
-                and (parent.uid is None or item.file.uid in (None, parent.uid))
-                for item in listing.declarations
-            )
-        ):
-            # A parent on another owned host can supply its own records.
-            if files := launch_cli.default().held(parent.id):
-                relayed = relay.enter_context(tempfile.TemporaryDirectory())
-                put_back(Path(relayed) / parent.id, files)
-                listing = RunListing.read(DirectoryStorage(relayed), run=name)
-        request = continue_from(
-            parent,
-            until,
-            source=listing,
-            ordinal=ordinal,
-            config=None if config is None else continued_config(parent, config),
-        )
+    listing = RunListing.read(open_source(source), run=parent.id.rsplit("/", 1)[-1])
+    request = continue_from(
+        parent,
+        until,
+        source=listing,
+        ordinal=ordinal,
+        config=None if config is None else continued_config(parent, config),
+    )
     children = queue(request, parent.launch.pool, rent=parent.launch.rent)
-    show_runs(standing(runs=children), origin=configured_origin())
+    show_runs(launcher.standing(runs=children), origin=configured_origin())
 
 
 # Each may reach a bucket, so it is a wait rather than a read.
@@ -924,44 +886,9 @@ app.command()(kind(Kind.wait)(sync))
 
 _EXPERIMENT_COMMANDS = ("check", "launch", "queue", "run", "smoke", "train", "eval")
 
-# Commands that stay here when a controller is selected. Some submit through
-# the controller themselves.
-_HERE = (
-    *_EXPERIMENT_COMMANDS,
-    "guide",
-    "server",
-    "source",
-    "fetch",
-    "worker",
-    "logs",
-    "report",
-    "status",
-    "checkpoints",
-    "sync",
-    "convert-eval",
-    "delete-eval-files",
-)
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     try:
-        if (
-            argv
-            and argv[0] not in _HERE
-            and argv[:2] not in (["push", "experiment"], ["machine", "join"])
-            and not {"--help", "-h"} & set(argv)
-        ):
-            # Entry points import only the command being run (AGENTS.md).
-            from etude.launch import remote_controller
-
-            if argv == ["--controller-request"]:
-                return remote_controller.receive(launch_cli.default)
-            local = argv[:2] in (["controller", "set"], ["controller", "unset"])
-            if not local and (address := remote_controller.selected()):
-                if argv == ["controller"]:
-                    print(f"controller: {address}", flush=True)
-                return remote_controller.forward(address, argv)
         result = app(args=argv, prog_name="etude", standalone_mode=False)
         return result if isinstance(result, int) else 0
     except typer.Exit as error:

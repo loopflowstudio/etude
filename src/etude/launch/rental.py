@@ -1,10 +1,8 @@
-"""Select an automatic rental from current offers or follow a live submission.
+"""Select an automatic rental from Etude Server's on-demands or follow a live submission.
 
-With Etude Server configured, one `GET /api/status` answers which stored
-on-demands can rent the GPU and at what cached price; nothing is added or
-probed from here, and a launch names the chosen on-demand with `rent=`.
-Otherwise this computer's launcher probes providers, and only the chosen
-target can be recorded.
+One `GET /api/status` answers which stored on-demands can rent the GPU and at
+what cached price; nothing is added or probed from here, and a launch names the
+chosen on-demand with `rent=`.
 """
 
 import os
@@ -12,19 +10,17 @@ import re
 import shlex
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from decimal import Decimal
 from hashlib import sha256
 from typing import Literal, get_args
 
 from etude.deadline import remaining
-from etude.errors import EtudeError, LauncherError, sanitize
+from etude.errors import LauncherError, sanitize
 from etude.launch import client
 from etude.launch.commands import ProviderKind
 from etude.launch.provisioner.gpus import canonical_gpu, gpu_for
 from etude.launch.records import (
     ExperimentLimit,
-    MachineTemplate,
     Offer,
     OnDemand,
     Provider,
@@ -32,25 +28,16 @@ from etude.launch.records import (
     Standing,
     Storage,
     refusal,
-    require_spending_limit,
 )
-from etude.launch.remote_controller import retained_scheduler
-from etude.launch.scheduler.placement import quote_new_rental
 from etude.launch.schemas import ControlStatus
-from etude.launch.source import freeze
-from etude.launch.storage.bucket import longest_grant
 from etude.push import ExperimentCapture
-from etude.s3 import open_bucket, require_grant_credentials
 from etude.spec import RunRequest
-from etude.storage_timeout import StorageUnavailable
-from etude.transport import send_http
 
 
 @dataclass(frozen=True)
 class _RentalSetup:
     account: Provider
     ondemand: OnDemand
-    stored: bool
 
 
 _KIND_WIDTH = max(len(kind) for kind in get_args(ProviderKind))
@@ -90,14 +77,9 @@ class AutomaticRental:
     ) -> None:
         self.gpu = canonical_gpu(gpu)
         self.provider, self.spot = provider, spot
-        server = client.ServerClient.configured()
         # One snapshot of Etude Server's configuration and cached offers serves the whole command.
-        self._overview: ControlStatus | None = server.overview() if server else None
-        if self._overview is not None:
-            self.storage = _storage(source, self._overview.storages)
-        else:
-            with retained_scheduler() as reader:
-                self.storage = _storage(source, reader.storages() if reader else ())
+        self._overview = client.server().overview()
+        self.storage = _storage(source, self._overview.storages)
         self._bound: _RentalSetup | None = None
 
     def follow(self, seen: Sequence[Standing]) -> bool:
@@ -108,15 +90,8 @@ class AutomaticRental:
         ]
         if not rents:
             return False
-        if self._overview is not None:
-            accounts = {item.name: item for item in self._overview.providers}
-            ondemands: dict[str, OnDemand] = {item.name: item for item in self._overview.ondemands}
-        else:
-            with retained_scheduler() as reader:
-                if reader is None:
-                    return False
-                accounts = {item.name: item for item in reader.providers()}
-                ondemands = {item.name: item for item in reader.ondemands()}
+        accounts = {item.name: item for item in self._overview.providers}
+        ondemands = {item.name: item for item in self._overview.ondemands}
         for name in reversed(rents):
             ondemand = ondemands.get(name)
             if ondemand is None:
@@ -125,7 +100,7 @@ class AutomaticRental:
             if account is None or (self.provider is not None and account.kind != self.provider):
                 continue
             if self._matches(ondemand, account, gpu_for(self.gpu, account.kind)):
-                self._bound = _RentalSetup(account, ondemand, stored=True)
+                self._bound = _RentalSetup(account, ondemand)
                 return True
         return False
 
@@ -136,7 +111,8 @@ class AutomaticRental:
         if self._bound is not None:
             return client.quote(runs, rent=self._bound.ondemand.name, refresh=False)
         chosen = self._choose()
-        return self._quote(runs, chosen)
+        assert chosen.rental is not None
+        return client.quote(runs, rent=chosen.rental.ondemand.name, refresh=False)
 
     def submit(
         self,
@@ -147,39 +123,11 @@ class AutomaticRental:
         declaration: ExperimentCapture | None = None,
     ) -> tuple[str, ...]:
         remaining()
-        if self._overview is not None:
-            # Etude Server checks the spending limit and signs the grants as it admits them.
-            setup = self._bound or self._choose().rental
-            assert setup is not None
-            submit = client.queue if queued else client.launch
-            return submit(runs, rent=setup.ondemand.name, declaration=declaration)
-        require_spending_limit(experiment, client.limit(experiment))
-        require_grant_credentials(self.storage.provider)
-        if self._bound is not None:
-            rental = self._bound
-            offer = None
-        else:
-            chosen = self._choose()
-            assert chosen.rental is not None and chosen.offer is not None
-            self._quote(runs, chosen)
-            rental, offer = chosen.rental, chosen.offer
-        prepared = tuple(freeze(run) for run in runs)
-        remaining()
-        scheduler = client.writable()
-        if offer is not None:
-            print(
-                f"renting from {rental.account.kind} at ${offer.usd_per_hour}/hour; "
-                f"records in {self.storage.uri}",
-                flush=True,
-            )
-        return scheduler.submit_rental(
-            prepared,
-            self.storage,
-            rental.account,
-            rental.ondemand,
-            queued=queued,
-            declaration=declaration,
-        )
+        # Etude Server checks the spending limit and signs the grants as it admits them.
+        setup = self._bound or self._choose().rental
+        assert setup is not None
+        submit = client.queue if queued else client.launch
+        return submit(runs, rent=setup.ondemand.name, declaration=declaration)
 
     def _matches(self, ondemand: OnDemand, account: Provider, gpu: str | None) -> bool:
         """Whether the on-demand rents one of this GPU, spot as asked, into this storage.
@@ -200,53 +148,8 @@ class AutomaticRental:
     def _stem(self, kind: ProviderKind) -> str:
         return f"{kind}-{self.gpu.lower()}" + ("-spot" if self.spot else "")
 
-    def _template(self, account: Provider, gpu: str) -> MachineTemplate:
-        return MachineTemplate(
-            provider=account.name,
-            gpu=gpu,
-            spot=self.spot,
-            data_center=_aws_region()
-            if account.kind == "ec2" and self.storage.region is None
-            else None,
-        )
-
-    def _rental(
-        self,
-        kind: ProviderKind,
-        gpu: str,
-        accounts: dict[str, Provider],
-        ondemands: Sequence[OnDemand],
-        names: set[str],
-    ) -> _RentalSetup:
-        stem = self._stem(kind)
-        for ondemand in sorted(ondemands, key=lambda item: (item.name != stem, item.name)):
-            account = accounts.get(ondemand.template.provider)
-            if (
-                account is not None
-                and account.kind == kind
-                and self._matches(ondemand, account, gpu)
-            ):
-                return _RentalSetup(account, ondemand, stored=True)
-        account = accounts.get(kind)
-        if account is None:
-            account = Provider(name=kind, kind=kind, registry="", storage=self.storage.name)
-        if account.kind != kind:
-            raise LauncherError(f"provider name {kind!r} already belongs to {account.kind}")
-        name = f"{stem}-{self.storage.name}" if stem in names else stem
-        if name in names:
-            raise LauncherError(f"on-demand name {name!r} is taken; use --rent NAME")
-        return _RentalSetup(
-            account,
-            OnDemand(
-                name=name,
-                template=self._template(account, gpu),
-                storage=self.storage.name,
-            ),
-            stored=False,
-        )
-
     def _choose(self) -> Candidate:
-        candidates = self._probe() if self._overview is None else self._stored(self._overview)
+        candidates = self._stored(self._overview)
         print(f"gpu {self.gpu}", flush=True)
         gpu_width = max(
             (len(row.gpu or "") for row in candidates if row.offer is not None), default=0
@@ -278,7 +181,7 @@ class AutomaticRental:
                 reason = (
                     f"{ondemand.name} has no offer yet; etude server provisioner asks next pass"
                 )
-            setup = _RentalSetup(account, ondemand, stored=True)
+            setup = _RentalSetup(account, ondemand)
             choices.append(Candidate(account.kind, gpu, setup, ondemand.offer, reason))
         if not choices:
             raise LauncherError(
@@ -324,89 +227,6 @@ class AutomaticRental:
             ]
         )
         return "; ".join(shlex.join(step) for step in steps)
-
-    def _probe(self) -> tuple[Candidate, ...]:
-        choices: list[Candidate] = []
-        # Read occupancy before any remote call so a slow catalogue cannot hold a
-        # database snapshot open, and admission can recheck the count under its lock.
-        with retained_scheduler() as reader:
-            accounts = {item.name: item for item in reader.providers()} if reader else {}
-            ondemands = reader.ondemands() if reader else ()
-            pools = reader.pools() if reader else ()
-            occupied = reader.rental_counts() if reader else {}
-        names = {item.name for item in pools} | {item.name for item in ondemands}
-        for kind, service in client.RENTAL_PROVIDERS.items():
-            if kind == "colab" or (self.provider is not None and kind != self.provider):
-                continue
-            remaining()
-            gpu = gpu_for(self.gpu, kind)
-            if gpu is None:
-                choices.append(Candidate(kind, gpu, reason="no known model"))
-                continue
-            if self.spot and not service.spot:
-                choices.append(Candidate(kind, gpu, reason="spot unavailable"))
-                continue
-            if name := service.missing():
-                choices.append(Candidate(kind, gpu, reason=f"no key: {name} is not set"))
-                continue
-            try:
-                rental = self._rental(kind, gpu, accounts, ondemands, names)
-                ondemand = rental.ondemand
-                count = occupied.get(ondemand.name, 0)
-                problem = refusal(ondemand, count, None)
-                if problem is not None:
-                    reason = problem.message
-                    if reason == "at its machine limit":
-                        reason += (
-                            f" ({ondemand.name}, {count}/{ondemand.max_machines} in use); "
-                            "see etude ondemand --help"
-                        )
-                    choices.append(Candidate(kind, gpu, rental=rental, reason=reason))
-                    continue
-                bucket = open_bucket(
-                    self.storage.bucket, self.storage.provider, region=self.storage.region
-                )
-                offer = service.machines(
-                    rental.account,
-                    ondemand.template,
-                    bucket,
-                    self.storage,
-                    send_http,
-                    os.environ.get,
-                ).offer()
-                remaining()
-                problem = refusal(ondemand, count, offer)
-                choices.append(
-                    Candidate(kind, gpu, rental, offer, problem.message if problem else None)
-                )
-            except TimeoutError:
-                raise
-            except (EtudeError, OSError, LauncherError, StorageUnavailable, ValueError) as failure:
-                remaining()
-                choices.append(
-                    Candidate(kind, gpu, reason=sanitize(str(failure) or type(failure).__name__))
-                )
-        return tuple(choices)
-
-    def _quote(self, runs: Sequence[RunRequest], chosen: Candidate) -> Quote:
-        assert chosen.rental is not None and chosen.offer is not None
-        ondemand = chosen.rental.ondemand
-        if self._overview is not None:
-            return client.quote(list(runs), rent=ondemand.name, refresh=False)
-        if chosen.rental.stored:
-            return client.default().quote(
-                runs, rent=ondemand.name, refresh=False, offer=chosen.offer
-            )
-        provider = client.RENTAL_PROVIDERS[chosen.kind]
-        return quote_new_rental(
-            runs,
-            ondemand,
-            chosen.offer,
-            datetime.now(UTC),
-            longest=longest_grant(self.storage),
-            startup_reserve=ondemand.startup_reserve(provider.startup_seconds),
-            reservation_hours=provider.safeguards.reservation_hours,
-        )
 
 
 def _storage(source: str | None, known: Sequence[Storage]) -> Storage:

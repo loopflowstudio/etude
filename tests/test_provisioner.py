@@ -19,7 +19,6 @@ import pytest
 from etude.aws import Keys
 from etude.cli import main
 from etude.errors import EtudeError, LauncherError
-from etude.launch.client import rental_services
 from etude.launch.commands import ProviderKind
 from etude.launch.executor import Executor, ProviderService
 from etude.launch.provisioner.machines import Bill, Safeguards
@@ -42,7 +41,7 @@ from etude.s3 import Bucket
 from etude.server import provisioner
 from etude.server.control import PostgresLauncherStore
 from etude.server.keys import create_key, revoke_key
-from etude.server.provisioner import run_provisioner
+from etude.server.provisioner import rental_services, run_provisioner
 from etude.server.secrets import read_secret
 from etude.spec import Job, RunRequest
 from etude.transport import HTTPReply

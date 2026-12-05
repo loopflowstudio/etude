@@ -1,6 +1,5 @@
 """Print runs the way every command and the controller lists them."""
 
-import os
 from collections.abc import Mapping, Sequence
 from datetime import UTC
 from decimal import Decimal
@@ -8,7 +7,6 @@ from decimal import Decimal
 from etude.launch.records import (
     Availability,
     HourlyRate,
-    Machine,
     MachineStatus,
     OnDemand,
     Pool,
@@ -56,15 +54,6 @@ def show_runs(runs: Sequence[Standing], *, origin: str | None = None) -> None:
             print_server(standing.record.uid, origin=origin)
 
 
-def _here() -> str:
-    """What to call the machine that holds the database, as its owner would read it."""
-    return "the controller" if os.environ.get("ETUDE_CONTROLLER_LOCAL") else "this computer"
-
-
-def _machine_name(machine: Machine) -> str:
-    return _here() if machine.kind == "local" else machine.name
-
-
 def _marks(chosen: Target, name: str) -> str:
     return " (default)" if name in (chosen.pool, chosen.rent) else ""
 
@@ -72,7 +61,7 @@ def _marks(chosen: Target, name: str) -> str:
 def show_pools(pools: Sequence[Pool], machines: Sequence[MachineStatus], chosen: Target) -> None:
     """One line per pool: the machines you own in it."""
     for each in pools:
-        owned = ", ".join(_machine_name(m.machine) for m in machines if m.machine.pool == each.name)
+        owned = ", ".join(m.machine.name for m in machines if m.machine.pool == each.name)
         marks = _marks(chosen, each.name) + (" (off)" if each.off else "")
         slots = f"; {each.slots} runs at once on each" if each.slots > 1 else ""
         print(each.name, (owned or "no machines") + slots + marks, sep="  ")
@@ -130,12 +119,11 @@ def _describe_machine(status: MachineStatus) -> str:
     """Acquisition state, rental or owned window, and cost for a machine listing."""
     machine = status.machine
     if machine.kind != "rented":
-        where = f" ({_here()})" if machine.kind == "local" else ""
         expiry = "never expires"
         if machine.expires_at is not None:
             verb = "expired" if machine.expired(status.observed_at) else "expires"
             expiry = f"{verb} {machine.expires_at.astimezone(UTC):%Y-%m-%d %H:%M} UTC"
-        return f"{status.state}, owned{where}, ${machine.cost_usd:.2f} committed, {expiry}"
+        return f"{status.state}, owned, ${machine.cost_usd:.2f} committed, {expiry}"
     if machine.refused_at is not None:
         return (
             f"unavailable, nothing rented {machine.refused_at.astimezone(UTC):%Y-%m-%d %H:%M} UTC"
