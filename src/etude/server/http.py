@@ -480,8 +480,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
                 control.request_cancel(name, now)
                 return None
             case "terminate":
-                control.request_terminate(_MACHINE_NAME.validate_python(name), now)
-                return None
+                return control.request_terminate(_MACHINE_NAME.validate_python(name), now)
             case "quote":
                 return control.quote_request(QuoteRequest.model_validate_json(data), now)
             case "launch":

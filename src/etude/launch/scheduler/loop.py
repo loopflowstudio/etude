@@ -3128,8 +3128,8 @@ class Scheduler:
                 return
             self._store.confirm_ended(session, gone)
             self._diagnose("cleanup", "machine deletion confirmed", session=session.id)
-        # Nothing more will be written. Take what the journal holds now, and
-        # count any attempt still open as lost with the machine.
+        # Nothing more will be written. Take what the journal holds now and
+        # settle any attempt still open.
         self._final_logs(session)
         final = self._read_journal(session, service)
         progress = {entry.attempt: entry for entry in final.progress}
@@ -3189,7 +3189,13 @@ class Scheduler:
         ):
             outcome, cause = seen.outcome, seen.cause
             stop_detail = ""
-            if outcome == "cancelled" and run.launch.cancel_requested_at is None:
+            if (
+                session.terminate_requested_at is not None
+                and run.launch.cancel_requested_at is not None
+            ):
+                # Termination cancels open allocations even when a final receipt arrives.
+                outcome, cause = "cancelled", None
+            elif outcome == "cancelled" and run.launch.cancel_requested_at is None:
                 outcome = "over_budget"
             elif outcome in ("out_of_time", "over_budget") or (
                 outcome == "lost" and cause == "machine_lost"

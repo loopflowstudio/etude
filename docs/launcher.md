@@ -705,10 +705,12 @@ explicitly lists that whole prefix so experiment-folder sources
 Queued work needs a scheduling loop: an attached `etude run`, `etude wait`, a
 later scheduling command, or the optional controller loop (`etude controller run`).
 An unattended queue does not run itself without one.
-`rent NAME --hours H --max-usd D` explicitly rents capacity;
-`terminate MACHINE` explicitly ends an idle rental. Both affect billing.
-Any machine `etude machines` lists as rented can be terminated, including one
-still `starting` whose provider details Etude could not read.
+`rent NAME --hours H --max-usd D` explicitly rents capacity. Laptop
+`etude terminate MACHINE` requires an idle rental until the HTTPS CLI cutover
+in Slice 4. Both affect billing.
+An idle rental can be terminated while it is still `starting`, even if Etude
+could not read its provider details. The hosted Machines page's **Terminate**
+button also cancels the rental's unfinished managed runs.
 
 When `wait` returns, each machine rented for its runs reads `deleted` in
 `etude machines`, its final logs are collected, and the on-demand's `--max` is

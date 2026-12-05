@@ -4,11 +4,12 @@ import tarfile
 from base64 import b64encode
 from collections.abc import Callable
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlsplit
 
 import psycopg
@@ -115,7 +116,7 @@ def test_queued_run_explains_a_missing_secret_and_quotes_only_read_cached_offers
         assert cloud.offers == 2 and cloud.creates == 0
 
 
-def _configure(signer: ServerSigner, template: MachineTemplate = L4) -> None:
+def _configure(signer: ServerSigner, template: MachineTemplate = L4, *, slots: int = 1) -> None:
     operator_request(
         signer,
         "PUT",
@@ -130,7 +131,8 @@ def _configure(signer: ServerSigner, template: MachineTemplate = L4) -> None:
         "PUT",
         "/api/ondemands/gpu",
         body={
-            "template": template.model_copy(update={"provider": "cloud"}).model_dump(mode="json")
+            "template": template.model_copy(update={"provider": "cloud"}).model_dump(mode="json"),
+            "slots": slots,
         },
     )
     operator_request(signer, "PUT", "/api/limits/demo", body={"max_usd": "15"})
@@ -347,6 +349,103 @@ def test_provisioner_delivers_source_retries_and_settles_browser_requests(
         dump = _dump_postgres(postgres_database)
         assert b"initial-fixture-key" not in dump and b"rotated-fixture-key" not in dump
         assert b"fixture-session" not in dump
+
+
+@pytest.mark.parametrize("via", ["browser", "api"])
+def test_terminate_cancels_running_rental_attempts(
+    postgres_database: str, monkeypatch: pytest.MonkeyPatch, via: Literal["browser", "api"]
+) -> None:
+    assert main(["server", "upgrade"]) == 0
+    clock = Clock()
+    clock.now = datetime.now(UTC)
+    confirm_after = clock() + timedelta(seconds=30)
+
+    class Cloud(FakeService):
+        def end(self, session_id: str) -> datetime | None:
+            if self.clock() < confirm_after:
+                return None
+            return super().end(session_id)
+
+    # Exercise both a disappearance without a receipt and a final loss receipt.
+    cloud = Cloud(clock, seconds=25 if via == "api" else 600)
+    cloud.outcome = lambda work: "lost"
+    reach = ProviderService(lambda demand: cloud, Safeguards(), startup_seconds=0)
+    monkeypatch.setattr(provisioner, "rental_services", lambda *a, **kw: {"runpod": reach})
+    key = IssuerKey.generate()
+    create_key(postgres_database, key, owner="alice")
+    with (
+        _live_server(postgres_database) as origin,
+        psycopg.connect(postgres_database, autocommit=True) as db,
+    ):
+        monkeypatch.setenv("ETUDE_SERVER_URL", origin)
+        signer = ServerSigner(origin, key)
+        _configure(signer, slots=2)
+        store = PostgresLauncherStore(db)
+        job = Job(
+            experiment="demo", command="train", max_hours=1, max_usd=Decimal(5), max_attempts=2
+        )
+        order = {
+            "experiment": "demo",
+            "rent": "gpu",
+            "runs": [
+                RunRequest(id=f"train@{seed}", seed=seed, job=job).model_dump(mode="json")
+                for seed in (0, 1)
+            ],
+        }
+        admitted = LaunchAdmission.model_validate(
+            operator_request(signer, "POST", "/api/launch", body=order)
+        )
+        run_provisioner(postgres_database, once=True, clock=clock)
+        clock.advance(10)
+        run_provisioner(postgres_database, once=True, clock=clock)
+        (rental,) = store.rentals(held_only=True)
+        session = store.rented_session(rental.machine)
+        first, second = store.attempts(session=session.id)
+        assert all(a.started_at is not None and a.outcome is None for a in (first, second))
+        route = f"/machines/{rental.machine}/terminate"
+        db.execute(
+            """INSERT INTO runs(uid,address,experiment,owner,machine)
+               VALUES ('push-only','other/run','other','alice',%s)""",
+            (rental.machine,),
+        )
+        calls = cloud.calls.copy()
+        page = _get(origin + "/machines")
+        assert 'href="/runs/push-only"' in page
+        assert f'action="{route}"' in page
+        assert ">Terminate and stop 2 runs</button>" in page
+        if via == "browser":
+            assert _browser_ask(origin, route) == (303, "/machines", "")
+        else:
+            assert operator_request(signer, "POST", "/api" + route) == {
+                "cancel_requested_runs": sorted(run.uid for run in admitted.runs)
+            }
+        assert cloud.calls == calls
+        asked = store.session(session.id).terminate_requested_at
+        assert asked is not None
+        assert all(
+            store.run(run.address).launch.cancel_requested_at == asked for run in admitted.runs
+        )
+        assert "Termination requested" in _get(origin + "/machines/status")
+
+        clock.advance(10)
+        run_provisioner(postgres_database, once=True, clock=clock)
+        assert store.session(session.id).ended_at is None
+        assert store.attempts(session=session.id) == (first, second)
+
+        clock.advance(5)
+        ended = clock()
+        cloud.kill(session.id)
+        clock.advance(5)
+        run_provisioner(postgres_database, once=True, clock=clock)
+        assert store.session(session.id).ended_at == ended
+        assert store.rentals(held_only=True) == ()
+        for run in admitted.runs:
+            (attempt,) = store.attempts(run=run.address)
+            assert attempt.outcome == "cancelled"
+            assert attempt.exit_code == (1 if via == "api" else None)
+            assert ">cancelled</span>" in _get(origin + f"/runs/{run.uid}")
+        assert cloud.creates == 1
+        assert operator_request(signer, "POST", "/api" + route) == {"cancel_requested_runs": []}
 
 
 @pytest.mark.parametrize("revoke", [True, False], ids=["revoked-owner", "cancelled-run"])

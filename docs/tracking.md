@@ -612,8 +612,9 @@ What appears in the browser:
   the latest sanitized diagnostic for its on-demand, when available.
   **Cancel** records a request for the provisioner to handle.
 - **`/machines`** lists each machine's pool or on-demand assignment and active
-  cloud rentals alongside joined hosts. **Terminate** records a request and
-  the rental stays listed until termination is confirmed.
+  cloud rentals alongside joined hosts. **Terminate** requests deletion and
+  shows how many managed runs it will cancel. The rental stays listed until
+  the provider confirms deletion.
 - **Provisioner liveness.** When queued or active work is waiting and no
   provisioner pass has completed in 30 seconds, `/experiments/NAME` and
   `/machines` display a warning (`work is waiting and no pass has completed in

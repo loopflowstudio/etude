@@ -209,6 +209,10 @@ class ControlRental(Rental):
     terminate_requested_at: datetime | None
 
 
+class TerminationRequest(Record):
+    cancel_requested_runs: tuple[str, ...]
+
+
 class ControlOnDemand(OnDemand):
     offer: Offer | None
     offer_observed_at: datetime | None
@@ -231,7 +235,7 @@ class ControlStatus(Record):
     storages: tuple[Storage, ...]
     providers: tuple[Provider, ...]
     ondemands: tuple[ControlOnDemand, ...]
-    limits: tuple[ControlSpend, ...]
+    spending: tuple[ControlSpend, ...]
     runs: tuple[ControlRun, ...]
     rentals: tuple[ControlRental, ...]
     diagnostics: tuple[Diagnostic, ...]
@@ -880,7 +884,7 @@ class PostgresLauncherStore(LauncherStore):
             storages=self.storages(),
             providers=self.providers(),
             ondemands=demands,
-            limits=self.experiment_spending(),
+            spending=self.experiment_spending(),
             runs=runs,
             rentals=rentals,
             diagnostics=self.diagnostics(recent=20),
@@ -1815,8 +1819,8 @@ class PostgresLauncherStore(LauncherStore):
             )
             return True
 
-    def request_terminate(self, machine: str, at: datetime) -> None:
-        """Retain a termination ask. The provisioner owns provider confirmation."""
+    def request_terminate(self, machine: str, at: datetime) -> TerminationRequest:
+        """Retire a rental and cancel its open allocations in one transaction."""
         with self._db.transaction():
             row = self._db.execute(
                 """SELECT r.machine FROM machines m LEFT JOIN rentals r ON r.machine=m.name
@@ -1827,10 +1831,25 @@ class PostgresLauncherStore(LauncherStore):
                 raise EtudeError("machine_not_found", 404)
             if row[0] is None:
                 raise EtudeError("machine_not_rented", 409)
-            self._db.execute(
+            # Placement and attempt settlement also lock the session before changing its allocations.
+            session = self._db.execute(
                 """UPDATE sessions SET terminate_requested_at=%s,version=version+1 WHERE machine=%s
-                   AND ended_at IS NULL AND refused_at IS NULL AND terminate_requested_at IS NULL""",
+                   AND ended_at IS NULL AND refused_at IS NULL AND terminate_requested_at IS NULL
+                   RETURNING id""",
                 (at, machine),
+            ).fetchone()
+            if session is None:
+                return TerminationRequest(cancel_requested_runs=())
+            cancelled = self._db.execute(
+                """UPDATE launcher_runs SET cancel_requested_at=%s,version=version+1
+                   WHERE cancel_requested_at IS NULL AND id=ANY(ARRAY(
+                       SELECT run FROM launcher_attempts
+                       WHERE machine=%s AND session=%s AND outcome IS NULL
+                   )) RETURNING run_uid""",
+                (at, machine, session[0]),
+            )
+            return TerminationRequest(
+                cancel_requested_runs=tuple(sorted(uid for (uid,) in cancelled))
             )
 
     def record_ondemand_offer(self, demand: OnDemand, offer: Offer, at: datetime) -> bool:

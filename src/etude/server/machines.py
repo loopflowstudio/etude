@@ -38,6 +38,7 @@ class _JoinedMachine(Record):
 
 class _MachineRun(RunLink):
     experiment: str
+    managed: bool
 
 
 class _ActiveRental(Record):
@@ -72,11 +73,11 @@ def read_machines(db: Connection, now: datetime) -> list[MachineRow]:
                     SELECT name,NULL,NULL,NULL,NULL FROM machines
                     WHERE kind <> 'rented' AND seen_at >= %s
                 ), active_runs AS (
-                    SELECT e.uid,e.address,e.experiment,a.machine
+                    SELECT e.uid,e.address,e.experiment,a.machine,true AS managed
                     FROM launcher_attempts a JOIN launcher_runs r ON r.id=a.run
                     JOIN runs e ON e.uid=r.run_uid WHERE a.outcome IS NULL
                     UNION ALL
-                    SELECT e.uid,e.address,e.experiment,e.machine FROM runs e
+                    SELECT e.uid,e.address,e.experiment,e.machine,false FROM runs e
                     WHERE {ACTIVE_RUN} AND e.machine <> ''
                       AND NOT EXISTS (SELECT FROM launcher_runs r WHERE r.run_uid=e.uid)
                 )
@@ -84,7 +85,7 @@ def read_machines(db: Connection, now: datetime) -> list[MachineRow]:
                        CASE WHEN v.deadline IS NULL THEN m.seen_at END AS seen_at,m.ended_at,
                        coalesce(m.pool,m.ondemand) AS supply,
                        v.deadline,v.started_at,v.terminate_requested_at,v.rental_hardware,
-                       a.uid,a.address,a.experiment
+                       a.uid,a.address,a.experiment,a.managed
                 FROM visible v FULL JOIN active_runs a ON a.machine=v.name
                 LEFT JOIN machines m ON m.name=v.name
                 ORDER BY name,a.experiment,a.address,a.uid""",
@@ -146,8 +147,14 @@ def _render_row(row: MachineRow, now: datetime) -> str:
             state, actions = "terminating", "Termination requested"
         else:
             state = "starting" if rental.started_at is None else "busy" if row.runs else "available"
+            count = sum(run.managed for run in row.runs)
+            label = "Terminate"
+            if count:
+                label += f" and stop {count} {'run' if count == 1 else 'runs'}"
             actions = control_form(
-                f"/machines/{quote(row.name, safe='')}/terminate", "Terminate", subject=row.name
+                f"/machines/{quote(row.name, safe='')}/terminate",
+                label,
+                subject=f"on {row.name}" if count else row.name,
             )
     badge = f'<span class="pill"><i class="state-dot" data-state="{state}" aria-hidden="true"></i>{state}</span>'
     supply = escape(row.supply or "—")

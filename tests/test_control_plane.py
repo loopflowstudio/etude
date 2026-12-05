@@ -311,7 +311,7 @@ def test_postgres_admission_stages_source_and_termination_retains_the_rental(
             with pytest.raises(EtudeError, match="storage_in_use"):
                 operator_request(signer, "PUT", storage_route, body=change)
             route = f"/api/machines/{machine.name}/terminate"
-            assert operator_request(signer, "POST", route) == {}
+            assert operator_request(signer, "POST", route) == {"cancel_requested_runs": []}
             requested = worker.session(session.id)
             assert requested.terminate_requested_at is not None and requested.ended_at is None
             operator_request(signer, "POST", route)
@@ -320,7 +320,7 @@ def test_postgres_admission_stages_source_and_termination_retains_the_rental(
             with pytest.raises(Stale):
                 worker.confirm_ended(session, now)
             worker.confirm_ended(requested, now)
-            operator_request(signer, "POST", route)
+            assert operator_request(signer, "POST", route) == {"cancel_requested_runs": []}
             assert web.machine(machine.name).deleted_at == now
             assert web.rentals(held_only=True) == ()
 
@@ -807,8 +807,9 @@ def test_operator_quotes_and_admits_under_the_shared_ceiling(
         assert "$3.00 committed ($3.00 in flight), no limit" in page
         assert log.read_bytes()[mark:].count(b"FROM billing_hours") == 1
         status = operator_request(signer, "GET", "/api/status")
-        assert isinstance(status["limits"], list)
-        assert status["limits"][1] == {
+        assert "limits" not in status
+        assert isinstance(status["spending"], list)
+        assert status["spending"][1] == {
             "experiment": "uncapped",
             "max_usd": None,
             "set_at": None,

@@ -363,9 +363,9 @@ admitted = operator_request(
 | `PUT /api/limits/{experiment}` | `OperatorGrant` (ask) | Store or update the shared spending ceiling (`max_usd`) for `experiment`. |
 | `POST /api/quote` | `OperatorGrant` (read) | Dry-run placement on `rent` using its last cached offer, returning `offer_observed_at`. A missing offer returns `409 ondemand_offer_unavailable`. If the cached offer and current capacity cannot place work, the route returns `409 quote_unavailable`. |
 | `POST /api/launch` | `OperatorGrant` (ask) | Admit structured runs on `rent` with an optional source archive (staged in `source_archives`). Requests over 32 MiB return `413 payload_too_large`. Admission checks any ceiling under a per-experiment lock and returns `409 experiment_limit_exceeded` with `experiment`, `max_usd`, `committed_usd`, `reserved_usd` and `ask_usd` if it would exceed the limit. |
-| `GET /api/status` | `OperatorGrant` (read) | Return configuration, spending in `limits` (`max_usd` and `set_at` are null without a ceiling), queued and active runs, active rentals, `observed_at`, the last completed pass, and up to 20 sanitized diagnostics ordered by `last_seen_at`. |
+| `GET /api/status` | `OperatorGrant` (read) | Return configuration, `spending` (`max_usd` and `set_at` are null without a ceiling), queued and active runs, active rentals, `observed_at`, the last completed pass, and up to 20 sanitized diagnostics ordered by `last_seen_at`. |
 | `POST /api/runs/{uid}/cancel` | `OperatorGrant` (ask) | Record `launcher_runs.cancel_requested_at` for a managed run with zero provider calls (`404 run_not_found`, `409 run_not_managed`, `200` idempotently when already done). |
-| `POST /api/machines/{name}/terminate` | `OperatorGrant` (ask) | Record `sessions.terminate_requested_at` for an active rental by machine name with zero provider calls (`404 machine_not_found`, `409 machine_not_rented`, `200` idempotently when already ended). |
+| `POST /api/machines/{name}/terminate` | `OperatorGrant` (ask) | Request termination of the active rental and cancellation of its unfinished managed runs in one transaction. The response's `cancel_requested_runs` lists the run UIDs newly marked for cancellation. An idle rental or a repeated request returns an empty list. Unknown and non-rented machines return `404 machine_not_found` and `409 machine_not_rented`, respectively. |
 
 An unfinished rental run commits the greater of its hourly ledger spend and
 its dollar cap. A finished run commits its retained spend. `reserved_usd`
@@ -380,7 +380,14 @@ provisioner settles the request on later passes.
 | UI Route | Page | Effect |
 | --- | --- | --- |
 | `POST /runs/{uid}/cancel` | `/experiments/NAME`, `/runs/UID` | Request cancellation of a managed run (`launcher_runs.cancel_requested_at`). |
-| `POST /machines/{name}/terminate` | `/machines` | Request termination of an active cloud rental by machine name (`sessions.terminate_requested_at`). |
+| `POST /machines/{name}/terminate` | `/machines` | Request termination of an active cloud rental and cancel its unfinished managed runs. The button shows how many runs it will stop. |
+
+Web records `sessions.terminate_requested_at` and
+`launcher_runs.cancel_requested_at` together. The provisioner retires the
+rental and settles its open allocations as cancelled, fencing them from
+retry. It records the session's end time only from dated provider confirmation.
+The laptop command `etude terminate` still requires an idle rental. The
+HTTPS CLI cutover is planned for Slice 4.
 
 ## Provisioner and secrets
 
