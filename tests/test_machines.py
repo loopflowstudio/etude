@@ -1700,6 +1700,28 @@ def test_joined_host_retries_a_stop_note_on_the_next_heartbeat(
         assert len(scheduler.attempts(run)) == 1
 
 
+def test_joined_host_reports_worker_exit_after_acknowledging_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = join._Host(ServerSigner("http://127.0.0.1:8765", KEY), "mini", tmp_path)
+    outbox = Outbox(packet=Packet(session="held", slots=1, deadline=None, work=()))
+    # A child can die after the end request without writing an ended marker.
+    with subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as worker:
+        assert worker.stdin is not None
+        with worker.stdin:
+            monkeypatch.setattr(join, "Popen", lambda *args, **kwargs: worker)
+            host.apply(MachineReply(sessions=(outbox,), digest="initial"))
+            assert host.reports()["held"].observation.alive
+            ending = outbox.model_copy(update={"end": True})
+            host.apply(MachineReply(sessions=(ending,), digest="ending"))
+        worker.wait(timeout=5)
+
+    host.apply(MachineReply(unchanged=("held",)))
+    report = host.reports()["held"]
+    assert report.outbox == "ending"
+    assert not report.observation.alive and report.ended_at is not None
+
+
 def test_joined_host_does_not_end_a_session_while_its_courier_delivers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

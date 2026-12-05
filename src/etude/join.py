@@ -253,8 +253,12 @@ class _Host:
                 continue
             # Check the process before reading progress so dead processes report a final journal.
             alive = self._alive(session)
-            if courier and not alive and _ended(session) is None:
-                write(session / "ended", datetime.now(UTC).isoformat())
+            started = (session / "pid").exists()
+            ended_at = None if alive else _ended(session)
+            if not alive and ended_at is None and (courier or started):
+                # An acknowledged end request is not replayed when its child later dies.
+                ended_at = datetime.now(UTC)
+                write(session / "ended", ended_at.isoformat())
             attempts = session / "attempts"
             names = sorted(attempts.iterdir()) if attempts.is_dir() else []
             reports[session.name] = SessionReport(
@@ -264,9 +268,9 @@ class _Host:
                         read_progress(attempt, require_delivered=courier) for attempt in names
                     ),
                 ),
-                started=(session / "pid").exists(),
+                started=started,
                 # A courier owns the session through its worker's exit and final delivery.
-                ended_at=None if alive else _ended(session),
+                ended_at=ended_at,
                 outbox=self._open.get(session.name),
             )
         return reports
