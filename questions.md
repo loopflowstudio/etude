@@ -72,3 +72,6 @@ Use the original managed UID when a joined worker resumes a cancelled launch. `e
 
 ## 41. Read joined outputs where they live (3m)
 Use the real thin-client source upload for worker tests with a checkout. Without storage, assert `etude fetch` names the joined host and verify the bytes in its session folder. Pure continuation tests can use a submitted record directly. Close test-owned child processes when the served fixture exits, including an idle multi-slot session. Leave cross-bucket movement to courier fixtures rather than giving the scheduler filesystem access to the host.
+
+## 42. Keep the scheduler off the joined host's filesystem (3n)
+Keep cross-bucket movement at the provisioner/courier boundary. The current tests' directory executor could place bytes directly on a joined host even when its recorded pool pointed at another bucket. Prefer the existing fetch and restore records with provisioner-signed source reads for the bucket-backed path. For a storage-less pool keep same-host state and explicit reachable inputs rather than silently adding a payload relay via Web or Postgres. Implement and test the handoff before removing the last disk executor fixtures.
