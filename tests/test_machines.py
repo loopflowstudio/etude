@@ -74,6 +74,7 @@ from etude.launch.schemas import (
     SessionReport,
     Work,
 )
+from etude.launch.usage import Transfer
 from etude.launch.worker import courier
 from etude.push import (
     MACHINE_JOIN_ROUTE,
@@ -874,6 +875,94 @@ def test_heartbeat_repeats_a_dispatch_only_until_applied(
         changed = MachineReply.model_validate_json(poll(ack))
         assert changed.sessions == (stopped,)
         assert changed.digest != ack.sessions["change"].outbox
+
+
+def test_machine_heartbeats_deliver_usage_in_bounded_replayable_batches(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        now = datetime.now(UTC)
+        db, host = pool.db, pool.joined
+        (run,) = submit(
+            pool.scheduler, Job(command="true", max_hours=1, experiment="usage"), "mini"
+        )
+        pool.scheduler.tick()
+        (attempt,) = pool.scheduler.attempts(run)
+        (outbox,) = host.host.heartbeat(MachineHeartbeat(hardware=HARDWARE)).sessions
+        root = tmp_path / "machine/sessions" / attempt.session
+        root.mkdir(parents=True)
+        outbox.packet.place(root, {})  # the host already has a local session journal
+        host.heartbeat()
+        events = tuple(
+            Transfer(
+                id=f"file-{index:03}",
+                observed_at=now,
+                key=f"file/{index}/" + "é" * 400,
+                backend="example.invalid",
+                completed=True,
+                operation="PUT",
+                purpose="checkpoint",
+                machine="wrong-machine",
+                session="wrong-session",
+                run=run if index == 63 else None,
+                attempt=attempt.id if index == 63 else None,
+                status=200,
+                supplied_bytes=100,
+            )
+            for index in range(64)
+        )
+        foreign = events[0].model_copy(
+            update={"id": "foreign", "run": run, "attempt": "other-attempt"}
+        )
+        journal = root / "usage.jsonl"
+        # The last line has not finished appending yet.
+        journal.write_text(
+            "\n".join(event.model_dump_json() for event in (*events[:-1], foreign, events[-1]))
+        )
+        assert journal.stat().st_size > MAX_MACHINE_REQUEST_BYTES
+
+        def lose_reply(signer: ServerSigner, name: str, body: bytes, *, seconds: float) -> bytes:
+            put_heartbeat(signer, name, body, seconds=seconds)
+            raise OSError("reply lost after commit")
+
+        store = PostgresLauncherStore(db)
+        with monkeypatch.context() as outage:
+            outage.setattr(join, "put_heartbeat", lose_reply)
+            with pytest.raises(OSError, match="reply lost"):
+                host.heartbeat()
+        first = store.usage(machine=host.name)
+        assert 0 < len(first.events) < len(events) - 1
+        log = tmp_path / "sql.log"
+        mark = log.stat().st_size
+        host.heartbeat()  # the lost reply leaves the first batch pending
+        assert store.usage(machine=host.name) == first
+        host.heartbeat()
+        assert [event.id for event in store.usage(machine=host.name).events] == [
+            event.id for event in events[:-1]
+        ]
+        assert log.read_bytes()[mark:].count(b"INSERT INTO transfers(id,observed_at,body)") == 2
+
+        with journal.open("ab") as output:
+            output.write(b"\n")
+        host.heartbeat()
+        usage = store.usage()
+        assert usage.supplied_bytes == 6400
+        assert [(event.id, event.machine, event.session) for event in usage.events] == [
+            (event.id, host.name, attempt.session) for event in events
+        ]
+        assert store.last_delivery(attempt.id) == now
+        assert db.execute(
+            "SELECT report #> '{observation,transfers}' FROM sessions WHERE id=%s",
+            (attempt.session,),
+        ).fetchone() == ([],)
+        mark = log.stat().st_size
+        host.heartbeat()
+        assert b"INSERT INTO transfers" not in log.read_bytes()[mark:]
+        plan = query_plan(
+            store,
+            lambda: store.retain_transfers((foreign,), session=attempt.session, machine=host.name),
+        )
+        assert any("Index Scan using launcher_attempts" in step for step in plan), plan
 
 
 def test_ephemeral_join_waits_for_an_unchanged_open_session(

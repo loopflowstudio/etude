@@ -40,7 +40,7 @@ def _encode_outbox(outbox: Outbox, runs: str) -> bytes:
     stopped = outbox.model_copy(
         update={"stop": tuple(dict.fromkeys((*outbox.stop, *(w.attempt for w in _works(outbox)))))}
     )
-    reply = MachineReply(sessions=(stopped,), digest="0" * 64)
+    reply = MachineReply(sessions=(stopped,), digest="0" * 64, usage_accepted=outbox.packet.session)
     if len(reply.model_dump_json().encode()) > MAX_MACHINE_REPLY_BYTES:
         raise Refused(f"{runs}: session outbox exceeds 4 MiB")
     return outbox.model_dump_json().encode()

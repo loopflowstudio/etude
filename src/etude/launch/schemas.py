@@ -473,6 +473,7 @@ class MachineReply(Record):
     sessions: tuple[Outbox, ...] = ()
     unchanged: tuple[str, ...] = ()
     digest: str | None = None  # Web's version of the single changed outbox
+    usage_accepted: str | None = None  # session whose transfer batch Web retained
 
 
 # Operator requests and replies of Etude Server's launch, quote, cancel and limit routes.

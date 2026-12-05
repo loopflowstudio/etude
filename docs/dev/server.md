@@ -283,6 +283,14 @@ not acknowledge a digest keep receiving whole outboxes. A live heartbeat after a
 clean stop starts a new join on an owned host. If an owned machine row was
 deleted, the next heartbeat recreates it.
 
+The host fits pending `usage.jsonl` entries into the space left by each
+heartbeat under 64 KiB. Web commits the batch directly to `transfers` in the
+heartbeat transaction and returns `usage_accepted` for that session. The host
+advances through the file only on acknowledgement. Lost replies and restarts
+can replay entries, which deduplicate by transfer ID. The provisioner does not
+have to see each heartbeat to retain usage. Counts are still lower bounds when
+a machine disappears with transfers it hasn't reported.
+
 Each attempt has one publisher. Local commands and storage-less joined workers
 publish directly from the run folder. On storage-backed owned pools and cloud
 rentals, `Courier` publishes blocks from the run folder and sends outcomes

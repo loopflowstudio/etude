@@ -13,7 +13,6 @@ from pathlib import Path
 
 from etude.errors import LauncherError
 from etude.launch.records import Output
-from etude.launch.usage import Transfer
 from etude.out import OutFile, OutFiles
 
 
@@ -57,19 +56,6 @@ def append_usage(session: Path, raw: str) -> None:
 def digest(path: Path) -> str:
     with path.open("rb") as file:
         return hashlib.file_digest(file, "sha256").hexdigest()
-
-
-def parse_transfers(raw: str | None) -> tuple[Transfer, ...]:
-    """Decode complete lines of a session's `usage.jsonl`, skipping lines still being written."""
-    if raw is None:
-        return ()
-    events: list[Transfer] = []
-    for line in raw.splitlines():
-        try:
-            events.append(Transfer.model_validate_json(line))
-        except ValueError:
-            continue
-    return tuple(events)
 
 
 def select_output(

@@ -650,6 +650,17 @@ class ServerStore:
                     digest=digest,
                 )
             if report is not None:
+                events = report.observation.transfers
+                if events:
+                    PostgresLauncherStore(db).retain_transfers(
+                        events, session=session, machine=grant.name
+                    )
+                    report = report.model_copy(
+                        update={
+                            "observation": report.observation.model_copy(update={"transfers": ()})
+                        }
+                    )
+                    reply = reply.model_copy(update={"usage_accepted": session})
                 db.execute(
                     """UPDATE sessions SET report=%s, reported_at=statement_timestamp()
                        WHERE id=%s AND ended_at IS NULL AND refused_at IS NULL""",

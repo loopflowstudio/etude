@@ -44,8 +44,10 @@ from etude.launch.schemas import (
     Work,
     read_progress,
 )
-from etude.launch.storage.files import parse_transfers, write, write_bytes
+from etude.launch.storage.files import write, write_bytes
+from etude.launch.usage import Transfer
 from etude.push import (
+    MAX_MACHINE_REQUEST_BYTES,
     IssuerKey,
     KeyRefused,
     MachineCredential,
@@ -200,6 +202,7 @@ class _Host:
         self._sources = root / "sources"  # archives by SHA256, shared by sessions
         self._open: dict[str, str | None] = {}  # open sessions and their last applied digest
         self._children: dict[str, Popen[bytes]] = {}
+        self._usage_position = 0
 
     def reports(self) -> dict[str, SessionReport]:
         """Open sessions, including their final journals while the server still knows them."""
@@ -219,17 +222,12 @@ class _Host:
             alive = self._alive(session)
             attempts = session / "attempts"
             names = sorted(attempts.iterdir()) if attempts.is_dir() else []
-            try:
-                usage = (session / "usage.jsonl").read_text()
-            except FileNotFoundError:
-                usage = None
             reports[session.name] = SessionReport(
                 observation=Observation(
                     alive=alive,
                     progress=tuple(
                         read_progress(attempt, require_delivered=courier) for attempt in names
                     ),
-                    transfers=parse_transfers(usage),
                 ),
                 started=(session / "pid").exists(),
                 # A courier owns the session through its worker's exit and final delivery.
@@ -237,6 +235,62 @@ class _Host:
                 outbox=self._open.get(session.name),
             )
         return reports
+
+    def heartbeat(self, beat: MachineHeartbeat) -> MachineReply:
+        """Send current progress and one bounded batch from the open session's journal."""
+        reports = self.reports()
+        beat = beat.model_copy(update={"sessions": reports})
+        body = beat.model_dump_json().encode()
+        # Web admits one open session per machine. After a join restart, its
+        # first reply tells us which journal to read. Replayed IDs deduplicate.
+        session = next(iter(self._open), None)
+        end = self._usage_position
+        if session is not None and (report := reports.get(session)) is not None:
+            batch, end = self._transfers(session, MAX_MACHINE_REQUEST_BYTES - len(body))
+            if batch:
+                reports[session] = report.model_copy(
+                    update={
+                        "observation": report.observation.model_copy(update={"transfers": batch})
+                    }
+                )
+                body = beat.model_copy(update={"sessions": reports}).model_dump_json().encode()
+            else:
+                self._usage_position = end  # no valid records to acknowledge
+        reply = MachineReply.model_validate_json(
+            put_heartbeat(self._signer, self._name, body, seconds=_EXCHANGE_SECONDS)
+        )
+        if session is not None and reply.usage_accepted == session:
+            self._usage_position = end
+        return reply
+
+    def _transfers(self, session: str, budget: int) -> tuple[tuple[Transfer, ...], int]:
+        path = self._sessions / session / "usage.jsonl"
+        position = self._usage_position
+        events: list[Transfer] = []
+        if budget <= 0:
+            return (), position
+        try:
+            with path.open("rb") as usage:
+                usage.seek(position)
+                block = usage.read(MAX_MACHINE_REQUEST_BYTES)
+        except FileNotFoundError:
+            return (), position
+        # Both the read and the encoded events are bounded. A partial line
+        # may still be appending, so leave it for the next heartbeat.
+        lines = block.split(b"\n")
+        for line in lines[:-1]:
+            try:
+                event = Transfer.model_validate_json(line)
+            except ValueError:
+                position += len(line) + 1
+                continue
+            cost = len(event.model_dump_json().encode()) + bool(events)
+            if cost > budget:
+                break
+            budget -= cost
+            position += len(line) + 1
+            events.append(event)
+        return tuple(events), position
 
     def _alive(self, session: Path) -> bool:
         if (child := self._children.get(session.name)) is not None:
@@ -274,6 +328,8 @@ class _Host:
                 print(f"session {name}: {detail}", file=sys.stderr, flush=True)
             else:
                 self._open[name] = reply.digest
+        if self._open.keys() != previous.keys():
+            self._usage_position = 0
 
     def drain(self) -> None:
         """Stop local workers and let their couriers finish within the rental window."""
@@ -459,11 +515,11 @@ def join_machine(
 
     def send(update: MachineHeartbeat, *, report_failure: bool) -> bool:
         nonlocal closed
-        update = update.model_copy(update={"sessions": host.reports()})
         try:
-            reply = put_heartbeat(
-                signer, local_name, update.model_dump_json().encode(), seconds=_EXCHANGE_SECONDS
-            )
+            response = host.heartbeat(update)
+        except ValidationError:
+            print("Etude Server: invalid heartbeat reply", file=sys.stderr, flush=True)
+            return False
         except OSError as error:
             if ephemeral and isinstance(error, KeyRefused) and error.revoked:
                 closed = True
@@ -479,12 +535,8 @@ def join_machine(
                     detail = sanitize(" ".join(str(error).splitlines()))
                 print("Etude Server: " + detail, file=sys.stderr, flush=True)
             return False
-        try:
-            response = MachineReply.model_validate_json(reply)
-            host.apply(response)
-            closed = ephemeral and not (response.sessions or response.unchanged)
-        except ValidationError:
-            print("Etude Server: invalid heartbeat reply", file=sys.stderr, flush=True)
+        host.apply(response)
+        closed = ephemeral and not (response.sessions or response.unchanged)
         return True
 
     with ExitStack() as scope:

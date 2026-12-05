@@ -1954,13 +1954,38 @@ class PostgresLauncherStore(LauncherStore):
         self.retain_transfer(Transfer.model_validate_json(raw))
 
     def retain_transfer(self, event: Transfer) -> None:
+        self.retain_transfers((event,))
+
+    def retain_transfers(
+        self, events: Sequence[Transfer], *, session: str | None = None, machine: str | None = None
+    ) -> None:
+        """Keep a batch once. Limit worker attributions to its authenticated assignment."""
         self._db.execute(
-            """INSERT INTO transfers(id,observed_at,body) VALUES (%s,%s,%s)
+            """INSERT INTO transfers(id,observed_at,body)
+               SELECT e.body ->> 'id', (e.body ->> 'observed_at')::timestamptz,
+                      e.body - 'id' - 'observed_at'
+               FROM jsonb_array_elements(%s::jsonb) e(body)
+               WHERE %s::text IS NULL
+                  OR (e.body ->> 'run' IS NULL AND e.body ->> 'attempt' IS NULL)
+                  OR EXISTS (
+                      SELECT FROM launcher_attempts a WHERE a.session=%s
+                      AND a.run=e.body ->> 'run'
+                      AND (e.body ->> 'attempt' IS NULL OR a.id=e.body ->> 'attempt')
+                  )
                ON CONFLICT(id) DO NOTHING""",
             (
-                event.id,
-                event.observed_at,
-                Jsonb(event.model_dump(mode="json", exclude={"id", "observed_at"})),
+                Jsonb(
+                    [
+                        event.model_dump(mode="json")
+                        if session is None
+                        else event.model_copy(
+                            update={"session": session, "machine": machine}
+                        ).model_dump(mode="json")
+                        for event in events
+                    ]
+                ),
+                session,
+                session,
             ),
         )
 
