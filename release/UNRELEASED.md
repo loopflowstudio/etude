@@ -4,12 +4,6 @@ These notes help existing Etude users upgrade their experiments to the next rele
 
 ## Single-file report export and live server reports
 
-`etude report` exports one self-contained HTML file. Use `etude server` for
-live reports, either hosted or with local embedded Postgres. Folder reports,
-`index.html` generation, `--watch`, and the `~/.etude/pages/` cache are removed.
-`etude run` and `etude smoke` stop writing HTML automatically. Use `--open`
-with `etude report` to view the export in your browser.
-
 ```sh
 uv run etude report examples/prototype.py --open
 
@@ -23,14 +17,19 @@ uv run etude push experiment examples/prototype.py
 uv run etude push run --root ~/.etude/track/prototype
 ```
 
+`etude report` exports one self-contained HTML file to `SOURCE/reports/NAME.html`
+for a directory source or `./reports/NAME.html` for a bucket. Use `etude server`
+for live reports, either hosted or with local embedded Postgres. This release
+removes folder reports, `index.html` generation, `--watch`, and the
+`~/.etude/pages/` cache. `etude run` and `etude smoke` stop writing HTML
+automatically.
+
 - `etude smoke` still validates `report()` and renders the page in memory
   through the same declaration pipeline as `etude server`, without writing HTML
   files.
 - Pushed files remain capped at 32 MiB; oversized files stay in the retained
   run directory or bucket (readable locally via `etude.statsdb` and
   `etude.train.read`) and are omitted from hosted reports.
-- Upgraders can delete any orphaned `~/.etude/pages/` cache and old
-  `reports/*.html` files.
 
 ## Unified TLS 1.3 S3/R2 storage without boto3
 
@@ -346,9 +345,9 @@ Use `environment=` on the job to set process variables.
 - **Script-driven evaluation.** Replace `Arena.score` with `evaluating(...)`
   from `etude.eval.tournament` — `run.play` and `run.play_batch` return
   `played` and `skipped` counts in place of `MatchScore`. Query results with
-  `etude.statsdb(NAME)` and `etude.compare`, and push the run with
-  `etude.push_run(root=run.root)` (or `etude push run --root PATH`) to view a
-  default report on `etude server`. Reports
+  `etude.statsdb(NAME)` and `etude.compare`. Export the default report with
+  `etude report --experiment NAME`, or push a run to the server with
+  `etude.push_run(root=run.root)` or `etude push run --root PATH`. Reports
   still include stored matches outside tournaments. With `checkpoint=` or
   `enter=`, pass `resume=True` to reuse matches in the same run. Batch
   benchmarks with `checkpoints=` also reuse deliveries from other runs in
@@ -832,10 +831,9 @@ and print `server:` links.
   example libraries such as PyTorch and OpenSpiel in your project or via
   `uv run --with`.
 - **Etude Server replaces `etude view`.**
-  `uv add etude-sdk` gives terminal progress, local records and `etude.statsdb`
-  queries. Start `etude server` and use `etude push run` (or
-  `etude push run --root PATH_OR_URI`) to view runs that predate the server or
-  were missed during an outage. Rental management and spend live
+  `uv add etude-sdk` gives terminal progress, local records and `etude report`
+  exports. To view earlier runs on `etude server`, send them with
+  `etude push run` or `etude push run --root PATH_OR_URI`. Rental management and spend live
   on the controller (`etude machines`, `etude limits`).
 - **Machines on Etude Server.** Run `etude server upgrade` to enable machine
   heartbeats and one-time join tokens. Create a token on the server with

@@ -20,7 +20,8 @@ from etude.page import (
     render,
     run_chart_data,
 )
-from etude.reconciler.declarations import build_report_page
+from etude.reconciler.experiment import read_experiment
+from etude.reconciler.report import build_report_page
 from etude.records import Clock
 from etude.report import (
     Anchors,
@@ -76,7 +77,10 @@ def test_the_report_is_the_files_and_the_experiment_is_named_for_it(tmp_path: Pa
     runs = tmp_path / "runs"
     trained(runs, "lab", "a")
     trained(runs, "other", "b")
-    page = build_report_page(runs, experiment_file(tmp_path / "experiments", "lab", LAB))
+    page = build_report_page(
+        DirectoryStorage(runs),
+        read_experiment(experiment_file(tmp_path / "experiments", "lab", LAB)),
+    )
     assert (page.experiment, page.origin, page.notes) == ("lab", "lab.py:report", ())
     assert page.report.evals == (Matrix(rows="opponent_deck", columns="deck"),)
     assert [run.name for run in page.training.runs] == ["a"]
@@ -93,7 +97,7 @@ def test_checkpoints_with_no_etude_clock_are_named_with_the_reason(tmp_path: Pat
     run.checkpoint("s3://models/10.pt", updates=10)
     run.finish(timeout=30)
     file = experiment_file(tmp_path / "experiments", "lab", LAB)
-    assert build_report_page(runs, file).notes == ()
+    assert build_report_page(DirectoryStorage(runs), read_experiment(file)).notes == ()
     # As an older client saved it, copied without its attempt records.
     for path in (runs / "lab/a/checkpoints").glob("*.json"):
         record = json.loads(path.read_text())
@@ -101,7 +105,7 @@ def test_checkpoints_with_no_etude_clock_are_named_with_the_reason(tmp_path: Pat
         path.write_text(json.dumps(record))
     for path in (runs / "lab/a/metrics").glob("*.json"):
         path.unlink()
-    (note,) = build_report_page(runs, file).notes
+    (note,) = build_report_page(DirectoryStorage(runs), read_experiment(file)).notes
     assert "No running_hours or hours_since_start for some checkpoints of a" in note
     assert "attempt records (metrics/WRITER.json) of a are not in this source" in note
 
@@ -117,14 +121,20 @@ def test_without_a_report_the_page_draws_the_default(tmp_path: Path) -> None:
     run.log({"custom/score": 1.0}, updates=1)
     run.finish(timeout=30)
     page = build_report_page(
-        runs, experiment_file(tmp_path, "lab", "def train(config: object) -> None: ...\n")
+        DirectoryStorage(runs),
+        read_experiment(
+            experiment_file(tmp_path, "lab", "def train(config: object) -> None: ...\n")
+        ),
     )
     assert page.report == Report(other_metrics=True, ml=()) and page.origin is None
     assert page.report.evals == (Curve(), Anchors())
     assert "custom/score" in page.training.metrics  # nothing declared, so everything is drawn
 
     declared = "from etude.report import Report\n\ndef report() -> Report:\n    return Report()\n"
-    page = build_report_page(runs, experiment_file(tmp_path / "declared", "lab", declared))
+    page = build_report_page(
+        DirectoryStorage(runs),
+        read_experiment(experiment_file(tmp_path / "declared", "lab", declared)),
+    )
     assert "custom/score" not in page.training.metrics
 
 
@@ -132,9 +142,10 @@ def test_a_file_that_is_not_an_experiments_is_refused(tmp_path: Path) -> None:
     runs = tmp_path / "runs"
     trained(runs, "lab", "a")
     with pytest.raises(EtudeError, match="experiment_report_returns_a_report"):
-        build_report_page(runs, experiment_file(tmp_path, "lab", "def report():\n    return {}\n"))
-    with pytest.raises(EtudeError, match="experiment_file_not_found"):
-        build_report_page(runs, tmp_path / "missing.py")
+        build_report_page(
+            DirectoryStorage(runs),
+            read_experiment(experiment_file(tmp_path, "lab", "def report():\n    return {}\n")),
+        )
 
 
 def test_an_absent_experiment_names_the_ones_the_source_holds(
@@ -189,7 +200,8 @@ REPORTED = "from etude.report import Report\n\n\ndef report() -> Report:\n    re
 
 def test_a_page_carries_its_charts_and_needs_no_network(tmp_path: Path) -> None:
     trained(tmp_path / "runs", "lab", "a")
-    html = render(build_report_page(tmp_path / "runs", experiment_file(tmp_path, "lab", REPORTED)))
+    definition = read_experiment(experiment_file(tmp_path, "lab", REPORTED))
+    html = render(build_report_page(DirectoryStorage(tmp_path / "runs"), definition))
     assert "uPlot" in html and "<script src" not in html and "<link" not in html
 
 
@@ -203,7 +215,9 @@ def test_an_absent_experiments_error_names_the_source_as_it_was_given(tmp_path: 
     trained(tmp_path / "runs", "lab", "a")
     given = re.escape(f"no runs of 'fresh' in {tmp_path / 'runs'};")
     with pytest.raises(ValueError, match=given):
-        build_report_page(tmp_path / "runs", experiment_file(tmp_path, "fresh"))
+        build_report_page(
+            DirectoryStorage(tmp_path / "runs"), read_experiment(experiment_file(tmp_path, "fresh"))
+        )
 
 
 def test_planned_marker_uses_the_current_continuation_not_an_older_overrun(
@@ -226,7 +240,7 @@ def test_planned_marker_uses_the_current_continuation_not_an_older_overrun(
         directory=runs,
     ) as run:
         run.log({"rl/loss": 0.5}, updates=1200)
-    page = build_report_page(runs, file)
+    page = build_report_page(DirectoryStorage(runs), read_experiment(file))
     assert page.training.runs[0].at["updates"] == 1200
     with open_run(
         resume=True,
@@ -236,7 +250,12 @@ def test_planned_marker_uses_the_current_continuation_not_an_older_overrun(
         directory=runs,
     ):
         pass
-    assert build_report_page(runs, file).training.runs[0].at["updates"] == 1200
+    assert (
+        build_report_page(DirectoryStorage(runs), read_experiment(file))
+        .training.runs[0]
+        .at["updates"]
+        == 1200
+    )
 
 
 def test_report_experiment_override_selects_runs_and_names_the_output(
@@ -287,7 +306,9 @@ def test_default_rl_panels_use_logged_keys_but_explicit_panels_keep_missing_keys
         "from etude.report import Report, Series\n"
         f"def report() -> Report:\n    return Report({panels})\n"
     )
-    page = build_report_page(runs, experiment_file(tmp_path, "lab", code))
+    page = build_report_page(
+        DirectoryStorage(runs), read_experiment(experiment_file(tmp_path, "lab", code))
+    )
     assert page.report.ml == (
         Series(title="Losses", keys=("rl/loss", "rl/value_loss") if explicit else ("rl/loss",)),
     )
@@ -299,7 +320,10 @@ def test_report_headline_keeps_the_logged_endpoint_of_a_reduced_curve(tmp_path: 
     with open_run(experiment="lab", run="a", clocks=["updates"], directory=tmp_path) as run:
         for updates in range(1, 601):
             run.log({"rl/loss": updates / 2}, updates=updates)
-    page = build_report_page(tmp_path, experiment_file(tmp_path, "lab", "def train(config): pass"))
+    page = build_report_page(
+        DirectoryStorage(tmp_path),
+        read_experiment(experiment_file(tmp_path, "lab", "def train(config): pass")),
+    )
     trace = page.training.series["updates"]["rl/loss"][0]
     assert (len(trace.mean), trace.mean[-1], trace.last) == (120, 299, 300)
     assert page.headline() == "rl/loss 300"
@@ -315,7 +339,7 @@ def test_selective_report_finds_the_first_ungrouped_metric_drawable_across_runs(
             experiment="lab", run=name, clocks=["updates"], directory=tmp_path / "runs"
         ) as run:
             run.log({"loss": loss, "reward": 7.0}, updates=150)
-    page = build_report_page(source, file)
+    page = build_report_page(source, read_experiment(file))
     assert page.headline() == "loss 0.25–0.42" and not page.training.metrics
     assert source.listings == 1
     assert not any(key.endswith((".index.json", ".permanent.json")) for key in source.got)
@@ -431,7 +455,7 @@ def eval_jobs(state):
 
     monkeypatch.setattr(DirectoryStorage, "versions", count_local)
     measured = MeasuredStorage(source)
-    page = build_report_page(measured, file)
+    page = build_report_page(measured, read_experiment(file))
     assert [(c.tournament, c.unplayed) for c in page.coverage] == [("first", 2), ("second", 2)]
     # Declaration capture and projection each read rival's metadata, sharing discovery.
     assert measured.requests == 16
@@ -502,7 +526,7 @@ def report() -> Report:
     )
 """,
     )
-    page = build_report_page(DirectoryStorage(runs), file)
+    page = build_report_page(DirectoryStorage(runs), read_experiment(file))
     assert page.report.baseline == "baseline"
     assert page.report.displace_starts is True
     assert {job.name for job in page.training.jobs} == {"baseline", "warm"}

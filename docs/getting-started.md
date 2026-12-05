@@ -16,6 +16,8 @@ $ uv run etude run examples/prototype.py
 prototype
 ... training output ...
 eval prototype: 8 new, 0 running, 0 failed, 8 played
+report: etude report examples/prototype.py --open
+$ uv run etude report examples/prototype.py --open
 ```
 
 [`examples/prototype.py`](../examples/prototype.py) is the local
@@ -50,6 +52,7 @@ def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
 delivered matches. Increase `games` to add seed indices while keeping matches
 you've already played. Use `--source DIR` to choose where the records go. To run
 the steps separately, use `etude train` and `etude eval`.
+Run `etude report FILE --open` to export and open a snapshot of those results.
 For live curves and reports, start the [Etude Server](tracking.md#etude-server)
 and set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` before running the prototype;
 each run prints a `server:` link to its curves and report. Query stored match

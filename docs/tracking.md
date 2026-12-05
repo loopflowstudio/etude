@@ -144,8 +144,11 @@ uv run etude push experiment examples/prototype.py --name coin
 ```
 
 `etude report` exports one self-contained HTML file. Pass a directory or
-bucket URI with `--source` to read stored results. Pass `--experiment NAME`
-without a file to draw the default report.
+bucket URI with `--source` to read stored results. For a directory source the
+file goes to `SOURCE/reports/NAME.html`. For a bucket source it goes to
+`./reports/NAME.html`. Use `--out DIR` to choose the output directory or
+`--open` to show the exported file in your browser. Pass `--experiment NAME`
+without a Python file to draw the default report for stored runs.
 
 `report()` declares the panels the [Etude Server](#etude-server) draws at
 `/experiments/NAME/report` and summarizes on `/` and `/reports`. `etude run`,
@@ -393,10 +396,9 @@ and prints a `server:` link:
 `train --json` prints the link on stderr. `quote` prints no link. A declared
 run uses `EXPERIMENT/JOB@SEED` (such as `prototype/prototype@0`); a plain
 `train(config)` file uses `EXPERIMENT` (such as `prototype`). Without a
-configured server, runs write files locally or to your bucket as usual,
-readable with `etude.train.read` and `etude.statsdb`. To view stored runs that
-predate the server or were missed during an outage, start an Etude Server and
-push each run with `etude push run` (or `etude push run --root PATH_OR_URI`).
+configured server, `etude run` prints an `etude report` export command. Run it
+against stored runs from any date. To add earlier runs to a running server, push
+each one with `etude push run` or `etude push run --root PATH_OR_URI`.
 
 The link names your run by its UID, which it keeps across retries and
 resumes, even after moving to another bucket. Runs with the same address from

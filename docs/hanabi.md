@@ -7,6 +7,7 @@ uv run --with torch --with 'open-spiel==2.0.2' etude train examples/hanabi.py --
 # Ctrl-C once after a few episodes: the current episode completes and saves (exit 75).
 uv run --with torch --with 'open-spiel==2.0.2' etude train examples/hanabi.py --resume
 uv run --with torch --with 'open-spiel==2.0.2' etude eval examples/hanabi.py
+uv run --with torch --with 'open-spiel==2.0.2' etude report examples/hanabi.py --open
 ```
 
 Use `--experiment NAME` for a fresh variant on train and eval; `--resume --until updates=200` trains the same team further. `ETUDE_HOME=/path/to/demo` keeps these runs apart

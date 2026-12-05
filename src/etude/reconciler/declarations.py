@@ -24,13 +24,12 @@ from typer.main import get_command
 from etude.deadline import limit_time
 from etude.errors import EtudeError, LauncherError, display_path, explain
 from etude.eval.records import TournamentRun
-from etude.experiment import observe, stored_state
+from etude.experiment import observe
 from etude.experiment_declaration import ExperimentDeclaration
 from etude.experiment_file import git_checkout
 from etude.identity import run_address
 from etude.jobs import EvalJob, ExperimentState, TrainingJob, TrainingRunSummary, evaluation_group
 from etude.launch.remote_controller import PythonClient, selected
-from etude.page import Page, build_page
 from etude.push import ExperimentCapture, ServerSigner, post_experiment
 from etude.reconciler.diagnostics import declaration
 from etude.reconciler.experiment import (
@@ -40,9 +39,8 @@ from etude.reconciler.experiment import (
     read_experiment,
 )
 from etude.reconciler.source import open_source
-from etude.run import RunListing, as_storage
 from etude.spec import Job, RunRequest, declared_address, expand_runs
-from etude.storage import Storage, default_root
+from etude.storage import default_root
 
 __all__ = ("push_experiment",)
 
@@ -358,18 +356,6 @@ def capture_experiment(
     return declare_experiment(
         definition, state, experiment=experiment, tournaments=tournaments
     ).capture()
-
-
-def build_report_page(
-    source: RunListing | Storage | Path, definition: ExperimentFile | Path
-) -> Page:
-    """Read one authored experiment and project its report from the supplied evidence."""
-    if isinstance(definition, Path):
-        definition = read_experiment(definition)
-    listing = source if isinstance(source, RunListing) else RunListing.read(as_storage(source))
-    state = stored_state(listing, definition.name) if definition.eval is not None else None
-    captured = declare_experiment(definition, state, experiment=definition.name)
-    return build_page(definition.name, captured, listing)
 
 
 def capture_for_submission(

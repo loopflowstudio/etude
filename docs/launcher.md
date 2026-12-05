@@ -189,8 +189,7 @@ Run `etude check FILE --help` to see the flags defined by `training_jobs()`.
 Pass those flags after `FILE`.
 A plain file defining only `train(config)` checks as a local recipe
 (`etude run FILE`). A file defining only `report()` checks as a report-only
-file for `etude push experiment FILE` (requiring a configured
-[Etude Server](tracking.md#etude-server)).
+file for `etude report FILE`.
 
 - **Offline state.** By default `check` evaluates declarations as a first
   launch sees them (no stored runs, declared training runs queued). Pass

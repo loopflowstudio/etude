@@ -45,8 +45,8 @@ from etude.launch.target import ConfiguredTarget
 from etude.page import build_page
 from etude.push import IssuerKey, ServerSigner
 from etude.reconciler.advance import Pass, advance
-from etude.reconciler.declarations import build_report_page
 from etude.reconciler.experiment import ExperimentFile, read_experiment
+from etude.reconciler.report import build_report_page
 from etude.records import RunCounters, RunOutcome, RunProgress, RunRecord, RunSubmission
 from etude.run import RunFiles, StorageDestination, sync
 from etude.spec import Job, RunRequest
@@ -607,7 +607,7 @@ def report() -> Report:
     return Report(include=(Include(experiment="grouped", tournaments=("second",)),),
                   score=Score(table="scores", value="score"))
 """)
-    included = build_report_page(source.root, report)
+    included = build_report_page(source, read_experiment(report))
     assert {name for selection in included.drawn for name in selection.tournaments} == {"second"}
     assert not any("Partial results" in note for note in included.notes)
 

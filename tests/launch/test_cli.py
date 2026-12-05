@@ -102,7 +102,7 @@ def test_continue_explains_how_to_read_or_change_a_local_run(
     assert main(["continue", "--run", *reference, "--until", "updates=30"]) == 1
     error = capsys.readouterr().err
     assert f"the launcher has no run {identity!r}" in error
-    assert "Etude Server" in error
+    assert "etude report FILE" in error
     assert "new --experiment" in error
 
 
@@ -592,7 +592,7 @@ def test_missing_launcher_runs_offer_a_reading_remedy(
     assert main([command, *arguments[command]]) == 1
     error = capsys.readouterr().err
     assert "the launcher has no run 'coin-seed-0'" in error
-    assert "Etude Server" in error
+    assert "etude report FILE" in error
     assert "new --experiment" not in error
 
 

@@ -2,6 +2,8 @@
 
 import json
 import re
+import subprocess
+import sys
 from hashlib import sha256
 from pathlib import Path
 from textwrap import dedent
@@ -20,6 +22,21 @@ from etude.reconciler import check
 from etude.records import ArtifactRef, Clock, RunRecord
 from etude.storage import DirectoryStorage, default_root
 from tests.run.storage import MeasuredStorage
+
+
+@pytest.mark.parametrize("module", ["check", "declarations"])
+def test_declaration_commands_do_not_import_the_page(module: str) -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            f"import sys; import etude.reconciler.{module}; assert 'etude.page' not in sys.modules",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_guide_lists_registered_commands(capsys: pytest.CaptureFixture[str]) -> None:
@@ -359,14 +376,10 @@ def test_check_reports_a_report_only_file(
         'from etude.report import Report\ntrain = "base@0"\ndef report(): return Report()\n'
     )
     assert main(["check", str(file)]) == 0
+    assert f"ok, report only: etude report {file}" in capsys.readouterr().out
+    assert main(["check", str(file), "--experiment", "variant", "--source", str(tmp_path)]) == 0
     assert (
-        f"ok, report only: etude push experiment {file} (requires Etude Server)"
-        in capsys.readouterr().out
-    )
-    assert main(["check", str(file), "--experiment", "variant"]) == 0
-    assert (
-        f"etude push experiment {file} --name variant (requires Etude Server)"
-        in capsys.readouterr().out
+        f"etude report {file} --experiment variant --source {tmp_path}" in capsys.readouterr().out
     )
     assert main(["check", str(file), "--format", "json"]) == 0
     checked = json.loads(capsys.readouterr().out)

@@ -43,12 +43,12 @@ from etude.launch.smoke import Smoked, show, smoke_home, smoke_train
 from etude.page import render
 from etude.reconciler.declarations import (
     asked,
-    build_report_page,
     read_training_jobs,
     require_training_options,
 )
 from etude.reconciler.diagnostics import causes, declaration
 from etude.reconciler.experiment import ExperimentFile, read_experiment
+from etude.reconciler.report import build_report_page
 from etude.run import RunListing
 from etude.spec import Job, RunRequest, SmokeStep
 from etude.storage import DirectoryStorage, Storage, default_root

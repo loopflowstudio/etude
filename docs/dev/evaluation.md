@@ -414,7 +414,8 @@ stopped run's outcome intact.
   `statsdb` reports it in the `tournaments` table. Reading is
   not refused: where a later revision of an experiment file defines a
   tournament otherwise than its eval runs were held with, the report
-  draws what they recorded and says so.
+  draws what they recorded and says so in both the single-file export and the
+  server report.
 - **Run names.** An eval run is named for the tournament and what is given,
   or, played by an [evaluation job](../evaluation.md), for the tournament and
   its matches, so a retry reopens and resumes it, finding the same checkpoint

@@ -695,8 +695,8 @@ def report(
     import webbrowser
 
     from etude.page import build_page, render
-    from etude.reconciler.declarations import build_report_page
     from etude.reconciler.experiment import read_experiment
+    from etude.reconciler.report import build_report_page
     from etude.reconciler.source import open_source
     from etude.storage import DirectoryStorage
 

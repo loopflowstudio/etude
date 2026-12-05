@@ -24,7 +24,7 @@ from urllib.parse import quote as url_quote
 from typer import BadParameter
 
 from etude.deadline import limit_time, remaining
-from etude.errors import LauncherError, RetryRequested, explain, sanitize
+from etude.errors import LauncherError, RetryRequested, display_path, explain, sanitize
 from etude.experiment import find_eval_groups
 from etude.launch import client
 from etude.launch.commands import ProviderKind
@@ -184,6 +184,9 @@ def complete(
                 )
                 remaining()
                 return int(bool(result.refused))
+            report_source = source
+            if report_source is None and not isinstance(storage, DirectoryStorage):
+                report_source = storage.uri("")
             return _follow(
                 definition,
                 given,
@@ -193,6 +196,7 @@ def complete(
                 target=launch_target,
                 retry_failed=retry_failed,
                 scoped=scoped,
+                report_source=report_source,
                 selection=selection,
                 reattach=reattach,
                 selected_reattach=selected_reattach,
@@ -280,7 +284,7 @@ def _complete_here(
     else:
         failed = False
     remaining()
-    _show_report_location(definition.name, configured_origin())
+    _show_report_location(definition, configured_origin(), source)
     return int(bool(training or failed))
 
 
@@ -294,6 +298,7 @@ def _follow(
     target: ConfiguredTarget | AutomaticRental,
     retry_failed: bool,
     scoped: bool,
+    report_source: str | None,
     selection: _TrainingSelection,
     reattach: str,
     selected_reattach: str,
@@ -348,7 +353,7 @@ def _follow(
             )
         if not unfinished and not finishing:
             assert result is not None
-            return _finish(definition.name, result, observed.runs, stream, reattach)
+            return _finish(definition, result, observed.runs, stream, reattach, report_source)
         observed = _refresh(definition.name, pacer, active, stream.positions())
         next_active = observed.active
         active_ids = {item.record.id for item in active}
@@ -398,12 +403,14 @@ def _detach(experiment: str, result: Pass | None, reattach: str) -> int:
 
 
 def _finish(
-    experiment: str,
+    definition: ExperimentFile,
     result: Pass,
     seen: tuple[Standing, ...],
     stream: _RunStream,
     reattach: str,
+    report_source: str | None,
 ) -> int:
+    experiment = definition.name
     ids = tuple(item.record.id for item in seen)
     settled = client.wait(*ids, timeout=remaining()) if ids else []
     if positions := stream.positions():
@@ -418,7 +425,7 @@ def _finish(
     if summary:
         print(f"{experiment}: {', '.join(summary)}", flush=True)
     result.require_eval_delivery()
-    _show_report_location(experiment, result.server_origin)
+    _show_report_location(definition, result.server_origin, report_source)
     return int(
         bool(
             result.refused
@@ -515,11 +522,20 @@ def _interrupt(label: str, submitted: Sequence[str], reattach: str, *, launched:
         return _UNFINISHED
 
 
-def _show_report_location(experiment: str, origin: str | None) -> None:
+def _show_report_location(
+    definition: ExperimentFile, origin: str | None, source: str | None
+) -> None:
     if origin:
-        print(f"server: {origin}/experiments/{url_quote(experiment, safe='')}/report", flush=True)
-    else:
-        print("View reports on a configured Etude Server. See etude server run --help.", flush=True)
+        name = url_quote(definition.name, safe="")
+        print(f"server: {origin}/experiments/{name}/report", flush=True)
+        return
+    assert definition.file is not None
+    file = display_path(definition.file)
+    experiment = definition.name if definition.name != file.stem else None
+    report = ExperimentCommand(file, ()).format(
+        "report", experiment=experiment, source=source, open=True
+    )
+    print(f"report: {sanitize(report)}", flush=True)
 
 
 class _RunStream:

@@ -130,8 +130,7 @@ def test_run_trains_and_evaluates_without_a_launcher(
     out = capsys.readouterr().out
     assert "prototype\n" in out
     assert "8 played" in out
-    assert out.splitlines()[-1].startswith("View reports on a configured Etude Server.")
-    assert "report: " not in out
+    assert shlex.split(out.splitlines()[-1]) == ["report:", "etude", "report", str(file), "--open"]
     assert not (home / "track/reports/prototype.html").exists()
     assert not (home / "launcher.sqlite").exists()
     assert main(["run", str(file)]) == 0
@@ -271,6 +270,15 @@ def test_local_source_keeps_training_and_eval_with_the_other_seeds(
     assert "local_seeds/coin@0 failed: RuntimeError: [redacted]" in output.err
     assert "fixture-sensitive-value" not in output.err
     assert "4 played" in output.out
+    assert shlex.split(output.out.splitlines()[-1]) == [
+        "report:",
+        "etude",
+        "report",
+        str(file),
+        "--source",
+        records.as_uri(),
+        "--open",
+    ]
     assert (records / "local_seeds/coin@0/run.json").is_file()
     assert (records / "local_seeds/coin@1/run.json").is_file()
     assert not (records / "reports/local_seeds.html").exists()
@@ -698,8 +706,15 @@ def test_run_streams_and_waits_for_a_second_rental_after_delayed_cleanup(
         return
     assert output.count("attached/base@0 | log of ") == 1
     assert "eval duel: 1 new, 0 running, 0 failed, running attached/evals-" in output
-    assert "report: " not in output
-    assert output.splitlines()[-1].startswith("View reports on a configured Etude Server.")
+    assert shlex.split(output.splitlines()[-1]) == [
+        "report:",
+        "etude",
+        "report",
+        Path(args[0]).name,
+        "--source",
+        str(root),
+        "--open",
+    ]
     assert "rented machines deleted" in output
     assert not (root / "reports/attached.html").exists()
     if mode == "refused-seed":
