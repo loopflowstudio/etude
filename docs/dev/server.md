@@ -131,7 +131,7 @@ The server retains the submitted bytes and validates the fields it understands.
 | `POST /api/experiments` | Issuer-authorized `ExperimentDeclaration` JSON, up to 32 MiB. The signed body names the experiment. |
 | `POST /api/files` | Bounded binary run files, including `run.json`, outcomes, sealed metrics, checkpoint descriptors and evaluation Parquet tables and indexes. Headers give the run-relative key, SHA256 and modification time. |
 | `POST /api/machines/join` | `MachineJoinRequest` JSON up to 64 KiB, authorized by `Authorization: Bearer etudejoin_…`. Burns the one-time token and returns `MachineCredential` (with `Cache-Control: no-store`) containing the resolved machine name and a minted `machine`-scoped issuer key. |
-| `PUT /api/machines/{name}` | `MachineHeartbeat` JSON, up to 64 KiB, with labels, hardware and an optional clean-stop marker. |
+| `PUT /api/machines/{name}` | `MachineHeartbeat` JSON, up to 64 KiB, with labels, hardware, optional outbound `telemetry` utilization and an optional clean-stop marker. |
 
 A one-time join token is `"etudejoin_" + base64url(os.urandom(48))` (384 bits);
 Postgres stores only `"sha384:" + sha384(raw).hexdigest()` in `join_tokens` with
@@ -226,7 +226,7 @@ Hosted reports stage Parquet from Postgres for sandboxed DuckDB reads.
 | `run_charts` | Projected training series |
 | `experiments` | Latest issuer-authorized report and wanted tournaments per experiment, with capture time and owner |
 | `reports` | Cached HTML, evaluation card chart and input revisions |
-| `machines` | Each joined machine's latest labels, hardware, join, heartbeat and end times |
+| `machines` | Each joined machine's latest labels, hardware, optional `telemetry`, join, heartbeat and end times |
 
 `http.py` owns the routes, `store.py` owns ingest and snapshots, `pages.py`
 renders the live UI, `keys.py` owns key wrapping and join tokens, `postgres.py`
@@ -300,6 +300,29 @@ directly:
 | `/runs/UID?observe=1` | Push/progress ages and the version of the run shown in the tab |
 | `/reports/status` | The reports index rows |
 | `/machines/status` or `/machines?observe=1` | The Machines table and experiment rail |
+
+## Public read-only mode
+
+Start the server with `etude server run --public` (or `ETUDE_SERVER_PUBLIC=1`) to
+serve public experiments, cached reports, and leaderboards behind a CDN with zero
+provider keys on the server host:
+
+- `/machines` and `/machines/status` return `404`, and the navigation rail omits
+  Machines. Machine hostnames and outbound telemetry are never rendered in public
+  HTML or JSON.
+- Raw console tabs (`?tab=console`) return `404`, and run overviews omit retained
+  console tails.
+- Browser `POST /experiments/<name>/report` requests return `403 server_public_read_only`.
+- `GET /experiments/<name>/report` reads only pre-built HTML cached in Postgres
+  (`reports`), strips the refresh control, and never triggers a synchronous DuckDB
+  build.
+- Successful public `GET` views send `Cache-Control: public, max-age=30, stale-while-revalidate=300`
+  (while `/healthz`, error responses, and uncached waiting pages stay `no-store`).
+- `GET /api/public/experiments` and `GET /api/public/experiments/<name>/leaderboard`
+  serve CORS-enabled JSON (`Access-Control-Allow-Origin: *`) directly from committed
+  Postgres snapshots for static frontends.
+- Grant-authenticated `/api/*` ingest routes continue to require valid HMAC-SHA384
+  bearer tokens.
 
 ## Deferred
 

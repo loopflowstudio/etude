@@ -2,6 +2,64 @@
 
 These notes help existing Etude users upgrade their experiments to the next release.
 
+## Open-invite ladders, external entrants, public server mode, and checkpoint publishing
+
+```python
+import etude
+from etude.eval.ladder import drain_ladder
+from etude.eval.records import (
+    AdaptivePairing,
+    Entrant,
+    EntrantMetadata,
+    Ladder,
+    Panel,
+    PinnedArtifact,
+    Qualifying,
+    ResourceLimits,
+    UvRuntime,
+)
+from etude.eval.sandbox import open_entrants
+from etude.publish import publish_checkpoint
+from etude.report import BradleyTerry, Leaderboard, Report
+```
+
+```sh
+# Publish a milestone checkpoint to Hugging Face Hub and get a commit-pinned artifact
+uv run etude publish checkpoint weights.safetensors --to hf://org/repo/v4.safetensors --json
+
+# Run a read-only public research portal behind a CDN (no /machines, console tails, or POST rebuilds)
+uv run --extra server etude server run --public
+```
+
+- **Sandboxed external entrants (`Entrant`).** Seat external Python or container
+  entrants alongside checkpoints and code baselines using `UvRuntime` or
+  `ContainerRuntime` (`--network=none --read-only`), pinned `hf://owner/repo@rev/path`
+  weights verified in `etude.cache`, and length-prefixed Unix-socket RPC via
+  `open_entrants(match)`. Entrant identities hash only execution inputs, never
+  display metadata or mirror URLs.
+- **Open-invite ladders (`Ladder`, `Qualifying`, `Panel`, `Leaderboard`).**
+  Declare public, semi-private, or committed private panels with `Panel`,
+  qualifying gates with `Qualifying`, and anchor-first / Swiss adaptive pairing
+  with `AdaptivePairing`. Drain pending work explicitly via `drain_ladder(...)`
+  (zero automated compute spend), compute seat-aware regularized Bradley-Terry
+  Elo ratings with whole-block bootstrap 95% intervals via `fit_bradley_terry`,
+  and render them in reports with `Leaderboard(tournament=..., rating=BradleyTerry(...))`
+  or CLI `etude ladder standings` and `etude entrant verify`.
+- **Read-only `--public` Etude Server and public JSON API.** `etude server run --public`
+  (or `ETUDE_SERVER_PUBLIC=1`) serves CDN-cacheable `GET` views and JSON at
+  `GET /api/public/experiments` and `GET /api/public/experiments/<name>/leaderboard`
+  strictly from committed Postgres snapshots. It hides `/machines`, machine
+  hostnames, and raw console tails, refuses browser `POST` report rebuilds with
+  `403`, and never triggers synchronous DuckDB rebuilds on anonymous `GET`s.
+- **Outbound machine telemetry.** `etude machine join` attaches optional CPU
+  load, RAM, and GPU/VRAM utilization (`Telemetry`) to outbound `MachineHeartbeat`
+  updates, stored via the additive `machine_telemetry` Postgres migration and
+  shown on private `/machines` without opening any inbound metrics port.
+- **Checkpoint publishing (`publish_checkpoint`, `etude publish checkpoint`).**
+  Uploads immutable weights (plus optional `.etude.json` provenance cards) to
+  `hf://` (regular or LFS Hub Commit API over TLS 1.3), `r2://`, `s3://`, or
+  `file://`, returning a commit-pinned `PinnedArtifact`.
+
 ## Unified TLS 1.3 S3/R2 storage without boto3
 
 ```sh
