@@ -15,7 +15,9 @@ import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from hashlib import sha384
 from html import escape
 from http.client import HTTPConnection
@@ -37,8 +39,8 @@ from etude.experiment_declaration import ExperimentDeclaration
 from etude.home import CONTROLLER_FILE, home
 from etude.launch import remote_controller
 from etude.launch.executor import Executor, ProviderService
-from etude.launch.provisioner.machines import OwnedMachine
-from etude.launch.records import Pool
+from etude.launch.provisioner.machines import OwnedMachine, Safeguards
+from etude.launch.records import OnDemand, Pool, Provider, Storage
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import MachineHeartbeat, MachineReply
 from etude.push import (
@@ -68,6 +70,7 @@ from etude.server.keys import (
 )
 from etude.server.schema import _migrations, head
 from etude.spec import Job
+from tests.launch.fake import L4, Clock, FakeService
 from tests.test_server import (
     _DECLARATION,
     KEY,
@@ -907,28 +910,42 @@ def test_shared_hardware_probe_reports_cuda_inventory(monkeypatch: pytest.Monkey
     assert hardware.detect_accelerator() == "CUDA_VISIBLE_DEVICES hides GPUs"
 
 
+@dataclass(frozen=True)
+class _JoinedPool:
+    """One pool's scheduler, its host, a rental service it may also use, and the database."""
+
+    scheduler: Scheduler
+    host: join._Host
+    rentals: FakeService
+    db: psycopg.Connection
+    heartbeat: Callable[[], None]
+
+    def step(self) -> None:
+        """One scheduler pass, as `etude server provisioner` runs it, and one heartbeat."""
+        self.scheduler.tick()
+        self.heartbeat()
+
+
 @contextmanager
 def _joined_pool(
     postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> Iterator[tuple[Scheduler, Callable[[], None], psycopg.Connection]]:
-    """A one-machine pool whose host joined with a token, and a step of the whole system.
-
-    The step is one scheduler pass, as `etude server provisioner` runs it, and
-    one heartbeat, as `etude machine join` sends it.
-    """
+) -> Iterator[_JoinedPool]:
+    """A one-machine pool whose host joined with a token, seen once before anything is queued."""
     with _live_server(postgres) as url, psycopg.connect(postgres, autocommit=True) as db:
         # The joined host strips this before running work.
         monkeypatch.setenv("ETUDE_SERVER_URL", url)
         monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
         keyring = configured_encryption_keyring(postgres)
         journal = PostgresJournal(db, lambda: keyring)
+        rentals = FakeService(Clock())
         scheduler = Scheduler(
             PostgresLauncherStore(db, owner="fixture"),
             {
                 "joined": ProviderService(
                     lambda machine: Executor(OwnedMachine(), journal, journal),
                     startup_seconds=0,
-                )
+                ),
+                "runpod": ProviderService(lambda demand: rentals, Safeguards(), startup_seconds=0),
             },
             sign_run=lambda run: ServerSigner(url, run_issuer(db, keyring, str(run.uid))),
         )
@@ -940,18 +957,13 @@ def _joined_pool(
         signer = ServerSigner(url, IssuerKey.parse(member.key))
         host = join._Host(signer, member.name, tmp_path / "machine")
 
-        def step() -> None:
-            scheduler.tick()
-            heartbeat = MachineHeartbeat(hardware=_HARDWARE, sessions=host.reports())
-            body = heartbeat.model_dump_json().encode()
-            host.apply(
-                MachineReply.model_validate_json(
-                    put_heartbeat(signer, member.name, body, seconds=5)
-                )
-            )
+        def heartbeat() -> None:
+            sent = MachineHeartbeat(hardware=_HARDWARE, sessions=host.reports())
+            reply = put_heartbeat(signer, member.name, sent.model_dump_json().encode(), seconds=5)
+            host.apply(MachineReply.model_validate_json(reply))
 
-        step()  # the host is seen before anything is queued
-        yield scheduler, step, db
+        heartbeat()
+        yield _JoinedPool(scheduler, host, rentals, db, heartbeat)
 
 
 def _until(step: Callable[[], None], done: Callable[[], bool]) -> None:
@@ -965,7 +977,8 @@ def _until(step: Callable[[], None], done: Callable[[], bool]) -> None:
 def test_joined_machine_runs_pool_work_without_server_credentials(
     postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    with _joined_pool(postgres, tmp_path, monkeypatch) as (scheduler, step, db):
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        scheduler, step, db = pool.scheduler, pool.step, pool.db
         command = 'test -z "$ETUDE_SERVER_URL" && echo clean'
         (run,) = scheduler.queue(Job(command=command, max_hours=1, experiment="demo"), "mini")
         _until(step, lambda: scheduler.read(run).done)
@@ -982,7 +995,8 @@ def test_joined_machine_runs_pool_work_without_server_credentials(
 def test_cancelling_a_joined_run_stops_its_worker(
     postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    with _joined_pool(postgres, tmp_path, monkeypatch) as (scheduler, step, _):
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        scheduler, step = pool.scheduler, pool.step
         (run,) = scheduler.queue(Job(command="sleep 60", max_hours=1, experiment="demo"), "mini")
         _until(step, lambda: scheduler.read(run).phase == "running")
         scheduler.cancel(run)
@@ -993,7 +1007,8 @@ def test_cancelling_a_joined_run_stops_its_worker(
 def test_a_machine_turned_off_or_gone_quiet_takes_no_work(
     postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    with _joined_pool(postgres, tmp_path, monkeypatch) as (scheduler, step, db):
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        scheduler, step, db = pool.scheduler, pool.step, pool.db
         db.execute("UPDATE machines SET off=true")
         (run,) = scheduler.queue(Job(command="true", max_hours=1, experiment="demo"), "mini")
         step()
@@ -1003,6 +1018,59 @@ def test_a_machine_turned_off_or_gone_quiet_takes_no_work(
         assert scheduler.read(run).phase == "queued"
         _until(step, lambda: scheduler.read(run).done)
         assert scheduler.read(run).outcome == "succeeded"
+
+
+def test_a_run_that_may_rent_takes_a_free_joined_machine_first(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        scheduler = pool.scheduler
+        scheduler.add_storage(
+            Storage(name="bucket", provider="s3", bucket="b", prefix="p", region="us-west-2")
+        )
+        scheduler.set_provider(Provider(name="fake", kind="runpod", registry="", storage="bucket"))
+        scheduler.add_ondemand(OnDemand(name="l4", template=L4, max_machines=1))
+        job = Job(command="true", max_hours=1, max_usd=Decimal(5), experiment="demo")
+        (run,) = scheduler.queue(job, "mini", rent="l4")
+        _until(pool.step, lambda: scheduler.read(run).done)
+        assert scheduler.read(run).outcome == "succeeded"
+        assert [a.machine for a in scheduler.attempts(run)] == ["mini-host"]
+        assert pool.rentals.creates == 0 and pool.rentals.offers == 0
+
+
+def test_a_cancelled_run_whose_host_goes_silent_settles_cancelled(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        scheduler = pool.scheduler
+        # Short enough that the orphaned worker ends with the test.
+        job = Job(command="sleep 3", max_hours=1, experiment="demo")
+        (run,) = scheduler.queue(job, "mini")
+        _until(pool.step, lambda: scheduler.read(run).phase == "running")
+        scheduler.cancel(run)
+        pool.db.execute("UPDATE sessions SET reported_at=now() - interval '3 minutes'")
+        _until(scheduler.tick, lambda: scheduler.read(run).done)
+        assert scheduler.read(run).outcome == "cancelled"
+
+
+def test_a_job_that_ends_while_the_server_is_unreachable_reports_its_exit(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        scheduler = pool.scheduler
+        (run,) = scheduler.queue(Job(command="sleep 1", max_hours=1, experiment="demo"), "mini")
+        _until(pool.step, lambda: scheduler.read(run).phase == "running")
+
+        def exited() -> bool:
+            reports = pool.host.reports().values()
+            return any(p.outcome for r in reports for p in r.observation.progress)
+
+        # No heartbeat reaches the server; the provisioner keeps passing.
+        _until(scheduler.tick, exited)
+        assert not scheduler.read(run).done
+        _until(pool.step, lambda: scheduler.read(run).done)
+        assert scheduler.read(run).outcome == "succeeded"
+        assert len(scheduler.attempts(run)) == 1
 
 
 def test_join_token_binds_only_an_existing_pool(postgres: str) -> None:
