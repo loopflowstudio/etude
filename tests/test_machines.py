@@ -105,7 +105,7 @@ from etude.server.provisioner import rent_requested, run_provisioner
 from etude.server.schema import _migrations, head
 from etude.spec import Job, RunRequest, Runtime, Until
 from tests.launch.counting import query_plan
-from tests.launch.fake import L4, Clock, FakeService
+from tests.launch.fake import L4, Clock, FakeService, set_ceiling, submit
 from tests.launch.test_runpod_machines import Storage as BucketFixture
 from tests.served import HARDWARE, KEY, JoinedHost, join_host, live_server
 from tests.test_control_plane import _browser_ask
@@ -999,7 +999,7 @@ def test_joined_machine_runs_pool_work_without_server_credentials(
     with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
         scheduler, step, db = pool.scheduler, pool.step, pool.db
         command = 'test -z "$ETUDE_SERVER_URL" && echo clean'
-        (run,) = scheduler.queue(Job(command=command, max_hours=1, experiment="demo"), "mini")
+        (run,) = submit(scheduler, Job(command=command, max_hours=1, experiment="demo"), "mini")
         _until(step, lambda: scheduler.read(run).done)
         assert scheduler.read(run).outcome == "succeeded"
         (attempt,) = scheduler.attempts(run)
@@ -1021,7 +1021,7 @@ def test_joined_console_follows_retained_positions_and_only_closes_on_final_outp
     postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
-        (run,) = pool.scheduler.queue(Job(command="true", max_hours=1, experiment="demo"), "mini")
+        (run,) = submit(pool.scheduler, Job(command="true", max_hours=1, experiment="demo"), "mini")
         pool.scheduler.tick()
         beat = MachineHeartbeat(hardware=HARDWARE).model_dump_json().encode()
         reply = put_heartbeat(pool.joined.signer, "mini-host", beat, seconds=5)
@@ -1090,7 +1090,7 @@ def test_cancelling_a_joined_run_stops_its_worker(
 ) -> None:
     with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
         scheduler, step = pool.scheduler, pool.step
-        (run,) = scheduler.queue(Job(command="sleep 60", max_hours=1, experiment="demo"), "mini")
+        (run,) = submit(scheduler, Job(command="sleep 60", max_hours=1, experiment="demo"), "mini")
         _until(step, lambda: scheduler.read(run).phase == "running")
         scheduler.cancel(run)
         _until(step, lambda: scheduler.read(run).done)
@@ -1105,7 +1105,7 @@ def test_joined_host_retries_a_stop_note_on_the_next_heartbeat(
 ) -> None:
     with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
         scheduler = pool.scheduler
-        (run,) = scheduler.queue(Job(command="sleep 30", max_hours=1, experiment="demo"), "mini")
+        (run,) = submit(scheduler, Job(command="sleep 30", max_hours=1, experiment="demo"), "mini")
         _until(pool.step, lambda: scheduler.read(run).phase == "running")
         (attempt,) = scheduler.attempts(run)
         stop = tmp_path / "machine" / "sessions" / attempt.session / "stop" / attempt.id
@@ -1168,7 +1168,7 @@ def test_a_machine_turned_off_or_gone_quiet_takes_no_work(
     with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
         scheduler, step, db = pool.scheduler, pool.step, pool.db
         db.execute("UPDATE machines SET off=true")
-        (run,) = scheduler.queue(Job(command="true", max_hours=1, experiment="demo"), "mini")
+        (run,) = submit(scheduler, Job(command="true", max_hours=1, experiment="demo"), "mini")
         step()
         assert scheduler.read(run).phase == "queued"
         db.execute("UPDATE machines SET off=false, seen_at=now() - interval '3 minutes'")
@@ -1189,7 +1189,7 @@ def test_a_run_that_may_rent_takes_a_free_joined_machine_first(
         scheduler.set_provider(Provider(name="fake", kind="runpod", registry="", storage="bucket"))
         scheduler.add_ondemand(OnDemand(name="l4", template=L4, max_machines=1))
         job = Job(command="true", max_hours=1, max_usd=Decimal(5), experiment="demo")
-        (run,) = scheduler.queue(job, "mini", rent="l4")
+        (run,) = submit(scheduler, job, "mini", rent="l4")
         _until(pool.step, lambda: scheduler.read(run).done)
         assert scheduler.read(run).outcome == "succeeded"
         assert [a.machine for a in scheduler.attempts(run)] == ["mini-host"]
@@ -1207,11 +1207,9 @@ def test_a_cuda_job_waits_for_a_joined_machine_that_reported_cuda(
             experiment="demo",
             runtime=Runtime(python="python3", cuda="12.4"),
         )
-        (run,) = scheduler.queue(cuda, "mini")
+        (run,) = submit(scheduler, cuda, "mini")
         scheduler.tick()
         assert scheduler.read(run).reason == "waiting for mini: no free machine with CUDA"
-        with pytest.raises(LauncherError, match="no free machine with CUDA"):
-            scheduler.launch(cuda.model_copy(update={"name": "now"}), "mini")
         pool.db.execute("""UPDATE machines SET hardware = hardware || '{"accelerator": "cuda"}'""")
         scheduler.tick()
         assert [a.machine for a in scheduler.attempts(run)] == ["mini-host"]
@@ -1224,7 +1222,7 @@ def test_a_cancelled_run_whose_host_goes_silent_settles_cancelled(
         scheduler = pool.scheduler
         # Short enough that the orphaned worker ends with the test.
         job = Job(command="sleep 3", max_hours=1, experiment="demo")
-        (run,) = scheduler.queue(job, "mini")
+        (run,) = submit(scheduler, job, "mini")
         _until(pool.step, lambda: scheduler.read(run).phase == "running")
         scheduler.cancel(run)
         pool.db.execute("UPDATE sessions SET reported_at=now() - interval '3 minutes'")
@@ -1237,7 +1235,7 @@ def test_a_job_that_ends_while_the_server_is_unreachable_reports_its_exit(
 ) -> None:
     with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
         scheduler = pool.scheduler
-        (run,) = scheduler.queue(Job(command="sleep 1", max_hours=1, experiment="demo"), "mini")
+        (run,) = submit(scheduler, Job(command="sleep 1", max_hours=1, experiment="demo"), "mini")
         _until(pool.step, lambda: scheduler.read(run).phase == "running")
 
         def exited() -> bool:
@@ -1258,7 +1256,7 @@ def test_machine_off_keeps_new_work_away_until_it_is_on(
     with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
         scheduler = pool.scheduler
         assert main(["machine", "off", "mini-host"]) == 0
-        (run,) = scheduler.queue(Job(command="true", max_hours=1, experiment="demo"), "mini")
+        (run,) = submit(scheduler, Job(command="true", max_hours=1, experiment="demo"), "mini")
         pool.step()
         assert scheduler.read(run).phase == "queued"
         page = _get(pool.url + "/machines")
@@ -1439,7 +1437,7 @@ def test_only_a_pinned_join_can_replace_a_machine_with_open_work(
     postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
-        pool.scheduler.queue(Job(command="true", max_hours=1, experiment="demo"), "mini")
+        submit(pool.scheduler, Job(command="true", max_hours=1, experiment="demo"), "mini")
         pool.scheduler.tick()
         name = "mini-host"
         heartbeat = MachineHeartbeat(hardware=HARDWARE).model_dump_json().encode()
@@ -1480,7 +1478,7 @@ def test_active_joined_dispatch_survives_encryption_key_rotation(
     postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
-        (run,) = pool.scheduler.queue(Job(command="true", max_hours=1, experiment="demo"), "mini")
+        (run,) = submit(pool.scheduler, Job(command="true", max_hours=1, experiment="demo"), "mini")
         pool.scheduler.tick()
         (attempt,) = pool.scheduler.attempts(run)
         identity = pool.joined.signer.key
@@ -1611,16 +1609,21 @@ def test_thin_client_launches_cancels_waits_and_reads_limits(
             "GET /api/limits",
         ]
 
-        _until(pool.step, lambda: pool.scheduler.read(run).done)
+        _until(
+            pool.step,
+            lambda: (
+                pool.scheduler.read(run).done and not pool.scheduler._store.unsettled_sessions()
+            ),
+        )
         requests.clear()
-        assert [status.outcome for status in client.wait(run, waiting)] == [
+        assert [status.outcome for status in client.wait(run, waiting, timeout=0)] == [
             "succeeded",
             "cancelled",
         ]
-        assert client.wait() == [] and requests == ["GET /api/runs", "GET /api/runs"]
+        assert client.wait(timeout=0) == [] and requests == ["GET /api/runs", "GET /api/runs"]
         with pytest.raises(TimeoutError, match="runs still running"):
             (later,) = client.launch(greet.model_copy(update={"name": "again"}), "mini")
-            client.wait(later, every=0.01, timeout=0.05)
+            client.wait(later, timeout=0)
         with pytest.raises(LauncherError, match="one experiment"):
             client.launch([greet, greet.model_copy(update={"experiment": "other"})], "mini")
 
@@ -1881,7 +1884,7 @@ def test_thin_continue_reads_its_parent_and_queues_its_child_through_etude_serve
             experiment="demo",
             clocks=[RecordClock(name="steps", kind="step", meaning="steps")],
             run=parent.rsplit("/", 1)[-1],
-            uid=pool.scheduler.record(parent).uid,
+            uid=pool.scheduler._store.run(parent).uid,
             directory=tmp_path / "records",
         )
         tracked.checkpoint(weights, steps=3)
@@ -1902,7 +1905,7 @@ def test_thin_continue_reads_its_parent_and_queues_its_child_through_etude_serve
         argv = ["continue", "--run", parent, "--until", "steps=7", "--source", source]
         assert main(argv) == 0
         child = capsys.readouterr().out.split()[0]
-        record = pool.scheduler.record(child)
+        record = pool.scheduler._store.run(child)
         assert str(record.launch.spec.until) == "steps=7" and record.launch.pool == "mini"
         named = quote(parent, safe="")
         assert requests == [
@@ -1930,7 +1933,7 @@ def test_thin_gpu_launches_through_a_stored_ondemand_from_one_status_read(
         offer = Offer(available=True, hardware=None, usd_per_hour=Decimal("0.5"))
         store = PostgresLauncherStore(pool.db, owner="fixture")
         assert store.record_ondemand_offer(demand, offer, datetime.now(UTC))
-        pool.scheduler.set_limit("demo", Decimal("5"))
+        set_ceiling(pool.scheduler, "demo", Decimal("5"))
         job = Job(command="true", max_hours=1, max_usd=Decimal(1), experiment="demo", name="g")
         runs = [RunRequest(job=job, seed=0)]
 
@@ -1950,7 +1953,7 @@ def test_thin_gpu_launches_through_a_stored_ondemand_from_one_status_read(
         (run,) = rental.submit(runs)
         assert "runpod  NVIDIA L4  $0.5/hour  rentable now" in capsys.readouterr().out
         # The launch names the stored on-demand; the provisioner rents, never this computer.
-        assert pool.scheduler.record(run).launch.rent == "l4"
+        assert pool.scheduler._store.run(run).launch.rent == "l4"
         assert pool.rentals.creates == 0
 
         # Nothing stored rents an H100: the one read is all it asks, and it says what to add.

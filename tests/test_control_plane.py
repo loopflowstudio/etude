@@ -62,7 +62,7 @@ from etude.server.keys import (
 from etude.server.schema import _migrations, head
 from etude.server.secrets import read_secret
 from etude.spec import Job, RunRequest
-from tests.launch.fake import L4, Clock, FakeService
+from tests.launch.fake import L4, Clock, FakeService, submit
 from tests.postgres import fresh_database
 from tests.served import live_server
 from tests.test_server import _dump_postgres, _get
@@ -95,8 +95,8 @@ def test_shared_scheduler_recovers_a_lost_create_and_settles_the_rental(
     scheduler.set_provider(Provider(name="fake", kind="runpod", registry="", storage="test"))
     scheduler.add_ondemand(OnDemand(name="l4", template=L4, max_machines=1))
     job = Job(command="train", max_hours=1, max_usd=Decimal(5), experiment="demo")
-    (run,) = scheduler.queue(job, rent="l4")
-    assert launcher_store.run(run).launch.spec == job
+    (run,) = submit(scheduler, job, rent="l4")
+    assert launcher_store.run(run).launch.spec == job.model_copy(update={"revision": "HEAD"})
     assert scheduler.read(run).phase == "queued"
 
     scheduler.tick()

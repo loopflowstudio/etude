@@ -23,7 +23,7 @@ from etude.spec import Job
 from etude.storage import DirectoryStorage, Storage, storage_from_uri
 from etude.storage_timeout import StorageUnavailable
 from tests.launch.counting import Counting
-from tests.launch.fake import L4, Bench, bench
+from tests.launch.fake import L4, Bench, bench, set_ceiling, submit
 from tests.launch.test_source import git
 from tests.postgres import fresh_database
 from tests.served import operating, served
@@ -713,11 +713,11 @@ def test_configured_rental_uses_its_own_storage_and_leaves_a_stored_limit(
         lambda uri, *, region=None: records[uri, region],
     )
     monkeypatch.setenv("ETUDE_STORAGE", "r2://unrelated/bucket")
-    ceiling = b.scheduler.set_limit("attached", Decimal(1))
+    ceiling = set_ceiling(b.scheduler, "attached", Decimal(1))
     command = ["run", *args[:-2]]
     assert main([*command, "--quote"]) == 0
     assert "would launch" in capsys.readouterr().out
-    assert b.scheduler.limit("attached") == ceiling
+    assert b.store.measured_limits(b.clock(), "attached").limits[0] == ceiling
     assert main([*command, "--detach"]) == 75
     (reattach,) = [
         line.removeprefix("continue with ")
@@ -725,7 +725,7 @@ def test_configured_rental_uses_its_own_storage_and_leaves_a_stored_limit(
         if line.startswith("continue with ")
     ]
     assert shlex.split(reattach) == ["etude", *command]
-    assert (limit := b.scheduler.limit("attached")) is not None
+    assert (limit := b.store.measured_limits(b.clock(), "attached").limits[0]) is not None
     assert limit.max_usd == limit.committed_usd == 1
     assert limit.set_at == ceiling.set_at
     assert b.service.creates == 0
@@ -768,7 +768,7 @@ def test_run_streams_and_waits_for_a_second_rental_after_delayed_cleanup(
             work = next(
                 w for w, _ in b.service.sessions[session].work() if w.attempt == progress.attempt
             )
-            record = b.scheduler.record(work.run)
+            record = b.scheduler._store.run(work.run)
             if record.launch.spec.name == "base":
                 with open_run(
                     experiment="attached",
@@ -828,7 +828,7 @@ def test_cli_shows_subcent_spend_when_a_late_finish_revises_the_estimate(
     Path(args[0]).write_text(TRAINING)
     b.service.seconds = 18
     b.service.finish_seconds = 24
-    b.scheduler.set_limit("attached", Decimal(1))
+    set_ceiling(b.scheduler, "attached", Decimal(1))
     assert main(["launch", *args]) == 0
     b.run(0)
     b.run(1)
@@ -893,8 +893,10 @@ def test_run_waits_for_a_rental_occupied_by_another_experiment(
     b, args = rental
     Path(args[0]).write_text(TRAINING)
     b.service.seconds = 15
-    (other,) = b.scheduler.queue(
-        Job(command="true", experiment="other", max_hours=1, max_usd=Decimal(1)), rent="l4"
+    (other,) = submit(
+        b.scheduler,
+        Job(command="true", experiment="other", max_hours=1, max_usd=Decimal(1)),
+        rent="l4",
     )
     assert main(["launch", *args]) == 0
     capsys.readouterr()
@@ -915,7 +917,7 @@ def test_run_waits_for_a_busy_pool_when_the_rental_fallback_is_disabled(
     Path(args[0]).write_text(TRAINING)
     b.join("shared")
     b.scheduler.set_ondemand_max("l4", 0)
-    b.scheduler.queue(Job(command="true", experiment="other", max_hours=1), pool="shared")
+    submit(b.scheduler, Job(command="true", experiment="other", max_hours=1), pool="shared")
     b.run(0)
     args.extend(("--pool", "shared"))
     assert main(["launch", *args]) == 0
@@ -1398,7 +1400,7 @@ def test_gpu_quote_and_run_use_cached_offers_and_leave_config_intact(
         )
     assert b.scheduler.standing("attached") == ()
 
-    b.scheduler.set_limit("attached", Decimal(2))
+    set_ceiling(b.scheduler, "attached", Decimal(2))
     assert main([*command, "--detach"]) == 75
     (queued,) = b.scheduler.standing("attached")
     assert queued.record.launch.rent == "l4" and b.service.creates == 0

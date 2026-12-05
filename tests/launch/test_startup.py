@@ -10,7 +10,6 @@ from pydantic import ValidationError
 
 from etude.launch import client
 from etude.launch.environment import install, startup_timeout
-from etude.launch.errors import LaunchError
 from etude.launch.logging import Console
 from etude.launch.provisioner.providers import startup
 from etude.launch.provisioner.providers.package import program_archive
@@ -18,7 +17,7 @@ from etude.launch.provisioner.providers.runpod import machines
 from etude.launch.records import Pool
 from etude.launch.schemas import Observation
 from etude.spec import Job
-from tests.launch.fake import bench, open_store
+from tests.launch.fake import bench, open_store, submit
 from tests.launch.test_runpod_machines import cloud
 from tests.served import operating
 
@@ -126,7 +125,6 @@ def test_delayed_preparation_cannot_create_after_authority_or_startup_expires(
     monkeypatch.setattr(startup, "program_archive", prepare)
     monkeypatch.setattr(machines, "datetime", Clock)
     monkeypatch.setattr(b.scheduler, "_clock", Clock.now)
-    with pytest.raises(LaunchError):
-        b.scheduler.launch(Job(command="true", max_hours=1, max_usd=Decimal(1)), rent="l4")
+    submit(b.scheduler, Job(command="true", max_hours=1, max_usd=Decimal(1)), rent="l4", place=True)
     assert elapsed == elapsed_seconds
     assert b.provider.creates == 0

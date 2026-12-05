@@ -42,6 +42,7 @@ from tests.eval.arithmetic import checkpoint
 from tests.eval.games import play
 from tests.experiments import authored
 from tests.launch.counting import job_text
+from tests.launch.fake import submit
 from tests.launch.tasks import Command, train_command
 from tests.launch.test_runpod_machines import cloud
 from tests.served import Served
@@ -486,7 +487,7 @@ def arena(config: ArenaConfig) -> Benchmark:
     assert {each.key for each in job.plain().inputs} == {
         "checkpoints/updates-100" + ("/" + name if name else "") for name in members
     }
-    (run,) = c.scheduler.launch(executable, rent="l4")
+    (run,) = submit(c.scheduler, executable, rent="l4", place=True)
     (status,) = c.scheduler.wait(run, every=0.05, timeout=60)
     assert status.outcome == "succeeded", job_text(c.scheduler.logs(refresh=True, run=run))
     assert c.provider.creates == 1

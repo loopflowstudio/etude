@@ -17,7 +17,6 @@ Every time is timezone-aware UTC.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import ROUND_FLOOR, Decimal
@@ -900,13 +899,6 @@ class Launch(Record):
     def lease_live(self, at: datetime) -> bool:
         return self.pending and self.expires_at is not None and self.expires_at > at
 
-    def addressed(self, runs: Sequence[RunRequest]) -> tuple[RunRequest, ...]:
-        """Give the original requests their retained run addresses."""
-        return tuple(
-            run.model_copy(update={"id": request.run})
-            for run, request in zip(runs, self.requests, strict=True)
-        )
-
 
 class Diagnostic(Record):
     id: str
@@ -1074,11 +1066,3 @@ class RunObservation(Record):
     @property
     def finishing(self) -> bool:
         return any(run.status.rental_ended is False for run in self.runs)
-
-
-def group_standing(runs: Sequence[Standing]) -> dict[str, list[Standing]]:
-    """Group a launcher snapshot by experiment label, preserving run order."""
-    groups: dict[str, list[Standing]] = {}
-    for run in runs:
-        groups.setdefault(run.record.experiment, []).append(run)
-    return groups

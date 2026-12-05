@@ -13,7 +13,7 @@ from etude.launch.client import standing, wait
 from etude.spec import RunRequest, Runtime, Until
 from etude.train.read import read
 from tests.launch.counting import Counting, query_plan
-from tests.launch.fake import bench
+from tests.launch.fake import bench, submit
 from tests.launch.tasks import Command, train_command
 from tests.launch.test_scheduler import job
 from tests.launch.test_source import git
@@ -23,17 +23,17 @@ from tests.served import operating, served
 def test_resume_retains_allocations_and_uses_only_remaining_hours(tmp_path: Path) -> None:
     b = bench()
     spec = job(until=Until(clock="steps", value=10), config='{"lr": 0.1}')
-    (identity,) = b.scheduler.launch(RunRequest(job=spec, seed=7), rent="l4")
+    (identity,) = submit(b.scheduler, RunRequest(job=spec, seed=7), rent="l4", place=True)
     b.run(601)
     first = b.scheduler.attempts(identity)[0]
     assert first.outcome == "succeeded"
-    original_job = b.scheduler.record(identity).job
+    original_job = b.scheduler._store.run(identity).job
     changed = spec.model_copy(update={"until": Until(clock="steps", value=20)})
     request = RunRequest(job=changed, seed=7, id=identity, resume=True)
-    assert b.scheduler.launch(request, rent="l4")[0] == identity
+    assert submit(b.scheduler, request, rent="l4", place=True)[0] == identity
     second = b.scheduler.attempts(identity)[1]
     assert second.number == 2 and second.limit_seconds == 3000
-    assert b.scheduler.record(identity).job == original_job
+    assert b.scheduler._store.run(identity).job == original_job
     assert b.scheduler.attempts(identity)[0] == first
     b.run(601)
     seen = b.scheduler.read(identity)
@@ -47,9 +47,9 @@ def test_refused_resume_preserves_finished_run_and_has_no_external_effects(
 ) -> None:
     b = bench()
     spec = job(until=Until(clock="steps", value=10), config='{"lr": 0.1}')
-    (identity,) = b.scheduler.launch(RunRequest(job=spec, seed=7), rent="l4")
+    (identity,) = submit(b.scheduler, RunRequest(job=spec, seed=7), rent="l4", place=True)
     b.run(601)
-    prior = b.scheduler.record(identity)
+    prior = b.scheduler._store.run(identity)
     attempts = b.scheduler.attempts(identity)
     changed = spec.model_copy(update={"until": Until(clock="steps", value=20)})
     changes: dict[str, dict[str, object]] = {
@@ -68,12 +68,12 @@ def test_refused_resume_preserves_finished_run_and_has_no_external_effects(
     )
     counts = Counting(b.store, b.service)
     with counts.record(), pytest.raises(LauncherError) as error:
-        b.scheduler.launch(request, rent="l4")
+        submit(b.scheduler, request, rent="l4", place=True)
     observed = counts.snapshot()
     assert (observed.provider, observed.bucket, observed.ssh, observed.git) == (0, 0, 0, 0)
     if change == "config":
         assert "lr was" in str(error.value)
-    assert b.scheduler.record(identity) == prior
+    assert b.scheduler._store.run(identity) == prior
     assert b.scheduler.attempts(identity) == attempts
     assert b.scheduler.read(identity).outcome == "succeeded"
 
@@ -81,9 +81,14 @@ def test_refused_resume_preserves_finished_run_and_has_no_external_effects(
 def test_resume_refuses_a_live_allocation(tmp_path: Path) -> None:
     b = bench()
     spec = job()
-    (identity,) = b.scheduler.launch(spec, rent="l4")
+    (identity,) = submit(b.scheduler, spec, rent="l4", place=True)
     with pytest.raises(LauncherError, match="allocated attempt"):
-        b.scheduler.launch(RunRequest(job=spec, id=identity, seed=0, resume=True), rent="l4")
+        submit(
+            b.scheduler,
+            RunRequest(job=spec, id=identity, seed=0, resume=True),
+            rent="l4",
+            place=True,
+        )
     assert len(b.scheduler.attempts(identity)) == 1
 
 
@@ -93,7 +98,7 @@ def test_cancelled_capacity_refusals_leave_the_full_attempt_budget_for_resume(
     b = bench()
     spec = job(max_attempts=1)
     b.service.refuse = 2
-    (identity,) = b.scheduler.queue(spec, rent="l4")
+    (identity,) = submit(b.scheduler, spec, rent="l4")
     b.scheduler.tick()
     b.run(60)
     assert b.service.creates == 2
@@ -102,7 +107,7 @@ def test_cancelled_capacity_refusals_leave_the_full_attempt_budget_for_resume(
     assert b.service.creates == 2
     assert not b.store.waiting("l4")
 
-    b.scheduler.queue(RunRequest(job=spec, id=identity, seed=0, resume=True), rent="l4")
+    submit(b.scheduler, RunRequest(job=spec, id=identity, seed=0, resume=True), rent="l4")
     b.scheduler.tick()
     assert b.service.creates == 3
     assert b.scheduler.attempts(identity)[-1].number == 3
@@ -115,12 +120,12 @@ def test_resumed_failure_can_stop_and_retry_without_replaying_old_failures(tmp_p
     b = bench()
     b.service.outcome = lambda work: "failed"
     spec = job(max_attempts=4, until=Until(clock="steps", value=10))
-    (identity,) = b.scheduler.launch(spec, rent="l4")
+    (identity,) = submit(b.scheduler, spec, rent="l4", place=True)
     b.run(601)
     b.service.outcome = lambda work: (
         "stopped" if work.attempt == b.scheduler.attempts(identity)[1].id else "succeeded"
     )
-    b.scheduler.queue(RunRequest(job=spec, id=identity, seed=0, resume=True), rent="l4")
+    submit(b.scheduler, RunRequest(job=spec, id=identity, seed=0, resume=True), rent="l4")
     b.scheduler.tick()
     b.run(601)
     b.run(601)
@@ -194,12 +199,12 @@ with track(clocks=[Clock(name='steps', kind='step', meaning='training steps')], 
     assert points.y.tolist() == [1, 1, 2, 2]
 
 
-def test_failed_resume_admission_leaves_the_previous_run_untouched(tmp_path: Path) -> None:
+def test_resume_keeps_its_previous_attempt_while_queued_for_capacity(tmp_path: Path) -> None:
     b = bench()
     spec = job(until=Until(clock="steps", value=10))
-    (identity,) = b.scheduler.launch(spec, rent="l4")
+    (identity,) = submit(b.scheduler, spec, rent="l4", place=True)
     b.run(601)
-    prior = b.scheduler.record(identity)
+    prior = b.scheduler._store.run(identity)
     b.scheduler.set_ondemand_max("l4", 0)
     request = RunRequest(
         job=spec.model_copy(update={"until": Until(clock="steps", value=20)}),
@@ -207,20 +212,20 @@ def test_failed_resume_admission_leaves_the_previous_run_untouched(tmp_path: Pat
         seed=0,
         resume=True,
     )
-    with pytest.raises(LauncherError, match="machine limit"):
-        b.scheduler.launch(request, rent="l4")
-    assert b.scheduler.record(identity) == prior
-    assert b.scheduler.read(identity).outcome == "succeeded"
-    assert len(b.scheduler.attempts(identity)) == 1
+    assert submit(b.scheduler, request, rent="l4", place=True) == (identity,)
+    assert b.store.run(identity).uid == prior.uid
+    assert b.scheduler.read(identity).phase == "queued"
+    (previous,) = b.scheduler.attempts(identity)
+    assert previous.outcome == "succeeded"
 
 
 def test_resumed_waiting_query_indexes_supply_and_allocation_number(tmp_path: Path) -> None:
     b = bench()
     b.service.outcome = lambda work: "failed"
     spec = job()
-    (identity,) = b.scheduler.launch(spec, rent="l4")
+    (identity,) = submit(b.scheduler, spec, rent="l4", place=True)
     b.run(601)
-    b.scheduler.queue(RunRequest(job=spec, id=identity, seed=0, resume=True), rent="l4")
+    submit(b.scheduler, RunRequest(job=spec, id=identity, seed=0, resume=True), rent="l4")
     assert [run.id for run in b.store.waiting("l4")] == [identity]
     plan = "\n".join(query_plan(b.store, lambda: b.store.waiting("l4")))
     assert "launcher_runs_by_pool" in plan, plan
@@ -231,15 +236,15 @@ def test_resumed_waiting_query_indexes_supply_and_allocation_number(tmp_path: Pa
 def test_resume_can_replace_unallocated_queued_work(tmp_path: Path) -> None:
     b = bench()
     spec = job(command="first recipe")
-    (identity,) = b.scheduler.queue(spec, rent="l4")
+    (identity,) = submit(b.scheduler, spec, rent="l4")
     request = RunRequest(
         job=spec.model_copy(update={"command": "fixed recipe"}), id=identity, seed=0, resume=True
     )
-    assert b.scheduler.queue(request, rent="l4")[0] == identity
+    assert submit(b.scheduler, request, rent="l4")[0] == identity
     b.scheduler.tick()
     b.run(601)
     assert b.scheduler.read(identity).outcome == "succeeded"
-    assert b.scheduler.record(identity).launch.spec.command == "fixed recipe"
+    assert b.scheduler._store.run(identity).launch.spec.command == "fixed recipe"
     assert len(b.scheduler.attempts(identity)) == 1
 
 
@@ -257,7 +262,7 @@ def test_cli_selects_the_stored_job_and_seed_from_hand_built_requests(
         experiment="job",
         until=Until(clock="steps", value=10),
     ).plain()
-    (identity,) = b.scheduler.launch(RunRequest(job=spec, seed=7), rent="l4")
+    (identity,) = submit(b.scheduler, RunRequest(job=spec, seed=7), rent="l4", place=True)
     b.run(601)
     file = tmp_path / "job.py"
     file.write_text(
@@ -281,15 +286,15 @@ def test_run_names_are_scoped_before_source_or_capacity_effects(tmp_path: Path) 
     b = bench()
     first = RunRequest(job=job(experiment="one"), seed=7, id="baseline-seed-7")
     second = RunRequest(job=job(experiment="two"), seed=7, id="baseline-seed-7")
-    assert b.scheduler.queue(first, rent="l4")[0] == "one/baseline-seed-7"
-    assert b.scheduler.queue(second, rent="l4")[0] == "two/baseline-seed-7"
+    assert submit(b.scheduler, first, rent="l4")[0] == "one/baseline-seed-7"
+    assert submit(b.scheduler, second, rent="l4")[0] == "two/baseline-seed-7"
     assert [(item.experiment, item.id) for item in b.scheduler.runs()] == [
         ("one", "one/baseline-seed-7"),
         ("two", "two/baseline-seed-7"),
     ]
     counts = Counting(b.store, b.service)
     with counts.record(), pytest.raises(LauncherError, match="already admitted"):
-        b.scheduler.launch(first, rent="l4")
+        submit(b.scheduler, first, rent="l4", place=True)
     seen = counts.snapshot()
     assert (seen.provider, seen.bucket, seen.ssh, seen.git) == (0, 0, 0, 0)
     assert not b.scheduler.attempts("one/baseline-seed-7")

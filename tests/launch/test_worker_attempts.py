@@ -131,16 +131,16 @@ def test_a_continuation_starts_from_its_parents_recorded_checkpoint(
     assert client.wait(first, every=0.05, timeout=30)[0].outcome == "succeeded"
     tracked = tmp_path / "machine" / "track"
     with pytest.raises(LauncherError, match="not beyond the checkpoint's steps=2"):
-        continue_from(joined_pool.scheduler.record(first), "steps=2", source=tracked)
+        continue_from(joined_pool.scheduler._store.run(first), "steps=2", source=tracked)
     with pytest.raises(
         LauncherError,
         match="a clock its checkpoint recorded: hours_since_start, running_hours, steps",
     ):
-        continue_from(joined_pool.scheduler.record(first), "updates=9", source=tracked)
+        continue_from(joined_pool.scheduler._store.run(first), "updates=9", source=tracked)
 
     # Tagging the parent's checkpoint later does not make the continuation another job.
     identity = job_id(
-        continue_from(joined_pool.scheduler.record(first), "steps=5", source=tracked).job
+        continue_from(joined_pool.scheduler._store.run(first), "steps=5", source=tracked).job
     )
     parent = open_run(
         resume=True,
@@ -158,7 +158,7 @@ def test_a_continuation_starts_from_its_parents_recorded_checkpoint(
     (tracked / "-aside" / first).mkdir(parents=True)
     (tracked / "-aside" / first / "environment.json").write_text("{}")
     measured = MeasuredStorage(DirectoryStorage(tracked))
-    continued = continue_from(joined_pool.scheduler.record(first), "steps=5", source=measured)
+    continued = continue_from(joined_pool.scheduler._store.run(first), "steps=5", source=measured)
     assert job_id(continued.job) == identity
     assert {key for key in measured.got if key.endswith("run.json")} == {f"{first}/run.json"}
 
@@ -175,7 +175,7 @@ def test_a_continuation_starts_from_its_parents_recorded_checkpoint(
         "steps",
         2,
     )
-    assert joined_pool.scheduler.record(second).seed == 3
+    assert joined_pool.scheduler._store.run(second).seed == 3
 
 
 def test_runs_queue_through_one_machine_and_cancel_stops_the_running_one(
@@ -313,7 +313,7 @@ def test_a_launched_job_tracks_as_its_run_without_naming_itself(
     ] * 2
 
     found = []
-    for record in [joined_pool.scheduler.record(run) for run in ids]:
+    for record in [joined_pool.scheduler._store.run(run) for run in ids]:
         (launched,) = joined_pool.scheduler._store.attempts(run=record.id)
         # One place on the machine for every run; the script named no directory.
         tracked = tmp_path / "machine" / "track"

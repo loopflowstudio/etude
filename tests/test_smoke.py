@@ -124,7 +124,7 @@ def test_a_passing_smoke_queues_and_its_runs_record_it(
     assert "smoke report: passed in" in err
     ids = _ids(out)
     assert len(ids) == 2
-    record = server.scheduler.record(ids[0])
+    record = server.scheduler._store.run(ids[0])
     assert record.launch.smoke.outcome == "passed"
     assert [step.step for step in record.launch.smoke.steps] == ["train", "eval", "report"]
     assert main(["status", ids[0]]) == 0
@@ -190,7 +190,7 @@ def test_a_job_without_a_smoke_form_is_reported_and_queues_as_before(
     said = capsys.readouterr()
     assert "smoke train ppo: not smoked (no smoke form)" in said.err
     (id,) = _ids(said.out)
-    assert server.scheduler.record(id).launch.smoke.outcome == "not_smoked"
+    assert server.scheduler._store.run(id).launch.smoke.outcome == "not_smoked"
 
 
 def test_a_job_without_a_smoke_form_beside_one_with_it_is_not_recorded_passed(
@@ -200,7 +200,7 @@ def test_a_job_without_a_smoke_form_beside_one_with_it_is_not_recorded_passed(
     assert main(["launch", str(file), "--bare", "--smoke"]) == 0
     said = capsys.readouterr()
     assert "smoke train plain: not smoked (no smoke form)" in said.err
-    ppo, plain = (server.scheduler.record(id) for id in _ids(said.out))
+    ppo, plain = (server.scheduler._store.run(id) for id in _ids(said.out))
     assert (ppo.launch.spec.name, plain.launch.spec.name) == ("ppo", "plain")
     assert ppo.launch.smoke.outcome == "passed"
     assert [(s.step, s.name) for s in ppo.launch.smoke.steps] == [
@@ -224,7 +224,7 @@ def test_a_tiny_job_that_saves_no_checkpoint_leaves_eval_not_smoked(
     assert "smoke train ppo: passed in" in said.err and "(0 checkpoints)" in said.err
     assert "smoke eval: not smoked (no checkpoints)" in said.err
     (id,) = _ids(said.out)
-    smoke = server.scheduler.record(id).launch.smoke
+    smoke = server.scheduler._store.run(id).launch.smoke
     assert smoke.outcome == "not_smoked"
     assert str(smoke) == "not smoked (eval: no checkpoints)"
 
@@ -237,7 +237,7 @@ def test_without_smoke_a_broken_tiny_job_queues_unsmoked(
     said = capsys.readouterr()
     assert "smoke" not in said.err
     (id,) = _ids(said.out)
-    assert server.scheduler.record(id).launch.smoke.outcome == "not_smoked"
+    assert server.scheduler._store.run(id).launch.smoke.outcome == "not_smoked"
     assert main(["status", id]) == 0
     assert "smoke:" not in capsys.readouterr().out
 
@@ -321,7 +321,7 @@ def test_a_launched_eval_run_records_its_smoke(
     assert main(["launch", str(file), "--source", str(source), "--pool", "local", *flags]) == 0
     assert ", queued ppo/evals-" in capsys.readouterr().out
     (launched,) = server.scheduler.runs(done=True)
-    smoke = server.scheduler.record(launched.id).launch.smoke
+    smoke = server.scheduler._store.run(launched.id).launch.smoke
     assert smoke.outcome == outcome
     assert [step.step for step in smoke.steps] == (["eval", "report"] if flags else [])
 

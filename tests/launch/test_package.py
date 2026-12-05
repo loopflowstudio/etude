@@ -31,6 +31,7 @@ from etude.records import read_result
 from etude.spec import Job
 from etude.transport import HTTPReply
 from tests.launch.counting import job_text
+from tests.launch.fake import submit
 from tests.served import Served
 
 
@@ -74,7 +75,7 @@ def test_job_uses_its_own_python_path(
         "PATH", os.pathsep.join([str(Path(sys.executable).parent), str(bin), os.environ["PATH"]])
     )
     monkeypatch.setenv("VIRTUAL_ENV", str(Path(sys.executable).parent.parent))
-    (id,) = joined_pool.scheduler.queue(Job(command="python", max_hours=0.01))
+    (id,) = submit(joined_pool.scheduler, Job(command="python", max_hours=0.01))
     assert client.wait(id, every=0.05, timeout=10)[0].outcome == "succeeded"
     assert job_text(client.logs(run=id)) == "job-python\n"
 

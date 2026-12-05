@@ -9,21 +9,26 @@ from __future__ import annotations
 
 import hashlib
 import time
+from base64 import b64encode
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import patch
 
 import psycopg
 
+from etude.launch.commands import ProviderKind
 from etude.launch.errors import Refused
 from etude.launch.executor import ProviderService
 from etude.launch.logs import snapshot_stream
 from etude.launch.provisioner.machines import Allocation, Bill, Safeguards
 from etude.launch.records import (
     GPU,
+    ExperimentCeiling,
+    ExperimentLimit,
     Image,
     LogStream,
     Machine,
@@ -36,11 +41,23 @@ from etude.launch.records import (
     Session,
     Storage,
 )
-from etude.launch.scheduler.loop import Scheduler
-from etude.launch.schemas import Observation, Packet, Progress, Work
-from etude.push import ServerGrantTarget
-from etude.records import Outcome
-from etude.server.control import PostgresLauncherStore
+from etude.launch.scheduler.loop import Scheduler, StageSources
+from etude.launch.schemas import (
+    ControlQuote,
+    LaunchOrder,
+    Observation,
+    Packet,
+    Progress,
+    QuoteRequest,
+    Work,
+)
+from etude.launch.source import freeze, source_archive
+from etude.push import ExperimentCapture, ServerGrantTarget
+from etude.records import Outcome, RunRecord
+from etude.s3 import Bucket
+from etude.server.control import PostgresLauncherStore, SpendingRefused
+from etude.server.provisioner import _stage
+from etude.spec import Job, RunRequest, expand_runs
 from tests.postgres import fresh_database
 
 L4 = MachineTemplate(
@@ -61,6 +78,103 @@ class Clock:
 
     def advance(self, seconds: float) -> None:
         self.now += timedelta(seconds=seconds)
+
+
+def _order(
+    runs: Job | RunRequest | Sequence[Job | RunRequest], pool: str | None, rent: str | None
+) -> QuoteRequest:
+    requests = expand_runs(runs)
+    experiments = {label for run in requests if (label := run.job.experiment) is not None}
+    (experiment,) = experiments or {"fixture"}
+    return QuoteRequest(
+        experiment=experiment,
+        pool=pool,
+        rent=rent,
+        runs=tuple(
+            run
+            if run.job.experiment
+            else run.model_copy(
+                update={"job": run.job.model_copy(update={"experiment": experiment})}
+            )
+            for run in requests
+        ),
+    )
+
+
+def launch_order(
+    runs: Job | RunRequest | Sequence[Job | RunRequest],
+    pool: str | None = None,
+    *,
+    rent: str | None = None,
+    declaration: ExperimentCapture | None = None,
+) -> LaunchOrder:
+    order = _order(runs, pool, rent)
+    frozen = tuple(freeze(run) for run in order.runs)
+    sources = {(run.job.repo, run.job.revision) for run in frozen if run.job.repo is not None}
+    archive = None
+    if sources:
+        ((repo, revision),) = sources
+        assert revision is not None
+        archive = b64encode(source_archive(repo, revision)).decode()
+    return LaunchOrder(
+        experiment=order.experiment,
+        pool=pool,
+        rent=rent,
+        runs=frozen,
+        source_archive=archive,
+        declaration=declaration,
+    )
+
+
+def submit(
+    scheduler: Scheduler,
+    runs: Job | RunRequest | Sequence[Job | RunRequest],
+    pool: str | None = None,
+    *,
+    rent: str | None = None,
+    declaration: ExperimentCapture | None = None,
+    place: bool = False,
+) -> tuple[str, ...]:
+    store = scheduler._store
+    assert isinstance(store, PostgresLauncherStore)
+    reply = store.submit_request(launch_order(runs, pool, rent=rent, declaration=declaration))
+    if isinstance(reply, SpendingRefused):
+        raise reply
+    if place:
+        scheduler.tick()
+    return tuple(run.address for run in reply.runs)
+
+
+def quote_runs(
+    scheduler: Scheduler,
+    runs: Sequence[RunRequest],
+    pool: str | None = None,
+    *,
+    rent: str | None = None,
+) -> ControlQuote:
+    store = scheduler._store
+    assert isinstance(store, PostgresLauncherStore)
+    scheduler.refresh_offers(store.offers_due, store.record_ondemand_offer)
+    return store.quote_request(_order(runs, pool, rent), scheduler.now())
+
+
+def set_ceiling(scheduler: Scheduler, experiment: str, max_usd: Decimal) -> ExperimentLimit:
+    store = scheduler._store
+    assert isinstance(store, PostgresLauncherStore)
+    now = scheduler.now()
+    store.set_limit(ExperimentCeiling(experiment=experiment, max_usd=max_usd, set_at=now))
+    (limit,) = store.measured_limits(now, experiment).limits
+    return limit
+
+
+def stage_archives(store: PostgresLauncherStore, bucket: Callable[[str], Bucket]) -> StageSources:
+    """Keep the real source-upload receipt path, with an in-memory bucket transport."""
+
+    def stage(name: str, runs: Sequence[RunRecord]) -> None:
+        with patch("etude.server.provisioner.open_bucket", return_value=bucket(name)):
+            _stage(store, name, runs)
+
+    return stage
 
 
 def claimed_session(id: str, provider_id: str, at: datetime) -> Session:
@@ -354,12 +468,13 @@ def bench(
     clock = Clock()
     service = FakeService(clock, usd_per_hour)
     url = fresh_database()
-    store = open_store(url)
+    store = open_store(url, clock=clock)
     free = FakeService(clock, "0")
+    kind: ProviderKind = "lium" if reservation_hours else "runpod"
     scheduler = Scheduler(
         store,
         {
-            "runpod": ProviderService(
+            kind: ProviderService(
                 lambda held: service,
                 Safeguards(reservation_hours=reservation_hours),
                 startup_seconds=startup_seconds,
@@ -372,15 +487,25 @@ def bench(
     scheduler.add_storage(
         Storage(name="test", bucket="bucket", prefix="prefix", provider="s3", region="us-west-2")
     )
-    scheduler.set_provider(Provider(name="fake", kind="runpod", registry="", storage="test"))
-    scheduler.add_ondemand(OnDemand(name="l4", template=L4, max_machines=max_machines, slots=slots))
+    scheduler.set_provider(Provider(name="fake", kind=kind, registry="", storage="test"))
+    scheduler.add_ondemand(
+        OnDemand(
+            name="l4",
+            template=L4,
+            max_machines=max_machines,
+            slots=slots,
+            startup_seconds=startup_seconds or None,
+        )
+    )
     return Bench(clock, service, scheduler, store, url)
 
 
-def open_store(url: str | None = None) -> PostgresLauncherStore:
+def open_store(
+    url: str | None = None, *, clock: Callable[[], datetime] = lambda: datetime.now(UTC)
+) -> PostgresLauncherStore:
     """The launcher store over `url`, or over a fresh empty database."""
     return PostgresLauncherStore(
-        psycopg.connect(url or fresh_database(), autocommit=True), owner="fixture"
+        psycopg.connect(url or fresh_database(), autocommit=True), owner="fixture", clock=clock
     )
 
 

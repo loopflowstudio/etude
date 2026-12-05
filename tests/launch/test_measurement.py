@@ -25,7 +25,7 @@ from etude.s3 import Bucket
 from etude.spec import Job
 from etude.transport import HTTPReply
 from tests.launch.counting import Counting, Counts, query_plan
-from tests.launch.fake import Bench, bench
+from tests.launch.fake import Bench, bench, set_ceiling, submit
 from tests.launch.test_source import repository  # noqa: F401
 from tests.served import operating
 
@@ -47,7 +47,8 @@ _OFFLINE_READS = {
 
 def _active_rentals(count: int) -> tuple[Bench, tuple[str, ...]]:
     b = bench(max_machines=count)
-    ids = b.scheduler.queue(
+    ids = submit(
+        b.scheduler,
         Job(command="true", experiment="study", name="base", max_hours=1, max_usd=Decimal(1)).runs(
             *range(count)
         ),
@@ -93,7 +94,7 @@ def test_command_kinds() -> None:
 
 def test_ask_and_wait_have_no_provisioner_effects(monkeypatch: pytest.MonkeyPatch) -> None:
     b = bench()
-    b.scheduler.set_limit("demo", Decimal(1))
+    set_ceiling(b.scheduler, "demo", Decimal(1))
     counting = Counting(b.store, b.service)
     with operating(b.url, monkeypatch):
         client = server()
@@ -107,14 +108,14 @@ def test_ask_and_wait_have_no_provisioner_effects(monkeypatch: pytest.MonkeyPatc
             with pytest.raises(TimeoutError, match=run):
                 client.wait(run, timeout=0)
             wait = counting.snapshot()
-    assert (ask, wait) == (Counts(http=1, database=19), Counts(http=1, database=7))
+    assert (ask, wait) == (Counts(http=1, database=14), Counts(http=1, database=7))
 
 
 @pytest.mark.parametrize("history", [1, 128])
 def test_refusal_status_and_pause_query_counts(history: int) -> None:
     b = bench()
     b.service.refuse = 1
-    (run,) = b.scheduler.queue(Job(command="true", max_hours=1, max_usd=Decimal(1)), rent="l4")
+    (run,) = submit(b.scheduler, Job(command="true", max_hours=1, max_usd=Decimal(1)), rent="l4")
     b.scheduler.tick()
     b.join("history")
     old = b.clock() - timedelta(days=1)
@@ -174,7 +175,7 @@ def test_several_run_git_and_database_counts(
 ) -> None:
     repo, _ = repository
     b = bench()
-    b.scheduler.set_limit("demo", Decimal(3))
+    set_ceiling(b.scheduler, "demo", Decimal(3))
     counting = Counting(b.store, b.service)
     with operating(b.url, monkeypatch):
         client = server()
@@ -191,7 +192,7 @@ def test_several_run_git_and_database_counts(
             )
             result = counting.snapshot()
     assert len(runs) == 3 and tuple(run.id for run in b.store.runs()) == runs
-    assert result == Counts(http=1, git=58, database=30)  # 19 git calls per run, one archive
+    assert result == Counts(http=1, git=58, database=25)  # 19 git calls per run, one archive
 
 
 _REMOTE_FORBIDDEN = (
@@ -422,7 +423,9 @@ def test_counting_covers_physical_provider_and_storage_transports() -> None:
 def test_idle_tick_query_count_ignores_finished_run_history(history: int) -> None:
     b = bench()
     b.join("history")
-    runs = b.scheduler.queue(Job(command="true", max_hours=1).runs(*range(history)), pool="history")
+    runs = submit(
+        b.scheduler, Job(command="true", max_hours=1).runs(*range(history)), pool="history"
+    )
     old = b.clock() - timedelta(days=1)
     with b.store._db.cursor() as cursor:
         cursor.executemany(

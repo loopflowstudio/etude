@@ -34,7 +34,7 @@ from etude.spec import Job, RunRequest, job_id
 from etude.storage import DirectoryStorage, default_root
 from tests.eval.games import play
 from tests.launch.counting import Counting, Counts
-from tests.launch.fake import Bench, bench
+from tests.launch.fake import Bench, bench, set_ceiling, submit
 from tests.launch.tasks import Command, train_command
 from tests.run.storage import MeasuredStorage
 from tests.served import operating, served
@@ -95,7 +95,7 @@ def training_jobs(state: ExperimentState) -> list[TrainingJob]:
     with open_run(
         experiment="packs",
         run="player@0",
-        uid=b.scheduler.record("packs/player@0").uid,
+        uid=b.scheduler._store.run("packs/player@0").uid,
         job="player",
         seed=0,
         directory=tmp_path / "producer",
@@ -154,7 +154,7 @@ def training_jobs(state: ExperimentState) -> list[TrainingJob]:
     capsys.readouterr()
     advance(definition, source=source, target=ConfiguredTarget(rent="l4"))
     assert "packs/belief@0  failed; --job belief --seed 0 --resume" in capsys.readouterr().out
-    assert b.scheduler.record(consumer.id) == consumer
+    assert b.scheduler._store.run(consumer.id) == consumer
     measured = MeasuredStorage(source)
     with counts.record():
         advance(
@@ -167,7 +167,7 @@ def training_jobs(state: ExperimentState) -> list[TrainingJob]:
         )
     assert counts.snapshot().provider == 0
     assert counts.snapshot().ssh == 0
-    resumed = b.scheduler.record(consumer.id)
+    resumed = b.scheduler._store.run(consumer.id)
     assert [r.id for r in b.scheduler.runs(done=True)] == ["packs/player@0", consumer.id]
     assert resumed.launch.resume_after == 1
     assert b.scheduler.read(consumer.id).phase == "queued"
@@ -203,14 +203,14 @@ def test_a_pass_leaves_known_runs_alone_and_queues_only_a_new_stage(
     assert len(b.scheduler.runs()) == 2
     # Stored compact spelling must match its declared job and seed.
     with open_run(
-        experiment="two", run="two@0", uid=b.scheduler.record("two/base@0").uid,
+        experiment="two", run="two@0", uid=b.scheduler._store.run("two/base@0").uid,
         job="base", seed=0, directory=source.root,
     ):  # fmt: skip
         pass
     measured = MeasuredStorage(source)
     with counts.record():
         advance(definition, source=measured, target=ConfiguredTarget(pool="waiting"))
-    assert counts.snapshot() == Counts(database=32, http=3)
+    assert counts.snapshot() == Counts(database=27, http=3)
     assert measured.listings == 1
     assert [r.id for r in b.scheduler.runs()] == ["two/base@0", "two/base@1", "two/fine@0"]
     assert "two/base@0  finished" in capsys.readouterr().out
@@ -225,7 +225,8 @@ def test_declared_queue_and_resume_leave_an_independent_same_seed_request_alone(
     file = tmp_path / "two.py"
     file.write_text(FILE)
     experiment = read_experiment(file)
-    (repeat,) = backend.scheduler.queue(
+    (repeat,) = submit(
+        backend.scheduler,
         RunRequest(
             id="two/another",
             job=Job(name="base", experiment="two", command="true", max_hours=1),
@@ -233,7 +234,7 @@ def test_declared_queue_and_resume_leave_an_independent_same_seed_request_alone(
         ),
         pool="waiting",
     )
-    prior = backend.scheduler.record(repeat)
+    prior = backend.scheduler._store.run(repeat)
     counts = Counting(backend.store, backend.service)
     for resume in (False, True):
         with counts.record():
@@ -245,9 +246,9 @@ def test_declared_queue_and_resume_leave_an_independent_same_seed_request_alone(
                 seed=0,
                 resume=resume,
             )
-        assert backend.scheduler.record(repeat) == prior
-        assert backend.scheduler.record("two/base@0").launch.version == (2 if resume else 1)
-    assert counts.snapshot() == Counts(database=32, http=3)
+        assert backend.scheduler._store.run(repeat) == prior
+        assert backend.scheduler._store.run("two/base@0").launch.version == (2 if resume else 1)
+    assert counts.snapshot() == Counts(database=27, http=3)
 
 
 @pytest.mark.parametrize("quote", [False, True])
@@ -260,7 +261,7 @@ def test_an_experiment_limit_refuses_hand_down_before_any_rental(
 ) -> None:
     b = backend
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
-    b.scheduler.set_limit("two", Decimal("0.5"))
+    set_ceiling(b.scheduler, "two", Decimal("0.5"))
     file = tmp_path / "two.py"
     file.write_text(FILE)
     advance(
@@ -271,7 +272,7 @@ def test_an_experiment_limit_refuses_hand_down_before_any_rental(
     )
     assert "not queued: limit $0.50: $0.00 committed" in capsys.readouterr().out
     assert b.scheduler.runs() == ()
-    assert b.scheduler.limits()[0].committed_usd == 0
+    assert b.store.measured_limits(b.clock()).limits[0].committed_usd == 0
     assert b.service.creates == 0
 
 
@@ -283,7 +284,7 @@ def test_a_pass_prints_one_line_per_run_in_declared_order(
 ) -> None:
     b = backend
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
-    b.scheduler.set_limit("two", Decimal("1.5"))
+    set_ceiling(b.scheduler, "two", Decimal("1.5"))
     b.scheduler.set_default(rent="l4")
     file = tmp_path / "two.py"
     file.write_text(FILE)
@@ -298,40 +299,14 @@ def test_a_pass_prints_one_line_per_run_in_declared_order(
     ]
     b.scheduler.add_pool(Pool(name="waiting"))
     b.scheduler.set_default("waiting")
-    b.scheduler.set_limit("two", Decimal(0))
+    set_ceiling(b.scheduler, "two", Decimal(0))
     advance(
         read_experiment(file),
         source=DirectoryStorage(tmp_path / "source"),
         target=ConfiguredTarget(),
     )
     assert "two/base@1  new, queued" in capsys.readouterr().out
-    assert b.scheduler.limits()[0].committed_usd == 1
-
-
-def test_a_pass_shows_the_in_flight_hold_that_prevents_admission(
-    tmp_path: Path,
-    backend: Bench,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    b = backend
-    monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
-    b.scheduler.set_limit("two", Decimal(1))
-    b.scheduler.prepare_launch(
-        (RunRequest(job=Job(command="train", experiment="two", max_hours=1, max_usd=Decimal(1))),),
-        rent="l4",
-    )
-    file = tmp_path / "two.py"
-    file.write_text(FILE)
-    advance(
-        read_experiment(file),
-        source=DirectoryStorage(tmp_path / "source"),
-        target=ConfiguredTarget(rent="l4"),
-    )
-    assert b.scheduler.runs() == () and b.service.creates == 0
-    out = capsys.readouterr().out
-    assert "$1.00 of $1.00 committed ($1.00 in flight)" in out
-    assert "not queued: limit $1.00: $1.00 committed ($1.00 in flight)" in out
+    assert b.store.measured_limits(b.clock()).limits[0].committed_usd == 1
 
 
 def test_wrong_eval_kind_refuses_before_training_is_submitted(tmp_path: Path) -> None:
@@ -580,7 +555,7 @@ def eval_jobs(state: ExperimentState) -> list[EvalJob]:
     assert re.search(r"eval free: 0 new, [1-9]\d* running", second.out)
     assert "launched_pass_failed" in second.err
     assert len(b.scheduler.runs(done=True)) == 3
-    assert first_counts == Counts(database=55, http=4)
+    assert first_counts == Counts(database=50, http=4)
     assert second_counts == Counts(database=27, http=2)
     assert main(["launch", *args[1:], "--quote"]) == 0
     quoted = capsys.readouterr()
@@ -825,7 +800,8 @@ def test_known_run_address_survives_a_changed_job_name(
     b = backend
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
     b.scheduler.add_pool(Pool(name="waiting"))
-    b.scheduler.queue(
+    submit(
+        b.scheduler,
         [
             RunRequest(
                 id="two/base@0",
@@ -1032,7 +1008,7 @@ def eval_jobs(state: ExperimentState) -> list[EvalJob]:
     with open_run(
         experiment="fresh_policy",
         run="small@0",
-        uid=b.scheduler.record("fresh_policy/small@0").uid,
+        uid=b.scheduler._store.run("fresh_policy/small@0").uid,
         job="small",
         seed=0,
         directory=source.root,
@@ -1107,7 +1083,7 @@ def test_policy_key_of_a_run_over_budget_says_why_it_is_missing(
 ) -> None:
     b = backend
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
-    b.scheduler.set_limit("over_budget", Decimal("1.5"))
+    set_ceiling(b.scheduler, "over_budget", Decimal("1.5"))
     file = tmp_path / "over_budget.py"
     file.write_text("""
 from etude.checkpoints import PolicyKey

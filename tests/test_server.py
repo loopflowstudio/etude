@@ -119,7 +119,7 @@ from tests.eval.playing import play_tournament
 from tests.eval.test_blocks import deals, pair
 from tests.experiments import authored
 from tests.launch.counting import Counting, job_text
-from tests.launch.fake import L4, bench
+from tests.launch.fake import L4, bench, submit
 from tests.launch.test_runpod_machines import Storage as BucketTransport
 from tests.launch.test_runpod_machines import cloud, joined_bucket, released, tracked_repository
 from tests.served import KEY, joined_scheduler, live_server, operating, served
@@ -3171,7 +3171,7 @@ while not Path({str(finish)!r}).exists():
             waiting = response.read().decode()
             assert "No evidence received yet" in waiting and 'aria-label="Breadcrumb"' in waiting
         assert "waiting" in _get(origin + route + "&observe=1")
-        assert scheduler.launch(request) == (address,)
+        assert submit(scheduler, request, place=True) == (address,)
         joined.heartbeat()
         try:
             (attempt,) = scheduler.attempts(address)
@@ -3366,7 +3366,7 @@ while not Path({str(finish)!r}).exists():
                     ),
                 }
             )
-            assert scheduler.launch(replacement) == (address,)
+            assert submit(scheduler, replacement, place=True) == (address,)
             assert scheduler.wait(address, every=0.05, timeout=30)[0].outcome == "succeeded"
             assert not (declaration.parent / "outcome.json").exists()
             assert _post(origin, token, None, prior_body) == 409
@@ -3383,13 +3383,11 @@ while not Path({str(finish)!r}).exists():
     assert not list(view_home.rglob("*.sqlite"))
 
 
-@pytest.mark.parametrize("queued", [True, False], ids=["bootstrap", "kept-inbox"])
 def test_bucket_delivery_finishes_with_view_offline(
     postgres: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    queued: bool,
 ) -> None:
     account = cloud(tmp_path, postgres=postgres)
     with socket.socket() as offline:
@@ -3402,8 +3400,7 @@ def test_bucket_delivery_finishes_with_view_offline(
             max_hours=0.01,
             max_usd=Decimal(1),
         )
-        submit = account.scheduler.queue if queued else account.scheduler.launch
-        (run,) = submit(job, rent="l4")
+        (run,) = submit(account.scheduler, job, rent="l4")
         (status,) = account.scheduler.wait(run, every=0.05, timeout=30)
         assert status.outcome == "succeeded" and status.rental_ended
         (attempt,) = account.scheduler.attempts(run)
@@ -3413,7 +3410,7 @@ def test_bucket_delivery_finishes_with_view_offline(
         grant = ServerGrantTarget.model_validate_json(private.read_bytes())
         assert AttemptGrant.verify(grant.token, {KEY.kid: KEY}.get, origin).run == run
         packet = Packet.model_validate_json((session / "packet.json").read_bytes())
-        assert bool(packet.work) == queued
+        assert packet.work
         assert all(
             grant.token not in path.read_text()
             for path in [session / "packet.json", *(session / "work").glob("*.json")]
@@ -3468,11 +3465,11 @@ def test_settlement_preserves_the_latest_attempt_and_producer_cursor(
         job = Job(
             experiment="preempted", command="python train.py", max_hours=1, max_usd=Decimal(2)
         )
-        (run,) = b.scheduler.queue(RunRequest(job=job, seed=0), rent="spot")
+        (run,) = submit(b.scheduler, RunRequest(job=job, seed=0), rent="spot")
         b.scheduler.tick()
         b.run(1)
         (attempt,) = b.scheduler.attempts(run)
-        uid = b.scheduler.record(run).uid
+        uid = b.scheduler._store.run(run).uid
         assert uid is not None and attempt.started_at is not None
         grant = _claims(origin, run=run, run_uid=uid, attempt=attempt.id)
         live = AttemptObservation(
@@ -3630,7 +3627,7 @@ if __name__ == "__main__":
     report = "/experiments/grouped/report"
     with _server(probe) as origin, joined_scheduler(postgres, origin, host) as (scheduler, _):
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
-        (address,) = scheduler.launch(request, declaration=captured)
+        (address,) = submit(scheduler, request, declaration=captured, place=True)
         (status,) = scheduler.wait(address, every=0.05, timeout=45)
         assert status.outcome == "succeeded"
         (attempt,) = scheduler.attempts(address)
@@ -3677,9 +3674,13 @@ with track(clocks=["steps"]) as run:
     run.log_table("examples", [{"sample": 2}], steps=1)
 """)
         training_job = job.model_copy(update={"command": shlex.join([command_python, str(train)])})
-        (trained,) = scheduler.launch(RunRequest(id="train@0", job=training_job, seed=0))
+        (trained,) = submit(
+            scheduler, RunRequest(id="train@0", job=training_job, seed=0), place=True
+        )
         assert scheduler.wait(trained, every=0.05, timeout=30)[0].outcome == "succeeded"
-        (sibling,) = scheduler.launch(RunRequest(id="train@1", job=training_job, seed=1))
+        (sibling,) = submit(
+            scheduler, RunRequest(id="train@1", job=training_job, seed=1), place=True
+        )
         assert scheduler.wait(sibling, every=0.05, timeout=30)[0].outcome == "succeeded"
         table_url = origin + "/experiments/grouped/status"
         assert "first 3" in _get(table_url)
@@ -3997,12 +3998,12 @@ def train(config: Config) -> None:
             max_hours=0.05,
         )
         with joined_scheduler(postgres, origin, host) as (scheduler, _):
-            assert scheduler.queue(RunRequest(id=address, job=job, seed=0)) == (address,)
+            assert submit(scheduler, RunRequest(id=address, job=job, seed=0)) == (address,)
             assert scheduler.wait(address, every=0.05, timeout=30)[0].outcome == "succeeded"
             launched = RunRecord.model_validate_json(
                 (host / "track" / address / "run.json").read_bytes()
             )
-            assert launched.uid == scheduler.record(address).uid and launched.uid != first.uid
+            assert launched.uid == scheduler._store.run(address).uid and launched.uid != first.uid
         launched_link = f"{origin}/runs/{launched.uid}"
         capsys.readouterr()
         assert '<span class="pill">succeeded</span>' in _get(launched_link)
@@ -4468,12 +4469,12 @@ def test_a_scheduler_resume_keeps_its_server_address_across_buckets(
     with live_server(postgres) as origin:
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
         monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
-        (address,) = c.scheduler.launch(RunRequest(job=job, seed=7), rent="l4")
+        (address,) = submit(c.scheduler, RunRequest(job=job, seed=7), rent="l4", place=True)
         assert released(c.scheduler, address).outcome == "succeeded"
         assert c.provider.pods == {}
         key = f"etude/t/{address}/run.json"
         prior = RunRecord.model_validate_json(c.storage.objects[key])
-        assert prior.uid and prior.uid == c.scheduler.record(address).uid
+        assert prior.uid and prior.uid == c.scheduler._store.run(address).uid
         with psycopg.connect(postgres) as db:
             assert db.execute("SELECT uid,latest_attempt_number FROM runs").fetchall() == [
                 (prior.uid, 1)
@@ -4484,7 +4485,9 @@ def test_a_scheduler_resume_keeps_its_server_address_across_buckets(
 
         extended = job.model_copy(update={"until": Until.parse("steps=7")})
         scheduler, east = joined_bucket(c, postgres, origin, host, monkeypatch)
-        scheduler.launch(RunRequest(id=address, job=extended, seed=7, resume=True), "mini")
+        submit(
+            scheduler, RunRequest(id=address, job=extended, seed=7, resume=True), "mini", place=True
+        )
         (status,) = scheduler.wait(address, every=0.05, timeout=30)
         assert (status.outcome, authored(status.clocks)) == ("succeeded", {"steps": 7})
         _, second = scheduler.attempts(address)

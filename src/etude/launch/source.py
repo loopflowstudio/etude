@@ -269,9 +269,7 @@ def freeze(run: RunRequest) -> RunRequest:
     return run.model_copy(update={"job": job, "source": source, "id": id})
 
 
-def submitted_run(
-    run: RunRequest, target: Target, now: datetime, *, queued: bool = False
-) -> RunRecord:
+def submitted_run(run: RunRequest, target: Target, now: datetime) -> RunRecord:
     """Assign a birth UID to a prepared new run without reading its source."""
     assert run.id is not None
     return RunRecord(
@@ -285,7 +283,6 @@ def submitted_run(
             rent=target.rent,
             created_at=now,
             autorun=True,
-            queued=queued,
             params=run.params,
             smoke=run.smoke,
         ),

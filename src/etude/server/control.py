@@ -92,7 +92,7 @@ from etude.records import RunRecord, RunWriter, Tally
 from etude.server.billing import billing_hours
 from etude.server.projection import AttemptProgress
 from etude.server.schema import check
-from etude.spec import Input, Job, Record, RunRequest
+from etude.spec import Input, Job, Record
 
 _LEASE = timedelta(minutes=5)
 _RUNS = """SELECT r.*, e.uid, e.experiment, CASE WHEN a.sha256 IS NOT NULL
@@ -244,10 +244,9 @@ class SpendingRefused(EtudeError):
 
 @dataclass(frozen=True)
 class _Order:
-    """A checked quote or launch: its target, addressed runs and the records they become."""
+    """The target and run records of a checked quote or launch."""
 
     target: Target
-    runs: tuple[RunRequest, ...]
     records: tuple[RunRecord, ...]
     requests: tuple[LaunchRequest, ...]
     demand: OnDemand | None
@@ -579,20 +578,6 @@ class PostgresLauncherStore(LauncherStore):
                 return storage.name
         return None
 
-    @contextmanager
-    def configuring_rental(
-        self, storage: Storage, account: Provider, ondemand: OnDemand
-    ) -> Iterator[None]:
-        with self._db.transaction():
-            self.add_storage(storage)
-            provider = self.find_provider(account.name)
-            if provider is None:
-                self.set_provider(account)
-            elif provider.kind != account.kind:
-                raise LauncherError(f"provider {account.name!r} has kind {provider.kind}")
-            self.add_ondemand(ondemand)
-            yield
-
     def _supply_namespace(self, name: str) -> None:
         self._db.execute("SELECT pg_advisory_xact_lock(hashtext('etude:supply:' || %s))", (name,))
 
@@ -840,7 +825,7 @@ class PostgresLauncherStore(LauncherStore):
 
     def set_limit(self, limit: ExperimentCeiling) -> None:
         with self._db.transaction():
-            self._lock_experiments((limit.experiment,))
+            self._lock_experiment(limit.experiment)
             self._db.execute(
                 """INSERT INTO limits(experiment,max_usd,set_at) VALUES (%s,%s,%s)
                    ON CONFLICT(experiment) DO UPDATE SET max_usd=excluded.max_usd,
@@ -850,7 +835,7 @@ class PostgresLauncherStore(LauncherStore):
 
     def unset_limit(self, experiment: str) -> None:
         with self._db.transaction():
-            self._lock_experiments((experiment,))
+            self._lock_experiment(experiment)
             if not self._db.execute(
                 "DELETE FROM limits WHERE experiment=%s", (experiment,)
             ).rowcount:
@@ -867,16 +852,10 @@ class PostgresLauncherStore(LauncherStore):
             experiment,
         )
 
-    def limits(self) -> tuple[ExperimentCeiling, ...]:
-        return self._records(
-            ExperimentCeiling, "SELECT experiment,max_usd,set_at FROM limits ORDER BY experiment"
+    def _lock_experiment(self, experiment: str) -> None:
+        self._db.execute(
+            "SELECT pg_advisory_xact_lock(hashtext('etude:limit:' || %s))", (experiment,)
         )
-
-    def _lock_experiments(self, experiments: Sequence[str]) -> None:
-        for experiment in sorted(set(experiments)):
-            self._db.execute(
-                "SELECT pg_advisory_xact_lock(hashtext('etude:limit:' || %s))", (experiment,)
-            )
 
     def experiment_spending(self, experiment: str | None = None) -> tuple[ControlSpend, ...]:
         return self._spending(self._clock(), experiment)
@@ -968,7 +947,7 @@ class PostgresLauncherStore(LauncherStore):
         for run in runs:
             prior = priors.get(run.id)
             if prior is None:
-                records.append(submitted_run(run, target, at, queued=True))
+                records.append(submitted_run(run, target, at))
                 continue
             if run.job.until is None:
                 job = run.job.model_copy(update={"until": prior.launch.spec.until})
@@ -976,7 +955,6 @@ class PostgresLauncherStore(LauncherStore):
             records.append(resubmitted_run(prior, run, target))
         return _Order(
             target=target,
-            runs=runs,
             records=tuple(records),
             requests=tuple(LaunchRequest.for_run(run, target, priors.get(run.id)) for run in runs),
             demand=demand,
@@ -1027,36 +1005,41 @@ class PostgresLauncherStore(LauncherStore):
         )
 
     def submit_request(self, order: LaunchOrder) -> LaunchAdmission | SpendingRefused:
+        """Admit work in one transaction, without asking a provider or bucket."""
         archive = order_archive(order)
-
-        def check(requests: Sequence[LaunchRequest], at: datetime) -> None:
-            self._check_spending(order.experiment, requests, at)
-
         with self._db.transaction():
-            now = self._clock()
-            prepared = self._prepare_order(order, now)
+            prepared = self._prepare_order(order, self._clock())
             target = prepared.target
+            self._lock_experiment(order.experiment)
+            now = self._clock()
             launch = Launch(
-                id=uuid4().hex, created_at=now, target=target, requests=prepared.requests
+                id=uuid4().hex,
+                created_at=now,
+                target=target,
+                requests=prepared.requests,
+                state="admitted",
             )
+            self._check_addresses(launch.requests, now)
+            if order.require_ceiling:
+                require_spending_limit(order.experiment, self.limit(order.experiment))
             try:
-                self.claim_launch(
-                    launch,
-                    self._clock,
-                    check,
-                    require_ceiling=order.experiment if order.require_ceiling else None,
-                )
+                self._check_spending(order.experiment, launch.requests, now)
             except SpendingRefused as error:
                 # Commit the failed admission, so logs can explain a run that never started.
+                self._record_admission_failure(launch, now, str(error))
+                self._link_run_addresses(launch)
                 return error
-            self.finish_preparation(launch.id, self._clock)
-            self.launch(
-                prepared.records,
-                launch=launch.id,
-                clock=self._clock,
-                source_archive=archive,
-                declaration=order.declaration,
-            )
+            digest = None if archive is None else self._stage_source_archive(archive)
+            for run, request in zip(prepared.records, launch.requests, strict=True):
+                source = digest if run.launch.spec.repo is not None else None
+                if request.resume_version is None:
+                    self._insert_run(run, source)
+                else:
+                    self._resume_run(run, source)
+            if order.declaration is not None:
+                self.retain_experiment(order.declaration)
+            self._save_launch(launch)
+            self._link_run_addresses(launch)
         admitted = []
         for run in prepared.records:
             assert run.uid is not None
@@ -1071,6 +1054,38 @@ class PostgresLauncherStore(LauncherStore):
                 )
             )
         return LaunchAdmission(id=launch.id, runs=tuple(admitted))
+
+    def _check_addresses(self, requests: Sequence[LaunchRequest], at: datetime) -> None:
+        for request in sorted(requests, key=lambda request: request.run):
+            self._db.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('etude:run:' || %s))", (request.run,)
+            )
+            if (
+                request.resume_version is None
+                and self._db.execute(
+                    "SELECT FROM launcher_runs WHERE id=%s", (request.run,)
+                ).fetchone()
+                is not None
+            ):
+                raise LauncherError(f"run {request.run!r} already admitted")
+            # A prior binary may still hold an admission lease or an unsettled rental.
+            previous = self._db.execute(
+                f"""SELECT l.id FROM launch_runs r JOIN launches l ON l.id=r.launch
+                    WHERE r.run=%s AND (({_PENDING} AND {_EXPIRY}>%s) OR {_HAS_RENTAL})
+                    LIMIT 1""",
+                (request.run, at),
+            ).fetchone()
+            if previous is not None:
+                raise LauncherError(
+                    f"run {request.run!r}: reconciling existing request {previous[0]}"
+                )
+
+    def _link_run_addresses(self, launch: Launch) -> None:
+        with self._db.cursor() as cursor:
+            cursor.executemany(
+                "INSERT INTO launch_runs(launch,run) VALUES (%s,%s)",
+                [(launch.id, request.run) for request in launch.requests],
+            )
 
     def run_uid(self, address: str) -> str:
         row = self._db.execute(
@@ -1260,80 +1275,6 @@ class PostgresLauncherStore(LauncherStore):
             (launch.id, _json(launch)),
         )
 
-    def claim_launch(
-        self,
-        launch: Launch,
-        clock: Callable[[], datetime],
-        check: Callable[[Sequence[LaunchRequest], datetime], None],
-        *,
-        require_ceiling: str | None = None,
-    ) -> Launch:
-        refused: LauncherError | SpendingRefused | None = None
-        with self._db.transaction():
-            experiments = [req.experiment for req in launch.requests if req.experiment is not None]
-            self._lock_experiments(experiments)
-            # An address can be reserved before its run row exists.
-            for run in sorted({req.run for req in launch.requests}):
-                self._db.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext('etude:run:' || %s))", (run,)
-                )
-            now = clock()
-            for request in launch.requests:
-                if (
-                    request.resume_version is None
-                    and self._db.execute(
-                        "SELECT FROM launcher_runs WHERE id=%s", (request.run,)
-                    ).fetchone()
-                    is not None
-                ):
-                    raise LauncherError(f"run {request.run!r} already admitted")
-                previous = self._db.execute(
-                    f"""SELECT l.id FROM launch_runs r JOIN launches l ON l.id=r.launch
-                        WHERE r.run=%s AND (({_PENDING} AND {_EXPIRY}>%s) OR {_HAS_RENTAL})
-                        LIMIT 1""",
-                    (request.run, now),
-                ).fetchone()
-                if previous is not None:
-                    raise LauncherError(
-                        f"run {request.run!r}: reconciling existing request {previous[0]}"
-                    )
-            try:
-                if require_ceiling is not None:
-                    require_spending_limit(require_ceiling, self.limit(require_ceiling))
-                check(launch.requests, now)
-            except (LauncherError, SpendingRefused) as error:
-                refused = error
-                self._record_admission_failure(launch, now, str(error))
-            else:
-                launch = self._renew_launch(launch, clock())
-            with self._db.cursor() as cursor:
-                cursor.executemany(
-                    "INSERT INTO launch_runs(launch,run) VALUES (%s,%s)",
-                    [(launch.id, req.run) for req in launch.requests],
-                )
-        if refused is not None:
-            raise refused
-        return launch
-
-    def launch_evidence(self, identity: str) -> Launch:
-        return self._require(
-            self._body(Launch, "SELECT body FROM launches WHERE id=%s", identity),
-            "launch",
-            identity,
-        )
-
-    def _lock_launch(self, identity: str, state: str) -> Launch:
-        launch = self._require(
-            self._body(Launch, "SELECT body FROM launches WHERE id=%s FOR UPDATE", identity),
-            "launch",
-            identity,
-        )
-        if launch.state != state:
-            raise LauncherError(
-                f"launch {identity} already {launch.state}; inspect retained evidence"
-            )
-        return launch
-
     def launch_reserves(self, launch: Launch, at: datetime) -> bool:
         return launch.lease_live(at) or (
             launch.state != "admitted"
@@ -1342,21 +1283,6 @@ class PostgresLauncherStore(LauncherStore):
             ).fetchone()
             is not None
         )
-
-    def _require_reservation(self, launch: Launch, at: datetime) -> None:
-        if not self.launch_reserves(launch, at):
-            raise LauncherError(f"launch {launch.id} reservation expired; prepare it again")
-
-    def _renew_launch(self, launch: Launch, at: datetime) -> Launch:
-        launch = launch.model_copy(update={"expires_at": at + _LEASE})
-        self._save_launch(launch)
-        return launch
-
-    def _keep_launch(self, launch: Launch, at: datetime) -> None:
-        if launch.lease_live(at):
-            self._renew_launch(launch, at)
-        else:
-            self._require_reservation(launch, at)
 
     def _record_admission_failure(self, launch: Launch, at: datetime, message: str) -> None:
         self._save_launch(launch.model_copy(update={"state": "failed"}))
@@ -1369,42 +1295,6 @@ class PostgresLauncherStore(LauncherStore):
                 launch=launch.id,
             )
         )
-
-    def finish_preparation(self, identity: str, clock: Callable[[], datetime]) -> Launch:
-        with self._db.transaction():
-            launch = self._lock_launch(identity, "preparing")
-            now = clock()
-            if launch.lease_live(now):
-                return self._renew_launch(launch.model_copy(update={"state": "admitting"}), now)
-            self._record_admission_failure(launch, now, "reservation expired")
-        raise LauncherError(f"launch {identity} reservation expired; prepare it again")
-
-    def renew_launch(
-        self,
-        identity: str,
-        clock: Callable[[], datetime],
-        *,
-        state: Literal["preparing", "admitting"],
-        requests: tuple[LaunchRequest, ...] | None = None,
-    ) -> None:
-        with self._db.transaction():
-            launch = self._lock_launch(identity, state)
-            if requests is not None:
-                launch = launch.model_copy(update={"requests": requests})
-            self._keep_launch(launch, clock())
-
-    def fail_launch(self, identity: str, *, expected: Literal["preparing", "admitting"]) -> None:
-        with self._db.transaction():
-            launch = self._require(
-                self._body(Launch, "SELECT body FROM launches WHERE id=%s FOR UPDATE", identity),
-                "launch",
-                identity,
-            )
-            if launch.state == "failed":
-                return
-            if launch.state != expected:
-                raise LauncherError(f"launch {identity} already {launch.state}")
-            self._save_launch(launch.model_copy(update={"state": "failed"}))
 
     def expire_launches(self, clock: Callable[[], datetime]) -> None:
         with self._db.transaction():
@@ -1420,18 +1310,6 @@ class PostgresLauncherStore(LauncherStore):
                     Launch.model_validate(body), now, "reservation expired"
                 )
 
-    def reservations(self, experiment: str, at: datetime) -> tuple[LaunchRequest, ...]:
-        return tuple(
-            LaunchRequest.model_validate(body)
-            for (body,) in self._db.execute(
-                f"""WITH live AS ({_LIVE_LAUNCHES})
-                SELECT req.body FROM live JOIN launches l ON l.id=live.id
-                CROSS JOIN LATERAL jsonb_array_elements(l.body -> 'requests') req(body)
-                WHERE req.body ->> 'experiment'=%s""",
-                (at, experiment),
-            )
-        )
-
     def launches(self, runs: Sequence[str]) -> tuple[Launch, ...]:
         return tuple(
             Launch.model_validate(body)
@@ -1442,49 +1320,6 @@ class PostgresLauncherStore(LauncherStore):
                 (list(runs),),
             )
         )
-
-    def link_launch(self, launch: str, session: str, *, acquired: bool = False) -> None:
-        self._db.execute(
-            """INSERT INTO launch_sessions(launch,session,acquired) VALUES (%s,%s,%s)
-               ON CONFLICT(launch,session) DO NOTHING""",
-            (launch, session, acquired),
-        )
-
-    def launch_sessions(self, launch: str) -> tuple[Session, ...]:
-        return self._records(
-            Session,
-            f"{_SESSIONS} JOIN launch_sessions l ON l.session=w.id WHERE l.launch=%s ORDER BY w.seq",
-            launch,
-        )
-
-    def launch(
-        self,
-        runs: Sequence[RunRecord],
-        attempts: Sequence[RunAttempt] = (),
-        *,
-        launch: str,
-        clock: Callable[[], datetime],
-        declaration: ExperimentCapture | None = None,
-        source_archive: bytes | None = None,
-    ) -> None:
-        with self._db.transaction():
-            for supply in sorted({self.session(attempt.session).supply for attempt in attempts}):
-                self.check_lock(supply)
-            self._lock_experiments([run.experiment for run in runs])
-            evidence = self._lock_launch(launch, "admitting")
-            self._require_reservation(evidence, clock())
-            resuming = {req.run for req in evidence.requests if req.resume_version is not None}
-            archive = None if source_archive is None else self._stage_source_archive(source_archive)
-            for run in runs:
-                source = archive if run.launch.spec.repo is not None else None
-                if run.id in resuming:
-                    self._resume_run(run, source)
-                else:
-                    self._insert_run(run, source)
-            self._place(attempts)
-            if declaration is not None:
-                self.retain_experiment(declaration)
-            self._save_launch(evidence.model_copy(update={"state": "admitted"}))
 
     def _insert_run(self, run: RunRecord, archive: str | None) -> None:
         submission = run.launch
@@ -1497,7 +1332,7 @@ class PostgresLauncherStore(LauncherStore):
         self._db.execute(
             """INSERT INTO launcher_runs(id,run_uid,job,spec,seed,pool,rent,created_at,autorun,
                    queued,params,source,smoke,source_archive_sha256)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,true,%s,%s,%s,%s)""",
             (
                 run.id,
                 run.uid,
@@ -1508,7 +1343,6 @@ class PostgresLauncherStore(LauncherStore):
                 submission.rent,
                 submission.created_at,
                 submission.autorun,
-                submission.queued,
                 Jsonb(submission.params),
                 _json(submission.source),
                 _json(submission.smoke),
@@ -1585,14 +1419,10 @@ class PostgresLauncherStore(LauncherStore):
         attempts: Sequence[RunAttempt] = (),
         rented: Machine | None = None,
         rental: Rental | None = None,
-        *,
-        launch: str | None = None,
     ) -> Session:
         """Make the session identity durable before a claim can reach a provider."""
         with self._db.transaction():
-            now = self.check_lock(session.supply)
-            if launch is not None:
-                self._keep_launch(self._lock_launch(launch, "admitting"), now)
+            self.check_lock(session.supply)
             if self.machine_busy(session.machine):
                 raise Stale(f"machine {session.machine!r} still has a run on it")
             storage: Storage | None = None
@@ -1659,8 +1489,6 @@ class PostgresLauncherStore(LauncherStore):
                         rental.usd_per_unit,
                     ),
                 )
-            if launch is not None:
-                self.link_launch(launch, session.id, acquired=True)
             self._place(attempts, storage=storage)
         return session.model_copy(update={"storage": storage_name})
 

@@ -10,7 +10,6 @@ import pytest
 
 from etude.cli import main
 from etude.errors import LauncherError
-from etude.launch import cli, client
 from etude.launch.errors import ProviderRejected
 from etude.launch.executor import Execution
 from etude.launch.provisioner.machines import Allocation, Bill
@@ -18,12 +17,13 @@ from etude.launch.records import Machine, MachineTemplate, Offer, OnDemand, Sess
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import Observation
 from etude.spec import Job
-from tests.launch.fake import bench
+from tests.launch.fake import bench, submit
+from tests.served import operating
 
 
 def test_bills_cover_only_their_hours_and_do_not_change_admission(tmp_path: Path) -> None:
     b = bench(usd_per_hour="1")
-    (run,) = b.scheduler.queue(Job(command="train", max_hours=2, max_usd=Decimal(2)), rent="l4")
+    (run,) = submit(b.scheduler, Job(command="train", max_hours=2, max_usd=Decimal(2)), rent="l4")
     b.scheduler.tick()
     held = b.store.session(b.scheduler.attempts(run)[0].session)
     b.service.seconds = 5000
@@ -88,17 +88,16 @@ def test_wait_bills_hourly_while_status_and_cancel_never_bill(
     b = bench(max_machines=1)
     b.service.seconds = 7200
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
-    monkeypatch.setattr(cli, "default", lambda: b.scheduler)
-    monkeypatch.setattr(client, "default", lambda: b.scheduler)
     b.scheduler.rent("l4", hours=4)
     job = Job(command="true", max_hours=2, max_usd=Decimal(2))
-    (cancelled,) = b.scheduler.launch(job, rent="l4")
+    (cancelled,) = submit(b.scheduler, job, rent="l4", place=True)
 
-    assert main(["status", cancelled]) == 0
-    assert main(["cancel", cancelled]) == 0
+    with operating(b.url, monkeypatch):
+        assert main(["status", cancelled]) == 0
+        assert main(["cancel", cancelled]) == 0
     assert b.service.billing_requests == []
     b.run(1)
-    (run,) = b.scheduler.launch(job, rent="l4")
+    (run,) = submit(b.scheduler, job, rent="l4", place=True)
     start = b.clock()
     with pytest.raises(TimeoutError):
         b.scheduler.wait(run, every=1800, timeout=3600)
@@ -117,7 +116,7 @@ def test_provider_rate_limit_is_shared_by_background_offers_and_bills(
             name="capped", template=b.store.ondemand("l4").template, max_usd_per_hour=Decimal(0)
         )
     )
-    b.scheduler.queue(Job(command="true", max_hours=1, max_usd=Decimal(1)), rent="capped")
+    submit(b.scheduler, Job(command="true", max_hours=1, max_usd=Decimal(1)), rent="capped")
     bills = offers = 0
     fresh = b.service.offer
 
@@ -173,8 +172,11 @@ def test_unstarted_machine_is_deleted_after_configured_startup_allowance(tmp_pat
         alive=b.service._alive(b.service.sessions[session_id]), progress=()
     )
     b.service.started = lambda session_id: False  # type: ignore[method-assign]
-    (run,) = b.scheduler.launch(
-        Job(command="train", max_hours=1, max_usd=Decimal(1), max_attempts=1), rent="l4"
+    (run,) = submit(
+        b.scheduler,
+        Job(command="train", max_hours=1, max_usd=Decimal(1), max_attempts=1),
+        rent="l4",
+        place=True,
     )
     held = b.store.session(b.scheduler.attempts(run)[0].session)
     assert held.started_at is None
@@ -190,7 +192,9 @@ def test_actual_create_price_replaces_quote_without_raising_cap(tmp_path: Path) 
     b.service.allocation = lambda session_id: Allocation(  # type: ignore[method-assign]
         id=session_id, address=None, usd_per_hour=Decimal("0.7"), created_at=b.clock()
     )
-    (run,) = b.scheduler.launch(Job(command="train", max_hours=1, max_usd=Decimal(1)), rent="l4")
+    (run,) = submit(
+        b.scheduler, Job(command="train", max_hours=1, max_usd=Decimal(1)), rent="l4", place=True
+    )
     held = b.store.session(b.scheduler.attempts(run)[0].session)
     assert next(r for r in b.store.rentals() if r.machine == held.machine).usd_per_hour == Decimal(
         "0.7"
@@ -208,14 +212,16 @@ def test_rented_machine_needs_no_private_image(tmp_path: Path) -> None:
     )
     machine = b.scheduler.rent("stock", hours=2)
     held = b.store.rented_session(machine).id
-    (run,) = b.scheduler.launch(job, rent="stock")
+    (run,) = submit(b.scheduler, job, rent="stock", place=True)
     assert b.scheduler.attempts(run)[0].session == held
     assert b.store.session(held).autorun
 
 
 def test_unreported_start_intent_prevents_retry_after_machine_loss(tmp_path: Path) -> None:
     b = bench()
-    (run,) = b.scheduler.launch(Job(command="train", max_hours=1, max_usd=Decimal(1)), rent="l4")
+    (run,) = submit(
+        b.scheduler, Job(command="train", max_hours=1, max_usd=Decimal(1)), rent="l4", place=True
+    )
     held = b.scheduler.attempts(run)[0].session
     observe = b.service.observe
     b.service.observe = lambda session_id: observe(session_id).model_copy(  # type: ignore[method-assign]

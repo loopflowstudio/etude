@@ -12,7 +12,7 @@ from etude.launch.records import Pool
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.source import checkout, line, retain, source_archive, stored
 from etude.spec import Job, SourcePosition
-from tests.launch.fake import open_store
+from tests.launch.fake import open_store, submit
 from tests.postgres import fresh_database
 
 
@@ -76,12 +76,12 @@ def test_position_snapshot_publication_and_checkout(repository: tuple[Path, Path
     url = fresh_database()
     scheduler = Scheduler(open_store(url), {})
     scheduler.add_pool(Pool(name="waiting"))
-    (first,) = scheduler.queue(Job(command="true", max_hours=1, repo=str(repo)), "waiting")
-    (second,) = scheduler.queue(Job(command="true", max_hours=1, repo=str(repo)), "waiting")
-    run = scheduler.record(first)
+    (first,) = submit(scheduler, Job(command="true", max_hours=1, repo=str(repo)), "waiting")
+    (second,) = submit(scheduler, Job(command="true", max_hours=1, repo=str(repo)), "waiting")
+    run = scheduler._store.run(first)
     position = run.launch.source
     assert position is not None
-    assert position.commit == scheduler.record(second).launch.spec.revision
+    assert position.commit == scheduler._store.run(second).launch.spec.revision
     assert position.base_commit == head and position.base_subject == "Base training"
     assert position.base_date and position.ahead == 2 and position.release is not None
     assert position.release.startswith("v1-2-")
@@ -99,7 +99,7 @@ def test_position_snapshot_publication_and_checkout(repository: tuple[Path, Path
     assert git(recovered, "rev-parse", "HEAD") == position.commit
     with pytest.raises(LauncherError, match="already exists"):
         checkout(run, recovered)
-    assert Scheduler(open_store(url), {}).record(first).launch.source == position
+    assert open_store(url).run(first).launch.source == position
 
 
 def test_explicit_revision_and_failed_push(repository: tuple[Path, Path]) -> None:
@@ -108,10 +108,10 @@ def test_explicit_revision_and_failed_push(repository: tuple[Path, Path]) -> Non
     (repo / "train").write_text("not part of explicit HEAD\n")
     scheduler = Scheduler(open_store(), {})
     scheduler.add_pool(Pool(name="waiting"))
-    (id,) = scheduler.queue(
-        Job(command="true", max_hours=1, repo=str(repo), revision="HEAD"), "waiting"
+    (id,) = submit(
+        scheduler, Job(command="true", max_hours=1, repo=str(repo), revision="HEAD"), "waiting"
     )
-    run = scheduler.record(id)
+    run = scheduler._store.run(id)
     assert (
         run.launch.spec.revision == head
         and run.launch.source is not None
@@ -122,7 +122,7 @@ def test_explicit_revision_and_failed_push(repository: tuple[Path, Path]) -> Non
     hook.write_text("#!/bin/sh\nexit 1\n")
     hook.chmod(0o700)
     with pytest.raises(LauncherError, match="git push failed"):
-        scheduler.queue(Job(command="true", max_hours=1, repo=str(repo)), "waiting")
+        submit(scheduler, Job(command="true", max_hours=1, repo=str(repo)), "waiting")
     assert [r.id for r in scheduler.runs(done=True)] == [id]
 
 
@@ -134,8 +134,8 @@ def test_local_only_snapshot(
     (repo / "new").write_text("retained locally\n")
     scheduler = Scheduler(open_store(), {})
     scheduler.add_pool(Pool(name="waiting"))
-    (id,) = scheduler.queue(Job(command="true", max_hours=1, repo=str(repo)), "waiting")
-    record = scheduler.record(id)
+    (id,) = submit(scheduler, Job(command="true", max_hours=1, repo=str(repo)), "waiting")
+    record = scheduler._store.run(id)
     assert record.launch.source is not None and record.launch.source.origin is None
     assert git(repo, "rev-parse", f"refs/etude/runs/{id}") == record.launch.spec.revision
     show_runs(scheduler.standing())
@@ -150,14 +150,14 @@ def test_a_local_only_tag_is_not_publication_on_origin(repository: tuple[Path, P
     git(repo, "commit", "-am", "Feature")
     scheduler = Scheduler(open_store(), {})
     scheduler.add_pool(Pool(name="waiting"))
-    scheduler.queue(Job(command="true", max_hours=1, repo=str(repo)), "waiting")
+    submit(scheduler, Job(command="true", max_hours=1, repo=str(repo)), "waiting")
     git(repo, "switch", "main")
     git(repo, "merge", "--squash", "feature")
     git(repo, "commit", "-m", "Squashed feature")
     squash = git(repo, "rev-parse", "HEAD")
     # A local-only tag must not be mistaken for publication on origin.
     git(repo, "tag", "unpublished")
-    (new,) = scheduler.queue(Job(command="true", max_hours=1, repo=str(repo)), "waiting")
+    (new,) = submit(scheduler, Job(command="true", max_hours=1, repo=str(repo)), "waiting")
     assert git(repository[1], "rev-parse", f"refs/etude/runs/{new}") == squash
 
 

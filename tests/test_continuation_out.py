@@ -24,7 +24,7 @@ from etude.train.records import ParentRun, Time
 from etude.train.report import training
 from tests.experiments import authored
 from tests.launch.counting import job_text
-from tests.launch.fake import bench
+from tests.launch.fake import bench, submit
 from tests.run.storage import MeasuredStorage
 from tests.served import Served, operating
 from tests.test_jobs import checkout, job_python
@@ -366,9 +366,9 @@ def test_continuation_requires_saved_out_or_its_latest_checkpoint(
     b = bench()
     scheduler = b.scheduler
     scheduler.add_pool(Pool(name="local"))
-    (parent,) = scheduler.queue(Job(command="train", max_hours=1, experiment="recipe"), "local")
+    (parent,) = submit(scheduler, Job(command="train", max_hours=1, experiment="recipe"), "local")
     source = tmp_path / "track"
-    _assign_parent(monkeypatch, scheduler.record(parent), source)
+    _assign_parent(monkeypatch, scheduler._store.run(parent), source)
     position = 2 if removed_checkpoint else 5
     with open_run(
         experiment="recipe",
@@ -401,14 +401,14 @@ def test_continuation_requires_saved_out_or_its_latest_checkpoint(
     )
     storage = MeasuredStorage(destination)
     if populated:
-        child = continue_from(scheduler.record(parent), "updates=9", source=storage)
+        child = continue_from(scheduler._store.run(parent), "updates=9", source=storage)
         handed = ParentRun.model_validate_json(child.job.environment[0].value)
         assert authored(handed.at) == {"updates": position}
         assert handed.checkpoint is None and handed.input is None
         assert [given.out for given in child.job.inputs] == ["state"]
     else:
         with pytest.raises(LauncherError, match=error):
-            continue_from(scheduler.record(parent), "updates=9", source=storage)
+            continue_from(scheduler._store.run(parent), "updates=9", source=storage)
     assert storage.listings == 1
     assert storage.got.count(f"{parent}/{MEMBERSHIP}") == int(carried)
     assert [key for key in storage.got if key.startswith(f"{parent}/out/")] == (
@@ -438,7 +438,9 @@ def test_continuation_requires_saved_out_or_its_latest_checkpoint(
     if removed_checkpoint:
         # Older checkpoints remain available only by explicit selection.
         selected = MeasuredStorage(destination)
-        explicit = continue_from(scheduler.record(parent), "updates=9", source=selected, ordinal=1)
+        explicit = continue_from(
+            scheduler._store.run(parent), "updates=9", source=selected, ordinal=1
+        )
         assert [given.key for given in explicit.job.inputs] == ["checkpoints/updates-1.pt"]
         assert authored(ParentRun.model_validate_json(explicit.job.environment[0].value).at) == {
             "updates": 1
@@ -485,7 +487,7 @@ def training_jobs(python: str) -> Job:
     assert [a.outcome for a in scheduler.attempts(parent)] == ["stopped", "succeeded"]
     tracked = tmp_path / "machine" / "track"
     source = MeasuredStorage(DirectoryStorage(tracked))
-    record = scheduler.record(parent)
+    record = scheduler._store.run(parent)
     config = continued_config(record, '{"rate":0.25}')
     assert json.loads(config.model_dump_json()) == {"updates": 2, "rate": 0.25}
     with pytest.raises(LauncherError, match="unknown config fields: typo"):
@@ -550,7 +552,7 @@ def training_jobs(python: str) -> Job:
         == 0
     )
     queued = capsys.readouterr().out.split()[0]
-    assert scheduler.record(queued).launch.spec.config == record.launch.spec.config
+    assert scheduler._store.run(queued).launch.spec.config == record.launch.spec.config
     status = client.wait(queued, every=0.05, timeout=30)[0]
     assert status.outcome == "succeeded", job_text(client.logs(run=queued))
     assert authored(read(tracked, "recipe", queued).reached) == {"updates": 6}

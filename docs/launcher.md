@@ -622,11 +622,10 @@ recorded session end and the end of the last published billing hour. That sweep
 totals all published hours and clears `~` from `etude machines --all` and
 `etude limits`.
 
-The scheduler reserves dollars before source preparation. Admitted runs take
-over the reservation. An abandoned preparation expires after five minutes.
-If a paid create reply is lost, the provisioner checks whether the machine
-exists before asking for another. The reservation holds until it confirms
-refusal or deletion.
+The server records the run and its commitment together, after the client
+prepares the source. The provisioner places the run on a later pass. If a paid
+create reply is lost, the run keeps its commitment while the provisioner checks
+whether the machine exists. It does not ask for the same machine twice.
 
 - `etude launch FILE` considers declarations in order
   and skips each run that would exceed the limit. `etude launch FILE --quote`

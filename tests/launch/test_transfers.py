@@ -62,7 +62,7 @@ from etude.storage import S3Storage
 from etude.storage_timeout import StorageUnavailable, socket_timeout
 from etude.transport import HTTPReply, attribute, observe, send_http
 from tests.launch.counting import Counting, Counts, query_plan
-from tests.launch.fake import bench
+from tests.launch.fake import bench, submit
 from tests.run.storage import MemoryBucket
 from tests.served import operating
 
@@ -526,7 +526,9 @@ def test_runtime_bootstrap_failure_reaches_retained_session_usage(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     b = bench()
-    (run,) = b.scheduler.launch(Job(command="true", max_hours=1, max_usd=Decimal(1)), rent="l4")
+    (run,) = submit(
+        b.scheduler, Job(command="true", max_hours=1, max_usd=Decimal(1)), rent="l4", place=True
+    )
     session = b.scheduler.attempts(run)[0].session
     monkeypatch.setattr("shutil.which", lambda name: None)
     http.redirects["/release"] = "/payload"
@@ -556,8 +558,8 @@ def test_usage_reports_collected_transfers_without_reaching_the_worker(
     # Real transport and publication; only provisioning and job execution are fake.
     b = bench(max_machines=1)
     b.scheduler.rent("l4", 1)
-    runs = b.scheduler.queue(
-        Job(command="true", max_hours=0.25, max_usd=Decimal(1)).runs(1, 2), rent="l4"
+    runs = submit(
+        b.scheduler, Job(command="true", max_hours=0.25, max_usd=Decimal(1)).runs(1, 2), rent="l4"
     )
     b.scheduler.tick()
     first = b.scheduler.attempts(runs[0])[0]
@@ -739,7 +741,7 @@ def test_fetch_reads_the_bucket_on_the_client_and_verifies_outputs(
     monkeypatch.setattr(downloads, "PART_BYTES", 16)
     b = bench()
     b.scheduler.rent("l4", 1)
-    (run,) = b.scheduler.queue(Job(command="true", max_hours=0.25, max_usd=Decimal(1)), rent="l4")
+    (run,) = submit(b.scheduler, Job(command="true", max_hours=0.25, max_usd=Decimal(1)), rent="l4")
     b.scheduler.tick()
     attempt = b.scheduler.attempts(run)[0]
     session = attempt.session
@@ -1192,7 +1194,9 @@ def test_unchanged_inbox_polls_leave_no_log_lines_or_usage(http: HTTP, tmp_path:
 
 def test_polling_a_session_reads_each_version_of_its_files_once(http: HTTP, tmp_path: Path) -> None:
     b = bench()
-    (run,) = b.scheduler.launch(Job(command="true", max_hours=1, max_usd=Decimal(1)), rent="l4")
+    (run,) = submit(
+        b.scheduler, Job(command="true", max_hours=1, max_usd=Decimal(1)), rent="l4", place=True
+    )
     attempt = b.scheduler.attempts(run)[0]
     b.scheduler.tick()
     fake = b.service.sessions[attempt.session]
@@ -1448,7 +1452,7 @@ def test_status_delivery_age_uses_only_retained_successful_writes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     b = bench()
-    (run,) = b.scheduler.queue(Job(command="train", max_hours=1, max_usd=Decimal(1)), rent="l4")
+    (run,) = submit(b.scheduler, Job(command="train", max_hours=1, max_usd=Decimal(1)), rent="l4")
     b.scheduler.tick()
     attempt = b.scheduler.attempts(run)[0]
     recent = datetime.now(UTC)

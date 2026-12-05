@@ -17,7 +17,7 @@ from uuid import UUID
 import pytest
 
 from etude.aws import Keys
-from etude.errors import LauncherError
+from etude.errors import EtudeError, LauncherError
 from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.executor import Executor, ProviderService
 from etude.launch.listing import show_machines
@@ -39,7 +39,7 @@ from etude.server.control import PostgresLauncherStore
 from etude.server.provisioner import rental_services
 from etude.spec import Job
 from etude.transport import HTTPReply
-from tests.launch.fake import claimed_session, open_store
+from tests.launch.fake import claimed_session, open_store, quote_runs, stage_archives, submit
 from tests.launch.test_runpod_machines import Storage, released, repository, until
 
 NODE = "89044090-3d31-4c5a-a388-0d0a30aef107"
@@ -594,7 +594,7 @@ def test_offline_configuration_and_safeguards(
     scheduler.add_ondemand(OnDemand(name="5090", template=TEMPLATE))
     assert scheduler.providers()[0].kind == "lium"
     assert scheduler.ondemands()[0].template.gpu_count == 2
-    assert scheduler.safeguards("5090") == ("provider lifetime", "launcher cleanup")
+    assert rental_services(store, read=lambda name: None)["lium"].safeguards.lifetime
 
 
 def _scheduler(store: PostgresLauncherStore, market: Marketplace, storage: Storage) -> Scheduler:
@@ -609,7 +609,9 @@ def _scheduler(store: PostgresLauncherStore, market: Marketplace, storage: Stora
     provider = ProviderService(
         lambda _: executor, LiumMachines.safeguards, startup_seconds=LiumMachines.startup_seconds
     )
-    scheduler = Scheduler(store, {"lium": provider})
+    scheduler = Scheduler(
+        store, {"lium": provider}, stage_sources=stage_archives(store, lambda name: bucket)
+    )
     scheduler.add_storage(place)
     scheduler.set_provider(Provider(name="lium", kind="lium", registry="", storage="evidence"))
     scheduler.add_ondemand(OnDemand(name="5090", template=TEMPLATE))
@@ -650,8 +652,8 @@ def test_public_rental_budget_covers_fallback_timer(tmp_path: Path) -> None:
     with pytest.raises(LauncherError):
         scheduler.rent("5090", hours=0.1, max_usd=Decimal("1.51"))
     assert market.created is None
-    quoted = scheduler.quote(
-        Job(command="true", max_hours=0.1, max_usd=Decimal(2)).runs(1), rent="5090"
+    quoted = quote_runs(
+        scheduler, Job(command="true", max_hours=0.1, max_usd=Decimal(2)).runs(1), rent="5090"
     )
     assert quoted.machines[0].max_usd == Decimal("1.52")
     name = scheduler.rent("5090", hours=0.1, max_usd=Decimal(2))
@@ -663,15 +665,14 @@ def test_public_rental_budget_covers_fallback_timer(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("seconds", "minutes", "reserve", "billable_hours", "queued"),
+    ("seconds", "minutes", "reserve", "billable_hours"),
     [
-        (0, 6, 1800, 1, False),
-        (0, 30, 1800, 1, False),
-        (0, 40, 1800, 2, False),
-        (600, 6, 600, 1, False),
-        (600, 45, 600, 1, True),
-        (2400, 6, 2400, 1, False),
-        (2400, 6, 2400, 1, True),
+        (0, 6, 1800, 1),
+        (0, 30, 1800, 1),
+        (0, 40, 1800, 2),
+        (600, 6, 600, 1),
+        (600, 45, 600, 1),
+        (2400, 6, 2400, 1),
     ],
 )
 def test_lium_quotes_and_records_startup_reserve_and_cutoff(
@@ -681,7 +682,6 @@ def test_lium_quotes_and_records_startup_reserve_and_cutoff(
     minutes: int,
     reserve: int,
     billable_hours: int,
-    queued: bool,
 ) -> None:
     market, storage = Marketplace(), Storage()
     store = open_store()
@@ -689,12 +689,9 @@ def test_lium_quotes_and_records_startup_reserve_and_cutoff(
     scheduler.set_startup("5090", seconds or None)
     cap = Decimal("1.52") * billable_hours
     job = Job(command="true", max_hours=minutes / 60, max_usd=cap)
-    quote = scheduler.quote(job.runs(1), rent="5090")
+    quote = quote_runs(scheduler, job.runs(1), rent="5090")
     assert quote.machines[0].max_usd == cap
-    submit = scheduler.queue if queued else scheduler.launch
-    (run,) = submit(job.runs(1), rent="5090")
-    if queued:
-        scheduler.tick()
+    (run,) = submit(scheduler, job.runs(1), rent="5090", place=True)
     (attempt,) = scheduler.attempts(run)
     session = store.session(attempt.session)
     rental = store.rental_for(session)
@@ -706,18 +703,14 @@ def test_lium_quotes_and_records_startup_reserve_and_cutoff(
     assert market.created is not None and market.created.termination_hours == billable_hours
 
 
-@pytest.mark.parametrize("queued", [False, True], ids=["launch", "queue"])
-def test_lium_dollar_only_window_rounds_down_to_whole_hours(tmp_path: Path, queued: bool) -> None:
+def test_lium_dollar_only_window_rounds_down_to_whole_hours(tmp_path: Path) -> None:
     market, storage = Marketplace(), Storage()
     store = open_store()
     scheduler = _scheduler(store, market, storage)
     job = Job(command="true", max_usd=Decimal("5.00"))
-    quote = scheduler.quote(job.runs(), rent="5090")
+    quote = quote_runs(scheduler, job.runs(), rent="5090")
     assert quote.max_usd == Decimal("4.56") and market.created is None
-    submit = scheduler.queue if queued else scheduler.launch
-    (run,) = submit(job, rent="5090")
-    if queued:
-        scheduler.tick()
+    (run,) = submit(scheduler, job, rent="5090", place=True)
     (attempt,) = scheduler.attempts(run)
     session = store.session(attempt.session)
     rental = store.rental_for(session)
@@ -733,10 +726,10 @@ def test_lium_dollar_only_job_below_one_hour_is_blocked_before_staging(tmp_path:
     scheduler = _scheduler(store, market, storage)
     job = Job(command="sh train.sh", repo=str(repository(tmp_path)), max_usd=Decimal("1.00"))
     reason = "max_usd 1.00 does not cover one hour at $1.52/hour (rental reserves whole hours)"
-    with pytest.raises(LauncherError) as refused:
-        scheduler.quote(job.runs(), rent="5090")
+    with pytest.raises(EtudeError, match="quote_unavailable") as refused:
+        quote_runs(scheduler, job.runs(), rent="5090")
     assert reason in str(refused.value)
-    (run,) = scheduler.queue(job, rent="5090")
+    (run,) = submit(scheduler, job, rent="5090")
     scheduler.tick()
     status = scheduler.read(run)
     assert status.blocked and status.reason is not None and reason in status.reason
@@ -785,7 +778,7 @@ def test_lium_executes_and_retains_outputs_before_server_deletion(
         max_usd=Decimal(2),
         max_attempts=1,
     )
-    runs = scheduler.launch(job.runs(17) if cancel else job.runs(17, 18), rent="5090")
+    runs = submit(scheduler, job.runs(17) if cancel else job.runs(17, 18), rent="5090", place=True)
     thread: threading.Thread | None = None
     try:
         assert market.pod is not None
@@ -1059,7 +1052,8 @@ def test_unreadable_pod_startup_deadline_settles_its_runs_as_lost(
     scheduler = _scheduler(store, market, storage)
     monkeypatch.setattr(scheduler, "_clock", lambda: clock[0])
     scheduler.set_startup("5090", 10)
-    (run,) = scheduler.queue(
+    (run,) = submit(
+        scheduler,
         Job(command="true", max_hours=0.1, max_usd=Decimal(2), max_attempts=1).runs(1),
         rent="5090",
     )

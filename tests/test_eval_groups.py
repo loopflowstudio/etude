@@ -55,7 +55,7 @@ from etude.storage import DirectoryStorage, Storage
 from etude.train.read import read_all
 from tests.eval.arithmetic import checkpoint
 from tests.launch.counting import Counting, job_text
-from tests.launch.fake import Bench, bench
+from tests.launch.fake import Bench, bench, set_ceiling, submit
 from tests.run.storage import MeasuredStorage
 from tests.served import operating, served
 from tests.test_jobs import checkout
@@ -501,7 +501,7 @@ def test_shared_claims_keep_one_worker(
     owner, shared = ("second", "first") if case == "second_queued" else ("first", "second")
     target = ConfiguredTarget(pool="waiting")
     if case == "refused":
-        waiting_pool.scheduler.set_limit("grouped", Decimal("0.5"))
+        set_ceiling(waiting_pool.scheduler, "grouped", Decimal("0.5"))
         target = ConfiguredTarget(pool="waiting", rent="l4")
     if case in {"first_queued", "second_queued"}:
         (previous,) = advance(
@@ -679,7 +679,7 @@ def test_pending_group_queues_during_training_within_budget(
 ) -> None:
     b = waiting_pool
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
-    b.scheduler.set_limit("grouped", Decimal(budget))
+    set_ceiling(b.scheduler, "grouped", Decimal(budget))
     source = DirectoryStorage(tmp_path / "source")
 
     def declare(state: ExperimentState) -> list[EvalJob]:
@@ -735,11 +735,13 @@ def test_pending_group_uses_existing_room_or_one_rental(
 ) -> None:
     b = bench(slots=2 if capacity == "free" else 1)
     if capacity in {"free", "occupied"}:
-        b.scheduler.launch(
+        submit(
+            b.scheduler,
             RunRequest(
                 id="before", job=Job(command="true", repo=None, max_hours=1, max_usd=Decimal(1))
             ),
             rent="l4",
+            place=True,
         )
         assert b.service.creates == 1
 
@@ -1477,8 +1479,10 @@ def test_legacy_group_ownership_requires_the_retained_address_and_member_folder(
         update={"config": EvalGroup(evaluations=(spec,)).model_dump_json()}
     )
     backend = bench()
-    backend.scheduler.queue(
-        [RunRequest(id=address, job=submitted) for address in addresses], rent="l4"
+    submit(
+        backend.scheduler,
+        [RunRequest(id=address, job=submitted) for address in addresses],
+        rent="l4",
     )
     with operating(backend.url, monkeypatch):
         copied = DirectoryStorage(tmp_path / "copy")

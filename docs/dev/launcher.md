@@ -80,9 +80,9 @@ A run's id is its scientific identity: its job's name and seed
 (`sweep/baseline@7`), or the `id` of a `RunRequest` built by hand. Failed admission
 leaves independent launch evidence, without creating a run or RunAttempt or
 consuming that identity. A corrected launch can reuse it. An already-admitted
-identity is a conflict; an unresolved acquisition remains fenced until confirmed
-refused or deleted. A new launch ID cannot bypass that fence. `LaunchError.launch`
-and `.runs` identify the retained evidence when admission fails.
+identity is a conflict. Find an admission refusal by its run address in
+`etude logs --run RUN`. After admission, a lost create reply stays attached to
+the same attempt until the provisioner reconciles the rental.
 
 `etude logs` makes one HTTP request (`GET /api/logs`) to Etude Server,
 including when an experiment or job selects several runs. The server returns

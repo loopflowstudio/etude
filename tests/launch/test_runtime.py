@@ -13,6 +13,7 @@ from etude.launch.worker import attempts
 from etude.records import Cause, Outcome
 from etude.spec import Job, Runtime, job_id
 from tests.launch.counting import job_text
+from tests.launch.fake import submit
 from tests.served import Served
 
 
@@ -31,8 +32,9 @@ def test_selected_runtime_runs_without_dependency_installation(
     tmp_path: Path, python: str, joined_pool: Served
 ) -> None:
     command = """"$ETUDE_PYTHON" -c 'import json,os,sys; print("selected="+sys.executable); print("environment="+os.environ["VIRTUAL_ENV"])' """
-    (run,) = joined_pool.scheduler.queue(
-        Job(command=command, max_hours=0.01, runtime=Runtime(python=python, python_version="3.12"))
+    (run,) = submit(
+        joined_pool.scheduler,
+        Job(command=command, max_hours=0.01, runtime=Runtime(python=python, python_version="3.12")),
     )
     status = client.wait(run, every=0.05, timeout=10)[0]
     text = job_text(client.logs(run=run))
@@ -52,8 +54,8 @@ def test_runtime_failure_does_not_start_or_retry_training(
         packages={"missing-etude-fixture": "1"} if mismatch == "package" else {},
     )
     marker = tmp_path / "training-started"
-    (run,) = joined_pool.scheduler.queue(
-        Job(command=f'touch "{marker}"', max_hours=0.01, runtime=runtime)
+    (run,) = submit(
+        joined_pool.scheduler, Job(command=f'touch "{marker}"', max_hours=0.01, runtime=runtime)
     )
     status = client.wait(run, every=0.05, timeout=10)[0]
     assert status.outcome == "failed" and not marker.exists()
@@ -93,12 +95,13 @@ def test_runtime_probe_shares_attempt_deadline(tmp_path: Path, joined_pool: Serv
     interpreter.write_text("#!/bin/sh\nexec sleep 30\n")
     interpreter.chmod(0o755)
     marker = tmp_path / "training"
-    (run,) = joined_pool.scheduler.queue(
+    (run,) = submit(
+        joined_pool.scheduler,
         Job(
             command=f'touch "{marker}"',
             max_hours=1 / 3600,
             runtime=Runtime(python=str(interpreter)),
-        )
+        ),
     )
     status = client.wait(run, every=0.05, timeout=10)[0]
     assert status.outcome == "out_of_time" and not marker.exists()

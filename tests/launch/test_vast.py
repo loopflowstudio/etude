@@ -48,7 +48,7 @@ from etude.s3 import Bucket
 from etude.server.control import PostgresLauncherStore
 from etude.spec import Job
 from etude.transport import HTTPReply
-from tests.launch.fake import Clock, claimed_session, open_store
+from tests.launch.fake import Clock, claimed_session, open_store, quote_runs, stage_archives, submit
 from tests.launch.test_runpod_machines import Storage, released, repository, until
 from tests.postgres import fresh_database
 
@@ -352,7 +352,10 @@ def _scheduler(
     )
     executor = Executor(machines(market, storage), None, BucketJournal(place, bucket))
     scheduler = Scheduler(
-        store, {"vast": ProviderService(lambda held: executor, startup_seconds=60)}, clock=clock
+        store,
+        {"vast": ProviderService(lambda held: executor, startup_seconds=60)},
+        clock=clock,
+        stage_sources=stage_archives(store, lambda name: bucket),
     )
     scheduler.add_storage(place)
     scheduler.set_provider(Provider(name="vast", kind="vast", registry="", storage="evidence"))
@@ -422,9 +425,9 @@ def test_dollar_only_vast_rental_fits_the_offer_without_extra_startup_time(tmp_p
     store = open_store(url)
     scheduler = _scheduler(store, market, storage, clock)
     job = Job(command="true", max_usd=Decimal("0.30"))
-    quote = scheduler.quote(job.runs(), rent="4090")
+    quote = quote_runs(scheduler, job.runs(), rent="4090")
     assert quote.max_usd == Decimal("0.30") and market.created is None
-    (run,) = scheduler.launch(job, rent="4090")
+    (run,) = submit(scheduler, job, rent="4090", place=True)
     (attempt,) = scheduler.attempts(run)
     rental = store.rental_for(store.session(attempt.session))
     assert attempt.limit_seconds == 1800
@@ -563,7 +566,7 @@ def test_vast_cohort_uses_the_worker_and_retains_outputs_before_deletion(
         max_usd=Decimal(1),
         max_attempts=1,
     )
-    runs = scheduler.launch(job.runs(17), rent="4090")
+    runs = submit(scheduler, job.runs(17), rent="4090", place=True)
     try:
         worker = threading.Thread(target=run_worker)
         worker.start()

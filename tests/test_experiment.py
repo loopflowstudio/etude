@@ -705,7 +705,7 @@ def test_a_run_the_launcher_lost_has_ended_at_its_last_stored_checkpoint(
             RunRequest(id="ppo-1", job=Job(command="exit 3", max_hours=0.1, experiment="ppo")),
             "local",
         )
-        record = live.scheduler.record("ppo/ppo-1")
+        record = live.scheduler._store.run("ppo/ppo-1")
         run = trainer(bucket, tmp_path, uid=record.uid)
         save(run, bucket, tmp_path, range(1, 3))
         # The writer never stored an end. Its files alone still describe an open run.
@@ -990,7 +990,7 @@ def test_stopped_eval_undelivered_matches_are_new_on_the_next_pass(
         assert decision.running == decision.failed == 0
         assert decision.launched != first.id
         assert (
-            evaluation_group(backend.scheduler.record(str(decision.launched)).launch.spec)
+            evaluation_group(backend.scheduler._store.run(str(decision.launched)).launch.spec)
             .evaluations[0]
             .matches
             == spec.matches
