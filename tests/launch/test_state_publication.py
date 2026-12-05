@@ -3,6 +3,7 @@
 import json
 from collections import Counter
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 from typing import IO
 
@@ -12,7 +13,7 @@ from etude.aws import Keys
 from etude.carriage import Publication, publication, put_back, restore_set
 from etude.launch.records import Storage as Place
 from etude.launch.schemas import Work
-from etude.launch.storage.bucket import BucketJournal
+from etude.launch.storage.bucket import BucketStorage
 from etude.out import MEMBERSHIP
 from etude.records import Clock, RunCounters, RunOutcome, RunRecord, RunWriter
 from etude.run import RunFiles, StorageDestination, prune
@@ -40,8 +41,8 @@ def _save(root: Path, number: int, *, name: str | None = None) -> Path:
     return folder
 
 
-def _journal(storage: Writes) -> BucketJournal:
-    return BucketJournal(
+def _journal(storage: Writes) -> BucketStorage:
+    return BucketStorage(
         Place(name="east", bucket="b", prefix="etude", provider="s3", region="us-east-1"),
         Bucket("b", "us-east-1", Keys(access_key="AKIA", secret_key="secret"), storage),
     )
@@ -251,7 +252,7 @@ def test_server_retires_remote_saves_under_an_upload_only_grant(tmp_path: Path) 
     journal = _journal(storage)
     before = sum(storage.writes.values())
     asked = len(storage.asked)
-    journal._clear_state("session", "run1")
+    journal.prune_state("run1", sha256(storage.objects["etude/run1/out.json"]).hexdigest())
     assert Counter(method for method, _ in storage.asked[asked:]) == {"GET": 3, "DELETE": 3}
     assert old not in storage.objects
     assert storage.objects[current] == b"unchanged model"
@@ -259,8 +260,8 @@ def test_server_retires_remote_saves_under_an_upload_only_grant(tmp_path: Path) 
     assert storage.objects[unrelated] == b"checkpoint"
     assert sum(storage.writes.values()) == before
     asked = len(storage.asked)
-    journal._clear_state("session", "run1")
-    assert Counter(method for method, _ in storage.asked[asked:]) == {"GET": 1}
+    journal.prune_state("run1", sha256(storage.objects["etude/run1/out.json"]).hexdigest())
+    assert not storage.asked[asked:]
     assert sum(storage.writes.values()) == before
     assert json.loads(storage.objects["etude/run1/out/state/current.json"])["save"] == second.name
 

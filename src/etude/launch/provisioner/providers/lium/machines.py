@@ -21,12 +21,13 @@ from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.provisioner.machines import (
     Allocation,
     Bill,
+    JoinIssuer,
     MachineRequest,
     Safeguards,
     check_creation,
 )
 from etude.launch.provisioner.providers.lium.api import Create, LiumAPI, LiumOffer, Pod
-from etude.launch.provisioner.providers.startup import Boot, Startup
+from etude.launch.provisioner.providers.startup import Boot, RentalAdmitted, Startup
 from etude.launch.records import STOCK_IMAGE, MachineTemplate, Offer, RentalTerms, Session
 from etude.s3 import Bucket
 from etude.spec import Record
@@ -115,11 +116,12 @@ class LiumMachines:
         bucket: Bucket,
         prefix: str,
         *,
+        issue_join: JoinIssuer,
         public_key: str | None = None,
     ) -> None:
         self._template, self._api, self._bucket, self._prefix = template, api, bucket, prefix
         self._public_key = public_key
-        self._startup = Startup(bucket, prefix)
+        self._startup = Startup(bucket, prefix, issue_join=issue_join)
 
     def offer(self) -> Offer:
         selected = self._api.offer(self._template)
@@ -145,8 +147,8 @@ class LiumMachines:
         self._bucket.put(self._key(session, "receipt"), receipt.model_dump_json().encode())
 
     def create(self, request: MachineRequest) -> Allocation:
-        if request.deadline is None or request.bootstrap is None:
-            raise Refused("Lium rentals need a deadline and storage bootstrap")
+        if request.deadline is None:
+            raise Refused("Lium rentals need a deadline")
         if self._receipt(request.session) is not None:
             found = self.allocation(request.session)
             if found is None:
@@ -215,12 +217,14 @@ class LiumMachines:
                 if pod.price > intent.offer.price:
                     self._api.delete(pod.id)
                     raise ProviderUnavailable("Lium allocated above the admitted hourly price")
-                with limit_time((cutoff - datetime.now(UTC)).total_seconds()):
-                    _start(
-                        request.session,
-                        pod,
-                        self._startup.prepare(request, self._template.image or STOCK_IMAGE),
-                    )
+                try:
+                    with limit_time((cutoff - datetime.now(UTC)).total_seconds()):
+                        boot = self._startup.prepare(request, self._template.image or STOCK_IMAGE)
+                        _start(request.session, pod, boot)
+                except RentalAdmitted:
+                    pass  # Web confirmed the boot even though the SSH reply was lost.
+                except Refused as error:
+                    raise ProviderUnavailable(str(error)) from error  # The pod already exists.
                 self._bucket.put(self._key(request.session, "booted"), b"true")
         return self._allocation(intent, pod)
 

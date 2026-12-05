@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from collections import deque
+from contextlib import suppress
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -21,7 +22,6 @@ from etude.errors import sanitize
 from etude.identity import SAFE_NAME
 from etude.launch.logging import LIMIT, TRUNCATED, Console
 from etude.launch.records import (
-    BootstrapLinks,
     Diagnostic,
     ExperimentLimit,
     ExperimentSpend,
@@ -134,8 +134,9 @@ class Packet(Record):
 
     def place(self, session: Path, grants: dict[str, ServerGrantTarget]) -> None:
         """Make the packet executable after installing its grants outside the packet."""
-        for attempt, grant in grants.items():
-            grant.place(session, attempt)
+        for work in self.work:
+            if grant := grants.get(work.attempt):
+                grant.place(session, work.attempt)
         write(session / "packet.json", self.model_dump_json())
 
 
@@ -158,6 +159,7 @@ class Progress(Record):
     delivered: bool = True
     # Bytes of the job's log stored so far, so a reader fetches only when it grew.
     log_bytes: int = 0
+    prune_state: str | None = Field(default=None, exclude_if=lambda digest: digest is None)
 
     @classmethod
     def running(
@@ -300,18 +302,30 @@ class ConsoleTail:
         )
 
 
-def read_progress(home: Path) -> Progress:
-    """Read the attempt journal, preferring the final result as soon as it exists."""
+def read_progress(home: Path, *, require_delivered: bool = False) -> Progress:
+    """Read the attempt journal, using the courier's receipt when storage owns delivery."""
     claim, finished, log = home / "claim", home / "finished.json", home / "log"
     started = datetime.fromisoformat(claim.read_text()) if claim.exists() else None
     if not finished.exists():
-        return Progress.running(
+        size = 0
+        with suppress(FileNotFoundError):
+            size = log.stat().st_size  # final delivery may have just removed the log
+        progress = Progress.running(
             home.name,
             started,
             read_result(home / "outputs"),
-            log_bytes=log.stat().st_size if log.exists() else 0,
+            log_bytes=size,
         )
-    return Finished.model_validate_json(finished.read_text()).progress(home.name, started)
+        if require_delivered:
+            progress = progress.model_copy(update={"delivered": False})
+    else:
+        progress = Finished.model_validate_json(finished.read_text()).progress(
+            home.name, started, delivered=not require_delivered or (home / "delivered").exists()
+        )
+    if require_delivered:
+        with suppress(FileNotFoundError):
+            return progress.model_copy(update={"prune_state": (home / "prune-state").read_text()})
+    return progress
 
 
 class Fetch(Record):
@@ -323,26 +337,11 @@ class Fetch(Record):
     inputs: tuple[Download, ...] = ()
 
 
-# Bootstrap starts the version that wrote it. An inbox can receive work from
-# a newer scheduler while that worker is still running.
-class Bootstrap(Record):
-    server_grants: dict[str, ServerGrantTarget] = Field(default_factory=dict, repr=False)
-    packet: Packet
-    out: Grant  # the session's own folder: its receipt, usage and end note
-    runs: dict[str, Grant] = Field(default_factory=dict)  # each run's folder, for the packet's work
-    inbox_url: str
-    fetch: Fetch = Field(default_factory=Fetch)
-    restore: dict[str, str] = Field(default_factory=dict, repr=False)  # see Delivery
+class StorageDelivery(Record):
+    """Bucket access for an outbox's sources, inputs, resumed state and run outputs."""
 
-
-class Delivery(Record):
-    server_grant: ServerGrantTarget | None = Field(default=None, repr=False)
-    work: Work
-    access: Grant  # the run's folder
-    fetch: Fetch = Field(default_factory=Fetch)
-    # Read links to what storage holds of a resumed run's folder, by RUN/KEY.
-    # Objects are written whole, so a mutable file longer than when it was
-    # listed is a newer version; HTTP lengths and checkpoint records verify reads.
+    runs: dict[str, Grant] = Field(default_factory=dict, repr=False)
+    fetch: Fetch = Field(default_factory=Fetch, repr=False)
     restore: dict[str, str] = Field(default_factory=dict, repr=False)
 
 
@@ -353,10 +352,7 @@ class AttemptRecord(Record):
     `exited` holds the worker's final journal entry from the moment it exists,
     before any file is sent, so a delivery that never completes cannot hide
     how the job ended; `delivered` says the attempt's files are stored, and an
-    attempt is complete when both hold. `log_ends` names the
-    stored pieces of what the job printed (`log_piece`) by where each ends, in
-    bytes; it is None until the job's log exists. A piece is stored before the
-    record that names it, so a reader of the record finds every piece it names.
+    attempt is complete when both hold. Older receipts can include log offsets.
     """
 
     started_at: datetime | None = None
@@ -365,79 +361,28 @@ class AttemptRecord(Record):
     delivered: bool = False
     log_ends: tuple[int, ...] | None = None
 
-    def log_pieces(self, attempt: str) -> tuple[str, ...]:
-        """The keys, in the run's folder, of the log's pieces in order."""
-        return log_pieces(attempt_log(attempt), self.log_ends or ())
 
-
-class WorkerLog(Record):
-    """`sessions/SESSION/out/worker-log.json`: where the stored pieces of the worker's log end.
-
-    The worker's log goes to its session's folder as an attempt's goes to its
-    run's: in pieces (`log_piece`) stored before the record naming them. A
-    worker that never read its bootstrap has no grant for them, and sends its
-    log whole, once, to `out/worker.log` by the link it was started with.
-    """
-
-    ends: tuple[int, ...] = ()
-
-    def pieces(self) -> tuple[str, ...]:
-        """The keys, in the session's `out/` folder, of the log's pieces in order."""
-        return log_pieces(WORKER_LOG, self.ends)
-
-
-WORKER_LOG = "worker.log"
-
-
-def attempt_log(attempt: str) -> str:
-    """The key, in its run's folder, under which an attempt's log pieces are kept."""
-    return f"attempts/{attempt}.log"
-
-
-def log_piece(log: str, start: int) -> str:
-    """Where the piece of `log` that starts at byte `start` is kept.
-
-    Pieces are sealed once and never rewritten. Named, as Kafka names log
-    segments, by their first offset, zero-padded so names sort in log order.
-    """
-    return f"{log}/{start:020d}"
-
-
-def log_pieces(log: str, ends: tuple[int, ...]) -> tuple[str, ...]:
-    """The keys of `log`'s pieces in order, given where each ends."""
-    return tuple(log_piece(log, start) for start in (0, *ends[:-1]))
-
-
-class Inbox(Record):
-    stop: tuple[str, ...] = ()
-    work: tuple[Delivery, ...] = ()
-    # No more work will come: the session ends once its work is done, after
-    # delivering its final files and its end receipt.
-    finish: bool = False
-
-
-# A joined machine's sessions travel over its heartbeat: the scheduler writes
-# each session's `Outbox` through the provisioner, Web relays it in the reply,
-# and the host lays it out as a session folder for `etude worker` and reports
-# that folder back as a `SessionReport`.
+OUTBOX_PATH = Path(".storage/outbox.json")
+COURIER_DELIVERED = OUTBOX_PATH.with_name("delivered")
 
 
 class Outbox(Record):
     """Everything a joined machine's session should hold so far.
 
-    Cumulative, so the host applies the whole of it on every heartbeat and a
-    lost reply costs nothing.
+    Cumulative, so a host can apply the latest outbox without earlier replies.
     """
 
     packet: Packet
     grants: dict[str, ServerGrantTarget] = Field(default_factory=dict, repr=False)
-    # A storage-backed pool's session: the host runs a courier from these links,
-    # and its work, stops and finish travel through storage, not this outbox.
-    bootstrap: BootstrapLinks | None = Field(default=None, repr=False)
+    storage: StorageDelivery | None = Field(default=None, repr=False)
     work: tuple[Work, ...] = ()  # added after the packet
     stop: tuple[str, ...] = ()
     finish: bool = False  # no more work will come
     end: bool = False  # stop the worker now
+
+    @property
+    def all_work(self) -> tuple[Work, ...]:
+        return self.packet.work + self.work
 
 
 class SessionReport(Record):
@@ -446,6 +391,7 @@ class SessionReport(Record):
     observation: Observation
     started: bool  # the worker process was spawned
     ended_at: datetime | None = None
+    outbox: str | None = None  # last body applied by the host, not just received
 
 
 class MachineHeartbeat(Record):
@@ -461,9 +407,12 @@ class MachineHeartbeat(Record):
 
 
 class MachineReply(Record):
-    """The heartbeat's answer: the outbox of each session the machine still holds."""
+    """Open sessions, with outbox bodies only where the host has not applied them."""
 
     sessions: tuple[Outbox, ...] = ()
+    unchanged: tuple[str, ...] = ()
+    digest: str | None = None  # Web's version of the single changed outbox
+    usage_accepted: str | None = None  # session whose transfer batch Web retained
 
 
 # Operator requests and replies of Etude Server's launch, quote, cancel and limit routes.

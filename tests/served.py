@@ -26,7 +26,7 @@ from etude.launch.executor import Executor, ProviderService
 from etude.launch.provisioner.machines import OwnedMachine
 from etude.launch.records import Pool
 from etude.launch.scheduler.loop import Scheduler
-from etude.launch.schemas import MachineHeartbeat, MachineReply
+from etude.launch.schemas import MachineHeartbeat
 from etude.push import (
     IssuerKey,
     MachineGPU,
@@ -34,7 +34,6 @@ from etude.push import (
     MachineJoinRequest,
     ServerSigner,
     post_machine_join,
-    put_heartbeat,
 )
 from etude.server.control import PostgresLauncherStore
 from etude.server.http import EtudeServer
@@ -106,7 +105,7 @@ def pool_scheduler(
         PostgresLauncherStore(db, owner="fixture"),
         {
             "joined": ProviderService(
-                lambda machine: Executor(OwnedMachine(), journal, journal), startup_seconds=0
+                lambda machine: Executor(OwnedMachine(), journal), startup_seconds=0
             )
         },
         sleep=sleep,
@@ -123,9 +122,7 @@ class JoinedHost:
     signer: ServerSigner  # the host's own machine credential
 
     def heartbeat(self) -> None:
-        sent = MachineHeartbeat(hardware=HARDWARE, sessions=self.host.reports())
-        reply = put_heartbeat(self.signer, self.name, sent.model_dump_json().encode(), seconds=5)
-        self.host.apply(MachineReply.model_validate_json(reply))
+        self.host.apply(self.host.heartbeat(MachineHeartbeat(hardware=HARDWARE)))
 
     def close(self) -> None:
         """Test workers must stop even when an assertion fails or a session stays open."""

@@ -18,7 +18,7 @@ MAX_REPLY_BYTES = 8 * 1024 * 1024
 def send_to_provider(
     method: str, url: str, body: bytes | None, headers: dict[str, str]
 ) -> HTTPReply:
-    """Send within the enclosing deadline; a TLS failure raises ProviderUnavailable.
+    """Send within the deadline, without forwarding credentials on redirects.
 
     A body longer than `MAX_REPLY_BYTES` comes back one byte over it, for the
     caller to refuse. Error bodies retain only their first 2 KiB. Other connection
@@ -26,7 +26,7 @@ def send_to_provider(
     """
     request = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
-        with open_http(request, timeout=remaining()) as reply:
+        with open_http(request, timeout=remaining(), redirect=False) as reply:
             return HTTPReply(status=reply.status, body=reply.read(MAX_REPLY_BYTES + 1))
     except urllib.error.HTTPError as error:
         with error:

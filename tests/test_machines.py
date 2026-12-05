@@ -43,12 +43,11 @@ from etude.errors import EtudeError, LauncherError
 from etude.experiment_declaration import ExperimentDeclaration
 from etude.home import home
 from etude.launch import client
+from etude.launch.errors import DispatchRefused, Refused
 from etude.launch.executor import Executor, ProviderService
-from etude.launch.logging import log_to
 from etude.launch.logs import LogCursor
 from etude.launch.provisioner.machines import OwnedMachine, Safeguards
 from etude.launch.records import (
-    BootstrapLinks,
     LogStream,
     Offer,
     OnDemand,
@@ -60,16 +59,24 @@ from etude.launch.records import (
 from etude.launch.rental import AutomaticRental
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import (
+    OUTBOX_PATH,
     ConsoleTail,
     ControlQuote,
     LaunchAdmission,
     LaunchOrder,
     MachineHeartbeat,
     MachineReply,
+    Observation,
     Outbox,
     Packet,
     QuoteRequest,
+    SessionReport,
+    StorageDelivery,
+    Work,
+    read_progress,
 )
+from etude.launch.storage.bucket import BucketStorage
+from etude.launch.usage import Transfer
 from etude.launch.worker import courier
 from etude.push import (
     MACHINE_JOIN_ROUTE,
@@ -98,7 +105,9 @@ from etude.server.journal import PostgresJournal
 from etude.server.keys import (
     configured_encryption_keyring,
     create_join_token,
+    create_rental_join_token,
     generate_encryption_key,
+    outbox_context,
     run_issuer,
 )
 from etude.server.provisioner import rent_requested, run_provisioner
@@ -630,8 +639,10 @@ def test_join_token_states_and_atomic_exchange(
             )
         assert accepted[0] == 200 and replayed == (401, "join_token_used")
         statements = sql_log.read_bytes()[mark:]
-        assert statements.count(b"FROM join_tokens") == 2
-        assert statements.count(b"UPDATE join_tokens") == 1
+        # A contender that read an unused token before commit can also attempt
+        # the conditional update, then read back the committed burn.
+        assert 2 <= statements.count(b"FROM join_tokens") <= 3
+        assert 1 <= statements.count(b"UPDATE join_tokens") <= 2
         assert statements.count(b"INSERT INTO issuer_keys") == 1
         membership = MachineCredential.model_validate_json(accepted[1])
         assert membership.name == "mini"
@@ -674,6 +685,556 @@ def test_join_token_states_and_atomic_exchange(
         secret in line for line in listing for secret in (token, expired, digest, expired_digest)
     ):
         pytest.fail("token list exposed credential material")
+
+
+def _rent_gpu(db: psycopg.Connection, deadline: datetime) -> None:
+    db.execute(
+        """INSERT INTO rentals(machine,usd_per_hour,cap_usd,deadline,kept,billed_usd,unit,usd_per_unit)
+           VALUES ('gpu',1,1,%s,false,0,'usd',1)""",
+        (deadline,),
+    )
+
+
+@pytest.mark.parametrize("end", ["refused", "finished", "expired"])
+def test_rental_join_is_scoped_to_its_open_session(
+    postgres: str, end: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime.now(UTC)
+    request = MachineJoinRequest(name="hostname", ephemeral=True)
+    heartbeat = MachineHeartbeat(labels=("rental",), hardware=HARDWARE)
+    body = heartbeat.model_dump_json().encode()
+    size = str(len(body))
+    monkeypatch.setattr("etude.server.store._KEY_REFRESH_SECONDS", float("inf"))
+    with (
+        psycopg.connect(postgres, autocommit=True) as db,
+        live_server(postgres) as url,
+    ):
+
+        def signed(name: str, key: IssuerKey = KEY) -> str:
+            return _grant(name, key=key).model_copy(update={"origin": url}).sign(key)
+
+        store = PostgresLauncherStore(db, owner="fixture")
+        region = "us-west-2"
+        storage = Storage(name="bucket", provider="s3", bucket="bucket", prefix="p", region=region)
+        store.add_storage(storage)
+        store.set_provider(Provider(name="fake", kind="runpod", registry="", storage="bucket"))
+        store.set_ondemand(OnDemand(name="l4", template=L4, max_machines=1))
+        db.execute("INSERT INTO machines(name,kind,ondemand) VALUES ('gpu','rented','l4')")
+        db.execute(
+            """INSERT INTO sessions(id,machine,planned_at,autorun)
+               VALUES ('rental','gpu',%s,false)""",
+            (now,),
+        )
+        deadline = now + timedelta(hours=1)
+        _rent_gpu(db, deadline)
+        work = Work(
+            run="lab/train@0",
+            attempt="resume",
+            command="true",
+            limit_seconds=60,
+            limit_kind="out_of_time",
+            seed=0,
+            until=None,
+            config=None,
+            repo=None,
+            commit=None,
+            resumes=True,
+        )
+        packet = Packet(session="rental", deadline=deadline, work=(work,), kept=True)
+        objects = BucketFixture()
+        restored = {f"{work.run}/out/state/step-{step}.bin" for step in range(12)}
+        objects.objects.update({f"p/{name}": b"state" for name in restored})
+        bucket = Bucket(
+            storage.bucket,
+            region,
+            Keys(access_key="fixture", secret_key="fixture"),
+            objects,
+        )
+        keyring = configured_encryption_keyring(postgres)
+        journal = PostgresJournal(db, lambda: keyring, BucketStorage(storage, bucket), owned=False)
+        journal.prepare(packet)
+        assert not journal.observe("rental").start_unknown
+        token = create_rental_join_token(db, "rental", deadline)
+        retry = create_rental_join_token(db, "rental", deadline)
+        assert token is not None and retry is not None
+        bearer = "Bearer " + token
+        owned_token = "Bearer " + create_join_token(
+            postgres, owner="alice", machine_name="gpu", pool=None, hours=1
+        )
+        assert _join_request(url, bearer, MachineJoinRequest(name="gpu")) == (
+            403,
+            "join_token_scope_refused",
+        )
+        assert _join_request(url, owned_token, request) == (403, "join_token_scope_refused")
+        assert _join_request(url, owned_token, MachineJoinRequest(name="gpu")) == (
+            409,
+            "machine_name_in_use",
+        )
+        assert _put(url, "gpu", signed("gpu"), body, length=size) == (
+            409,
+            "machine_name_in_use",
+        )
+
+        # The host received the first boot, but its acknowledgement was lost.
+        # Neither the retry nor an accidental owned join strands its first token.
+        status, reply = _join_request(url, bearer, request)
+        assert status == 200
+        membership = MachineCredential.model_validate_json(reply)
+        assert membership.name == "gpu"
+        key = IssuerKey.parse(membership.key)
+        grant = signed("gpu", key)
+        assert create_rental_join_token(db, "rental", deadline) is None
+        assert db.execute("SELECT count(*) FROM join_tokens WHERE session='rental'").fetchone() == (
+            2,
+        )
+        assert _join_request(url, bearer, request) == (401, "join_token_used")
+        assert _join_request(url, "Bearer " + retry, request) == (401, "join_token_used")
+        status, reply = _put(url, "gpu", grant, body, length=size)
+        assert status == 200
+        initial = MachineReply.model_validate_json(reply)
+        (outbox,) = initial.sessions
+        assert outbox.packet == packet and outbox.storage is not None
+        assert set(outbox.storage.restore) == restored
+        assert initial.digest is not None
+        assert journal.observe("rental").start_unknown
+        report = SessionReport(
+            observation=Observation(alive=True, progress=()), started=True, outbox=initial.digest
+        )
+        report_body = heartbeat.model_copy(update={"sessions": {"rental": report}})
+        sent = report_body.model_dump_json().encode()
+        log = tmp_path / "sql.log"
+        mark = log.stat().st_size
+        status, echoed = _put(url, "gpu", grant, sent, length=str(len(sent)))
+        statements = log.read_bytes()[mark:]
+        assert status == 200 and MachineReply.model_validate_json(echoed) == MachineReply(
+            unchanged=("rental",)
+        )
+        assert len(echoed) * 50 < len(reply)
+        assert statements.count(b"FROM sessions WHERE machine=") == 1
+        assert journal.started("rental")
+        db.execute("UPDATE sessions SET reported_at=now() - interval '3 minutes' WHERE id='rental'")
+        assert journal.observe(
+            "rental"
+        ).alive  # the provider, not machine heartbeat age, owns liveness
+        assert _put(url, "other", signed("other", key), body, length=size) == (
+            403,
+            "server_machine_scope_refused",
+        )
+        assert db.execute(
+            "SELECT kind,ondemand,pool,labels FROM machines WHERE name='gpu'"
+        ).fetchone() == ("rented", "l4", None, ["rental"])
+
+        session = store.session("rental")
+        if end == "expired":
+
+            def source() -> tuple[int, bytes]:
+                parts = urlsplit(url)
+                assert parts.hostname is not None
+                with closing(HTTPConnection(parts.hostname, parts.port, timeout=5)) as client:
+                    client.request(
+                        "GET",
+                        "/api/machines/gpu/sources/" + "0" * 64,
+                        headers={"Authorization": "Bearer " + signed("gpu", key)},
+                    )
+                    with client.getresponse() as response:
+                        return response.status, response.read()
+
+            assert source() == (404, b"source_not_found")
+            before_expiry = db.execute(
+                "SELECT report,reported_at FROM sessions WHERE id='rental'"
+            ).fetchone()
+            db.execute(
+                "UPDATE rentals SET deadline=now() - interval '1 second' WHERE machine='gpu'"
+            )
+            assert _put(url, "gpu", signed("gpu", key), sent, length=str(len(sent))) == (
+                401,
+                "server_rental_expired",
+            )
+            assert source() == (401, b"server_rental_expired")
+            assert (
+                db.execute("SELECT report,reported_at FROM sessions WHERE id='rental'").fetchone()
+                == before_expiry
+            )
+            assert db.execute(
+                "SELECT revoked_at FROM issuer_keys WHERE key_id=%s", (key.kid,)
+            ).fetchone() == (None,)
+            assert store.session("rental").ended_at is None
+            store.confirm_ended(session, datetime.now(UTC))
+        elif end == "refused":
+            store.record_refusal(session, datetime.now(UTC), "rental refused")
+        else:
+            # A local end frees the host to publish bootstrap diagnostics and
+            # delete itself. It does not certify the provider's deletion.
+            root = tmp_path / "sessions" / packet.session
+            root.mkdir(parents=True)
+            (root / "start-claim").touch()  # The fixture supplies the courier's final journal.
+            (root / "pid").touch()
+            host = join._Host(ServerSigner(url, key), "gpu", tmp_path, ephemeral=True)
+            host.apply(initial)
+            finished = datetime.now(UTC)
+            (root / "ended").write_text(finished.isoformat())
+            transfer = Transfer(
+                id="final-upload",
+                observed_at=finished,
+                key="user-output",
+                backend="bucket.example",
+                completed=True,
+                operation="PUT",
+                purpose="result",
+                status=200,
+                supplied_bytes=256,
+            )
+            (root / "usage.jsonl").write_text(transfer.model_dump_json() + "\n")
+
+            def lose_reply(
+                signer: ServerSigner, name: str, body: bytes, *, seconds: float
+            ) -> bytes:
+                put_heartbeat(signer, name, body, seconds=seconds)
+                raise OSError("final reply lost")
+
+            with monkeypatch.context() as outage:
+                outage.setattr(join, "put_heartbeat", lose_reply)
+                with pytest.raises(OSError, match="final reply lost"):
+                    host.heartbeat(heartbeat)
+            assert host.heartbeat(heartbeat) == MachineReply()  # lost final reply
+            assert store.usage(machine="gpu").supplied_bytes == 256
+            assert journal.ended("rental") == finished
+            assert not journal.claimed("rental")
+            with pytest.raises(Refused, match="session 'rental' is closed"):
+                journal.prepare(packet)
+            assert store.session("rental").ended_at is None
+            assert db.execute(
+                "SELECT ended_at IS NOT NULL FROM machines WHERE name='gpu'"
+            ).fetchone() == (True,)
+            assert create_rental_join_token(db, "rental", deadline) is None
+            store.confirm_ended(session, datetime.now(UTC))
+        assert _put(url, "gpu", grant, body, length=size) == (401, "server_key_revoked")
+        assert _join_request(url, "Bearer " + retry, request) == (401, "join_token_used")
+    dump = _dump_postgres(postgres)
+    if any(value.encode() in dump for value in (retry, token, membership.key)):
+        pytest.fail("Postgres retained raw rental credentials")
+
+
+def test_heartbeat_repeats_a_dispatch_only_until_applied(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("etude.server.store._KEY_REFRESH_SECONDS", float("inf"))
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        db = pool.db
+        now = datetime.now(UTC)
+        root = tmp_path / "machine/sessions/change"
+        root.mkdir(parents=True)
+        packet = Packet(session="change", deadline=None, work=(), kept=True)
+        # Lay out the initial empty packet as a host with a worker already running would.
+        packet.place(root, {})
+        db.execute(
+            """INSERT INTO sessions(id,machine,planned_at,autorun)
+               VALUES ('change',%s,%s,false)""",
+            (pool.joined.name, now),
+        )
+        journal = PostgresJournal(db, lambda: configured_encryption_keyring(postgres))
+
+        def poll(body: MachineHeartbeat) -> bytes:
+            return put_heartbeat(
+                pool.joined.signer, pool.joined.name, body.model_dump_json().encode(), seconds=5
+            )
+
+        beat = MachineHeartbeat(hardware=HARDWARE)
+        work = Work(
+            attempt="next",
+            command="true # " + "fixture" * 512,
+            limit_seconds=60,
+            limit_kind="out_of_time",
+            seed=None,
+            until=None,
+            config=None,
+            repo=None,
+            commit=None,
+            run="exp/run",
+        )
+        with monkeypatch.context() as small:
+            small.setattr("etude.server.journal.MAX_MACHINE_REPLY_BYTES", 2048)
+            with pytest.raises(Refused, match="exp/run: session outbox exceeds 4 MiB"):
+                large = packet.model_copy(update={"work": (work,)})
+                journal.prepare(large)
+            assert MachineReply.model_validate_json(poll(beat)) == MachineReply()
+            journal.prepare(packet)
+            first = poll(beat)
+            with pytest.raises(DispatchRefused, match="exp/run: session outbox exceeds 4 MiB"):
+                journal.add("change", work)
+            assert poll(beat) == first
+        assert poll(beat) == first  # lost reply, or an older host
+        decoded = MachineReply.model_validate_json(first)
+        pool.joined.host.apply(decoded)
+        report = pool.joined.host.reports()["change"]
+        assert report.outbox == decoded.digest
+        assert report.outbox is not None
+        log = tmp_path / "sql.log"
+        mark = log.stat().st_size
+        journal.add("change", work)
+        assert log.read_bytes()[mark:].count(b"SELECT machine, outbox,") == 1
+        sent = beat.model_copy(update={"sessions": {"change": report}})
+        updated = poll(sent)
+        again = poll(sent)
+        assert updated == again
+        assert MachineReply.model_validate_json(updated).sessions[0].work == (work,)
+        blocked = root / "work"
+        blocked.touch()
+        pool.joined.host.apply(MachineReply.model_validate_json(updated))
+        assert pool.joined.host.reports()["change"].outbox == report.outbox
+        blocked.unlink()
+        pool.joined.host.apply(MachineReply.model_validate_json(updated))
+        assert Work.model_validate_json((root / "work/next.json").read_bytes()) == work
+        (root / "ended").write_text(now.isoformat())
+        ack = beat.model_copy(update={"sessions": pool.joined.host.reports()})
+        mark = log.stat().st_size
+        unchanged = poll(ack)
+        statements = log.read_bytes()[mark:]
+        assert len(unchanged) * 50 < len(updated)
+        assert MachineReply.model_validate_json(unchanged) == MachineReply(unchanged=("change",))
+        assert statements.count(b"FROM sessions WHERE machine=") == 1
+        assert statements.count(b"UPDATE sessions SET report=") == 1
+        assert b"UPDATE sessions SET outbox_sent_at=" not in statements
+        pool.joined.host.apply(MachineReply.model_validate_json(unchanged))
+        assert pool.joined.host.reports()["change"].ended_at == now
+        journal.add("change", work)  # retrying the same handoff does not produce a new version
+        assert poll(ack) == unchanged
+
+        # A provisioner from the preceding release updates only the sealed bytes.
+        keyring = configured_encryption_keyring(postgres)
+        prior = MachineReply.model_validate_json(updated).sessions[0]
+        stopped = prior.model_copy(update={"stop": (work.attempt,)})
+        db.execute(
+            "UPDATE sessions SET outbox=%s WHERE id='change'",
+            (
+                keyring.seal(
+                    stopped.model_dump_json().encode(), outbox_context("change", pool.joined.name)
+                ),
+            ),
+        )
+        changed = MachineReply.model_validate_json(poll(ack))
+        assert changed.sessions == (stopped,)
+        assert changed.digest != ack.sessions["change"].outbox
+
+
+def test_machine_heartbeats_deliver_usage_in_bounded_replayable_batches(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        now = datetime.now(UTC)
+        db, host = pool.db, pool.joined
+        (run,) = submit(
+            pool.scheduler, Job(command="true", max_hours=1, experiment="usage"), "mini"
+        )
+        pool.scheduler.tick()
+        (attempt,) = pool.scheduler.attempts(run)
+        (outbox,) = host.host.heartbeat(MachineHeartbeat(hardware=HARDWARE)).sessions
+        root = tmp_path / "machine/sessions" / attempt.session
+        root.mkdir(parents=True)
+        outbox.packet.place(root, {})  # the host already has a local session journal
+        host.heartbeat()
+        events = tuple(
+            Transfer(
+                id=f"file-{index:03}",
+                observed_at=now,
+                key=f"file/{index}/" + "é" * 400,
+                backend="example.invalid",
+                completed=True,
+                operation="PUT",
+                purpose="checkpoint",
+                machine="wrong-machine",
+                session="wrong-session",
+                run=run if index == 63 else None,
+                attempt=attempt.id if index == 63 else None,
+                status=200,
+                supplied_bytes=100,
+            )
+            for index in range(64)
+        )
+        foreign = events[0].model_copy(
+            update={"id": "foreign", "run": run, "attempt": "other-attempt"}
+        )
+        journal = root / "usage.jsonl"
+        # The last line has not finished appending yet.
+        journal.write_text(
+            "\n".join(event.model_dump_json() for event in (*events[:-1], foreign, events[-1]))
+        )
+        assert journal.stat().st_size > MAX_MACHINE_REQUEST_BYTES
+
+        def lose_reply(signer: ServerSigner, name: str, body: bytes, *, seconds: float) -> bytes:
+            put_heartbeat(signer, name, body, seconds=seconds)
+            raise OSError("reply lost after commit")
+
+        store = PostgresLauncherStore(db)
+        with monkeypatch.context() as outage:
+            outage.setattr(join, "put_heartbeat", lose_reply)
+            with pytest.raises(OSError, match="reply lost"):
+                host.heartbeat()
+        first = store.usage(machine=host.name)
+        assert 0 < len(first.events) < len(events) - 1
+        log = tmp_path / "sql.log"
+        mark = log.stat().st_size
+        host.heartbeat()  # the lost reply leaves the first batch pending
+        assert store.usage(machine=host.name) == first
+        host.heartbeat()
+        assert [event.id for event in store.usage(machine=host.name).events] == [
+            event.id for event in events[:-1]
+        ]
+        assert log.read_bytes()[mark:].count(b"INSERT INTO transfers(id,observed_at,body)") == 2
+
+        with journal.open("ab") as output:
+            output.write(b"\n")
+        host.heartbeat()
+        usage = store.usage()
+        assert usage.supplied_bytes == 6400
+        assert [(event.id, event.machine, event.session) for event in usage.events] == [
+            (event.id, host.name, attempt.session) for event in events
+        ]
+        assert store.last_delivery(attempt.id) == now
+        assert db.execute(
+            "SELECT report #> '{observation,transfers}' FROM sessions WHERE id=%s",
+            (attempt.session,),
+        ).fetchone() == ([],)
+        mark = log.stat().st_size
+        host.heartbeat()
+        assert b"INSERT INTO transfers" not in log.read_bytes()[mark:]
+        plan = query_plan(
+            store,
+            lambda: store.retain_transfers((foreign,), session=attempt.session, machine=host.name),
+        )
+        assert any("Index Scan using launcher_attempts" in step for step in plan), plan
+
+
+def test_ephemeral_join_waits_for_an_unchanged_open_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host_class = join._Host
+    monkeypatch.setattr(
+        join,
+        "_Host",
+        lambda signer, name, root, *, ephemeral: host_class(
+            signer, name, tmp_path, ephemeral=ephemeral
+        ),
+    )
+    monkeypatch.setattr(join, "_probe_hardware", lambda: HARDWARE)
+    monkeypatch.setattr(
+        join, "_join_credentials", lambda *args, **kw: (ServerSigner(_ORIGIN, KEY), "gpu", True)
+    )
+    replies = iter((MachineReply(unchanged=("rental",)), MachineReply()))
+    monkeypatch.setattr(
+        join, "put_heartbeat", lambda *args, **kw: next(replies).model_dump_json().encode()
+    )
+    monkeypatch.setattr(join, "select", lambda *args: None)
+    join.join_machine(token="ephemeral", ephemeral=True)
+    assert next(replies, None) is None
+
+
+def test_ephemeral_join_retries_an_unreachable_server_and_503_but_not_a_used_token(
+    postgres: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with (
+        closing(socket.socket()) as unserved,
+        psycopg.connect(postgres, autocommit=True) as db,
+        live_server(postgres) as url,
+    ):
+        # A bound port without a listener refuses the first connection.
+        unserved.bind(("127.0.0.1", 0))
+        refused_port = unserved.getsockname()[1]
+        connections: list[int | None] = []
+
+        def connect(host: str, port: int | None, *, timeout: float | None) -> HTTPConnection:
+            connections.append(port)
+            return HTTPConnection(host, refused_port if len(connections) == 1 else port, timeout)
+
+        # Web returns 503 on the first redemption (key insert conflicts). The
+        # transaction rolls back so the same token can be redeemed after recovery.
+        issuers = iter((KEY, IssuerKey.generate()))
+        monkeypatch.setattr(IssuerKey, "generate", classmethod(lambda cls: next(issuers)))
+        monkeypatch.setattr(push, "HTTPConnection", connect)
+        monkeypatch.setattr(join, "_probe_hardware", lambda: HARDWARE)
+        monkeypatch.setenv("ETUDE_SERVER_URL", url)
+        monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
+        deadline = datetime.now(UTC) + timedelta(seconds=30)
+        monkeypatch.setenv("ETUDE_STARTUP_DEADLINE", deadline.isoformat())
+        db.execute("INSERT INTO machines(name,kind) VALUES ('gpu','rented')")
+        _rent_gpu(db, deadline)
+        db.execute(
+            """INSERT INTO sessions(id,machine,planned_at,autorun)
+               VALUES ('rental','gpu',now(),false)"""
+        )
+        token = create_rental_join_token(db, "rental", deadline)
+        assert token is not None
+        command = ["machine", "join", "--ephemeral", "--token", token]
+        assert main(command) == 0
+        joined = capsys.readouterr()
+        assert "joined as gpu" in joined.out
+        assert f"Etude Server at {url}" in joined.err and "retrying join" in joined.err
+        assert len(connections) == 4  # refused, 503, admitted, then one heartbeat
+        burned = db.execute("SELECT used_at FROM join_tokens WHERE session='rental'").fetchall()
+        assert len(burned) == 1 and burned[0][0] is not None
+        assert db.execute("SELECT count(*) FROM issuer_keys WHERE role='machine'").fetchone() == (
+            1,
+        )
+
+        assert main(command) == 1
+        replay = capsys.readouterr()
+        assert "join_token_used" in replay.err
+        assert len(connections) == 5  # The terminal reply never starts a retry.
+        assert (
+            db.execute("SELECT used_at FROM join_tokens WHERE session='rental'").fetchall()
+            == burned
+        )
+        if any(token in stream for stream in (joined.out, joined.err, replay.err)):
+            pytest.fail("machine join printed the rental token")
+
+
+def test_ephemeral_machine_join_never_uses_owned_membership(
+    postgres: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home_path = tmp_path / "home"
+    home_path.mkdir()
+    membership = home_path / "machine.json"
+    membership.write_text("an unrelated membership")
+    monkeypatch.setenv("ETUDE_HOME", str(home_path))
+    monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
+    monkeypatch.delenv("ETUDE_JOIN_TOKEN", raising=False)
+    assert main(["machine", "join", "--ephemeral"]) == 1
+    assert "--ephemeral requires --token or ETUDE_JOIN_TOKEN" in capsys.readouterr().err
+
+    with psycopg.connect(postgres, autocommit=True) as db, live_server(postgres) as url:
+        db.execute("INSERT INTO machines(name,kind) VALUES ('gpu','rented')")
+        deadline = datetime.now(UTC) + timedelta(hours=1)
+        _rent_gpu(db, deadline)
+        db.execute(
+            """INSERT INTO sessions(id,machine,planned_at,autorun)
+               VALUES ('rental','gpu',now(),false)"""
+        )
+        token = create_rental_join_token(db, "rental", deadline)
+        assert token is not None
+        result = subprocess.run(
+            [sys.executable, "-m", "etude", "machine", "join", "--ephemeral", "--label", "fixture"],
+            env={**os.environ, "ETUDE_JOIN_TOKEN": token, "ETUDE_SERVER_URL": url},
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        assert "joined as gpu" in result.stdout
+        if token in result.stdout or token in result.stderr:
+            pytest.fail("machine join printed the rental token")
+        assert db.execute("SELECT labels FROM machines WHERE name='gpu'").fetchone() == (
+            ["fixture"],
+        )
+    assert membership.read_text() == "an unrelated membership"
+    assert list(home_path.iterdir()) == [membership]
 
 
 def test_machine_join_saves_restarts_and_replaces_membership(
@@ -977,7 +1538,7 @@ def _joined_pool(
             PostgresLauncherStore(db, owner="fixture"),
             {
                 "joined": ProviderService(
-                    lambda machine: Executor(OwnedMachine(), journal, journal),
+                    lambda machine: Executor(OwnedMachine(), journal),
                     startup_seconds=0,
                 ),
                 "runpod": ProviderService(lambda demand: rentals, Safeguards(), startup_seconds=0),
@@ -1139,6 +1700,28 @@ def test_joined_host_retries_a_stop_note_on_the_next_heartbeat(
         assert len(scheduler.attempts(run)) == 1
 
 
+def test_joined_host_reports_worker_exit_after_acknowledging_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = join._Host(ServerSigner("http://127.0.0.1:8765", KEY), "mini", tmp_path)
+    outbox = Outbox(packet=Packet(session="held", slots=1, deadline=None, work=()))
+    # A child can die after the end request without writing an ended marker.
+    with subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as worker:
+        assert worker.stdin is not None
+        with worker.stdin:
+            monkeypatch.setattr(join, "Popen", lambda *args, **kwargs: worker)
+            host.apply(MachineReply(sessions=(outbox,), digest="initial"))
+            assert host.reports()["held"].observation.alive
+            ending = outbox.model_copy(update={"end": True})
+            host.apply(MachineReply(sessions=(ending,), digest="ending"))
+        worker.wait(timeout=5)
+
+    host.apply(MachineReply(unchanged=("held",)))
+    report = host.reports()["held"]
+    assert report.outbox == "ending"
+    assert not report.observation.alive and report.ended_at is not None
+
+
 def test_joined_host_does_not_end_a_session_while_its_courier_delivers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1146,11 +1729,7 @@ def test_joined_host_does_not_end_a_session_while_its_courier_delivers(
     session = tmp_path / "sessions" / "held"
     outbox = Outbox(
         packet=Packet(session="held", slots=1, deadline=None, work=()),
-        bootstrap=BootstrapLinks(
-            url="https://bucket.example/bootstrap",
-            log_url="https://bucket.example/boot-log",
-            worker_log_url="https://bucket.example/worker-log",
-        ),
+        storage=StorageDelivery(),
     )
     # Hold the courier at its final delivery boundary without reaching a bucket.
     with subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as courier:
@@ -1307,6 +1886,15 @@ def test_a_pool_with_storage_runs_its_work_through_a_courier(
     objects = BucketFixture()
     bucket = Bucket(storage.bucket, "us-east-1", Keys(access_key="a", secret_key="s"), objects)
     monkeypatch.setattr(provisioner, "open_bucket", lambda *args, **kwargs: bucket)
+    boot_credentials = (
+        "RUNPOD_API_KEY",
+        "CONTAINER_API_KEY",
+        "ETUDE_PACKAGE_URL",
+        "ETUDE_BOOTSTRAP_LOG_URL",
+        "ETUDE_JOIN_TOKEN",
+    )
+    for name in boot_credentials:
+        monkeypatch.setenv(name, "fixture-boot-capability")
     archive = BytesIO()
     with tarfile.open(fileobj=archive, mode="w") as tar:
         member = tarfile.TarInfo("train.txt")
@@ -1321,7 +1909,8 @@ def test_a_pool_with_storage_runs_its_work_through_a_courier(
             **Pool(name="mini", storage="bucket").model_dump(mode="json")
         }
         job = Job(
-            command='test -f "$ETUDE_SOURCE_DIR/train.txt" '
+            command=" && ".join(f'test -z "${{{name}+present}}"' for name in boot_credentials)
+            + ' && test -f "$ETUDE_SOURCE_DIR/train.txt" '
             '&& echo kept > "$ETUDE_OUTPUT_DIR/r.txt" && echo bucket-console',
             max_hours=1,
             max_attempts=1,
@@ -1347,21 +1936,24 @@ def test_a_pool_with_storage_runs_its_work_through_a_courier(
                 put_heartbeat(pool.joined.signer, "mini-host", beat, seconds=5)
             )
 
-        # The host is handed links to storage; the work itself waits there.
+        # The host gets work and its data-plane links in the same reply.
         (outbox,) = reply().sessions
-        assert outbox.bootstrap is not None and not outbox.grants and not outbox.work
+        assert outbox.storage is not None and outbox.grants and not outbox.work
+        assert digest in outbox.storage.fetch.sources
+        assert not any(key.endswith(("bootstrap.json", "inbox.json")) for key in objects.objects)
         with pytest.raises(EtudeError) as busy:
             operator_request(signer, "PUT", "/api/pools/mini", body={"slots": 1})
         assert (busy.value.status, busy.value.code) == (409, "pool_in_use")
 
-        # The courier `_start_courier` spawns runs here instead, against the fixture bucket.
-        root = tmp_path / "machine/sessions"
-        (root / outbox.packet.session).mkdir(parents=True)
-        (root / outbox.packet.session / "start-claim").touch()
-        with log_to(tmp_path / "courier.log"):
-            courier._serve(
-                outbox.bootstrap.url, root, objects, lambda _: None, 0.01, root / "log", ""
-            )
+        # Use the actual local outbox and subprocess, with the fixture bucket transport.
+        def start_courier(host: join._Host, session: Path, packet: Packet) -> None:
+            if not (session / "start-claim").exists():
+                (session / "start-claim").touch()
+                assert Outbox.model_validate_json((session / OUTBOX_PATH).read_bytes()) == outbox
+                courier.run(session, objects, every=0.01)
+
+        monkeypatch.setattr(join._Host, "_start_courier", start_courier)
+        pool.joined.heartbeat()
         run, scheduler = admitted.address, pool.scheduler
 
         def step() -> None:
@@ -1371,6 +1963,15 @@ def test_a_pool_with_storage_runs_its_work_through_a_courier(
         _until(step, lambda: scheduler.read(run).done)
         assert scheduler.read(run).outcome == "succeeded"
         assert [a.machine for a in scheduler.attempts(run)] == ["mini-host"]
+        (attempt,) = scheduler.attempts(run)
+        session = tmp_path / "machine" / "sessions" / attempt.session
+        # Retrying the final dispatch, including after a join restart, cannot
+        # recreate the plaintext courier outbox or erase the delivery receipt.
+        assert not (session / OUTBOX_PATH).exists()
+        restarted = join._Host(pool.joined.signer, "mini-host", tmp_path / "machine")
+        restarted.apply(MachineReply(sessions=(outbox,)))
+        assert not (session / OUTBOX_PATH).exists()
+        assert read_progress(session / "attempts" / attempt.id, require_delivered=True).delivered
         (stream,) = (s for s in client.logs(run=run).streams if s.producer == "job")
         assert "bucket-console\n" in stream.text
 

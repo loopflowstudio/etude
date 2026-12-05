@@ -609,7 +609,7 @@ class Session(Record):
     version: int
     autorun: bool = False
     hardware: Hardware | None = None
-    # A joined session without a bucket journal publishes its job console directly.
+    # New sessions push the job console. Older sessions may have bucket logs.
     pushed_console: bool = False
 
 
@@ -993,14 +993,6 @@ class LogSelection(Record):
     @property
     def sessions_ended(self) -> bool:
         return all(s.ended_at is not None or s.refused_at is not None for s in self.sessions)
-
-
-class BootstrapLinks(Record):
-    """Read bootstrap instructions and write exactly the two startup log objects."""
-
-    url: str
-    log_url: str
-    worker_log_url: str
 
 
 class Standing(Record):

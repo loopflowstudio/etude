@@ -8,6 +8,7 @@ The session ends at its deadline whether or not anyone looks.
 from __future__ import annotations
 
 import hashlib
+import threading
 import time
 from base64 import b64encode
 from collections import Counter
@@ -15,6 +16,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from unittest.mock import patch
 
 import psycopg
@@ -23,7 +25,7 @@ from etude.launch.commands import ProviderKind
 from etude.launch.errors import Refused
 from etude.launch.executor import ProviderService
 from etude.launch.logs import snapshot_stream
-from etude.launch.provisioner.machines import Allocation, Bill, Safeguards
+from etude.launch.provisioner.machines import Allocation, Bill, JoinBootstrap, Safeguards
 from etude.launch.records import (
     GPU,
     ExperimentCeiling,
@@ -42,21 +44,31 @@ from etude.launch.records import (
 )
 from etude.launch.scheduler.loop import Scheduler, StageSources
 from etude.launch.schemas import (
+    OUTBOX_PATH,
     ControlQuote,
     LaunchOrder,
     Observation,
+    Outbox,
     Packet,
     Progress,
     QuoteRequest,
+    SessionReport,
     Work,
+    read_progress,
 )
 from etude.launch.source import freeze, source_archive
+from etude.launch.storage.bucket import BucketStorage
+from etude.launch.storage.files import write
+from etude.launch.worker import courier
 from etude.push import ExperimentCapture, ServerGrantTarget
 from etude.records import Outcome, RunRecord
 from etude.s3 import Bucket
 from etude.server.control import PostgresLauncherStore, SpendingRefused
+from etude.server.journal import PostgresJournal, open_outbox
+from etude.server.keys import EncryptionKeyring, generate_encryption_key
 from etude.server.provisioner import _stage
 from etude.spec import Job, RunRequest, expand_runs
+from etude.transport import Send
 from tests.postgres import fresh_database
 
 L4 = MachineTemplate(
@@ -523,3 +535,99 @@ def join(
         )
     )
     store._db.execute("UPDATE machines SET seen_at=now() WHERE name=%s", (name,))
+
+
+def fixture_join(session: str, expires_at: datetime) -> JoinBootstrap:
+    """A boot environment for tests that never enroll the machine."""
+    return JoinBootstrap(origin="https://etude.example.invalid", token=f"etudejoin_{session}")
+
+
+def fixture_journal(store: PostgresLauncherStore, storage: BucketStorage) -> PostgresJournal:
+    keyring = EncryptionKeyring(generate_encryption_key())
+    return PostgresJournal(store._db, lambda: keyring, storage, owned=False)
+
+
+def dispatch(journal: PostgresJournal, session: str) -> Outbox:
+    machine, sealed, closed = journal._outbox_row(session)
+    assert sealed is not None and not closed
+    return open_outbox(journal._keyring(), session, machine, sealed)
+
+
+def report_session(db: psycopg.Connection, session: str, report: SessionReport) -> None:
+    db.execute(
+        "UPDATE sessions SET report=%s, reported_at=now() WHERE id=%s",
+        (report.model_dump_json(), session),
+    )
+
+
+def drive_courier(journal: PostgresJournal, root: Path, env: dict[str, str], send: Send) -> None:
+    """Relay retained reports in provider fixtures that do not start Web."""
+    session = env["ETUDE_SESSION"]
+    home = root / "sessions" / session
+    path = home / OUTBOX_PATH
+    path.parent.mkdir(parents=True)
+    with psycopg.connect(journal._db.info.dsn, autocommit=True) as db:
+
+        def report(ended: bool) -> None:
+            attempts = home / "attempts"
+            observation = Observation(
+                alive=not ended,
+                progress=tuple(
+                    read_progress(p, require_delivered=True) for p in sorted(attempts.iterdir())
+                )
+                if attempts.exists()
+                else (),
+            )
+            report_session(
+                db,
+                session,
+                SessionReport(
+                    observation=observation,
+                    started=(home / "pid").exists(),
+                    ended_at=datetime.now(UTC) if ended else None,
+                ),
+            )
+
+        def outbox() -> bytes:
+            row = db.execute(
+                "SELECT machine,outbox FROM sessions WHERE id=%s", (session,)
+            ).fetchone()
+            assert row is not None
+            return (
+                open_outbox(journal._keyring(), session, row[0], row[1]).model_dump_json().encode()
+            )
+
+        first = outbox()
+        path.write_bytes(first)
+        errors: list[Exception] = []
+
+        def run() -> None:
+            try:
+                courier.run(home, send, 0.05)
+            except Exception as error:
+                errors.append(error)
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        try:
+            while worker.is_alive():
+                current = outbox()
+                if current != first:
+                    write(path, current.decode())
+                    first = current
+                report(False)
+                worker.join(0.05)
+        finally:
+            if worker.is_alive():
+                pending = Outbox.model_validate_json(first)
+                (home / "stop").mkdir(exist_ok=True)
+                for work in (*pending.packet.work, *pending.work):
+                    (home / "stop" / work.attempt).touch()
+                (home / "finish").touch()
+                worker.join(5)
+        if errors:
+            raise errors[0]
+        url = env["ETUDE_BOOTSTRAP_LOG_URL"]
+        ended = datetime.now(UTC)
+        send("PUT", url, f"{ended.isoformat()} bootstrap: [producer closed]\n".encode(), {})
+        report(True)

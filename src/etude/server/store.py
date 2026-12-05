@@ -549,14 +549,18 @@ class ServerStore:
     def _authorize(self, db: Connection, kid: str, *, machine: str | None = None) -> str:
         # The cached scope was authenticated when unwrapped. Check revocation on every write.
         issuer = self._keys.active.get(kid)
-        if (
-            issuer is None
-            or db.execute(
-                """SELECT 1 FROM issuer_keys WHERE key_id=%s AND revoked_at IS NULL""",
-                (kid,),
-            ).fetchone()
-            is None
-        ):
+        if issuer is None:
+            raise EtudeError("server_key_revoked", 401)
+        authority = db.execute(
+            """SELECT CASE WHEN k.role='machine' THEN EXISTS (
+                          SELECT FROM machines m LEFT JOIN rentals r ON r.machine=m.name
+                          WHERE m.name=k.machine_name AND m.kind='rented'
+                            AND (r.deadline>clock_timestamp()) IS NOT TRUE
+                      ) ELSE false END
+               FROM issuer_keys k WHERE k.key_id=%s AND k.revoked_at IS NULL""",
+            (kid,),
+        ).fetchone()
+        if authority is None:
             raise EtudeError("server_key_revoked", 401)
         if issuer.role == "operator":
             return issuer.owner
@@ -564,6 +568,8 @@ class ServerStore:
             raise EtudeError("server_key_role_refused", 403)
         if machine != issuer.machine_name:
             raise EtudeError("server_machine_scope_refused", 403)
+        if authority[0]:
+            raise EtudeError("server_rental_expired", 401)
         return issuer.owner
 
     @contextmanager
@@ -596,6 +602,12 @@ class ServerStore:
     def record_heartbeat(self, grant: MachineGrant, heartbeat: MachineHeartbeat) -> MachineReply:
         """Keep the host's inventory and session reports; answer with its open sessions."""
         with self.pool.connection() as db:
+            issuer = self._keys.active.get(grant.kid)
+            pinned = (
+                issuer is not None
+                and issuer.role == "machine"
+                and issuer.machine_name == grant.name
+            )
             # Lock the machine before checking revocation. A rejoin takes the same
             # lock before revoking old keys. An unauthorized upsert rolls back.
             saved = db.execute(
@@ -606,36 +618,81 @@ class ServerStore:
                      ended_at=excluded.ended_at,
                      joined_at=CASE WHEN machines.ended_at IS NOT NULL AND excluded.ended_at IS NULL
                                     THEN excluded.joined_at ELSE machines.joined_at END
-                   WHERE machines.kind = 'joined'""",
+                   WHERE machines.kind = 'joined' OR (machines.kind = 'rented' AND %s)
+                   RETURNING kind""",
                 (
                     grant.name,
                     list(heartbeat.labels),
                     Jsonb(heartbeat.hardware.model_dump(mode="json")),
                     heartbeat.ended,
+                    pinned,
                 ),
-            )
+            ).fetchone()
             self._authorize(db, grant.kid, machine=grant.name)
-            if saved.rowcount != 1:
+            if saved is None:
                 raise EtudeError("machine_name_in_use", 409)
-            # A report names its session; the machine's pin keeps it to its own.
-            for session, report in heartbeat.sessions.items():
-                db.execute(
-                    """UPDATE sessions SET report=%s, reported_at=statement_timestamp()
-                       WHERE id=%s AND machine=%s AND outbox IS NOT NULL""",
-                    (Jsonb(report.model_dump(mode="json")), session, grant.name),
-                )
-            rows = db.execute(
-                """SELECT id, outbox FROM sessions
-                   WHERE machine=%s AND outbox IS NOT NULL
-                     AND ended_at IS NULL AND refused_at IS NULL
-                   ORDER BY seq""",
-                (grant.name,),
-            ).fetchall()
-        return MachineReply(
-            sessions=tuple(
-                open_outbox(self._keyring, session, grant.name, sealed) for session, sealed in rows
+            # The partial unique index bounds this to one open session per machine.
+            # Leave a large unchanged outbox in TOAST rather than fetching or opening it.
+            row = db.execute(
+                """SELECT id, CASE WHEN outbox_sha256 IS NULL
+                                    OR outbox_sha256 IS DISTINCT FROM (%s::jsonb ->> id)
+                               THEN outbox END AS changed, outbox_sent_at IS NULL AS unsent,
+                          outbox_sha256
+                   FROM sessions WHERE machine=%s AND outbox IS NOT NULL
+                     AND ended_at IS NULL AND refused_at IS NULL""",
+                (
+                    Jsonb({name: report.outbox for name, report in heartbeat.sessions.items()}),
+                    grant.name,
+                ),
+            ).fetchone()
+            if row is None:
+                return MachineReply()
+            session, sealed, unsent, digest = row
+            report = heartbeat.sessions.get(session)
+            closed = (
+                saved[0] == "rented"
+                and report is not None
+                and report.ended_at is not None
+                and not report.observation.alive
             )
-        )
+            if closed:
+                # Keep the final report but stop dispatch in this transaction.
+                # The host must be free to finish its bootstrap log and delete
+                # itself before the provisioner can confirm provider absence.
+                reply = MachineReply()
+            elif sealed is None:
+                reply = MachineReply(unchanged=(session,))
+            else:
+                reply = MachineReply(
+                    sessions=(open_outbox(self._keyring, session, grant.name, sealed),),
+                    digest=digest,
+                )
+            if report is not None:
+                events = report.observation.transfers
+                if events:
+                    PostgresLauncherStore(db).retain_transfers(
+                        events, session=session, machine=grant.name
+                    )
+                    report = report.model_copy(
+                        update={
+                            "observation": report.observation.model_copy(update={"transfers": ()})
+                        }
+                    )
+                    reply = reply.model_copy(update={"usage_accepted": session})
+                close_dispatch = ", outbox=NULL" if closed else ""
+                db.execute(
+                    f"""UPDATE sessions SET report=%s, reported_at=statement_timestamp()
+                           {close_dispatch}
+                       WHERE id=%s AND ended_at IS NULL AND refused_at IS NULL""",
+                    (Jsonb(report.model_dump(mode="json")), session),
+                )
+            if unsent and sealed is not None and not closed:
+                db.execute(
+                    """UPDATE sessions SET outbox_sent_at=statement_timestamp()
+                       WHERE id=%s AND outbox_sent_at IS NULL""",
+                    (session,),
+                )
+        return reply
 
     def machine_source(self, grant: MachineGrant, digest: str) -> bytes:
         """A source archive, only for the machine holding an open attempt that runs it."""

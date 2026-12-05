@@ -35,6 +35,7 @@ from etude.errors import EtudeError, LauncherError, sanitize
 from etude.identity import SAFE_NAME
 from etude.records import Cause, Digest, Outcome, RunUid, Tally
 from etude.spec import Record, Until
+from etude.tls import loopback
 
 MAX_OBSERVATION_BYTES = 8 * 1024 * 1024
 MAX_FILE_BYTES = 32 * 1024 * 1024
@@ -87,10 +88,6 @@ def split_run_key(key: str) -> tuple[str, str]:
         if member_folder(folder) and evaluation_file(name):
             return folder, name
     raise ValueError("invalid server evidence key")
-
-
-def loopback(origin: str) -> bool:
-    return urlsplit(origin).hostname in ("localhost", "127.0.0.1", "::1")
 
 
 def _origin(value: str) -> str:
@@ -276,11 +273,12 @@ class MachineGrant(_Grant):
 
 
 class MachineJoinRequest(Record):
-    """The host's proposed name for an unpinned token."""
+    """The host's proposed name and whether it is joining for a single rental."""
 
     model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
 
     name: MachineName
+    ephemeral: bool = Field(default=False, exclude_if=lambda ephemeral: not ephemeral)
 
 
 class MachineCredential(Record):
@@ -475,7 +473,11 @@ class EvidenceRefused(ValueError):
 
 
 class KeyRefused(OSError):
-    """The server does not accept the signing issuer key: revoked, or unknown to it."""
+    """The issuer is unknown, revoked or past its rental deadline."""
+
+    def __init__(self, message: str, *, permanent: bool = False) -> None:
+        super().__init__(message)
+        self.permanent = permanent
 
 
 def post_file(
@@ -614,12 +616,17 @@ def _join_exchange(origin: str, token: str, request: MachineJoinRequest) -> Mach
                 return MachineCredential.model_validate_json(response.read(4096))
             except ValueError:
                 raise LauncherError("Etude Server returned an invalid machine membership") from None
+        if 500 <= response.status < 600:
+            raise OSError(
+                f"Etude Server could not accept the machine join (HTTP {response.status})"
+            )
         code = response.read(128).decode("ascii", errors="replace")
         messages = {
             (401, "missing_join_token"): "pass a join token with --token",
             (401, "invalid_join_token"): "use a join token from etude server token create",
             (401, "join_token_expired"): "create a fresh join token",
             (401, "join_token_used"): "create a fresh join token",
+            (403, "join_token_scope_refused"): "use --ephemeral only with a rental session token",
             (409, "pool_not_found"): "create a token for an existing pool",
             (409, "machine_name_in_use"): "join under another name",
         }
@@ -711,9 +718,13 @@ def _exchange(
         if response.status == 200:
             return response.read(MAX_MACHINE_REPLY_BYTES)
         if response.status == 401:
+            refusal = response.read(128)
+            if refusal == b"server_rental_expired":
+                raise KeyRefused("Etude Server: the rental deadline passed", permanent=True)
             raise KeyRefused(
                 f"Etude Server rejected the grant for {route} (HTTP 401). "
-                "Check that ETUDE_SERVER_KEY names an active issuer key."
+                "Check that ETUDE_SERVER_KEY names an active issuer key.",
+                permanent=refusal == b"server_key_revoked",
             )
         if method == "PUT":
             if response.status == 403:

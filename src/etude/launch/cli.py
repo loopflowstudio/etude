@@ -61,18 +61,11 @@ for name, sub in (
 
 @app.command()
 @kind(Kind.wait)
-def worker(
-    directory: Annotated[Path | None, typer.Argument()] = None,
-    bootstrap: Annotated[str | None, typer.Option(envvar="ETUDE_BOOTSTRAP_URL")] = None,
-    root: Path = Path("/run/etude/sessions"),
-    cleanup: Annotated[str | None, typer.Option(hidden=True)] = None,
-) -> None:
+def worker(directory: Annotated[Path, typer.Argument()]) -> None:
     """Run a working session on this machine."""
-    from etude.launch.worker.main import work
+    from etude.launch.worker.attempts import run
 
-    if bool(directory) == bool(bootstrap):
-        raise typer.BadParameter("worker needs DIRECTORY or --bootstrap URL")
-    raise typer.Exit(work(directory, bootstrap, root, cleanup))
+    raise typer.Exit(run(directory))
 
 
 def _selected(runs: Sequence[str], experiment: str | None, job: str | None) -> list[str]:
@@ -706,13 +699,17 @@ def machine_join(
     ] = None,
     label: Annotated[list[str] | None, typer.Option(help="Machine label. May be repeated.")] = None,
     token: Annotated[
-        str | None, typer.Option(help="A one-time join token from the server.")
+        str | None,
+        typer.Option(envvar="ETUDE_JOIN_TOKEN", help="A one-time join token from the server."),
     ] = None,
+    ephemeral: Annotated[
+        bool, typer.Option(help="Join for one rental session without saving the machine key.")
+    ] = False,
 ) -> None:
-    """Join the Etude Server from a machine you own and send heartbeats."""
+    """Join Etude Server and pull work over outbound heartbeats."""
     from etude.join import join_machine
 
-    join_machine(name=name, labels=tuple(label or ()), token=token)
+    join_machine(name=name, labels=tuple(label or ()), token=token, ephemeral=ephemeral)
 
 
 @app.command()

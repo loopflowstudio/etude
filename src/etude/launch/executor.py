@@ -21,7 +21,6 @@ from etude.launch.provisioner.machines import (
     check_creation,
 )
 from etude.launch.records import (
-    BootstrapLinks,
     LogStream,
     Machine,
     Offer,
@@ -128,41 +127,31 @@ class Journal(Protocol):
         packet: Packet,
         *,
         server_grants: dict[str, ServerGrantTarget] | None = None,
-    ) -> BootstrapLinks | None: ...
+    ) -> None: ...
     def end(self, session_id: str) -> datetime | None: ...
     def finish(self, session_id: str) -> datetime | None: ...
-
-
-class Starter(Protocol):
-    def start(
-        self,
-        machine: Allocation,
-        packet: Packet,
-        bootstrap: BootstrapLinks | None,
-        server_grants: dict[str, ServerGrantTarget] | None = None,
-    ) -> None: ...
+    def awaiting_bootstrap_log(self, session_id: str) -> bool: ...
 
 
 class Executor:
     def __init__(
-        self,
-        machines: Machines,
-        starter: Starter | None,
-        journal: Journal,
-        *,
-        control: Journal | None = None,
+        self, machines: Machines, journal: Journal, *, acquisition_refusal: str | None = None
     ) -> None:
-        self.machines, self.starter, self.journal = machines, starter, journal
-        self.control = control or journal
+        self.machines, self.journal = machines, journal
+        self._acquisition_refusal = acquisition_refusal
 
     def offer(self) -> Offer:
+        if self._acquisition_refusal is not None:
+            return Offer.unavailable(self._acquisition_refusal)
         return self.machines.offer()
 
     def create(
         self, packet: Packet, server_grants: dict[str, ServerGrantTarget] | None = None
     ) -> str:
+        if self._acquisition_refusal is not None:
+            raise Refused(self._acquisition_refusal)
         try:
-            bootstrap = self.journal.prepare(packet, server_grants=server_grants)
+            self.journal.prepare(packet, server_grants=server_grants)
         except StorageUnavailable as error:
             # Nothing has been asked of the provider: no machine can exist. An R2
             # storage whose keys cannot be granted fails here, before any rental.
@@ -177,27 +166,19 @@ class Executor:
                 cap_units=packet.cap_units,
                 max_units_per_hour=packet.max_units_per_hour,
                 log_seconds=packet.log_seconds,
-                bootstrap=bootstrap,
             )
         )
-        if self.machines.owned:
-            assert self.starter is not None
-            self.starter.start(machine, packet, bootstrap, None if bootstrap else server_grants)
-
         return machine.id
 
     def find(self, session_id: str) -> str | None:
         if self.machines.owned:
             # The host itself answers, even where storage is the journal.
-            return session_id if self.control.claimed(session_id) else None
+            return session_id if self.journal.claimed(session_id) else None
         return self.machines.find(session_id)
 
     def observe(self, session_id: str) -> Observation:
         seen = self.journal.observe(session_id)
         alive = seen.alive and self.machines.alive(session_id)
-        if alive and self.control is not self.journal:
-            # Until storage confirms final delivery, check the process on the host.
-            alive = self.control.observe(session_id).alive
         return seen.model_copy(update={"alive": alive})
 
     def started(self, session_id: str) -> bool:
@@ -211,19 +192,11 @@ class Executor:
 
     def end(self, session_id: str) -> datetime | None:
         if self.machines.owned:
-            ended = self.control.end(session_id)
-            # The worker can acknowledge shutdown while its courier is still uploading.
-            if (
-                ended is not None
-                and self.control is not self.journal
-                and self.journal.ended(session_id) is None
-                and self.control.observe(session_id).alive
-            ):
-                return None
-            return ended
+            return self.journal.end(session_id)
         note = self.journal.ended(session_id)
-        gone = self.machines.end(session_id)
-        return (note or gone) if gone is not None else None
+        if note is not None and self.journal.awaiting_bootstrap_log(session_id):
+            return None
+        return self.machines.end(session_id)
 
     def finish(self, session_id: str) -> datetime | None:
         return self.journal.finish(session_id)

@@ -42,6 +42,7 @@ jobs:
           cd "$RUNNER_TEMP"
           smoke/bin/etude --help > /dev/null
           smoke/bin/etude worker --help > /dev/null
+          smoke/bin/etude machine join --help > /dev/null
           smoke/bin/etude report --help > /dev/null
           smoke/bin/etude server provisioner --help > /dev/null
           smoke/bin/python -c "import etude.train.tracking, etude.launch.client"

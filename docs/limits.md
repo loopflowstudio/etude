@@ -78,16 +78,22 @@ failure recovery requires.
   directory). Install `etude-sdk[server]` on the server and provisioner hosts;
   `etude server run` needs only `ETUDE_SERVER_DATABASE_URL` and
   `ETUDE_SERVER_ENCRYPTION_KEY`, holding zero cloud provider or bucket
-  credentials. The bucket courier publishes attempt state, console, sealed
-  training metrics and run metadata during uploads; evaluation blocks and
-  outcomes follow successful bucket delivery, with a 5-second closing retry
-  within the delivery allowance.
+  credentials. Every launched machine (owned pools and cloud rentals alike)
+  connects outbound over HTTPS via `etude machine join` (`--ephemeral` on
+  rentals), streams attempt state, console, sealed training metrics and
+  evaluation files to Etude Server (with a 5-second closing retry within the
+  delivery allowance), and runs an out-of-process local courier for S3/R2 bucket
+  delivery when storage is configured.
   Local CLI runs write their console to the terminal. Launched runs stream
   retained console tails. The provisioner records each settled exit and its
   billing in one Postgres transaction. A Web outage does not block settlement,
-  training or bucket delivery. Joined machines keep their session folder on disk and report
-  the real job exit on the next heartbeat once the server returns, though
-  evidence pushes missed while Web was unreachable are not replayed yet.
+  training or bucket delivery. Joined owned machines keep their session folder
+  on disk and report the real job exit on the next heartbeat once the server
+  returns; if a rented machine is deleted at its deadline during a Web outage,
+  the provisioner recovers delivered exits from `<run>/attempts/<attempt>.json`
+  in the bucket. Console written after the last accepted push is lost, but
+  bootstrap can still send its log directly to the bucket. Evidence pushes
+  missed while Web was unreachable are not replayed.
   Files over 32 MiB stay in the retained records and are absent
   from hosted reports. Use `etude report`, `etude.statsdb` or `etude.train.read`
   to read directly from the retained records.
@@ -97,7 +103,11 @@ failure recovery requires.
   (`etude-sdk[server]`, including Google Colab), which reads cloud and bucket
   credentials fresh on each client build from secret files, environment
   variables or `etude.aws` credential sources and never writes them to
-  Postgres. Bounded launch source archives (up to 32 MiB per `POST /api/launch`
+  Postgres. Renting cloud machines requires `ETUDE_SERVER_URL` to be set on the
+  provisioner to an HTTPS origin reachable from rented machines (unset refuses
+  before any provider call; an unreachable origin fails join and deletes the
+  rental). A dispatch whose heartbeat reply would exceed 4 MiB is also refused
+  before any provider call. Bounded launch source archives (up to 32 MiB per `POST /api/launch`
   request) are staged in Postgres: the provisioner uploads them to the target
   bucket before renting, or serves them to the assigned joined machine over
   authenticated HTTP, so neither laptops nor `etude server run` need bucket
@@ -110,14 +120,15 @@ failure recovery requires.
   Live CPU, GPU and memory utilization samples are unavailable.
   `/machines` shows static hardware detected by `etude machine join`, live
   heartbeat/run status, `off` state, pool assignment and active cloud rentals
-  (plus hosts seen only through active runs). A joined machine killed without
+  (plus hosts seen only through active runs). A joined owned machine killed without
   `SIGINT`/`SIGTERM` reads `stale` after 120 seconds without a heartbeat (or
-  `busy` while a run still pushes from it) and receives no new placement.
+  `busy` while a run still pushes from it) and receives no new placement; rented
+  cloud machines do not expire on the 120-second heartbeat window.
   `etude machine join --token` saves one membership record per host at
   `$ETUDE_HOME/machine.json` (mode `0600`) with a `machine`-scoped key limited
-  to its pinned name; re-joining mints a new key without automatically revoking
-  earlier keys for the same name, and local `etude run` still reads
-  `ETUDE_MACHINE` or the hostname rather than `machine.json`. On a storage-less
+  to its pinned name; re-joining revokes earlier keys for the same name,
+  `--ephemeral` keeps its rental key in memory only, and local `etude run` still
+  reads `ETUDE_MACHINE` or the hostname rather than `machine.json`. On a storage-less
   owned pool, outputs stay on the joined machine's disk: `etude fetch` names
   that machine rather than transferring bytes, and retries or
   continuations needing that run folder wait for that machine.

@@ -98,10 +98,13 @@ def training_jobs() -> etude.TrainingJob[Config]:
     )
 ```
 
-Start a local [Etude Server](tracking.md#etude-server) (or point at your team's
-server) and export `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` on your laptop.
-Cloud provider keys and bucket write credentials live on
-`etude server provisioner`, not on your laptop or in `etude server run`.
+Point `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` on your laptop at your
+[Etude Server](tracking.md#etude-server). Cloud rentals connect outbound over
+HTTPS to `ETUDE_SERVER_URL`, so renting requires a server origin the rented
+machine can reach over HTTPS (a local `http://127.0.0.1:8765` server works for
+local runs and same-host pools). Cloud provider keys and bucket write
+credentials live on `etude server provisioner`, not on your laptop or in
+`etude server run`.
 
 ```sh
 # Configure storage and a provider once (provisioner holds the credentials)

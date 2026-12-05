@@ -61,7 +61,7 @@ from etude.launch.schemas import (
     TerminationRequest,
 )
 from etude.launch.source import freeze, source_archive
-from etude.launch.storage.bucket import BucketJournal
+from etude.launch.storage.bucket import BucketStorage
 from etude.launch.usage import Usage
 from etude.push import ExperimentCapture, ServerSigner, operator_request
 from etude.s3 import open_bucket
@@ -175,8 +175,8 @@ class ServerClient:
             )
         storage = files.storage
         bucket = open_bucket(storage.bucket, storage.provider, region=storage.region)
-        journal = BucketJournal(storage, bucket)
-        return journal.fetch(files.session, files.attempt, name, destination)
+        journal = BucketStorage(storage, bucket)
+        return journal.fetch(files.session, files.run, files.attempt, name, destination)
 
     def quote(
         self, runs: Sequence[RunRequest], pool: str | None = None, *, rent: str | None = None

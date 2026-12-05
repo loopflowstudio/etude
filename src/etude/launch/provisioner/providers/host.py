@@ -6,14 +6,17 @@ from datetime import datetime
 from etude.launch.provisioner.providers.startup import Boot
 
 
-def container_boot(image: str, boot: Boot) -> str:
+def export_environment(env: dict[str, str]) -> str:
+    return "\n".join(f"export {key}={shlex.quote(value)}" for key, value in env.items())
+
+
+def container_boot(image: str, boot: Boot, *, inherited: tuple[str, ...] = ()) -> str:
     """Pass capabilities through the environment. Docker argv contains only their names."""
-    exports = "\n".join(f"export {k}={shlex.quote(v)}" for k, v in boot.env.items())
     command = ["docker", "run", "--rm", "--init", "--gpus", "all"]
-    for key in boot.env:
+    for key in (*boot.env, *inherited):
         command.extend(["--env", key])
     command.extend(["--entrypoint", "python3.12", image, "-c", boot.code])
-    return f"set -eu\n{exports}\nexec {shlex.join(command)}\n"
+    return f"set -eu\n{export_environment(boot.env)}\nexec {shlex.join(command)}\n"
 
 
 def user_data(deadline: datetime, end: str, boot: str, setup: str = "") -> str:

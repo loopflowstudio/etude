@@ -2,6 +2,42 @@
 
 These notes help existing Etude users upgrade their experiments to the next release.
 
+## Cloud rentals join Etude Server over HTTPS
+
+```sh
+# Set this on Web and the provisioner. The rental must be able to reach it.
+export ETUDE_SERVER_URL="https://etude.example.com"
+```
+
+**Before upgrading, let cloud rentals and storage-backed pool sessions finish.**
+Their workers poll the retired bucket `inbox.json` for work, stop and finish
+requests. An active rental can run to its deadline. Its delivered attempts
+remain recoverable from the bucket.
+
+1. Run `uv run --extra server etude server upgrade` before restarting Web and
+   the provisioner.
+2. Start the upgraded Web server before the join clients so it can acknowledge
+   their transfer batches. Upgrade storage-backed pool hosts before assigning
+   them more work.
+
+All six cloud providers start `etude machine join --ephemeral` under their
+existing deadline guardian. A rental exchanges a single-use session token for
+a machine key held in memory. Enrollment retries connection failures and HTTP
+5xx through the startup deadline. The provisioner refuses new rentals with a
+missing, loopback or non-HTTPS origin. Local runs and same-host pools can still
+use loopback.
+
+Owned and rented hosts pull changed outboxes from Web (4 MiB per reply) and
+push live job console to Web. S3/R2 still carries packages, bootstrap logs,
+sources, outputs, checkpoints and receipts. After a Web outage the provisioner
+can recover a deleted rental's delivered exit from its attempt receipt.
+`etude worker DIRECTORY` replaces the former `--bootstrap`, `--root` and
+`--cleanup` options.
+
+See [Running on machines](../docs/launcher.md),
+[Etude Server](../docs/dev/server.md) and
+[Provider acquisition](../docs/dev/providers.md).
+
 ## Thin HTTP client CLI, joined owned-machine dispatch, and Postgres-only control plane
 
 ```sh

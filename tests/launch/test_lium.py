@@ -21,7 +21,7 @@ from etude.errors import EtudeError, LauncherError
 from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.executor import Executor, ProviderService
 from etude.launch.listing import show_machines
-from etude.launch.provisioner.machines import MachineRequest
+from etude.launch.provisioner.machines import JoinBootstrap, JoinIssuer, MachineRequest
 from etude.launch.provisioner.providers import bootstrap as bootstrap_module
 from etude.launch.provisioner.providers.bootstrap import guard
 from etude.launch.provisioner.providers.lium.api import Create, LiumAPI, Pod
@@ -29,17 +29,27 @@ from etude.launch.provisioner.providers.lium.machines import _START, LiumMachine
 from etude.launch.provisioner.providers.startup import Boot
 from etude.launch.provisioner.providers.watchdog import Watchdog
 from etude.launch.provisioner.providers.watchdog import main as pod_main
-from etude.launch.records import GPU, BootstrapLinks, MachineTemplate, OnDemand, Provider
+from etude.launch.records import GPU, MachineTemplate, OnDemand, Provider
 from etude.launch.records import Storage as Place
 from etude.launch.scheduler.loop import Scheduler
-from etude.launch.storage.bucket import BucketJournal
-from etude.launch.worker.courier import run as run_courier
+from etude.launch.storage.bucket import BucketStorage
 from etude.s3 import Bucket
 from etude.server.control import PostgresLauncherStore
+from etude.server.journal import PostgresJournal
+from etude.server.keys import EncryptionKeyring, generate_encryption_key
 from etude.server.provisioner import rental_services
 from etude.spec import Job
 from etude.transport import HTTPReply
-from tests.launch.fake import claimed_session, open_store, quote_runs, stage_archives, submit
+from tests.launch.fake import (
+    claimed_session,
+    drive_courier,
+    fixture_join,
+    fixture_journal,
+    open_store,
+    quote_runs,
+    stage_archives,
+    submit,
+)
 from tests.launch.test_runpod_machines import Storage, released, repository, until
 
 NODE = "89044090-3d31-4c5a-a388-0d0a30aef107"
@@ -157,11 +167,15 @@ class Marketplace:
         return HTTPReply(200, json.dumps(reply).encode())
 
 
-def machines(market: Marketplace, storage: Storage) -> LiumMachines:
+def machines(
+    market: Marketplace, storage: Storage, *, issue_join: JoinIssuer = fixture_join
+) -> LiumMachines:
     bucket = Bucket(
         "journal", "us-west-2", Keys(access_key="fixture", secret_key="fixture"), storage
     )
-    return LiumMachines(TEMPLATE, LiumAPI("fixture-account-key", market), bucket, "test")
+    return LiumMachines(
+        TEMPLATE, LiumAPI("fixture-account-key", market), bucket, "test", issue_join=issue_join
+    )
 
 
 def request() -> MachineRequest:
@@ -169,11 +183,6 @@ def request() -> MachineRequest:
         session="session",
         deadline=datetime.now(UTC) + timedelta(minutes=5),
         cap_usd=Decimal("1.52"),
-        bootstrap=BootstrapLinks(
-            url="https://fixture/bootstrap",
-            log_url="https://fixture/log",
-            worker_log_url="https://fixture/worker",
-        ),
     )
 
 
@@ -479,7 +488,7 @@ def test_ssh_bootstrap_starts_once_after_running(monkeypatch: pytest.MonkeyPatch
     machine.allocation("session")
     machines(market, storage).allocation("session")
     assert len(environments) == 1
-    assert environments[0]["ETUDE_BOOTSTRAP_URL"] == "https://fixture/bootstrap"
+    assert environments[0]["ETUDE_JOIN_TOKEN"] == "etudejoin_session"
     assert not any("KEY" in name for name in environments[0])
     assert market.counts[f"POST pods/{POD}/schedule-removal"] == 1
 
@@ -586,7 +595,16 @@ def test_offline_configuration_and_safeguards(
 ) -> None:
     monkeypatch.delenv("LIUM_API_KEY", raising=False)
     store = open_store()
-    scheduler = Scheduler(store, rental_services(store, read=lambda name: None))
+    scheduler = Scheduler(
+        store,
+        rental_services(
+            store,
+            store._db,
+            lambda: EncryptionKeyring(generate_encryption_key()),
+            origin=None,
+            read=lambda name: None,
+        ),
+    )
     scheduler.add_storage(
         Place(name="evidence", bucket="fixture", prefix="test", provider="s3", region="us-west-2")
     )
@@ -594,7 +612,13 @@ def test_offline_configuration_and_safeguards(
     scheduler.add_ondemand(OnDemand(name="5090", template=TEMPLATE))
     assert scheduler.providers()[0].kind == "lium"
     assert scheduler.ondemands()[0].template.gpu_count == 2
-    assert rental_services(store, read=lambda name: None)["lium"].safeguards.lifetime
+    assert rental_services(
+        store,
+        store._db,
+        lambda: EncryptionKeyring(generate_encryption_key()),
+        origin=None,
+        read=lambda name: None,
+    )["lium"].safeguards.lifetime
 
 
 def _scheduler(store: PostgresLauncherStore, market: Marketplace, storage: Storage) -> Scheduler:
@@ -604,7 +628,9 @@ def _scheduler(store: PostgresLauncherStore, market: Marketplace, storage: Stora
     place = Place(
         name="evidence", bucket="journal", prefix="test", provider="s3", region="us-west-2"
     )
-    executor = Executor(machines(market, storage), None, BucketJournal(place, bucket))
+    executor = Executor(
+        machines(market, storage), fixture_journal(store, BucketStorage(place, bucket))
+    )
 
     provider = ProviderService(
         lambda _: executor, LiumMachines.safeguards, startup_seconds=LiumMachines.startup_seconds
@@ -756,18 +782,12 @@ def test_lium_executes_and_retains_outputs_before_server_deletion(
     monkeypatch.setattr("etude.launch.provisioner.providers.lium.machines._start", start)
     errors: list[Exception] = []
 
-    def leave_deletion_to_server() -> None:
-        pass
-
     def worker() -> None:
         try:
-            run_courier(
-                environments[0]["ETUDE_BOOTSTRAP_URL"],
-                leave_deletion_to_server,
-                root=tmp_path / "pod",
-                send=storage,
-                every=0.05,
-            )
+            env = environments[0]
+            service = scheduler._service(store.session(env["ETUDE_SESSION"]))
+            assert isinstance(service, Executor) and isinstance(service.journal, PostgresJournal)
+            drive_courier(service.journal, tmp_path / "pod", env, storage)
         except Exception as error:
             errors.append(error)
 
@@ -834,26 +854,34 @@ def test_local_watchdog_stops_work_without_provider_credentials(
     assert terminated == [4321] and seconds[0] == 3
 
 
+@pytest.mark.parametrize("admitted", [False, True])
 def test_failed_ssh_reply_can_recover_without_renting_again(
     monkeypatch: pytest.MonkeyPatch,
+    admitted: bool,
 ) -> None:
     market, storage = Marketplace(), Storage()
-    machine = machines(market, storage)
+    attempts = 0
+
+    def issue_join(session: str, expires_at: datetime) -> JoinBootstrap | None:
+        return None if admitted and attempts else fixture_join(session, expires_at)
+
+    machine = machines(market, storage, issue_join=issue_join)
     machine.create(request())
     assert market.pod is not None
     market.pod.update(status="RUNNING", ssh_connect_cmd="ssh -p 2200 root@192.0.2.1")
-    attempts = [0]
 
     def start(session: str, pod: Pod, boot: Boot) -> None:
-        attempts[0] += 1
-        if attempts[0] == 1:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
             raise ProviderUnavailable("fixture lost SSH reply")
 
     monkeypatch.setattr("etude.launch.provisioner.providers.lium.machines._start", start)
     with pytest.raises(ProviderUnavailable):
         machine.allocation("session")
-    assert machines(market, storage).allocation("session") is not None
-    assert attempts[0] == 2 and market.counts[f"POST executors/{NODE}/rent"] == 1
+    assert machines(market, storage, issue_join=issue_join).allocation("session") is not None
+    assert attempts == (1 if admitted else 2)
+    assert market.counts[f"POST executors/{NODE}/rent"] == 1
     assert market.counts[f"POST pods/{POD}/schedule-removal"] == 1
 
 

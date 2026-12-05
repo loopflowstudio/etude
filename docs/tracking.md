@@ -543,14 +543,20 @@ same attempt can refine the process exit.
   (`blobs.zip`), model weights and `out/`, stays in your bucket or run directory
   and remains readable locally with `etude.statsdb` and `etude.train.read`.
 - **Outage resilience.** During a server outage, training and bucket delivery
-  continue unaffected. A live or resumed worker catches up from local files,
-  including compacted blocks. The bucket courier retries its closing push for
-  up to 5 seconds within its remaining delivery allowance. A joined machine
-  keeps its session journal on disk and reports the real job exit on the next
-  heartbeat once the server returns, and `etude server provisioner` settles
-  exits even if a machine was lost. Files over 32 MiB are skipped on push and
-  do not appear in hosted reports; read the complete retained record with
-  `etude.statsdb` and `etude.train.read`.
+  continue unaffected. `etude machine join` retries heartbeats with exponential
+  backoff up to 30 seconds while `etude worker` and its local bucket courier
+  keep running, and reports the real job exit on the next heartbeat once the
+  server returns. A live or resumed worker catches up from local files,
+  including compacted blocks, and retries its closing push for up to 5 seconds
+  within its remaining delivery allowance. On an owned host, the session folder
+  remains on disk until the server returns. On a rented machine that is deleted
+  at its deadline before the server recovers, `etude server provisioner`
+  recovers each delivered exit from the bucket's attempt record
+  (`<run>/attempts/<attempt>.json`), so finished work is not lost or rented
+  again. Console written after the last accepted push is lost, but bootstrap
+  can still send its log directly to the bucket. Files over 32 MiB are skipped on
+  push and do not appear in hosted reports; read the complete retained record
+  with `etude.statsdb` and `etude.train.read`.
   Projection errors keep the last complete chart visible beside the error.
 
 See [the server architecture reference](dev/server.md) for the storage tiers,
@@ -585,7 +591,10 @@ $ uv run --extra server etude server provisioner
 (`--poll-seconds` sets the interval; `--once` runs a single pass). It places
 both owned-pool and rented work (pools first, so a free owned machine is used
 before anything is rented). Set `ETUDE_SERVER_URL` to the same worker-reachable
-origin in both processes. The provisioner reads cloud provider and bucket keys
+origin in both processes: `etude server provisioner` requires `ETUDE_SERVER_URL`
+to rent cloud machines (refusing before any provider call if unset), and cloud
+rentals connect outbound to that HTTPS origin via
+`etude machine join --ephemeral`. The provisioner reads cloud provider and bucket keys
 fresh on each client build from `<NAME>_FILE`, `$ETUDE_SECRETS_DIR/<NAME>`,
 environment variables, or the [AWS credential sources](#storage) Etude uses for
 S3 and EC2, and never stores them in Postgres. Replacing a mounted secret file
@@ -666,15 +675,23 @@ expiry and state.
 
 The command chooses credentials in this order.
 
-1. With `--token`, it contacts `ETUDE_SERVER_URL` and saves the returned
-   name, origin and machine-scoped HMAC-SHA384 key in
+1. With `--ephemeral`, it requires `ETUDE_SERVER_URL` and a single-use
+   session-scoped join token (`--token` or `ETUDE_JOIN_TOKEN`). It never reads
+   or writes `$ETUDE_HOME/machine.json` or `ETUDE_SERVER_KEY`, holds the issued
+   machine key in memory only, and exits `0` once the server closes its session
+   and final delivery finishes. Cloud rental boot uses this mode; the server
+   refuses mismatched token and flag combinations (`403`) without burning the
+   token. Rental boot retries connection failures and HTTP 5xx within its
+   startup deadline. A refused token ends enrollment immediately.
+2. With `--token` (or `ETUDE_JOIN_TOKEN`), it contacts `ETUDE_SERVER_URL` and
+   saves the returned name, origin and machine-scoped HMAC-SHA384 key in
    `$ETUDE_HOME/machine.json` (mode `0600`). A successful exchange replaces
    the prior membership. An unpinned token can only enroll an unused name.
    Reusing a token returns HTTP 401.
-2. With a saved membership, it polls under the joined name even when
+3. With a saved membership, it polls under the joined name even when
    the shell has an operator key. After a token replay on a joined host,
    restart with plain `etude machine join`.
-3. Otherwise, set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` together. Use an
+4. Otherwise, set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` together. Use an
    operator key or a machine key pinned to the machine name.
 
 Use `etude machine off NAME` and `etude machine on NAME` (or **Off**/**On** on
@@ -685,10 +702,12 @@ hostname and you also run local jobs there, set `ETUDE_MACHINE` for those runs
 so they share one row on `/machines`.
 
 Open **Machines** to see detected CPU, memory and GPU hardware, pool, labels,
-heartbeat age and active run links. A machine is **busy** while a run is active
-under its name, **off** when marked off for new work, **online** while
+heartbeat age and active run links. An owned machine is **busy** while a run is
+active under its name, **off** when marked off for new work, **online** while
 heartbeats arrive, **stale** after 120 seconds without a heartbeat, or
-**offline** after a clean stop. Hosts with active runs and no recent heartbeat
+**offline** after a clean stop. Rented cloud machines do not expire on the
+120-second heartbeat window; their liveness follows provider status, startup
+deadline and rental deadline. Hosts with active runs and no recent heartbeat
 appear as **seen through its runs**.
 
 `join` polls every 5 seconds with a saved membership (30 seconds with an

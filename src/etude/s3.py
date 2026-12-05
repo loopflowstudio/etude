@@ -746,16 +746,11 @@ def post(form: PostForm, key: str, body: bytes, send: Send = send_http) -> None:
 
 def read(url: str, send: Send = send_http) -> bytes | None:
     """Follow a reading link. None when storage says the object does not exist."""
-    found = read_version(url, None, send)
-    return None if found is None else found.body
-
-
-def read_version(url: str, kept: Fetched | None, send: Send = send_http) -> Fetched | None:
-    """Follow a reading link for the object's current version; `kept` when unchanged."""
     try:
-        reply = _retry("GET", lambda: send("GET", url, None, _unless(kept)), once=False)
+        reply = _retry("GET", lambda: send("GET", url, None, {}), once=False)
     except TimeoutError:
         raise StorageUnavailable("GET by link: storage request timed out") from None
     except OSError:
         raise StorageUnavailable("GET by link: no reply") from None
-    return _version(reply, kept, "GET by link")
+    found = _version(reply, None, "GET by link")
+    return None if found is None else found.body

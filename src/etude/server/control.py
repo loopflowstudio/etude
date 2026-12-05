@@ -90,6 +90,7 @@ from etude.launch.usage import Transfer, Usage
 from etude.push import AttemptExit, AttemptStatus, ConsoleObservation, ExperimentCapture
 from etude.records import RunRecord, RunWriter, Tally
 from etude.server.billing import billing_hours
+from etude.server.keys import retire_rental_join
 from etude.server.projection import AttemptProgress
 from etude.server.schema import check
 from etude.spec import Input, Job, Record
@@ -1790,7 +1791,9 @@ class PostgresLauncherStore(LauncherStore):
         )
 
     def record_refusal(self, session: Session, at: datetime, reason: str | None) -> None:
-        self._change("sessions", session.id, session.version, refused_at=at, refusal=reason)
+        with self._db.transaction():
+            self._change("sessions", session.id, session.version, refused_at=at, refusal=reason)
+            retire_rental_join(self._db, session.id, session.machine)
 
     def record_finish(self, session: Session, at: datetime) -> None:
         self._change("sessions", session.id, session.version, finish_requested_at=at)
@@ -1798,6 +1801,7 @@ class PostgresLauncherStore(LauncherStore):
     def confirm_ended(self, session: Session, at: datetime) -> None:
         with self._db.transaction():
             self._change("sessions", session.id, session.version, ended_at=at)
+            retire_rental_join(self._db, session.id, session.machine)
             self._record_rental_hours(session, at)
 
     def session(self, id: str) -> Session:
@@ -1950,13 +1954,38 @@ class PostgresLauncherStore(LauncherStore):
         self.retain_transfer(Transfer.model_validate_json(raw))
 
     def retain_transfer(self, event: Transfer) -> None:
+        self.retain_transfers((event,))
+
+    def retain_transfers(
+        self, events: Sequence[Transfer], *, session: str | None = None, machine: str | None = None
+    ) -> None:
+        """Keep a batch once. Limit worker attributions to its authenticated assignment."""
         self._db.execute(
-            """INSERT INTO transfers(id,observed_at,body) VALUES (%s,%s,%s)
+            """INSERT INTO transfers(id,observed_at,body)
+               SELECT e.body ->> 'id', (e.body ->> 'observed_at')::timestamptz,
+                      e.body - 'id' - 'observed_at'
+               FROM jsonb_array_elements(%s::jsonb) e(body)
+               WHERE %s::text IS NULL
+                  OR (e.body ->> 'run' IS NULL AND e.body ->> 'attempt' IS NULL)
+                  OR EXISTS (
+                      SELECT FROM launcher_attempts a WHERE a.session=%s
+                      AND a.run=e.body ->> 'run'
+                      AND (e.body ->> 'attempt' IS NULL OR a.id=e.body ->> 'attempt')
+                  )
                ON CONFLICT(id) DO NOTHING""",
             (
-                event.id,
-                event.observed_at,
-                Jsonb(event.model_dump(mode="json", exclude={"id", "observed_at"})),
+                Jsonb(
+                    [
+                        event.model_dump(mode="json")
+                        if session is None
+                        else event.model_copy(
+                            update={"session": session, "machine": machine}
+                        ).model_dump(mode="json")
+                        for event in events
+                    ]
+                ),
+                session,
+                session,
             ),
         )
 

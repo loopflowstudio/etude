@@ -11,7 +11,8 @@ import hashlib
 
 from pydantic import Field
 
-from etude.launch.provisioner.machines import MachineRequest
+from etude.launch.errors import ProviderUnavailable
+from etude.launch.provisioner.machines import JoinIssuer, MachineRequest
 from etude.launch.provisioner.providers.package import (
     GuardianModule,
     guardian_archive,
@@ -30,17 +31,29 @@ class Boot(Record):
     code: str
 
 
+class RentalAdmitted(ProviderUnavailable):
+    """The rental joined even though the provider's boot reply was not retained."""
+
+
 class Startup:
     def __init__(
-        self, bucket: Bucket, prefix: str, *, guardian: GuardianModule = "watchdog"
+        self,
+        bucket: Bucket,
+        prefix: str,
+        *,
+        issue_join: JoinIssuer,
+        guardian: GuardianModule = "watchdog",
     ) -> None:
         self._bucket, self._prefix = bucket, prefix
-        self._guardian = guardian
+        self._guardian, self._issue_join = guardian, issue_join
         self._digest: str | None = None
 
     def prepare(self, request: MachineRequest, image: Image | None = None) -> Boot:
         """Prepare this rental's environment and guardian entrypoint."""
-        assert request.deadline is not None and request.bootstrap is not None
+        assert request.deadline is not None
+        join = self._issue_join(request.session, request.rental_startup_deadline)
+        if join is None:
+            raise RentalAdmitted(f"rental session {request.session!r} already joined")
         timeouts = storage_environment()
         if self._digest is None:
             code = program_archive()
@@ -58,9 +71,11 @@ class Startup:
             else "",
             "ETUDE_DEADLINE": request.deadline.isoformat(),
             "ETUDE_MAX_USD": str(request.cap_usd),
-            "ETUDE_BOOTSTRAP_URL": request.bootstrap.url,
-            "ETUDE_BOOTSTRAP_LOG_URL": request.bootstrap.log_url,
-            "ETUDE_WORKER_LOG_URL": request.bootstrap.worker_log_url,
+            "ETUDE_SERVER_URL": join.origin,
+            "ETUDE_JOIN_TOKEN": join.token,
+            "ETUDE_BOOTSTRAP_LOG_URL": self._bucket.put_url(
+                f"{self._prefix}/sessions/{request.session}/out/bootstrap.log", request.deadline
+            ),
             "ETUDE_PACKAGE_URL": self._bucket.get_url(
                 f"{self._prefix}/programs/{self._digest}.zip", request.deadline
             ),

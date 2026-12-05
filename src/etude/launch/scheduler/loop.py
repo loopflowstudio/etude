@@ -950,7 +950,7 @@ class Scheduler:
                     pushed.get(f"{session.id}/{attempt or producer}")
                     or self._unreceived(session, attempt, producer)
                 )
-                if session.pushed_console
+                if session.pushed_console and producer == "job"
                 else self._collect_log(session, attempt, producer)
                 for session, attempt, producer in self._producers(sessions, attempts)
             )
@@ -963,7 +963,7 @@ class Scheduler:
             [
                 f"{session.id}/{attempt or producer}"
                 for session, attempt, producer in producers
-                if not session.pushed_console
+                if not session.pushed_console or producer != "job"
             ]
         )
         streams.update(self._pushed_logs(sessions, attempts))
@@ -992,8 +992,10 @@ class Scheduler:
         for session in sessions:
             if session.refused_at is not None:
                 continue
-            yield session, None, "bootstrap"
-            yield session, None, "worker"
+            if not session.pushed_console or session.provider_id != session.id:
+                yield session, None, "bootstrap"
+            if not session.pushed_console:
+                yield session, None, "worker"
             for identity in jobs.get(session.id, []):
                 yield session, identity, "job"
 
@@ -1540,7 +1542,7 @@ class Scheduler:
                 return
             now = self._clock()  # the rental's window starts after the upload
             self._store.check_lock(supply.name)
-            # An unquoted rental takes its work through the inbox after repricing.
+            # An unquoted rental takes its work through the outbox after repricing.
             added = placement.rate.usd_per_hour is None
             cap = (
                 sum((candidates[p.run.id].budget.usd for p in placement.runs), Decimal(0))
@@ -2103,20 +2105,20 @@ class Scheduler:
         A one-slot owned session exits after that work without another scheduler
         pass. Return false if dispatch is permanently refused.
         """
+        execution = self._service(session)
         try:
-            handoff = self._work(self._store.run(attempt.run), attempt, session)
+            work, grant = self._work(self._store.run(attempt.run), attempt, session)
+            self._stage_owned(session, [attempt.run])
+            finish = (
+                self._store.rental_for(session) is None
+                and self._store.supply(session.supply).slots == 1
+            )
+            execution.add(session.id, work, grant, finish=finish)
         except DispatchRefused as error:
-            # The worker may already have read a previous inbox delivery.
-            self._service(session).stop(session.id, attempt.id)
+            # An earlier dispatch may have reached the worker.
+            execution.stop(session.id, attempt.id)
             self._reject_dispatch(session, attempt, error)
             return False
-        work, grant = handoff
-        self._stage_owned(session, [attempt.run])
-        finish = (
-            self._store.rental_for(session) is None
-            and self._store.supply(session.supply).slots == 1
-        )
-        self._service(session).add(session.id, work, grant, finish=finish)
         return True
 
     def _stage_owned(self, session: Session, runs: Sequence[str]) -> None:
@@ -2285,6 +2287,8 @@ class Scheduler:
                 )
                 self._end_session(session)
                 return
+        if rental is not None and session.pushed_console:
+            self._retain_bootstrap_log(session, now)
         seen = self._read_journal(session, service)
         if not seen.alive:
             # Progress and machine state are separate reads. Completion may land
@@ -2376,9 +2380,19 @@ class Scheduler:
         with limit_time(self._log_seconds(session)):
             self._collect_log(session, seen.attempt, "job")
 
+    def _retain_bootstrap_log(self, session: Session, now: datetime) -> None:
+        _, at = self._job_logs.get(session.id, (0, None))
+        if at is None or (now - at).total_seconds() >= _JOB_LOG_SECONDS:
+            self._job_logs[session.id] = (0, now)
+            with limit_time(self._log_seconds(session)):
+                self._collect_log(session, None, "bootstrap")
+
     def _final_logs(self, session: Session) -> None:
         """Retain each producer's last output, within the supply's `log_seconds`."""
         if session.pushed_console:
+            if self._store.rental_for(session) is not None:
+                with limit_time(self._log_seconds(session)):
+                    self._collect_log(session, None, "bootstrap")
             return
         attempts = self._store.attempts(session=session.id)
         self._collect_logs((session,), attempts, self._log_seconds(session))

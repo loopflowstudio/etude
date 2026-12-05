@@ -5,7 +5,7 @@ behind NAT, or on rented GPUs; [training](training.md) and
 [evaluation](evaluation.md) own the job functions.
 
 ```text
-$ export ETUDE_SERVER_URL=http://127.0.0.1:8765
+$ export ETUDE_SERVER_URL=https://etude.example.com
 $ export ETUDE_SERVER_KEY=etudekey_...:...
 $ uv run etude check experiment.py
 $ uv run etude limit set experiment --max-usd 2
@@ -23,7 +23,7 @@ experiment/base@0  finished
 eval ladder: 3 new, 0 running, 0 failed, queued experiment/evals-a1b2c3d4e5f6
 ...
 experiment: $0.31 of $2.00 committed, rented machines deleted
-report: http://127.0.0.1:8765/experiments/experiment/report
+report: https://etude.example.com/experiments/experiment/report
 ```
 
 `etude run` takes an experiment file through training, evaluation and rental
@@ -54,8 +54,8 @@ file's own training flags.
 | Target | Where it runs | Needs |
 | --- | --- | --- |
 | none | this computer, in process: training (skipped for eval-only files) and local eval | no server, database, key, git or network (`etude default` does not apply) |
-| `--gpu NAME` | cheapest rentable provider configured on Etude Server | `ETUDE_SERVER_URL`, `ETUDE_SERVER_KEY`, configured provider/storage on server, spending limit |
-| `--rent NAME` / `--pool NAME` | a configured on-demand or owned pool on Etude Server | `ETUDE_SERVER_URL`, `ETUDE_SERVER_KEY`, configured target on server |
+| `--gpu NAME` | cheapest rentable provider configured on Etude Server | `ETUDE_SERVER_URL` (HTTPS origin reachable from rentals), `ETUDE_SERVER_KEY`, configured provider/storage on server, spending limit |
+| `--rent NAME` / `--pool NAME` | a configured on-demand or owned pool on Etude Server | `ETUDE_SERVER_URL` (HTTPS origin reachable from rentals for `--rent`), `ETUDE_SERVER_KEY`, configured target on server |
 
 - **Observe first.** Before probing or renting, `etude run` reads standing runs
   and stored results. If every declared run and eval match is already finished,
@@ -78,7 +78,7 @@ file's own training flags.
   polls Etude Server's run and console snapshot, printing status
   changes (phase, steps or match tally, dollars, machine) and retained job
   output as `ADDRESS | line`. When an attempt ends before its job starts, it
-  prints the tail of the bootstrap and worker logs.
+  prints the tail of the bootstrap log and any retained job output.
   After `--resume`, the stream starts with the new attempts. Use
   `etude logs --run ADDRESS` to read earlier attempts.
   Etude queues eval matches as checkpoints land (every 60 seconds during training
@@ -282,8 +282,9 @@ The host needs Python 3.12, `uv`, and the base `etude-sdk` install.
   bucket credentials anywhere: live metrics, console tails and inline evaluation
   Parquet (up to 32 MiB) stream to Etude Server, while full outputs and
   checkpoints remain on the joined host's disk. To follow the retained job
-  console, run `etude logs --run ADDRESS --job-only --follow`. Startup and
-  worker logs stay on the host unless the pool has storage. Retries or
+  console, run `etude logs --run ADDRESS --job-only --follow`. On owned hosts,
+  the join and courier logs stay on the host's disk; job console streams live to
+  Etude Server on every pool. Retries or
   continuations that need a run folder stored only on one machine wait for that
   machine. Pass `--storage NAME` on `pool add` to deliver checkpoints and outputs
   to S3 or R2, just like cloud rentals. Workers with a bucket can also restore
@@ -302,14 +303,25 @@ The host needs Python 3.12, `uv`, and the base `etude-sdk` install.
 
 ## Rented machines
 
-The fastest path uses `etude run --gpu NAME` against an Etude Server whose
-provisioner has provider and bucket credentials configured:
+The fastest path uses `etude run --gpu NAME` against an Etude Server reachable
+over HTTPS from rented machines, with provider and bucket credentials configured
+on `etude server provisioner`:
 
 ```sh
 uv run etude run experiment.py --gpu L4 --quote
 uv run etude limit set experiment --max-usd 2
 uv run etude run experiment.py --gpu L4
 ```
+
+Cloud rentals boot into `etude machine join --ephemeral` and connect outbound
+over HTTPS to `ETUDE_SERVER_URL` to pull work and stream live progress and job
+console, while using their configured S3/R2 bucket for checkpoints, outputs and
+`bootstrap.log`. The provisioner refuses cloud acquisition without a
+non-loopback HTTPS origin. A loopback origin such as `http://127.0.0.1:8765`
+still works for local runs and same-host pools. A rental retries a temporary
+server outage until its startup deadline. If it cannot join, look for the cause
+in `etude logs --run RUN`. Web stops accepting rental heartbeats and source
+requests at the paid deadline, even if provider deletion is still pending.
 
 - **Canonical GPU names.** `--gpu` accepts `T4`, `L4`, `A10`, `3090`, `4090`,
   `5090`, `L40S`, `A100` and `H100` (matched case-insensitively, ignoring `RTX`,
@@ -699,7 +711,7 @@ explicitly lists that whole prefix so experiment-folder sources
 | `wait` | Polls Etude Server until selected runs finish and the machines rented for them read `deleted`. |
 | `logs --run RUN --follow --timeout SECONDS` | Polls Etude Server for new logs and prints them incrementally. |
 | `server run`, `server upgrade`, `server provisioner` | Serves the Postgres-backed Etude Server (zero cloud/bucket keys), applies Alembic migrations, and runs the headless scheduler/provisioner for pools and rentals (`$ETUDE_HOME/postgres` locally, or `ETUDE_SERVER_DATABASE_URL`). |
-| `machine join [NAME] [--token TOKEN] [--label TAG]` | Joins an owned machine to Etude Server over outbound HTTPS, polls for assigned work, and runs jobs in isolated child workers. `--token` exchanges a one-time pool-bound join token and saves `$ETUDE_HOME/machine.json`. |
+| `machine join [NAME] [--token TOKEN] [--label TAG] [--ephemeral]` | Joins a machine to Etude Server over outbound HTTPS, polls for assigned work, and runs jobs in isolated child workers. `--token` (or `ETUDE_JOIN_TOKEN`) exchanges a one-time join token; owned hosts save `$ETUDE_HOME/machine.json`, while `--ephemeral` holds a single-session rental credential in memory and exits when the session closes. |
 | `machine off NAME`, `machine on NAME` | Stops or restores new run placement on a joined machine. |
 | `cancel RUN` | Records a cancellation request on Etude Server for the provisioner to settle. |
 | `fetch RUN FILE DIRECTORY` | Asks Etude Server where the latest attempt delivered its files, then reads and verifies the named file with your laptop's bucket credentials. |
@@ -770,7 +782,7 @@ explains recovery and retention.
 ## Connecting to Etude Server
 
 ```sh
-export ETUDE_SERVER_URL=http://127.0.0.1:8765
+export ETUDE_SERVER_URL=https://etude.example.com
 export ETUDE_SERVER_KEY=etudekey_...:...
 uv run etude status
 ```
@@ -778,7 +790,9 @@ uv run etude status
 All remote, pool and rental commands are stateless HTTP calls authenticated with
 `OperatorGrant` against `ETUDE_SERVER_URL`. Standalone local commands
 (`etude check`, `etude smoke`, `etude train`, `etude eval`, `etude report`,
-`etude guide`) need no server and no database.
+`etude guide`) need no server and no database. A local loopback server
+(`http://127.0.0.1:8765`) works for local runs and same-host pools; remote owned
+machines and cloud rentals require an HTTPS `ETUDE_SERVER_URL` they can reach.
 
 When `ETUDE_SERVER_URL` is unset, remote commands fail immediately and name the
 URL and key variables to set. To run the server on your laptop, follow the
