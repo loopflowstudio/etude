@@ -481,9 +481,11 @@ file and copies it to `$ETUDE_OUT` proves the staged archive reached the pod.
 On RunPod's `cpu3c` ($0.06/hour) a `max_usd` of 0.01 never covers the
 rental (the run waits, explained); 0.03 runs. Five runs cost about $0.003.
 
-With `ETUDE_SERVER_URL` on loopback the pod cannot push, so pages show only
-what the provisioner writes and relays: that is the window between a new
-attempt and its first push. Click **Cancel** and **Terminate** with Playwright
+Rentals join Etude Server over HTTPS, so a provisioner whose
+`ETUDE_SERVER_URL` is loopback rents nothing: `availability`, `launch --quote`
+and queued runs all name the provisioner's origin as the reason, and RunPod
+`/v2/pods` stays `[]`. A live rental needs a public HTTPS origin for Web; this
+Mac has none without opening a public tunnel, which needs its own approval. Click **Cancel** and **Terminate** with Playwright
 (`page.get_by_role("button", name=...)`, then read the 303 target). For the
 revoked-owner check, stop the provisioner, launch with a second owner's key,
 `etude server key revoke KID`, then `--once`: no session is claimed and no pod
@@ -541,7 +543,7 @@ eval budget must cover the quoted GPU time. Raise `games` when you need the
 eval to add matches.
 RunPod's catalog can say `rentable now` while every create is refused with 400.
 To find stock, add one throwaway on-demand per GPU (`--gpu "NVIDIA GeForce RTX 4090"`,
-`"NVIDIA RTX A5000"`, `"NVIDIA L4"`, …) and run `etude availability NAME --timeout 30`;
+`"NVIDIA RTX A5000"`, `"NVIDIA L4"`, …) and run `etude availability NAME`;
 only `rentable now` under its ceiling is worth a create. A queued run needs a loop: drive
 `etude wait` from a Python subprocess driver that samples `etude status` and sends SIGINT
 (exit 130), since `wait` keeps waiting while creates are refused. A cancelled eval run reads
@@ -627,7 +629,7 @@ doppler run -p etude -c prd --only-secrets LAMBDA_API_KEY --only-secrets LAMBDA_
 etude storage add west --bucket etudefantasia --prefix manabot/etude-launch/qa-TASK --provider s3 --region us-west-2
 etude provider set aws --kind ec2 --storage west
 etude ondemand add t4 --provider aws --gpu T4 --max 1 --max-usd-per-hour 0.70
-etude availability t4 --timeout 60        # g4dn.xlarge ... $0.5438/hour
+etude availability t4                     # g4dn.xlarge ... $0.5438/hour
 ```
 
 `availability` reads are free; probe spot, quota (`--data-center us-east-1`

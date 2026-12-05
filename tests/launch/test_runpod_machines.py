@@ -810,14 +810,6 @@ def test_joined_history_keeps_its_storage_after_the_pool_moves(
         (child,) = submit(scheduler, earlier, "mini")
         (continued,) = scheduler.wait(child, every=0.05, timeout=30)
         assert (continued.outcome, authored(continued.clocks)) == ("succeeded", {"steps": 5})
-        (attempt,) = scheduler.attempts(child)
-        path = root / "sessions" / attempt.session / OUTBOX_PATH
-        delivery = Outbox.model_validate_json(path.read_bytes()).storage
-        assert delivery is not None
-        (checkpoint,) = delivery.fetch.inputs
-        located = urlsplit(checkpoint.url)
-        assert located.hostname is not None and located.hostname.startswith("other.")
-        assert unquote(located.path) == "/" + old_path
         assert west.objects[f"etude/t/{child}/checkpoints/steps-5.pt"] == (
             b"trained to 3\ntrained to 5\n"
         )

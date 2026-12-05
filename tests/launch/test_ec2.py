@@ -166,7 +166,7 @@ def test_availability_quotes_a_gpu_and_explains_quota_without_creating(
             store,
             store._db,
             lambda: EncryptionKeyring(generate_encryption_key()),
-            origin=None,
+            origin="https://etude.example.invalid",
             read=os.environ.get,
             send=region,
         ),

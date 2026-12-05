@@ -67,7 +67,9 @@ _VAST_KEY = "VAST_API_KEY"
 _LIUM_KEY = "LIUM_API_KEY"
 _LAMBDA_KEY = "LAMBDA_API_KEY"
 _LAMBDA_TERMINATE = "LAMBDA_TERMINATE_KEY"
-_RENTAL_ORIGIN_NEEDED = "set ETUDE_SERVER_URL to a non-loopback HTTPS origin reachable by rentals"
+_RENTAL_ORIGIN_NEEDED = (
+    "set the provisioner's ETUDE_SERVER_URL to a non-loopback HTTPS origin reachable by rentals"
+)
 
 
 def _key(read: Callable[[str], str | None], name: str) -> str:

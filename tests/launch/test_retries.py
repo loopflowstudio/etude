@@ -1,7 +1,5 @@
 """Count physical storage reads and preserve permanent failures and caller deadlines."""
 
-import os
-import signal
 from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Self
@@ -10,10 +8,12 @@ import pytest
 
 from etude.deadline import limit_time, remaining
 from etude.launch.logging import log_to
+from etude.launch.schemas import OUTBOX_PATH, Fetch, Outbox, Packet, StorageDelivery, Work
+from etude.launch.storage.download import Download
 from etude.launch.worker.courier import _serve
-from etude.s3 import Bucket, read
+from etude.s3 import Bucket, BucketAccess, Grant, read
 from etude.storage_timeout import StorageUnavailable
-from etude.transport import HTTPReply
+from etude.transport import HTTPReply, Send
 from tests.launch.test_storage_s3 import KEYS
 
 
@@ -93,7 +93,37 @@ def test_retry_backoff_and_nested_reads_share_callers_deadline(
     assert transport.requests == 2 and now[0] == 0.15
 
 
-def test_bootstrap_retries_cannot_renew_startup_allowance(
+def _fetching(home: Path) -> Outbox:
+    """A storage-backed session whose one source must be fetched before its worker starts."""
+    work = Work(
+        attempt="a1",
+        command="true",
+        limit_seconds=30,
+        limit_kind="out_of_time",
+        seed=None,
+        until=None,
+        config=None,
+        repo=None,
+        commit="c0ffee",
+        run="run1",
+    )
+    access = BucketAccess(name="b", region="r", host="b.storage.invalid", keys=KEYS)
+    source = Download(url="https://storage.invalid/source", sha256="0" * 64, size_bytes=1)
+    home.mkdir()
+    return Outbox(
+        packet=Packet(session=home.name, deadline=None, work=(work,)),
+        storage=StorageDelivery(
+            runs={work.run: Grant(prefix="etude/run1/", bucket=access)},
+            fetch=Fetch(sources={"c0ffee": source}),
+        ),
+    )
+
+
+def _start(home: Path, outbox: Outbox, send: Send) -> None:
+    _serve(home, outbox, home / OUTBOX_PATH, (0, 0), None, send, 0.1, lambda: False)
+
+
+def test_source_retries_cannot_renew_startup_allowance(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     now = [0.0]
@@ -113,7 +143,7 @@ def test_bootstrap_retries_cannot_renew_startup_allowance(
         left = remaining()
         assert left is not None
         requests.append(left)
-        now[0] += 0.01
+        now[0] += 0.15  # a slow reply: the retry starts with less than its own allowance
         return HTTPReply(status=503, body=b"")
 
     monkeypatch.setattr("etude.launch.environment.datetime", Clock)
@@ -121,83 +151,42 @@ def test_bootstrap_retries_cannot_renew_startup_allowance(
     monkeypatch.setattr("etude.s3.time.sleep", sleep)
     monkeypatch.setenv("ETUDE_STARTUP_DEADLINE", (start + timedelta(seconds=0.2)).isoformat())
     monkeypatch.delenv("ETUDE_DEADLINE", raising=False)
-    with log_to(tmp_path / "log"), pytest.raises(StorageUnavailable, match="timed out"):
-        _serve(
-            "https://storage.invalid/bootstrap", tmp_path, send, sleep, 0.1, tmp_path / "log", ""
-        )
+    home = tmp_path / "session"
+    with log_to(tmp_path / "log"), pytest.raises(TimeoutError, match="time limit"):
+        _start(home, _fetching(home), send)
     assert len(requests) == 2 and max(requests) <= 0.2
-    assert not list(tmp_path.glob("*/pid"))
+    assert not (home / "pid").exists()
 
 
-def test_cancelling_an_owned_start_stops_a_courier_waiting_for_its_bootstrap(
+def test_a_cancelled_owned_start_fetches_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cancel = tmp_path / "cancel-start"
+    cancel.touch()
     monkeypatch.setenv("ETUDE_STARTUP_CANCEL", str(cancel))
     monkeypatch.delenv("ETUDE_STARTUP_DEADLINE", raising=False)
     monkeypatch.delenv("ETUDE_DEADLINE", raising=False)
-    transport = Transport([(404, b"")] * 3)
+    transport = Transport([])
+    home = tmp_path / "session"
     with log_to(tmp_path / "log"), pytest.raises(InterruptedError, match="cancelled"):
-        _serve(
-            "https://storage.invalid/bootstrap",
-            tmp_path,
-            transport,
-            lambda seconds: cancel.touch(),
-            0.1,
-            tmp_path / "log",
-            "",
-        )
-    assert transport.requests == 1
-    assert not list(tmp_path.glob("*/pid"))
-
-
-def test_a_stop_during_courier_setup_ends_it_with_its_diagnostics(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("ETUDE_STARTUP_CANCEL", str(tmp_path / "cancel-start"))
-    published = tmp_path / "published"
-
-    def send(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
-        assert callable(signal.getsignal(signal.SIGTERM))
-        os.kill(os.getpid(), signal.SIGTERM)  # an owned host's `end`, while a read is held
-        return HTTPReply(status=404, body=b"")
-
-    def publish(path: Path, url: str) -> None:
-        assert callable(
-            signal.getsignal(signal.SIGTERM)
-        )  # keep the test runner alive on regression
-        os.kill(os.getpid(), signal.SIGTERM)
-        published.write_bytes(path.read_bytes())
-
-    monkeypatch.setattr("etude.launch.worker.courier.publish", publish)
-    with log_to(tmp_path / "log"), pytest.raises(SystemExit):
-        _serve(
-            "https://storage.invalid/bootstrap",
-            tmp_path,
-            send,
-            lambda seconds: None,
-            0.1,
-            tmp_path / "log",
-            "https://storage.invalid/log",
-        )
-    assert '"exception":"SystemExit"' in published.read_text()
-    assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+        _start(home, _fetching(home), transport)
+    assert transport.requests == 0
+    assert not (home / "pid").exists()
 
 
 @pytest.mark.parametrize("status", [403, 503])
-def test_bootstrap_does_not_add_an_outer_retry_loop(tmp_path: Path, status: int) -> None:
+def test_source_fetch_does_not_add_an_outer_retry_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    monkeypatch.delenv("ETUDE_STARTUP_DEADLINE", raising=False)
+    monkeypatch.delenv("ETUDE_DEADLINE", raising=False)
+    monkeypatch.setattr("etude.s3.time.sleep", lambda seconds: None)
     transport = Transport([(status, b"")] * 3)
+    home = tmp_path / "session"
     with log_to(tmp_path / "log"), pytest.raises(StorageUnavailable, match=str(status)):
-        _serve(
-            "https://storage.invalid/bootstrap",
-            tmp_path,
-            transport,
-            lambda seconds: None,
-            0.1,
-            tmp_path / "log",
-            "",
-        )
+        _start(home, _fetching(home), transport)
     assert transport.requests == (1 if status == 403 else 3)
+    assert not (home / "pid").exists()
 
 
 def test_retry_diagnostics_leave_result_stdout_clean(

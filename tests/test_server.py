@@ -3305,7 +3305,7 @@ def test_bucket_delivery_finishes_with_view_offline(
         (status,) = account.scheduler.wait(run, every=0.05, timeout=30)
         assert status.outcome == "succeeded" and status.rental_ended
         (attempt,) = account.scheduler.attempts(run)
-        session = account.provider.root / attempt.session
+        session = account.provider.root / "sessions" / attempt.session
         private = session / ".server" / f"{attempt.id}.json"
         assert stat.S_IMODE(private.stat().st_mode) == 0o600
         grant = ServerGrantTarget.model_validate_json(private.read_bytes())
