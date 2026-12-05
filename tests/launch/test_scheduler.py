@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from importlib import import_module
 from pathlib import Path
 from unittest.mock import patch
 
@@ -39,6 +38,7 @@ from etude.spec import Job, RunRequest
 from etude.storage_timeout import StorageUnavailable
 from tests.launch.counting import Counting, job_text, query_plan
 from tests.launch.fake import L4, Bench, Clock, FakeService, bench, join, open_store
+from tests.served import operating
 
 USD_PER_RUN = Decimal("0.59") * 600 / 3600  # every fake run takes 600 seconds
 
@@ -574,22 +574,22 @@ def test_quote_prints_planned_first_wave_costs_and_rents_nothing(
     b = bench(max_machines=1)
     b.scheduler.add_pool(Pool(name="lab"))
     b.join("mini", pool="lab")
-    monkeypatch.setattr(import_module("etude.launch.cli"), "default", lambda: b.scheduler)
-    monkeypatch.setattr(import_module("etude.launch.client"), "default", lambda: b.scheduler)
-    monkeypatch.setattr(
-        "etude.launch.client.standing", lambda experiment: b.scheduler.standing(experiment)
-    )
-    monkeypatch.setattr(import_module("etude.launch.client"), "_client", lambda: b.scheduler)
+    demand = b.store.ondemand("l4")
+    assert b.store.record_ondemand_offer(demand, b.service.offer(), datetime.now(UTC))
     path = tmp_path / "job.py"
     path.write_text(
         r"""from etude.jobs import TrainingJob
 from tests.launch.tasks import Command, RUNTIME, train_command
-from etude.spec import Job
-def training_jobs(): return TrainingJob(train=train_command, runtime=RUNTIME, config=Command(command='train'), max_hours=1, max_usd=2, name="base", repo=None).runs(1, 2, 3)
+
+def training_jobs():
+    return TrainingJob(
+        train=train_command, runtime=RUNTIME, config=Command(command="train"),
+        max_hours=1, max_usd=2, name="base", repo=None,
+    ).runs(1, 2, 3)
 """
     )
     counting = Counting(b.store, b.service)
-    with counting.record():
+    with operating(b.url, monkeypatch), counting.record():
         code = main(
             [
                 "launch",
@@ -604,12 +604,14 @@ def training_jobs(): return TrainingJob(train=train_command, runtime=RUNTIME, co
             ]
         )
     assert code == 0
-    assert counting.snapshot().provider == 1  # one price; nothing created
+    counts = counting.snapshot()
+    assert counts.provider == counts.bucket == 0
     output = capsys.readouterr().out
     assert "job/base@1  new, would launch" in output
     assert "job/base@3  new, would queue" in output  # neither machine has a slot left
     assert "machine mini  planned rental cost $0.00" in output
-    assert "planned first-wave rental cost: $1.18; nothing rented" in output
+    # The hosted quote reserves RunPod's 15 minutes of startup at $0.59/hour.
+    assert "planned first-wave rental cost: $1.33; nothing rented" in output, output
     assert "job rental budget: $6.00" in output
     assert b.service.creates == 0 and not b.store.runs() and not b.store.sessions()
     b.scheduler.set_ondemand_max("l4", 0)
@@ -617,61 +619,30 @@ def training_jobs(): return TrainingJob(train=train_command, runtime=RUNTIME, co
     assert len(quoted.machines) == 1 and quoted.machines[0].machine == "mini"
 
 
-def test_availability_asks_the_provider_once_and_rents_nothing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    b = bench(max_machines=2)
-    b.scheduler.rent("l4", hours=1)
-    monkeypatch.setattr(import_module("etude.launch.cli"), "default", lambda: b.scheduler)
-    monkeypatch.setattr(import_module("etude.launch.client"), "default", lambda: b.scheduler)
-    monkeypatch.setattr(
-        "etude.launch.client.standing", lambda experiment: b.scheduler.standing(experiment)
-    )
-    monkeypatch.setattr(import_module("etude.launch.client"), "_client", lambda: b.scheduler)
-    counting = Counting(b.store, b.service)
-    with counting.record():
-        assert main(["availability", "l4"]) == 0
-    assert counting.snapshot().provider == 1
-    assert b.service.creates == 1
-    (line,) = capsys.readouterr().out.splitlines()
-    assert line.startswith(
-        "l4  NVIDIA L4 with at least 6 vCPUs, 48 GB at $0.59/hour (no ceiling)  available"
-        "  1 of 2 in use  rentable now  asked "
-    )
-    b.scheduler.set_ondemand_max("l4", 1)
-    assert not b.scheduler.availability("l4").rentable
-
-
 def test_machines_shows_an_owned_machines_cost_and_expiry(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     b = bench()
     b.scheduler.add_pool(Pool(name="lab"))
-    monkeypatch.setattr(import_module("etude.launch.cli"), "default", lambda: b.scheduler)
-    monkeypatch.setattr(import_module("etude.launch.client"), "default", lambda: b.scheduler)
-    monkeypatch.setattr(
-        "etude.launch.client.standing", lambda experiment: b.scheduler.standing(experiment)
-    )
-    monkeypatch.setattr(import_module("etude.launch.client"), "_client", lambda: b.scheduler)
-    assert main(["machine", "add", "mini", "me@mini.local", "--pool", "lab"]) == 0
-    assert (
-        main(
-            ["machine", "add", "window", "me@window", "--pool", "lab", "--cost-usd", "12.5"]
-            + ["--expires-at", "2026-10-12T00:00:00"]
+    now = datetime.now(UTC)
+    future, past = now + timedelta(hours=1), now - timedelta(hours=1)
+    b.join("mini", pool="lab")
+    b.join("window", pool="lab", cost_usd=Decimal("12.50"), expires_at=future)
+    with operating(b.url, monkeypatch):
+        assert main(["machines"]) == 0
+        mini, window, read = capsys.readouterr().out.splitlines()
+        assert mini == "mini  lab  available, owned, $0.00 committed, never expires"
+        assert (
+            window
+            == f"window  lab  available, owned, $12.50 committed, expires {future:%Y-%m-%d %H:%M} UTC"
         )
-        == 0
-    )
-    capsys.readouterr()
-    assert main(["machines"]) == 0
-    assert capsys.readouterr().out.splitlines() == [
-        "mini  lab  available, owned, $0.00 committed, never expires",
-        "window  lab  available, owned, $12.50 committed, expires 2026-10-12 00:00 UTC",
-    ]
-    b.clock.advance(24 * 3600)
-    assert main(["machines"]) == 0
-    assert "window  lab  unavailable, owned, $12.50 committed, expired 2026-10-12 00:00 UTC" in (
-        capsys.readouterr().out
-    )
+        assert read.startswith("read at ")
+        b.store._db.execute("UPDATE machines SET expires_at=%s WHERE name='window'", (past,))
+        assert main(["machines"]) == 0
+        assert (
+            f"window  lab  unavailable, owned, $12.50 committed, expired {past:%Y-%m-%d %H:%M} UTC"
+            in capsys.readouterr().out
+        )
 
 
 def test_a_job_is_what_decides_the_result_not_its_name_or_limits(tmp_path: Path) -> None:

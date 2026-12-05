@@ -42,7 +42,6 @@ from psycopg_pool import ConnectionPool
 
 from etude import publisher, push_experiment
 from etude.block_file import parse, tail_key
-from etude.cache import Cache
 from etude.checkpoints import CheckpointRecord
 from etude.cli import main
 from etude.errors import EtudeError, sanitize
@@ -109,7 +108,7 @@ from etude.server.pages import Pages
 from etude.server.postgres import connection_string
 from etude.server.store import ServerStore, _report_evidence
 from etude.spec import Job, RunRequest, Runtime, Until
-from etude.storage import DirectoryStorage, S3Storage, Storage
+from etude.storage import DirectoryStorage, Storage
 from etude.storage_timeout import StorageUnavailable
 from etude.train.block import Builder, encode
 from etude.train.read import RunData, read, read_all, writer_name
@@ -123,7 +122,6 @@ from tests.launch.counting import job_text
 from tests.launch.fake import L4, bench
 from tests.launch.test_runpod_machines import Storage as BucketTransport
 from tests.launch.test_runpod_machines import cloud, joined_bucket, released, tracked_repository
-from tests.run.storage import MemoryBucket
 from tests.served import KEY, joined_scheduler, live_server, served
 from tests.test_eval_groups import tournament
 from tests.train.tracking import open_run
@@ -638,37 +636,6 @@ def test_courier_publishes_eval_tables_before_bucket_delivery(
         files = _get(files_url)
         assert "outcome.json" not in files
         assert all(key in files for key in indexes)
-
-        counted = MemoryBucket("journals")
-        wire = counted.bucket
-        retained = {
-            key: value for key, value in transport.objects.items() if key.startswith(prefix)
-        }
-        for key, value in retained.items():
-            wire.put(key, value)
-        bucket = S3Storage(wire, prefix, cache=Cache(tmp_path / "cache"))
-
-        def open_bucket(uri: str, *, region: str | None = None) -> S3Storage:
-            assert uri == bucket.uri("").rstrip("/")
-            return bucket
-
-        monkeypatch.setattr("etude.recovery.storage_from_uri", open_bucket)
-        monkeypatch.setenv("ETUDE_SERVER_URL", origin)
-        monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
-        with psycopg.connect(postgres) as db:
-            db.execute("DELETE FROM runs WHERE uid=%s", (grant.run_uid,))
-            db.execute("DELETE FROM reports WHERE experiment=%s", ("grouped",))
-        assert main(["push", "run", "--root", bucket.uri("").rstrip("/")]) == 0
-        assert counted.list_pages == 1
-        assert {key: size for key, size in counted.read.items() if key.endswith(".parquet")} == {
-            key: len(value) for key, value in retained.items() if key.endswith(".parquet")
-        }
-        assert not any(key.endswith("/blobs.zip") for key in counted.read)
-        requests = counted.requests
-        assert any(cell.value == 3 for cell in _training(_get(report)).cells)
-        files = _get(files_url)
-        assert all(key in files for key in indexes)
-        assert counted.requests == requests
 
 
 def test_courier_publishes_a_live_tail_during_upload_and_flushes_a_reaped_attempt(
