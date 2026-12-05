@@ -596,6 +596,12 @@ class ServerStore:
     def record_heartbeat(self, grant: MachineGrant, heartbeat: MachineHeartbeat) -> MachineReply:
         """Keep the host's inventory and session reports; answer with its open sessions."""
         with self.pool.connection() as db:
+            issuer = self._keys.active.get(grant.kid)
+            pinned = (
+                issuer is not None
+                and issuer.role == "machine"
+                and issuer.machine_name == grant.name
+            )
             # Lock the machine before checking revocation. A rejoin takes the same
             # lock before revoking old keys. An unauthorized upsert rolls back.
             saved = db.execute(
@@ -606,12 +612,13 @@ class ServerStore:
                      ended_at=excluded.ended_at,
                      joined_at=CASE WHEN machines.ended_at IS NOT NULL AND excluded.ended_at IS NULL
                                     THEN excluded.joined_at ELSE machines.joined_at END
-                   WHERE machines.kind = 'joined'""",
+                   WHERE machines.kind = 'joined' OR (machines.kind = 'rented' AND %s)""",
                 (
                     grant.name,
                     list(heartbeat.labels),
                     Jsonb(heartbeat.hardware.model_dump(mode="json")),
                     heartbeat.ended,
+                    pinned,
                 ),
             )
             self._authorize(db, grant.kid, machine=grant.name)

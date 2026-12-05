@@ -46,7 +46,7 @@ from etude.launch import client
 from etude.launch.executor import Executor, ProviderService
 from etude.launch.logging import log_to
 from etude.launch.logs import LogCursor
-from etude.launch.provisioner.machines import OwnedMachine, Safeguards
+from etude.launch.provisioner.machines import Allocation, OwnedMachine, Safeguards
 from etude.launch.records import (
     BootstrapLinks,
     LogStream,
@@ -66,9 +66,11 @@ from etude.launch.schemas import (
     LaunchOrder,
     MachineHeartbeat,
     MachineReply,
+    Observation,
     Outbox,
     Packet,
     QuoteRequest,
+    SessionReport,
 )
 from etude.launch.worker import courier
 from etude.push import (
@@ -98,6 +100,7 @@ from etude.server.journal import PostgresJournal
 from etude.server.keys import (
     configured_encryption_keyring,
     create_join_token,
+    create_rental_join_token,
     generate_encryption_key,
     run_issuer,
 )
@@ -630,8 +633,10 @@ def test_join_token_states_and_atomic_exchange(
             )
         assert accepted[0] == 200 and replayed == (401, "join_token_used")
         statements = sql_log.read_bytes()[mark:]
-        assert statements.count(b"FROM join_tokens") == 2
-        assert statements.count(b"UPDATE join_tokens") == 1
+        # A contender that read an unused token before commit can also attempt
+        # the conditional update, then read back the committed burn.
+        assert 2 <= statements.count(b"FROM join_tokens") <= 3
+        assert 1 <= statements.count(b"UPDATE join_tokens") <= 2
         assert statements.count(b"INSERT INTO issuer_keys") == 1
         membership = MachineCredential.model_validate_json(accepted[1])
         assert membership.name == "mini"
@@ -674,6 +679,136 @@ def test_join_token_states_and_atomic_exchange(
         secret in line for line in listing for secret in (token, expired, digest, expired_digest)
     ):
         pytest.fail("token list exposed credential material")
+
+
+@pytest.mark.parametrize("refused", [False, True])
+def test_rental_join_is_scoped_to_its_open_session(
+    postgres: str, refused: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime.now(UTC)
+    request = MachineJoinRequest(name="hostname", ephemeral=True)
+    heartbeat = MachineHeartbeat(labels=("rental",), hardware=HARDWARE)
+    body = heartbeat.model_dump_json().encode()
+    size = str(len(body))
+    monkeypatch.setattr("etude.server.store._KEY_REFRESH_SECONDS", float("inf"))
+    with (
+        psycopg.connect(postgres, autocommit=True) as db,
+        live_server(postgres, audience=_ORIGIN) as url,
+    ):
+        store = PostgresLauncherStore(db, owner="fixture")
+        store.add_storage(
+            Storage(name="bucket", provider="s3", bucket="b", prefix="p", region="us-west-2")
+        )
+        store.set_provider(Provider(name="fake", kind="runpod", registry="", storage="bucket"))
+        store.set_ondemand(OnDemand(name="l4", template=L4, max_machines=1))
+        db.execute("INSERT INTO machines(name,kind,ondemand) VALUES ('gpu','rented','l4')")
+        db.execute(
+            """INSERT INTO sessions(id,machine,planned_at,autorun)
+               VALUES ('rental','gpu',%s,false)""",
+            (now,),
+        )
+        deadline = now + timedelta(hours=1)
+        packet = Packet(session="rental", deadline=deadline, work=(), kept=True)
+        keyring = configured_encryption_keyring(postgres)
+        journal = PostgresJournal(db, lambda: keyring)
+        journal.start(Allocation(id="fixture", address=None, created_at=now), packet, None)
+        previous = create_rental_join_token(db, "rental", deadline)
+        token = create_rental_join_token(db, "rental", deadline)
+        bearer = "Bearer " + token
+        owned_token = "Bearer " + create_join_token(
+            postgres, owner="alice", machine_name="gpu", pool=None, hours=1
+        )
+        assert _join_request(url, "Bearer " + previous, request) == (401, "join_token_used")
+        assert _join_request(url, bearer, MachineJoinRequest(name="gpu")) == (
+            403,
+            "join_token_scope_refused",
+        )
+        assert _join_request(url, owned_token, request) == (403, "join_token_scope_refused")
+        assert _join_request(url, owned_token, MachineJoinRequest(name="gpu")) == (
+            409,
+            "machine_name_in_use",
+        )
+        assert _put(url, "gpu", _grant("gpu").sign(KEY), body, length=size) == (
+            409,
+            "machine_name_in_use",
+        )
+
+        status, reply = _join_request(url, bearer, request)
+        assert status == 200
+        membership = MachineCredential.model_validate_json(reply)
+        assert membership.name == "gpu"
+        key = IssuerKey.parse(membership.key)
+        grant = _grant("gpu", key=key).sign(key)
+        assert _join_request(url, bearer, request) == (401, "join_token_used")
+        status, reply = _put(url, "gpu", grant, body, length=size)
+        assert status == 200
+        assert MachineReply.model_validate_json(reply).sessions == (Outbox(packet=packet),)
+        report = SessionReport(observation=Observation(alive=True, progress=()), started=True)
+        report_body = heartbeat.model_copy(update={"sessions": {"rental": report}})
+        sent = report_body.model_dump_json().encode()
+        assert _put(url, "gpu", grant, sent, length=str(len(sent)))[0] == 200
+        assert journal.started("rental")
+        assert _put(url, "other", _grant("other", key=key).sign(key), body, length=size) == (
+            403,
+            "server_machine_scope_refused",
+        )
+        assert db.execute(
+            "SELECT kind,ondemand,pool,labels FROM machines WHERE name='gpu'"
+        ).fetchone() == ("rented", "l4", None, ["rental"])
+
+        unused = create_rental_join_token(db, "rental", deadline)
+        session = store.session("rental")
+        if refused:
+            store.record_refusal(session, datetime.now(UTC), "rental refused")
+        else:
+            store.confirm_ended(session, datetime.now(UTC))
+        assert _put(url, "gpu", grant, body, length=size) == (401, "server_key_revoked")
+        assert _join_request(url, "Bearer " + unused, request) == (401, "join_token_used")
+    dump = _dump_postgres(postgres)
+    if any(value.encode() in dump for value in (previous, token, unused, membership.key)):
+        pytest.fail("Postgres retained raw rental credentials")
+
+
+def test_ephemeral_machine_join_never_uses_owned_membership(
+    postgres: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home_path = tmp_path / "home"
+    home_path.mkdir()
+    membership = home_path / "machine.json"
+    membership.write_text("an unrelated membership")
+    monkeypatch.setenv("ETUDE_HOME", str(home_path))
+    monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
+    monkeypatch.delenv("ETUDE_JOIN_TOKEN", raising=False)
+    assert main(["machine", "join", "--ephemeral"]) == 1
+    assert "--ephemeral requires --token or ETUDE_JOIN_TOKEN" in capsys.readouterr().err
+
+    with psycopg.connect(postgres, autocommit=True) as db, live_server(postgres) as url:
+        db.execute("INSERT INTO machines(name,kind) VALUES ('gpu','rented')")
+        db.execute(
+            """INSERT INTO sessions(id,machine,planned_at,autorun)
+               VALUES ('rental','gpu',now(),false)"""
+        )
+        token = create_rental_join_token(db, "rental", datetime.now(UTC) + timedelta(hours=1))
+        result = subprocess.run(
+            [sys.executable, "-m", "etude", "machine", "join", "--ephemeral", "--label", "fixture"],
+            env={**os.environ, "ETUDE_JOIN_TOKEN": token, "ETUDE_SERVER_URL": url},
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        assert "joined as gpu" in result.stdout
+        if token in result.stdout or token in result.stderr:
+            pytest.fail("machine join printed the rental token")
+        assert db.execute("SELECT labels FROM machines WHERE name='gpu'").fetchone() == (
+            ["fixture"],
+        )
+    assert membership.read_text() == "an unrelated membership"
+    assert list(home_path.iterdir()) == [membership]
 
 
 def test_machine_join_saves_restarts_and_replaces_membership(

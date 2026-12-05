@@ -276,11 +276,12 @@ class MachineGrant(_Grant):
 
 
 class MachineJoinRequest(Record):
-    """The host's proposed name for an unpinned token."""
+    """The host's proposed name and whether it is joining for a single rental."""
 
     model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
 
     name: MachineName
+    ephemeral: bool = Field(default=False, exclude_if=lambda ephemeral: not ephemeral)
 
 
 class MachineCredential(Record):
@@ -477,6 +478,10 @@ class EvidenceRefused(ValueError):
 class KeyRefused(OSError):
     """The server does not accept the signing issuer key: revoked, or unknown to it."""
 
+    def __init__(self, message: str, *, revoked: bool = False) -> None:
+        super().__init__(message)
+        self.revoked = revoked
+
 
 def post_file(
     target: ServerGrantTarget,
@@ -620,6 +625,7 @@ def _join_exchange(origin: str, token: str, request: MachineJoinRequest) -> Mach
             (401, "invalid_join_token"): "use a join token from etude server token create",
             (401, "join_token_expired"): "create a fresh join token",
             (401, "join_token_used"): "create a fresh join token",
+            (403, "join_token_scope_refused"): "use --ephemeral only with a rental session token",
             (409, "pool_not_found"): "create a token for an existing pool",
             (409, "machine_name_in_use"): "join under another name",
         }
@@ -711,9 +717,11 @@ def _exchange(
         if response.status == 200:
             return response.read(MAX_MACHINE_REPLY_BYTES)
         if response.status == 401:
+            revoked = response.read(128) == b"server_key_revoked"
             raise KeyRefused(
                 f"Etude Server rejected the grant for {route} (HTTP 401). "
-                "Check that ETUDE_SERVER_KEY names an active issuer key."
+                "Check that ETUDE_SERVER_KEY names an active issuer key.",
+                revoked=revoked,
             )
         if method == "PUT":
             if response.status == 403:

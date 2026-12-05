@@ -90,6 +90,7 @@ from etude.launch.usage import Transfer, Usage
 from etude.push import AttemptExit, AttemptStatus, ConsoleObservation, ExperimentCapture
 from etude.records import RunRecord, RunWriter, Tally
 from etude.server.billing import billing_hours
+from etude.server.keys import retire_rental_join
 from etude.server.projection import AttemptProgress
 from etude.server.schema import check
 from etude.spec import Input, Job, Record
@@ -1790,7 +1791,9 @@ class PostgresLauncherStore(LauncherStore):
         )
 
     def record_refusal(self, session: Session, at: datetime, reason: str | None) -> None:
-        self._change("sessions", session.id, session.version, refused_at=at, refusal=reason)
+        with self._db.transaction():
+            self._change("sessions", session.id, session.version, refused_at=at, refusal=reason)
+            retire_rental_join(self._db, session.id, session.machine)
 
     def record_finish(self, session: Session, at: datetime) -> None:
         self._change("sessions", session.id, session.version, finish_requested_at=at)
@@ -1798,6 +1801,7 @@ class PostgresLauncherStore(LauncherStore):
     def confirm_ended(self, session: Session, at: datetime) -> None:
         with self._db.transaction():
             self._change("sessions", session.id, session.version, ended_at=at)
+            retire_rental_join(self._db, session.id, session.machine)
             self._record_rental_hours(session, at)
 
     def session(self, id: str) -> Session:

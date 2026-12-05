@@ -706,13 +706,17 @@ def machine_join(
     ] = None,
     label: Annotated[list[str] | None, typer.Option(help="Machine label. May be repeated.")] = None,
     token: Annotated[
-        str | None, typer.Option(help="A one-time join token from the server.")
+        str | None,
+        typer.Option(envvar="ETUDE_JOIN_TOKEN", help="A one-time join token from the server."),
     ] = None,
+    ephemeral: Annotated[
+        bool, typer.Option(help="Join for one rental session without saving the machine key.")
+    ] = False,
 ) -> None:
-    """Join the Etude Server from a machine you own and send heartbeats."""
+    """Join Etude Server and pull work over outbound heartbeats."""
     from etude.join import join_machine
 
-    join_machine(name=name, labels=tuple(label or ()), token=token)
+    join_machine(name=name, labels=tuple(label or ()), token=token, ephemeral=ephemeral)
 
 
 @app.command()

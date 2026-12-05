@@ -25,7 +25,7 @@ from psycopg.rows import TupleRow, class_row
 from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
 
 from etude.errors import EtudeError, LauncherError
-from etude.launch.errors import DispatchRefused
+from etude.launch.errors import DispatchRefused, Refused
 from etude.push import (
     IssuerKey,
     MachineJoinRequest,
@@ -91,6 +91,7 @@ class _JoinToken(Record):
     machine_name: MachineName | None
     pool: str | None
     used_at: datetime | None
+    session: str | None
 
 
 class Issuer(_IssuerScope):
@@ -261,19 +262,73 @@ def create_join_token(
             TypeAdapter(MachineName).validate_python(machine_name)
         except ValidationError:
             raise LauncherError("use a valid machine name for --machine") from None
-    token = _JOIN_TOKEN_PREFIX + encode_base64url(os.urandom(48))
     with _connect(url) as db:
         if (
             pool is not None
             and db.execute("SELECT FROM pools WHERE name=%s", (pool,)).fetchone() is None
         ):
             raise LauncherError(f"no pool named {pool!r}", fix=f"etude pool add {pool} --slots 1")
-        db.execute(
-            """INSERT INTO join_tokens(token_hash,owner,machine_name,pool,expires_at)
-               VALUES (%s,%s,%s,%s,%s)""",
-            (_join_token_hash(token), owner, machine_name, pool, expires_at),
-        )
+        return _insert_join_token(db, owner, machine_name, pool, expires_at)
+
+
+def _insert_join_token(
+    db: Connection[TupleRow],
+    owner: str,
+    machine_name: str | None,
+    pool: str | None,
+    expires_at: datetime,
+    *,
+    session: str | None = None,
+) -> str:
+    token = _JOIN_TOKEN_PREFIX + encode_base64url(os.urandom(48))
+    db.execute(
+        """INSERT INTO join_tokens(token_hash,owner,machine_name,pool,expires_at,session)
+           VALUES (%s,%s,%s,%s,%s,%s)""",
+        (_join_token_hash(token), owner, machine_name, pool, expires_at, session),
+    )
     return token
+
+
+def create_rental_join_token(db: Connection[TupleRow], session: str, expires_at: datetime) -> str:
+    """Issue a rental's next startup token, invalidating any unspent predecessor."""
+    with db.transaction():
+        row = db.execute(
+            """SELECT s.machine FROM sessions s JOIN machines m ON s.machine=m.name
+               WHERE s.id=%s AND s.ended_at IS NULL AND s.refused_at IS NULL
+                 AND m.kind='rented' AND %s>clock_timestamp()
+               FOR NO KEY UPDATE OF s""",
+            (session, expires_at),
+        ).fetchone()
+        if row is None:
+            raise Refused(f"rental session {session!r} is closed or past its startup deadline")
+        _burn_rental_tokens(db, session)
+        return _insert_join_token(db, "provisioner", row[0], None, expires_at, session=session)
+
+
+def retire_rental_join(db: Connection[TupleRow], session: str, machine: str) -> None:
+    """Revoke admission and heartbeat authority while closing a rental session."""
+    if (
+        db.execute("SELECT FROM machines WHERE name=%s AND kind='rented'", (machine,)).fetchone()
+        is not None
+    ):
+        _burn_rental_tokens(db, session)
+        _revoke_machine_keys(db, machine)
+
+
+def _burn_rental_tokens(db: Connection[TupleRow], session: str) -> None:
+    db.execute(
+        """UPDATE join_tokens SET used_at=statement_timestamp()
+           WHERE session=%s AND session IS NOT NULL AND used_at IS NULL""",
+        (session,),
+    )
+
+
+def _revoke_machine_keys(db: Connection[TupleRow], machine: str) -> None:
+    db.execute(
+        """UPDATE issuer_keys SET revoked_at=statement_timestamp()
+           WHERE role='machine' AND machine_name=%s AND revoked_at IS NULL""",
+        (machine,),
+    )
 
 
 def list_join_tokens(url: str | None) -> list[JoinTokenInfo]:
@@ -293,8 +348,8 @@ def redeem_join_token(
     digest = _join_token_hash(token)
     with db.cursor(row_factory=class_row(_JoinToken)) as cursor:
         row = cursor.execute(
-            """SELECT token_hash,owner,machine_name,pool,used_at FROM join_tokens
-               WHERE token_hash=%s FOR UPDATE""",
+            """SELECT token_hash,owner,machine_name,pool,used_at,session FROM join_tokens
+               WHERE token_hash=%s""",
             (digest,),
         ).fetchone()
     # The database already selected the candidate by its digest.
@@ -302,20 +357,59 @@ def redeem_join_token(
         raise EtudeError("invalid_join_token", 401)
     if row.used_at is not None:
         raise EtudeError("join_token_used", 401)
-    # Test expiry against the database clock after acquiring the row lock.
-    updated = db.execute(
+    if request.ephemeral != (row.session is not None):
+        raise EtudeError("join_token_scope_refused", 403)
+    machine = row.machine_name or request.name
+    if row.session is not None:
+        _bind_rental(db, row.session, machine)
+    spent = db.execute(
         """UPDATE join_tokens SET used_at=clock_timestamp()
-           WHERE token_hash=%s AND expires_at>clock_timestamp()""",
+           WHERE token_hash=%s AND used_at IS NULL AND expires_at>clock_timestamp()
+           RETURNING expires_at>clock_timestamp()""",
         (digest,),
-    )
-    if not updated.rowcount:
+    ).fetchone()
+    if spent is None:
+        state = db.execute(
+            "SELECT used_at FROM join_tokens WHERE token_hash=%s", (digest,)
+        ).fetchone()
+        code = (
+            "join_token_used"
+            if state is not None and state[0] is not None
+            else "join_token_expired"
+        )
+        raise EtudeError(code, 401)
+    if not spent[0]:
         raise EtudeError("join_token_expired", 401)
-    issuer = Issuer(
-        key=IssuerKey.generate(),
-        owner=row.owner,
-        role="machine",
-        machine_name=row.machine_name or request.name,
+    if row.session is None:
+        _bind_owned(db, machine, row.pool, pinned=row.machine_name is not None)
+    if row.machine_name is not None:
+        _revoke_machine_keys(db, machine)
+    issuer = Issuer(key=IssuerKey.generate(), owner=row.owner, role="machine", machine_name=machine)
+    _insert_issuer(db, issuer, keyring)
+    return issuer
+
+
+def _bind_rental(db: Connection[TupleRow], session: str, machine: str) -> None:
+    # Heartbeats take the machine lock before writing a report. Retirement and
+    # token replacement lock the session before touching its tokens or keys.
+    bound = db.execute(
+        """UPDATE machines SET joined_at=statement_timestamp(), seen_at=statement_timestamp()
+           WHERE name=%s AND kind='rented'""",
+        (machine,),
     )
+    if (
+        bound.rowcount != 1
+        or db.execute(
+            """SELECT FROM sessions WHERE id=%s AND machine=%s
+           AND ended_at IS NULL AND refused_at IS NULL FOR NO KEY UPDATE""",
+            (session, machine),
+        ).fetchone()
+        is None
+    ):
+        raise EtudeError("join_token_expired", 401)
+
+
+def _bind_owned(db: Connection[TupleRow], machine: str, pool: str | None, *, pinned: bool) -> None:
     # Only a token naming the machine may take over its existing identity.
     # The upsert serializes pinned replacements with heartbeats and other joins.
     try:
@@ -324,31 +418,23 @@ def redeem_join_token(
                 """INSERT INTO machines(name,kind,pool) VALUES (%s,'joined',%s)
                    ON CONFLICT(name) DO UPDATE SET pool=excluded.pool
                    WHERE machines.kind='joined' AND %s""",
-                (issuer.machine_name, row.pool, row.machine_name is not None),
+                (machine, pool, pinned),
             )
     except psycopg.errors.ForeignKeyViolation:
         raise EtudeError("pool_not_found", 409) from None
     if bound.rowcount != 1:
         raise EtudeError("machine_name_in_use", 409)
-    if row.machine_name is None:
+    if not pinned:
         # A machine key can exist before that host has sent its first heartbeat.
         if (
             db.execute(
                 """SELECT FROM issuer_keys WHERE role='machine' AND machine_name=%s
                AND revoked_at IS NULL LIMIT 1""",
-                (issuer.machine_name,),
+                (machine,),
             ).fetchone()
             is not None
         ):
             raise EtudeError("machine_name_in_use", 409)
-    else:
-        db.execute(
-            """UPDATE issuer_keys SET revoked_at=statement_timestamp()
-               WHERE role='machine' AND machine_name=%s AND revoked_at IS NULL""",
-            (issuer.machine_name,),
-        )
-    _insert_issuer(db, issuer, keyring)
-    return issuer
 
 
 def read_issuers(db: Connection[TupleRow], keyring: EncryptionKeyring) -> IssuerKeys:

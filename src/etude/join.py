@@ -1,4 +1,4 @@
-"""Enroll an owned host, send its heartbeats and run the sessions they bring back.
+"""Enroll a host, send its heartbeats and run the sessions they bring back.
 
 Each heartbeat carries a `SessionReport` of every session this host holds; the
 reply carries each open session's `Outbox`. `_Host` lays an outbox out as a
@@ -21,7 +21,7 @@ from contextlib import ExitStack, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from select import select
-from subprocess import DEVNULL, STDOUT, Popen, SubprocessError
+from subprocess import DEVNULL, STDOUT, Popen, SubprocessError, TimeoutExpired
 from tempfile import NamedTemporaryFile
 from types import FrameType
 from typing import Self
@@ -89,16 +89,19 @@ class Membership(MachineCredential):
         return ServerSigner(self.origin, IssuerKey.parse(self.key))
 
 
-def _enroll(path: Path, token: str, name: str | None) -> Membership:
+def _enroll(path: Path | None, token: str, name: str | None) -> Membership:
     origin = configured_origin()
     if origin is None:
         raise LauncherError("set ETUDE_SERVER_URL to exchange a join token")
     try:
-        request = MachineJoinRequest(name=machine_name(name))
+        request = MachineJoinRequest(name=machine_name(name), ephemeral=path is None)
     except ValidationError:
         raise LauncherError(
             "machine name must be 1-255 characters without '/' or controls"
         ) from None
+    if path is None:
+        response = post_machine_join(origin, token, request, seconds=_EXCHANGE_SECONDS)
+        return Membership(origin=origin, name=response.name, key=response.key)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     # Open a private file before spending the token. Replace the prior record only on success.
     with NamedTemporaryFile(dir=path.parent, prefix=".machine-", delete_on_close=False) as staged:
@@ -125,13 +128,18 @@ def _enroll(path: Path, token: str, name: str | None) -> Membership:
     return membership
 
 
-def _join_credentials(name: str | None, token: str | None) -> tuple[ServerSigner, str, bool]:
+def _join_credentials(
+    name: str | None, token: str | None, *, ephemeral: bool
+) -> tuple[ServerSigner, str, bool]:
     """Return the signer, the machine name and whether both come from this host's membership."""
-    path = home() / "machine.json"
+    if ephemeral and token is None:
+        raise LauncherError("etude machine join --ephemeral requires --token or ETUDE_JOIN_TOKEN")
+    path = None if ephemeral else home() / "machine.json"
     if token is not None:
         joined = _enroll(path, token, name)
         print(f"joined as {joined.name}", flush=True)
         return joined.signer(), joined.name, True
+    assert path is not None  # an ephemeral join always exchanges a token
     membership = Membership.read(path)
     if membership is not None:
         if name is not None and name != membership.name:
@@ -258,6 +266,23 @@ class _Host:
                 detail = sanitize(" ".join(str(error).splitlines()))
                 print(f"session {outbox.packet.session}: {detail}", file=sys.stderr, flush=True)
 
+    def drain(self) -> None:
+        """Stop local workers and let their couriers finish within the rental window."""
+        for session in self._children:
+            self._end(self._sessions / session)
+        seconds: float = _SHUTDOWN_SECONDS
+        until = os.environ.get("ETUDE_DEADLINE")
+        if until:
+            seconds = min(
+                seconds, (datetime.fromisoformat(until) - datetime.now(UTC)).total_seconds()
+            )
+        if seconds <= 0:
+            return
+        with limit_time(seconds):
+            for child in self._children.values():
+                with suppress(TimeoutError, TimeoutExpired):
+                    child.wait(timeout=remaining())
+
     def _apply(self, outbox: Outbox) -> None:
         packet = outbox.packet
         session = self._sessions / packet.session
@@ -334,7 +359,15 @@ class _Host:
             name: value
             for name, value in os.environ.items()
             if not name.startswith("ETUDE_SERVER_")
-            and name not in {"ETUDE_DEADLINE", "ETUDE_BOOTSTRAP_URL"}
+            and name
+            not in {
+                "ETUDE_DEADLINE",
+                "ETUDE_BOOTSTRAP_URL",
+                "ETUDE_BOOTSTRAP_LOG_URL",
+                "ETUDE_GUARDIAN",
+                "ETUDE_JOIN_TOKEN",
+                "ETUDE_PACKAGE_URL",
+            }
         }
         with (session / log_name).open("wb") as log:
             self._children[session.name] = Popen(
@@ -400,22 +433,34 @@ def _running(pid: int | None) -> bool:
 
 
 def join_machine(
-    *, name: str | None = None, labels: tuple[str, ...] = (), token: str | None = None
+    *,
+    name: str | None = None,
+    labels: tuple[str, ...] = (),
+    token: str | None = None,
+    ephemeral: bool = False,
 ) -> None:
     """Send heartbeats on the main thread and bound the final write on a clean stop."""
-    signer, local_name, joined = _join_credentials(name, token)
+    join_token = os.environ.pop("ETUDE_JOIN_TOKEN", None)
+    signer, local_name, joined = _join_credentials(
+        name, token if token is not None else join_token, ephemeral=ephemeral
+    )
     heartbeat = MachineHeartbeat(labels=labels, hardware=_probe_hardware())
-    host = _Host(signer, local_name, home() / "machine")
+    host = _Host(signer, local_name, Path("/run/etude") if ephemeral else home() / "machine")
+    closed = False
 
     def send(update: MachineHeartbeat, *, report_failure: bool) -> bool:
+        nonlocal closed
         update = update.model_copy(update={"sessions": host.reports()})
         try:
             reply = put_heartbeat(
                 signer, local_name, update.model_dump_json().encode(), seconds=_EXCHANGE_SECONDS
             )
         except OSError as error:
+            if ephemeral and isinstance(error, KeyRefused) and error.revoked:
+                closed = True
+                return False
             if report_failure:
-                if joined and isinstance(error, KeyRefused):
+                if joined and not ephemeral and isinstance(error, KeyRefused):
                     # The generic hint names ETUDE_SERVER_KEY, which a joined host does not read.
                     detail = (
                         f"refused the machine key for {local_name} (HTTP 401). "
@@ -426,7 +471,9 @@ def join_machine(
                 print("Etude Server: " + detail, file=sys.stderr, flush=True)
             return False
         try:
-            host.apply(MachineReply.model_validate_json(reply))
+            response = MachineReply.model_validate_json(reply)
+            host.apply(response)
+            closed = ephemeral and not response.sessions
         except ValidationError:
             print("Etude Server: invalid heartbeat reply", file=sys.stderr, flush=True)
         return True
@@ -446,6 +493,8 @@ def join_machine(
         for sig in (signal.SIGINT, signal.SIGTERM):
             previous = signal.signal(sig, stop)
             scope.callback(signal.signal, sig, previous)
+        if ephemeral:
+            scope.callback(host.drain)
 
         backoff = 1
         printed_link = False
@@ -459,6 +508,8 @@ def join_machine(
             else:
                 delay = backoff
                 backoff = min(backoff * 2, _HEARTBEAT_SECONDS)
+            if closed:
+                return
             select([wake], [], [], delay)
 
         # An in-flight heartbeat counts toward the clean-stop allowance.

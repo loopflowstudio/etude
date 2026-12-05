@@ -232,17 +232,17 @@ and `POST /api/machines/join` never creates a pool: pool binding has one owner,
 `join_tokens.pool`. For cloud rentals, the provisioner calls
 `create_rental_join_token(db, session_id, expires_at)` inside `Startup.prepare()`,
 burning any prior unused token for that session so startup retries never leave
-multiple live tokens. `POST /api/machines/join` locks the row with
-`SELECT ... FOR UPDATE` in one transaction, checks state, refuses a mismatch
+multiple live tokens. `POST /api/machines/join` checks state, refuses a mismatch
 between `MachineJoinRequest.ephemeral` and `join_tokens.session IS NOT NULL`
-with `403 join_token_scope_refused` before burning the token, sets `used_at`,
-and updates `machines`. An operator token (`session IS NULL`) only touches
+with `403 join_token_scope_refused`, and atomically sets `used_at` only for an
+unused, unexpired token in the same transaction that binds the machine and
+issues its key. An operator token (`session IS NULL`) only touches
 `kind='joined'` rows (an unpinned token cannot claim an existing name, and no
 operator token can take over a rental: `409 machine_name_in_use`). A rental
 session token (`session IS NOT NULL`) requires the session to be open
 (`ended_at IS NULL AND refused_at IS NULL AND machine = row.machine_name`, else
 `401 join_token_expired`) on `kind='rented'`, updating `joined_at`/`seen_at`
-without touching `kind`, `ondemand` or `pool`. In both cases it revokes every
+without touching `kind`, `ondemand` or `pool`. A pinned token revokes every
 prior `role='machine'` key for that name before inserting the fresh scoped key,
 wrapped under the first encryption key, commits, and populates the in-memory
 key cache immediately. Missing or non-Bearer headers return
