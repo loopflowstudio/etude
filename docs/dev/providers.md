@@ -106,7 +106,8 @@ Keep the private SSH key in the provisioner's OpenSSH agent or configuration.
 Because Lium exposes no SSH host key for ephemeral pods, Etude bootstraps Lium
 pods trust-on-first-use (`StrictHostKeyChecking=accept-new`) with a private
 per-session `known_hosts` file under the session directory. Bootstrap opens a
-fresh SSH connection with agent forwarding disabled. The first connection trusts
+fresh SSH connection with agent forwarding disabled and uses the remaining
+startup or rental allowance for the SSH command. The first connection trusts
 the pod's key, so signed bootstrap links go to whoever answers at the address
 Lium returned. If SSH bootstrap fails, Etude retries until the startup or rental
 deadline and retains a sanitized stderr excerpt from `ssh` in the diagnostic

@@ -36,7 +36,6 @@ from etude.launch.records import (
 )
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import Observation
-from etude.launch.ssh import Unreachable
 from etude.launch.storage.disk import DirectoryJournal
 from etude.records import Clock as RunClock
 from etude.records import RunRecord
@@ -1074,13 +1073,13 @@ class Host(FakeService):
         self.reachable = True
 
     def held(self, run: str, key: str | None = None) -> dict[str, bytes]:
-        self._call("ssh")
+        self._call("host")
         if not self.reachable:
-            raise Unreachable("SSH transport failed; remote outcome unconfirmed")
+            raise ConnectionError("holding machine is unavailable")
         return self.disk.held(run, key)
 
     def hold(self, run: str, files: dict[str, bytes]) -> None:
-        self._call("ssh")
+        self._call("host")
         self.disk.hold(run, files)
 
 
@@ -1143,7 +1142,7 @@ def test_a_retry_on_another_owned_host_waits_for_and_continues_the_runs_folder(
     scheduler.tick()
     assert hosts["second"].sessions
     # Asked on each pass until the holder answered, then never again.
-    assert hosts["first"].calls["ssh"] == 3 and hosts["second"].calls["ssh"] == 1
+    assert hosts["first"].calls["host"] == 3 and hosts["second"].calls["host"] == 1
     assert (hosts["second"].track / run / "out/state.pt").read_bytes() == b"latest state"
     relayed = hosts["second"].track / run / "checkpoints"
     assert sorted(p.name for p in relayed.iterdir()) == [
@@ -1516,10 +1515,10 @@ def test_cancelled_owned_session_observe_error_does_not_end_or_double_timeout(
     assert end_calls == 0
     assert observe_calls == 1
 
-    # Part 2: An asleep host (Unreachable on observe) costs exactly 1 observe call per tick,
+    # Part 2: An unreachable host costs exactly 1 observe call per tick,
     # never calling end or stamping finish_requested_at.
     observe_calls = 0
-    fail_observe = Unreachable("SSH wait exceeded 30 seconds")
+    fail_observe = TimeoutError("host did not answer")
     scheduler.tick()
     assert observe_calls == 1
     assert end_calls == 0

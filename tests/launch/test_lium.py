@@ -499,9 +499,10 @@ def test_ssh_bootstrap_uses_private_host_trust_and_retains_sanitized_failure(
         f"ForwardAgent yes\nControlMaster auto\nControlPath {tmp_path}/master\n"
     )
     ssh = tmp_path / "ssh"
+    invocations = tmp_path / "invocations"
     ssh.write_text(
         "#!/bin/sh\n"
-        f'if [ "$1" = -G ]; then exec {shlex.quote(real_ssh)} -F {shlex.quote(str(config))} "$@"; fi\n'
+        f"echo ssh >> {shlex.quote(str(invocations))}\n"
         f'{shlex.quote(real_ssh)} -F {shlex.quote(str(config))} -G "$@" </dev/null '
         "| grep -E '^(stricthostkeychecking|userknownhostsfile|forwardagent|controlpath) ' >&2\n"
         "echo 'Permission denied https://fixture/signed?secret=private-credential' >&2\n"
@@ -527,6 +528,7 @@ def test_ssh_bootstrap_uses_private_host_trust_and_retains_sanitized_failure(
     assert known_hosts.stat().st_mode & 0o777 == 0o600
     assert known_hosts.parent.stat().st_mode & 0o777 == 0o700
     assert user_hosts.read_text() == ""
+    assert invocations.read_text().splitlines() == ["ssh"]
     assert "test/sessions/session/booted.json" not in storage.objects
 
 

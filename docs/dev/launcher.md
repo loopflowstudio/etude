@@ -127,7 +127,7 @@ hundred pieces. The last piece goes with the attempt's ending.
 ```python
 from etude.launch.client import logs
 
-snapshot = logs(run="sweep/baseline@7", refresh=True, timeout=30)
+snapshot = logs(run="sweep/baseline@7")
 for stream in snapshot.streams:
     print(stream.producer, stream.attempt, stream.received, stream.complete)
     print(stream.text)

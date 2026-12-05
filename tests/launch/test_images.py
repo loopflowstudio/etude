@@ -2,15 +2,18 @@
 
 import json
 import subprocess
-from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
 from etude.errors import LauncherError
+from etude.launch import client
 from etude.launch.provisioner.images import resolve_image
 from etude.launch.records import Image, MachineTemplate
-from tests.launch.fake import bench, open_store
+from etude.push import ServerSigner
+from etude.server.provisioner import rent_requested
+from tests.launch.fake import bench
+from tests.served import KEY, live_server, operating
 
 DIGEST = "sha256:" + "a" * 64
 
@@ -59,21 +62,35 @@ def test_pinned_legacy_input_validates_without_registry_access() -> None:
         MachineTemplate.model_validate({"provider": "runpod", "image": "r/e:mutable"})
 
 
-def test_machine_image_survives_ondemand_changes_and_database_restart(tmp_path: Path) -> None:
+def test_machine_image_survives_ondemand_changes_and_server_restart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     b = bench()
-    first = b.scheduler.rent("l4", hours=1)
-    original = b.store.machine(first).image
+    original = b.store.ondemand("l4").template.image
     selected = Image(
         requested="custom:chosen",
         resolved="registry/custom@sha256:" + "b" * 64,
         platform="linux/amd64",
     )
-    b.scheduler.set_ondemand_image("l4", selected)
-    second = b.scheduler.rent("l4", hours=1)
-    restarted = open_store()
-    assert restarted.machine(first).image == original
-    assert restarted.machine(second).image == selected
-    assert restarted.ondemand("l4").template.image == selected
+    with operating(b.url, monkeypatch):
+        server = client.server()
+        server.rent("l4", hours=1)
+        rent_requested(b.store, b.scheduler, b.clock)
+        (first,) = server.machines(ended=True).machines
+        server.set_ondemand_image("l4", selected)
+        server.rent("l4", hours=1)
+        rent_requested(b.store, b.scheduler, b.clock)
+
+    with live_server(b.url) as url:
+        server = client.ServerClient(ServerSigner(url, KEY))
+        images = {
+            entry.machine.name: entry.machine.image
+            for entry in server.machines(ended=True).machines
+        }
+        assert images.pop(first.machine.name) == original
+        assert list(images.values()) == [selected]
+        (demand,) = server.overview().ondemands
+        assert demand.template.image == selected
     assert b.service.creates == 2
 
 

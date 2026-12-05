@@ -65,8 +65,6 @@ from etude.launch.records import OnDemand
 from etude.launch.records import Storage as Place
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import Bootstrap, Delivery, Finished, Inbox, Packet, Work
-from etude.launch.ssh import AddRequest, StartRequest
-from etude.launch.ssh_boot import handle_add
 from etude.launch.worker.attempts import _attempt, publish_attempt
 from etude.launch.worker.courier import Courier
 from etude.launch.worker.courier import run as run_in_pod
@@ -3584,52 +3582,6 @@ def test_final_publication_records_the_exit_before_a_file_backlog(
             ("outcome.json",),
             ("run.json",),
         ]
-
-
-def test_ssh_worker_receives_private_grant_for_packet_and_kept_work(
-    postgres: str, tmp_path: Path
-) -> None:
-    session = tmp_path / "sessions" / "bench"
-    session.mkdir(parents=True)
-    with live_server(postgres) as origin:
-        for attempt in ("initial", "kept"):
-            run = f"lab/{attempt}@0"
-            work = _work(run, attempt, "true")
-            grant = _claims(origin, run=run, run_uid=attempt, attempt=attempt)
-            target = ServerGrantTarget(
-                origin=origin,
-                token=grant.sign(KEY),
-                context=AttemptContext(
-                    machine="bench",
-                    hardware=None,
-                    max_attempts=1,
-                    until=None,
-                    source=None,
-                    config=None,
-                ),
-            )
-            if attempt == "initial":
-                packet = Packet(session=session.name, deadline=None, work=(work,), kept=True)
-                start = StartRequest(
-                    session=session.name, packet=packet, server_grants={attempt: target}
-                )
-                received = StartRequest.model_validate_json(start.model_dump_json())
-                received.packet.place(session, received.server_grants)
-            else:
-                add = AddRequest(session=session.name, work=work, server_grant=target)
-                assert handle_add(session, add.model_dump(mode="json")) == {}
-            private = session / ".server" / f"{attempt}.json"
-            assert stat.S_IMODE(private.stat().st_mode) == 0o600
-            for path in [session / "packet.json", *(session / "work").glob("*.json")]:
-                assert target.token not in path.read_text()
-            root = tmp_path / "track" / run
-            root.mkdir(parents=True)
-            record = RunRecord(id=run, experiment="lab", kind="training")
-            (root / "run.json").write_text(record.model_dump_json())
-            with publish_attempt(session, attempt, run, threading.Event(), None):
-                pass
-            assert "setting up" in _get(origin + "/runs/" + attempt)
-            assert "run.json" in _get(origin + "/runs/" + attempt + "?tab=files")
 
 
 def test_group_results_and_pushed_report_survive_restart(

@@ -73,6 +73,7 @@ from etude.push import (
     MachineHardware,
     MachineJoinRequest,
     OperatorMethod,
+    ServerGrantTarget,
     ServerSigner,
     decode_base64url,
     operator_request,
@@ -993,7 +994,13 @@ def test_joined_machine_runs_pool_work_without_server_credentials(
         assert scheduler.read(run).outcome == "succeeded"
         (attempt,) = scheduler.attempts(run)
         assert attempt.machine == "mini-host"
-        log = tmp_path / "machine/sessions" / attempt.session / "attempts" / attempt.id / "log"
+        session = tmp_path / "machine/sessions" / attempt.session
+        grant = session / ".server" / f"{attempt.id}.json"
+        assert stat.S_IMODE(grant.stat().st_mode) == 0o600
+        token = ServerGrantTarget.model_validate_json(grant.read_bytes()).token
+        grant_is_private = token not in (session / "packet.json").read_text()
+        assert grant_is_private
+        log = session / "attempts" / attempt.id / "log"
         assert "clean" in log.read_text()
         # The provisioner wrote the outbox sealed; Web is the only reader that opens it.
         (sealed,) = db.execute("SELECT outbox FROM sessions").fetchone() or ()

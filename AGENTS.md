@@ -132,13 +132,13 @@ while runtime validation expects JSON text. Keep `provisioner/providers/runpod/h
 `provisioner/providers/vast/instance.py`,
 `provisioner/providers/watchdog.py`,
 `provisioner/providers/http.py`, `provisioner/providers/bootstrap.py`,
-`provisioner/providers/package.py`, `environment.py`, and `ssh_boot.py`, plus
+`provisioner/providers/package.py` and `environment.py`, plus
 the top-level `tls.py` and `transport.py`,
 standard-library-only: each rental guardian must start before
 client dependency installation. The client and each job use separate environments.
 `logging.py` and top-level `storage_timeout.py` are also in the standard-library
-bootstrap subset. New bootstrap imports must be present in both the guardian
-archive (`provisioner/providers/package.py`) and SSH's pre-install loader (`ssh_boot.py`).
+bootstrap subset. New bootstrap imports must be present in the guardian archive
+(`provisioner/providers/package.py`).
 Vast validates the total size of the create request's `env` field. Keep the
 guardian and signed URLs in one compressed environment. Exercise this path
 with session-token URLs, which can each approach 2 KB.
@@ -246,8 +246,6 @@ Group SDK extras by role. The base install supports authors and workers.
 must each work independently. On a remote machine, give Etude its own
 environment separate from the job's. Processes that must start before
 installation, including rental guardians, use only the standard library.
-An SSH controller installs the controller extra in a separate digest
-environment so the same host can run workers with the base package.
 
 **Consequential actions are explicit.** Spending money, deleting something or
 publishing something is never a side effect of a command that reads as doing

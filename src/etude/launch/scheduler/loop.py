@@ -155,7 +155,7 @@ StageSources = Callable[[str, Sequence[RunRecord]], None]
 # An input's file that is gone or does not match its record ends the attempt
 # instead, in `_relay`; a retry's restore set waits on either.
 _RELAY_WAITS = (OSError, RecordMismatch, LauncherError, StorageUnavailable)
-# How often a pass may fetch a running job's log. Reading it over SSH sends it all.
+# How often a pass may fetch a running job's log.
 _JOB_LOG_SECONDS = 30.0
 # A log read without a supply's `log_seconds`: one stalled bucket must not hold
 # the pass that ends every other machine at its deadline.

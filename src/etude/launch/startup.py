@@ -1,8 +1,4 @@
-"""Start the session as a detached local process.
-
-The disk journal is separate from startup. The SSH starter installs this same
-program remotely; a rented machine starts it at boot.
-"""
+"""Start a session as a detached worker process on this host."""
 
 from __future__ import annotations
 
