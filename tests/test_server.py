@@ -288,10 +288,11 @@ def _get(url: str) -> str:
         return bytes(response.read()).decode()
 
 
-def _printed_link(output: str) -> str:
-    (link,) = (
+def _printed_run_link(output: str) -> str:
+    links = (
         line.removeprefix("server: ") for line in output.splitlines() if line.startswith("server: ")
     )
+    (link,) = (link for link in links if urlsplit(link).path.startswith("/runs/"))
     return link
 
 
@@ -4329,16 +4330,16 @@ def train(config: Config) -> None:
         first_home = tmp_path / "first"
         first = train_at(first_home, recipe)
         assert first.uid
-        link = _printed_link(capsys.readouterr().out)
+        link = _printed_run_link(capsys.readouterr().out)
         assert link == f"{origin}/runs/{first.uid}"
         resumed = train_at(first_home, recipe, "--resume", "--until", "steps=2")
         assert resumed.uid == first.uid
-        assert _printed_link(capsys.readouterr().out) == link
+        assert _printed_run_link(capsys.readouterr().out) == link
 
         second_home = tmp_path / "second"
         second = train_at(second_home, clone, "--until", "steps=3")
         assert second.uid and second.uid != first.uid
-        second_link = _printed_link(capsys.readouterr().out)
+        second_link = _printed_run_link(capsys.readouterr().out)
         assert second_link == f"{origin}/runs/{second.uid}"
         _wait_projection(postgres, first.uid, second.uid)
         first_curve = _training(_get(link + "?tab=charts")).training.series["steps"]["loss"]
@@ -4358,10 +4359,10 @@ def train(config: Config) -> None:
         (first_home / "track" / address).rename(moved / "track" / address)
         resumed = train_at(moved, recipe, "--resume", "--until", "steps=4")
         assert resumed.uid == first.uid
-        assert _printed_link(capsys.readouterr().out) == link
+        assert _printed_run_link(capsys.readouterr().out) == link
         reborn = train_at(first_home, recipe)
         assert reborn.uid not in (first.uid, second.uid)
-        assert _printed_link(capsys.readouterr().out) == f"{origin}/runs/{reborn.uid}"
+        assert _printed_run_link(capsys.readouterr().out) == f"{origin}/runs/{reborn.uid}"
 
         host = tmp_path / "launched"
         host.mkdir()
@@ -4390,13 +4391,13 @@ def train(config: Config) -> None:
         assert launched.uid == scheduler.record(address).uid and launched.uid != first.uid
         capsys.readouterr()
         assert main(["status", address]) == 0
-        launched_link = _printed_link(capsys.readouterr().out)
+        launched_link = _printed_run_link(capsys.readouterr().out)
         assert launched_link == f"{origin}/runs/{launched.uid}"
         assert '<span class="pill">finished</span>' in _get(launched_link)
         assert len({first.uid, second.uid, reborn.uid, launched.uid}) == 4
         continued = train_at(host, recipe, "--resume", "--until", "steps=2")
         assert continued.uid == launched.uid
-        assert _printed_link(capsys.readouterr().out) == launched_link
+        assert _printed_run_link(capsys.readouterr().out) == launched_link
 
         with psycopg.connect(postgres) as db:
             assert dict(
@@ -4928,7 +4929,7 @@ def train(config: Config) -> None:
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
         monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
         assert main(["run", str(recipe)]) == 1
-        failed_link = _printed_link(capsys.readouterr().out)
+        failed_link = _printed_run_link(capsys.readouterr().out)
         with pytest.raises(HTTPError) as missing:
             _get(failed_link)
         with missing.value as response:
@@ -4940,7 +4941,7 @@ def train(config: Config) -> None:
 
         assert main(["run", str(recipe)]) == 0
         uid = _run_uid(root)
-        link = _printed_link(capsys.readouterr().out)
+        link = _printed_run_link(capsys.readouterr().out)
         assert link == f"{origin}/runs/{uid}" and link != failed_link
         assert "No evidence received yet" in _get(failed_link + "?observe=1")
         with psycopg.connect(postgres) as db:
@@ -5035,10 +5036,10 @@ def train(config: Config) -> None:
                 with psycopg.connect(postgres) as db:
                     assert db.execute("SELECT count(*) FROM runs").fetchone() == (0,)
                 assert main(args) == 0
-                winner = _printed_link(capsys.readouterr().out)
+                winner = _printed_run_link(capsys.readouterr().out)
                 out, err = contender.communicate("\n", timeout=10)
                 assert contender.returncode == 1 and "run_name_taken" in err
-                losing_link = _printed_link(out)
+                losing_link = _printed_run_link(out)
                 assert winner != losing_link
                 assert "No evidence received yet" in _get(losing_link + "?observe=1")
                 assert '<span class="pill">finished</span>' in _get(winner)
