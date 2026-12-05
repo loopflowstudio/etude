@@ -414,7 +414,7 @@ attempts stop pushing.
 | `/runs/UID` | Training Overview (with Cancel control for managed runs), or an evaluation's status and link to its report |
 | `/runs/UID?tab=charts` | All training charts. The URL also selects Console, Config, Checkpoints or Files. |
 | `/reports` | Experiment states and the reports built on this server |
-| `/machines` | Joined machines, active cloud rentals and hosts running active jobs, with pool, hardware, liveness, Terminate controls and run links |
+| `/machines` | Joined machines, active cloud rentals and hosts running active jobs, with pool or on-demand assignment, hardware, liveness, Terminate controls and run links |
 | `/healthz` | HTTP process health check |
 
 The breadcrumb above an experiment, run or report links back to Experiments.
@@ -562,25 +562,33 @@ $ uv run --extra server etude server upgrade
 $ uv run --extra server etude server run
 http://127.0.0.1:8765/  (Postgres: db.example/etude)
 
-# Process 2 — Provisioner (separate container or shell; etude-sdk[server,controller]; no HTTP port)
+# Process 2 — Provisioner (separate container or shell; no HTTP port; add --extra controller for Colab)
 $ export ETUDE_SERVER_DATABASE_URL="postgresql://etude@db.example/etude?sslmode=verify-full"
 $ export ETUDE_SERVER_ENCRYPTION_KEY="etudeenc_..."
 $ export ETUDE_SERVER_URL="https://etude.example.com"
 $ export ETUDE_SECRETS_DIR="/run/secrets/etude"   # e.g. RUNPOD_API_KEY, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY
-$ uv run --extra server --extra controller etude server provisioner
+$ uv run --extra server etude server provisioner
 ```
 
 `etude server provisioner` binds no HTTP listener and polls Postgres
-(`--poll-seconds` sets the interval; `--once` runs a single pass). It loads
-cloud provider and bucket keys from `<NAME>_FILE`, `$ETUDE_SECRETS_DIR/<NAME>`,
-environment variables, or AWS OIDC/IAM roles, and never stores them in
-Postgres. Replace a mounted secret file or send `SIGHUP` to rotate keys on the
-next pass without restarting.
+(`--poll-seconds` sets the interval; `--once` runs a single pass). It reads
+cloud provider and bucket keys fresh on each client build from `<NAME>_FILE`,
+`$ETUDE_SECRETS_DIR/<NAME>`, environment variables, or the
+[AWS credential sources](#storage) Etude uses for S3 and EC2, and never stores
+them in Postgres. Replacing a mounted secret file takes effect automatically on
+the next pass without restarting.
 
-Operators configure storages, pools and spending limits, request quotes, launch
-runs and inspect status through the `/api/*` control-plane routes authenticated
-by short-lived `OperatorGrant` tokens from an `operator` key; see the
-[control-plane API reference](dev/server.md#control-plane-api).
+Operators configure storages, providers, pools, on-demands and spending limits,
+request quotes, submit runs with bounded source archives (staged in Postgres and
+uploaded to the target bucket by the provisioner so laptops and
+`etude server run` need no bucket write keys) and inspect status through the
+`/api/*` control-plane routes authenticated by short-lived `OperatorGrant`
+tokens from an `operator` key; see the
+[control-plane API reference](dev/server.md#control-plane-api). When
+`ETUDE_SERVER_URL` is configured, the provisioner unwraps the run owner's active
+`operator` issuer key to sign worker `AttemptGrant`s; if that key was revoked
+between admission and dispatch, dispatch fails clearly rather than starting a
+bucket-only rental.
 
 What appears in the browser:
 
@@ -589,8 +597,9 @@ What appears in the browser:
   before any worker pushes evidence, and provides a **Cancel** button on each
   managed run.
 - **`/runs/UID`** provides a **Cancel** button for a managed run.
-- **`/machines`** lists each machine's pool assignment and active cloud rentals
-  alongside joined hosts, with a **Terminate** button on each active rental.
+- **`/machines`** lists each machine's pool or on-demand assignment and active
+  cloud rentals alongside joined hosts, with a **Terminate** button on each
+  active rental.
 - **Provisioner liveness.** When queued or active work is waiting and no
   provisioner pass has completed in 30 seconds, `/experiments/NAME` and
   `/machines` display a warning (`work is waiting and no pass has completed in
