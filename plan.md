@@ -220,23 +220,46 @@ Deletes all replaced SQLite, SSH, `DirectoryJournal`, `[controller]`, and `recov
 
 ## Review targets
 
-Built concept-review pass 1 confirmed the eight plan-stage targets in
-`tests/test_machines.py`. Both follow-ups are closed.
+Built concept-review pass 2. Both pass-1 follow-ups hold: settlement commits the
+allocation, bill and run page exit together (5d6c1ae), and `etude launch` /
+`etude.launch.client.launch` are the one public ask (b867654). Eight pinning
+tests passed with outside networking denied. One target remains.
 
-- **Settlement (5d6c1ae):** `PostgresLauncherStore.finish` commits the allocation, bill, and run page exit together. Removed the repair grant and HTTP relay. Offline bucket delivery, zero settlement HTTP, late console and superseded attempt fencing, the indexed run lock, and cross-bucket resume are pinned in `tests/test_server.py`.
-- **Submission (b867654):** `etude launch` and `etude.launch.client.launch` are the one ask, returned before placement. Removed the duplicate public command and reconciler switch, moved the capacity refusal example to `etude status`, and migrated docs and client tests.
-
-This pass finished with 53 focused tests passing with outside networking
-denied. Touched-file mypy and Ruff passed. Full pytest and the isolated wheel
-build remain the CI gate. Deferred findings below go to ship-review.
+- **One admission, one ceiling check, one placer.** `PostgresLauncherStore.submit_request`
+  (`server/control.py:1029`, what `POST /api/launches` calls) is the only code that
+  admits runs, and `_check_spending` the only spending check; `Scheduler.tick` is the
+  only placer. Today the scheduler also keeps the laptop controller's path, with no
+  caller under `src/` and about 300 under `tests/`. Checkable:
+  - `Scheduler` has no `launch`, `queue`, `submit_rental`, `quote`, `_submit`,
+    `prepare_launch`, `submit_launch`, `fail_launch`, `renew_preparation` or `_admit`.
+    Delete whatever then has no caller under `src/` too; check `_check_limits`,
+    `_measure_limit`, `limit`, `limits`, `rental_counts`, `safeguards`, `record`,
+    `_address_requests`, `_validate_job`, and the `LauncherStore` methods only they used.
+    Keep anything `tick`, `preview` or a Web read still calls.
+  - `submitted_run` takes no `queued` argument and `RunSubmission.queued` is gone; the
+    insert keeps writing `true` to `launcher_runs.queued` (merged migration, older binaries).
+  - Scheduler fixtures submit a `LaunchOrder` through `submit_request` on the
+    `PostgresLauncherStore` they already hold, then `tick()`. One test helper in
+    `tests/launch/fake.py` may build the order; add nothing to production for it.
+  - `tests/launch/test_experiment_limits.py` exercises `_check_spending`: refusal over
+    the ceiling, in-flight dollars, two submitters racing for the last dollars, a resume
+    replacing its prior commitment, an unknown create holding its reservation.
+  - Tests whose subject is the deleted two-phase prepare/stage/admit protocol are
+    deleted. A test asserting "cannot launch ... refused" at call time moves its
+    assertion to the placement wait after a tick when the provider behaviour is the
+    subject, and is deleted otherwise (questions #49).
+  - `grep -rnE '\.(queue|prepare_launch|submit_launch)\(' src tests` finds no scheduler call.
+  - No wire, schema or CLI change. Focused network-denied runs of the touched test
+    files; full pytest stays the CI gate.
 
 ## Deferred findings
 
 For `ship-review`; none blocks the outcome.
 
-- **Laptop-scheduler remnants.** `Scheduler.launch` and `_work` fall back to
+- **Laptop-scheduler remnants.** `Scheduler._work` falls back to
   `ServerSigner.configured()` with an "attempt will run without publication" branch
-  (`loop.py:802`, `:2646`); make `sign_run` required. `environment.install(controller=True)`
+  (`loop.py:2635`); make `sign_run` required. (The same fallback in `prepare_launch`
+  leaves with the review target.) `environment.install(controller=True)`
   passes the removed `--extra controller` and has no caller. `client.quote(refresh=)`
   is accepted and ignored.
 - **Stale prose.** `docs/dev/launcher.md:348` and `:968` ("launcher database");
@@ -246,8 +269,8 @@ For `ship-review`; none blocks the outcome.
   console after an outage; one command for a local server, provisioner and joined
   machine on loopback.
 - **Notes.** `Inbox` and `Outbox` are one concept in two transports (#13);
-  `Control*` records and `launcher_*` tables are named for processes that no longer
-  exist (tables frozen by merged migrations); `LauncherStore` is a Protocol with one
+  `Control*` records, `launcher_*` tables and `attempts.controller_exit` are named for
+  processes that no longer exist (frozen by merged migrations); `LauncherStore` is a Protocol with one
   implementation, kept by the `etude.launch`/`etude.server` import rule;
   `machine join --label` records labels nothing selects on (#14).
 

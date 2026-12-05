@@ -99,3 +99,6 @@ The in-process `Scheduler.queue` and `Scheduler.launch` still differ: the
 former records work, the latter prepares and places a first wave. This pass
 removed only the identical HTTP-facing CLI/Python names and their switch.
 The direct scheduler paths continue to serve provider and placement fixtures.
+
+## 49. The scheduler's in-process submission goes; fixtures use the served admission (concept review, built pass 2)
+Assumed: `Scheduler.launch`, `queue`, `prepare_launch`, `submit_launch` and `_admit` are the laptop controller's submission, unreachable from `src/` since #19 and #48, and belong to this Task's "delete the old stack whole". Supersedes the last paragraph of #48, which kept them for fixtures. Tests that assert a refusal at launch-call time assert the placement wait after a tick instead, or go when that refusal was their only subject. Passed over: restoring a place-now-or-refuse `etude launch`, which is new behaviour and reverses #19. Reversible: no wire, schema or CLI change.

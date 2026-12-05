@@ -1,150 +1,122 @@
-<h1>Concept review: owned-machine dispatch and the thin client (built, pass 1)</h1>
+<h1>Concept review: owned-machine dispatch and the thin client (built, pass 2)</h1>
 
-<p><strong>Area:</strong> how work reaches a machine and how its result is recorded, now that <code>etude</code> is an HTTP client of Etude Server and the one <code>Scheduler</code> runs inside <code>etude server provisioner</code>. <strong>Setup it serves:</strong> one laptop and one always-on Mac Mini behind NAT, a teammate reading results from a second laptop, and rentals placed by the same provisioner. This pass reviews the built branch (46 commits, 141 files) against the eight targets the plan-stage review set.</p>
+<p><strong>Area:</strong> how a person's ask becomes work on a machine and a recorded result, now that <code>etude</code> is an HTTP client of Etude Server and the one <code>Scheduler</code> runs inside <code>etude server provisioner</code>. <strong>Setup it serves:</strong> one laptop and one always-on Mac Mini behind NAT, a teammate reading results from a second laptop, and rentals placed by the same provisioner. This pass compares what pass 1 asked for with commits <code>5d6c1ae2</code> and <code>b867654e</code>, then re-reads the area they changed.</p>
 
-<p><strong>Verdict: iterate.</strong> All eight targets hold. The plan-stage mismatch (a second scheduler around joined machines) is gone: a joined machine is an <code>Execution</code>, the heartbeat carries <code>Observation</code> out and an <code>Outbox</code> back, and <code>Scheduler._record</code> is the only settler. Two leftovers of the laptop controller survive in the area this branch rewrote, and both are visible to a person: the scheduler still tells Etude Server how an attempt ended by HTTP, though they now share one database; and <code>etude launch</code> and <code>etude queue</code> are one operation with two names, one of which describes behaviour it no longer has.</p>
+<p><strong>Verdict: iterate, one target.</strong> Both pass-1 targets are met. Closing the second one exposed what it was a symptom of: the scheduler still carries the laptop controller's whole submission path (<code>Scheduler.launch</code>, <code>queue</code>, <code>prepare_launch</code>, <code>submit_launch</code>, <code>_admit</code>), which no production code can reach, beside the one Web actually runs. About 300 test call sites, including the spending-ceiling suite, exercise the unreachable one.</p>
 
-<h2>Review targets from the plan stage</h2>
+<h2>What pass 1 set out to do, and what changed</h2>
 
 <table>
-  <thead><tr><th>#</th><th>Target</th><th>State</th><th>Evidence</th></tr></thead>
+  <thead><tr><th>Target</th><th>State</th><th>Evidence</th></tr></thead>
   <tbody>
-    <tr><td>1</td><td>One placement owner</td><td>Met</td><td><code>test_a_run_that_may_rent_takes_a_free_joined_machine_first</code> passes. The only <code>launcher_attempts</code> reads outside the scheduler's store are the source-download check (<code>server/store.py:680</code>) and the machines page (<code>server/machines.py:80</code>); neither selects a run.</td></tr>
-    <tr><td>2</td><td>One wire vocabulary</td><td>Met, with a recorded variation</td><td><code>Packet</code>, <code>Work</code>, <code>Observation</code> are reused. <code>etude.push</code> gained no claim, directive or assignment record. The reply is <code>Outbox</code> rather than <code>Inbox</code> because <code>Inbox.work</code> requires a bucket grant (questions #13).</td></tr>
-    <tr><td>3</td><td>One ledger writer</td><td>Met</td><td><code>test_a_cancelled_run_whose_host_goes_silent_settles_cancelled</code> passes; <code>ServerStore</code> has no write to <code>launcher_attempts</code>.</td></tr>
-    <tr><td>4</td><td>Outage at exit</td><td>Met for the ledger</td><td><code>test_a_job_that_ends_while_the_server_is_unreachable_reports_its_exit</code> passes. The run page's copy of the exit is the gap below.</td></tr>
-    <tr><td>5</td><td>One word: off / on</td><td>Met</td><td><code>etude machine off|on</code>, <code>machines.off</code>; no drain, undrain or resume for this state in commands, routes or docs.</td></tr>
-    <tr><td>6</td><td>One pool binding</td><td>Met</td><td>No <code>/pool</code> machine route in <code>server/http.py</code>; <code>test_join_token_binds_only_an_existing_pool</code> passes.</td></tr>
-    <tr><td>7</td><td>Every thin command is specified</td><td>Met</td><td><code>fetch</code> (wait, laptop's bucket keys, one location read), <code>availability</code> (read of the cached offer), <code>source</code> (wait on git, one read). <code>test_thin_client_reads_each_answer_with_one_request</code> passes; <code>standing()</code> is empty only when no server is configured.</td></tr>
-    <tr><td>8</td><td>AGENTS.md read rule</td><td>Met</td><td><code>AGENTS.md</code> "What a command may wait on" now reads: one request, no provider or bucket call, says how fresh.</td></tr>
+    <tr><td>One record of how an attempt ended</td><td>Met (<code>5d6c1ae2</code>)</td><td><code>PostgresLauncherStore.finish</code> writes the ledger row, the bill and the run page's exit in one transaction (<code>server/control.py:2025</code>). No <code>post_exit</code>, no <code>/api/attempts/exit</code> route, no <code>repair</code> claim anywhere under <code>src</code> or <code>docs</code>. <code>test_bucket_delivery_finishes_with_view_offline</code> and <code>test_settlement_preserves_the_latest_attempt_and_producer_cursor</code> pass.</td></tr>
+    <tr><td>One ask for running a file's work</td><td>Met at the public surface (<code>b867654e</code>)</td><td>No <code>etude queue</code>, no <code>client.queue</code>, no <code>queued</code> parameter in <code>cli.py</code>, <code>reconciler/</code> or <code>launch/target.py</code>. Help, guide, <code>docs/launcher.md</code> and <code>release/UNRELEASED.md</code> describe a queued ask. <code>test_cli_launch_records_the_choice</code> and <code>test_public_launch_runs_on_the_default_pool</code> pass.</td></tr>
+    <tr><td>The eight plan-stage targets</td><td>Still met</td><td>Spot check: <code>test_a_run_that_may_rent_takes_a_free_joined_machine_first</code> passes.</td></tr>
   </tbody>
 </table>
 
-<p>I ran those five tests here with the outside network denied (5 passed). The full gate stays with CI, as the plan records.</p>
+<p>Eight focused tests ran here with the outside network denied (8 passed). The full gate stays with CI. No earlier results are missing: pass 1's page, plan targets and questions #47 and #48 were all present.</p>
 
 <h2>Do the person's concepts and the code's line up?</h2>
 
 <table>
   <thead><tr><th>Domain concept</th><th>Code on this branch</th><th>Aligned?</th></tr></thead>
   <tbody>
-    <tr><td>One scheduler places work; owned before rented</td><td><code>Scheduler</code> over <code>PostgresLauncherStore</code>, composed once in <code>server/provisioner.py</code></td><td>Yes</td></tr>
-    <tr><td>A joined machine is told what to hold and reports what it holds</td><td><code>MachineHeartbeat(sessions)</code> out, <code>MachineReply(Outbox…)</code> back; <code>join._Host</code> lays the outbox out as the session folder <code>etude worker</code> already reads</td><td>Yes. <code>Inbox</code> and <code>Outbox</code> are one concept in two transports (note 6)</td></tr>
-    <tr><td>How an attempt ended is one fact</td><td>Written twice: <code>launcher_attempts</code> in the scheduler's transaction, then <code>attempts.controller_exit</code> and <code>runs.attempt_state</code> through a signed HTTP POST from the provisioner to Web</td><td><strong>No.</strong> Two rows in one database joined by a best-effort network hop</td></tr>
-    <tr><td>Asking the server to run a file's work</td><td><code>etude launch</code> and <code>etude queue</code>; <code>client.launch</code> and <code>client.queue</code>; a <code>queued</code> flag through four layers</td><td><strong>No.</strong> One operation, two names, and the help for one is untrue</td></tr>
-    <tr><td>The CLI is a stateless client</td><td><code>ServerClient</code>, one signed request per read, 36 modules for <code>etude pools</code></td><td>Yes</td></tr>
-    <tr><td>Web holds no cloud or bucket key</td><td>Layout test; the outbox is wrapped by the provisioner and relayed</td><td>Yes</td></tr>
-    <tr><td>Each session keeps the storage it started with</td><td><code>sessions.storage</code> pinned at placement (#44)</td><td>Yes</td></tr>
+    <tr><td>How an attempt ended is one fact</td><td>One transaction in <code>PostgresLauncherStore.finish</code></td><td>Yes (was no)</td></tr>
+    <tr><td>Asking the server to run a file's work is one ask</td><td><code>etude launch</code> → <code>POST /api/launches</code> → <code>submit_request</code></td><td>Yes on the wire and CLI</td></tr>
+    <tr><td>Admitting an ask (validate, check the ceiling, record the runs) happens once, in Web</td><td><code>PostgresLauncherStore.submit_request</code> with <code>_check_spending</code>, <strong>and</strong> <code>Scheduler.prepare_launch</code>/<code>submit_launch</code> with <code>_check_limits</code></td><td><strong>No.</strong> Two implementations; only the first is reachable</td></tr>
+    <tr><td>Only the provisioner's tick places work</td><td>The tick, <strong>and</strong> <code>Scheduler._admit</code>, a 150-line place-now-or-refuse loop that rents machines inside a launch call</td><td><strong>No</strong> in code, yes in behaviour: nothing calls <code>_admit</code> outside tests</td></tr>
+    <tr><td>A joined machine is told what to hold and reports what it holds</td><td><code>MachineHeartbeat</code> out, <code>MachineReply(Outbox)</code> back</td><td>Yes</td></tr>
+    <tr><td>The CLI is a stateless client; Web holds no cloud or bucket key</td><td><code>ServerClient</code>; layout test</td><td>Yes</td></tr>
   </tbody>
 </table>
 
-<h2>Biggest mismatch: the provisioner tells its own database how an attempt ended, over HTTP</h2>
+<h2>Biggest mismatch: admission exists twice, and the tests pin the copy nobody can call</h2>
 
-<p>When the scheduler lived on a laptop with <code>launcher.sqlite</code>, it had two relays to Etude Server: experiment declarations and attempt exits. This branch removed the first for the right reason (questions #30: the scheduler shares the server's database, so the write is direct). The second is still here.</p>
+<p>This is what a person's <code>etude launch</code> reaches. One transaction: validate, check the ceiling, record the runs as queued.</p>
 
-<lf-file path="src/etude/launch/scheduler/loop.py" lines="3202-3243"></lf-file>
+<lf-file path="src/etude/server/control.py" lines="1029-1058"></lf-file>
 
-<p>The receiving side is the only writer that moves a run page off its last worker push:</p>
+<p>This is what the scheduler still offers in process. It was the laptop controller's <code>etude queue</code> and <code>etude launch</code>: reserve, let the client stage source, then either record or place a first wave and rent for it on the spot.</p>
 
-<lf-file path="src/etude/server/store.py" lines="757-786"></lf-file>
+<lf-file path="src/etude/launch/scheduler/loop.py" lines="663-683"></lf-file>
+<lf-file path="src/etude/launch/scheduler/loop.py" lines="984-1000"></lf-file>
 
-<p>And this is the shape the declaration relay took once it stopped being a relay:</p>
+<p>Under <code>src/</code>, <code>Scheduler.queue</code>, <code>launch</code>, <code>submit_rental</code>, <code>quote</code>, <code>fail_launch</code> and <code>renew_preparation</code> have no caller; <code>prepare_launch</code>, <code>submit_launch</code> and <code>_admit</code> are called only by them. Web builds <code>Scheduler(self, {})</code> with no providers and uses it to read. The provisioner calls <code>tick</code>. Under <code>tests/</code>, 177 sites call <code>.queue(</code> and 132 call <code>.launch(</code> on a scheduler.</p>
 
-<lf-file path="src/etude/server/control.py" lines="2017-2027"></lf-file>
-
-<p><strong>What a person sees.</strong> Alice launches on a rental; Web is down (a deploy, a crash) while the job exits. The worker's final push fails. The provisioner reads the bucket journal, settles <code>launcher_attempts</code> as <code>succeeded</code>, tries the POST once, records a diagnostic and moves on. When Web returns, Bob's <code>etude status</code> says succeeded and his browser's run page says running, from the same Postgres, with nothing that will ever reconcile them. On <code>main</code> the repair was <code>etude push run</code>; this branch deletes it. The joined-host case escapes only because settlement itself waits for a heartbeat, which needs Web up.</p>
+<p><strong>Why it matters beyond line count.</strong> The ceiling a person is actually held to is <code>_check_spending</code> (SQL, <code>control.py:929</code>). <code>tests/launch/test_experiment_limits.py</code> pins races and reservations through <code>b.scheduler.launch(...)</code>, which runs <code>_check_limits</code> (Python, <code>loop.py:432</code>): "two launches racing for the last dollars create one machine", "staging renews admission between archives", "prepared launch uses the target it reserved". Several of those describe a two-phase prepare-then-stage protocol that <code>submit_request</code> does not have. A regression in the real ceiling check can pass that suite. Validation is duplicated the same way (<code>_prepare_order</code> beside <code>Scheduler._validate_job</code>).</p>
 
 <lf-component name="before-after">
   <slot name="before">
     <h4>Built</h4>
     <ul>
-      <li><code>Scheduler._finish_attempt</code>: <code>store.finish(...)</code>, then sign a 60-second <code>repair</code> grant with the run owner's unwrapped key and POST <code>/api/attempts/exit</code> to Web.</li>
-      <li>The provisioner needs <code>ETUDE_SERVER_URL</code> to reach the process beside it; without it <code>sign_run</code> returns nothing and exits are never published.</li>
-      <li>A failed POST is a diagnostic. No retry, no repair command.</li>
-      <li>Kept for it: <code>post_exit</code>, the <code>/api/attempts/exit</code> route, the <code>repair</code> claim on <code>AttemptGrant</code> and its fencing rule, <code>build_exit</code>'s wire shape.</li>
+      <li>Two admissions: <code>submit_request</code> (reachable) and <code>prepare_launch</code> → <code>submit_launch</code> → <code>_admit</code> (tests only).</li>
+      <li>Two ceiling checks: <code>_check_spending</code> and <code>_check_limits</code>/<code>_measure_limit</code>.</li>
+      <li>Two placers: the tick and <code>_admit</code>.</li>
+      <li>Scheduler fixtures enter through the unreachable path, so provider, slot, resume and limit tests begin from a state production never creates (runs with <code>queued=False</code> and attempts made inside the submit).</li>
+      <li><code>RunSubmission.queued</code> is written and never read.</li>
     </ul>
   </slot>
   <slot name="after">
     <h4>Recommended (proposed, not in the tree)</h4>
     <ul>
-      <li><code>PostgresLauncherStore.finish</code> writes the ledger row and the run's exit (<code>attempts.controller_exit</code>, <code>runs.attempt_state</code>) in one transaction, sharing one function with what <code>accept_exit</code> does today, as <code>store_declaration</code> is shared. Web redraws after commit as it does for declarations.</li>
-      <li><code>_finish_attempt</code> makes no HTTP call. <code>post_exit</code>, the route and the <code>repair</code> claim go, with their rows in <code>docs/dev/server.md</code>.</li>
-      <li>Status and the run page cannot disagree about an outcome, whether or not Web was up.</li>
-      <li>What stays open: the metrics and console tail a worker could not push during the outage (finding 4).</li>
+      <li><code>submit_request</code> is the only admission and <code>_check_spending</code> the only ceiling check; the tick is the only placer.</li>
+      <li>The scheduler loses <code>launch</code>, <code>queue</code>, <code>submit_rental</code>, <code>quote</code>, <code>_submit</code>, <code>prepare_launch</code>, <code>submit_launch</code>, <code>fail_launch</code>, <code>renew_preparation</code>, <code>_admit</code>, and whatever else then has no caller under <code>src/</code> (candidates: <code>_check_limits</code>, <code>limit</code>, <code>limits</code>, <code>_measure_limit</code>, <code>rental_counts</code>, <code>safeguards</code>, <code>record</code>, and store methods only they used).</li>
+      <li>Fixtures submit a <code>LaunchOrder</code> through <code>submit_request</code> (what <code>POST /api/launches</code> calls) and then <code>tick()</code>. They already hold a <code>PostgresLauncherStore</code>.</li>
+      <li>Ceiling tests that describe real behaviour (refusal over the ceiling, in-flight dollars, two submitters racing, resume replacing its prior commitment, an unknown create holding its reservation) are re-pinned on that path. Tests whose subject is the deleted protocol go with it.</li>
     </ul>
   </slot>
 </lf-component>
 
-<p><strong>One thing to check while doing it:</strong> <code>docs/dev/server.md</code> says released grant claims change only with a new protocol version. The <code>repair</code> claim was only ever issued by the controller this branch deletes, and a grant without it stays valid, so removing the field refuses nothing a released worker sends. Recorded in <code>questions.md</code> #47 in case a person reads that rule more strictly.</p>
+<p><strong>Cost.</strong> One implement pass: roughly 500 lines out of <code>scheduler/loop.py</code>, a mechanical change at the 177 <code>.queue(</code> sites, and submit-then-tick at the 132 <code>.launch(</code> sites, where tests asserting "cannot launch … refused" at call time either move their assertion to the placement wait that <code>etude status</code> shows or are deleted. Nothing on the wire, in the schema or in the CLI changes, so it is reversible.</p>
 
-<h2>Second mismatch: <code>launch</code> and <code>queue</code> are one ask</h2>
-
-<p>Questions #19 settled that a hosted launch always queues. The wire followed; the surface did not.</p>
-
-<lf-file path="src/etude/launch/client.py" lines="379-398"></lf-file>
-<lf-file path="src/etude/launch/target.py" lines="75-82"></lf-file>
-<lf-file path="src/etude/cli.py" lines="344-364"></lf-file>
-
-<p><code>etude launch --help</code> promises "start them now, or fail and queue nothing" and declares itself a wait; it queues, exactly as <code>etude queue</code> does, and a queued run can rent a machine minutes later. <code>src/etude/guide.md</code> ("starts what fits and queues the rest … <code>etude queue</code> records intent without waiting for a provider") and the refusal transcript at <code>docs/launcher.md:419</code> ("cannot launch on 'gpu': provider refused … etude queue would wait") describe output nobody will see again. This is the "consequential actions are explicit" rule failing by documentation.</p>
-
-<p><strong>Recommendation (questions #48):</strong> keep <code>etude launch</code> and <code>client.launch</code> as the one ask (it carries <code>--quote</code> and every doc example), delete <code>etude queue</code>, <code>client.queue</code> and the <code>queued</code> parameter, mark <code>launch</code> as an ask, and rewrite the help, guide and the refusal example to say the run is queued and a provider's refusal shows up in <code>etude status</code>. Removing a released command is reversible (a name can come back) and Manabot churn is free; I flag it because a person may prefer the truer word <code>queue</code> to survive instead.</p>
+<p><strong>Why now and not ship-review.</strong> The Task's third goal is to delete the laptop controller whole, and this is its submission half. Pass 1 filed the edge of it as a deferred remnant (<code>Scheduler.launch</code> falling back to <code>ServerSigner.configured()</code>); with the public <code>queue</code> gone it is plain that the method itself is the remnant. And the ceiling is a money rule whose tests should run the code that enforces it.</p>
 
 <h2>Two teammates, two machines (as built)</h2>
 
 <table>
   <thead><tr><th>Step</th><th>Who holds what</th><th>Where it is recorded</th></tr></thead>
   <tbody>
-    <tr><td>Alice runs <code>etude launch … --pool mini</code></td><td>Laptop: URL and her operator key. Source is frozen and archived on the laptop.</td><td><code>launcher_runs</code>, <code>source_archives</code>, <code>experiments</code></td></tr>
+    <tr><td>Alice runs <code>etude launch … --pool mini</code></td><td>Laptop: URL and her operator key</td><td><code>launcher_runs</code>, <code>source_archives</code>, <code>experiments</code>, all inside <code>submit_request</code></td></tr>
     <tr><td>Provisioner places it</td><td>Database URL, encryption key, cloud and bucket keys</td><td><code>sessions</code> (storage pinned, wrapped <code>outbox</code>), <code>launcher_attempts</code></td></tr>
-    <tr><td>The Mini heartbeats, runs, streams</td><td><code>machine.json</code>. The worker child holds one <code>AttemptGrant</code> and no <code>ETUDE_SERVER_*</code></td><td>Evidence in <code>runs</code>/<code>attempts</code>; <code>sessions.report</code> for settlement</td></tr>
+    <tr><td>The Mini heartbeats, runs, streams</td><td><code>machine.json</code>; the worker child holds one <code>AttemptGrant</code> and no <code>ETUDE_SERVER_*</code></td><td>Evidence in <code>runs</code>/<code>attempts</code>; <code>sessions.report</code></td></tr>
     <tr><td>Bob reads <code>etude status</code>, <code>logs</code>, the browser</td><td>His own operator key, or the proxy</td><td>One request each, stamped with the read time</td></tr>
-    <tr><td>Bob runs <code>etude fetch</code></td><td>Needs his own bucket credentials; a storage-less pool's files stay on the Mini and the command says so</td><td>One location read, then the bucket</td></tr>
-    <tr><td>Worker finishes while Web is down</td><td colspan="2">Joined host: the session folder holds the exit and the next heartbeat reports it; ledger correct. Rental: the bucket holds it and the provisioner settles; the run page stays stale (biggest mismatch). In both, the worker's unpushed metrics tail is not replayed.</td></tr>
+    <tr><td>Worker finishes while Web is down</td><td colspan="2">Rental: the bucket holds the exit; the provisioner settles ledger and run page together, so status and the browser agree when Web returns (changed since pass 1). Joined host: the session folder holds the exit and the next heartbeat reports it. In both, the metrics and console tail the worker could not push is not replayed (deferred, separate Task).</td></tr>
   </tbody>
 </table>
 
-<p><strong>Walked locally:</strong> the same three processes on loopback; no separate mode exists and none is needed. <code>etude train</code>, <code>eval</code>, <code>smoke</code>, <code>check</code> and <code>report</code> need no server. First contact for pool work is still the nine-step setup (finding 5).</p>
+<p><strong>Walked locally:</strong> the same three processes on loopback; no separate mode. <code>etude train</code>, <code>eval</code>, <code>smoke</code>, <code>check</code> and <code>report</code> need no server.</p>
 
 <h2>Findings</h2>
 
-<lf-component name="decision" id="f1" title="1. One record of how an attempt ended (this work)" recommendation="Fix here">
-  <p>Target: settle a rental attempt while Web is stopped; after Web starts, the run page's state and <code>etude status</code> agree with no further action. <code>Scheduler._finish_attempt</code> makes no HTTP request; <code>post_exit</code>, <code>POST /api/attempts/exit</code> and the <code>repair</code> claim are gone. The Task brief names "the obsolete controller-to-server exit/recovery bridge" for deletion; half of it was <code>recovery.py</code>, this is the other half.</p>
+<lf-component name="decision" id="f1" title="1. One admission, one ceiling check, one placer (this work)" recommendation="Fix here">
+  <p>Target: no method on <code>Scheduler</code> admits or places outside <code>tick</code>; every name listed above is gone unless a caller under <code>src/</code> is shown for it. Scheduler fixtures enter through <code>PostgresLauncherStore.submit_request</code>. <code>tests/launch/test_experiment_limits.py</code> exercises <code>_check_spending</code>, with a two-submitter race for the last dollars among its cases. Reversible; no wire, schema or CLI change.</p>
 </lf-component>
 
-<lf-component name="decision" id="f2" title="2. One ask for running a file's work (this work; removes a released command)" recommendation="Fix here">
-  <p>Target: one CLI command and one client function submit runs; no <code>queued</code> parameter in <code>cli.py</code>, <code>reconciler/advance.py</code>, <code>reconciler/complete.py</code> or <code>launch/target.py</code>; help, <code>guide.md</code>, <code>docs/launcher.md</code> and <code>release/UNRELEASED.md</code> describe a queued ask and where a later refusal appears; <code>tests/test_public.py</code> updated.</p>
+<lf-component name="decision" id="f2" title="2. The queued flag (this work, with finding 1)" recommendation="Fix here">
+  <p><code>submitted_run(queued=)</code> and <code>RunSubmission.queued</code> have no reader. Drop the parameter and field; keep writing <code>true</code> to <code>launcher_runs.queued</code>, whose column belongs to the merged <code>control_plane</code> revision and to older binaries.</p>
 </lf-component>
 
-<lf-component name="decision" id="f3" title="3. Laptop-scheduler remnants around the bridge (deferred to ship-review)" recommendation="Fix here">
-  <p>Small deletions that need no decision: <code>Scheduler.launch</code> and <code>_work</code> fall back to <code>ServerSigner.configured()</code> and an "attempt will run without publication" branch, which only made sense when the scheduler ran beside a person's environment (<code>loop.py:802</code>, <code>:2646</code>); <code>environment.install(controller=True)</code> passes <code>--extra controller</code>, an extra this branch removed, and has no caller; <code>client.quote(refresh=)</code> is accepted and ignored. Stale prose: <code>docs/dev/server.md:519</code> ("controller exits"), <code>docs/dev/launcher.md:348</code> and <code>:968</code> ("launcher database"), module notes in <code>src/etude/cli.py:3</code> and <code>launch/listing.py:1</code>.</p>
+<lf-component name="decision" id="f3" title="3. Carried to ship-review, unchanged" recommendation="Fix here">
+  <p><code>environment.install(controller=True)</code> passes a removed extra and has no caller; <code>client.quote(refresh=)</code> is accepted and ignored; stale "launcher database" and "controller" prose in <code>docs/dev/launcher.md:348</code>, <code>:968</code>, <code>src/etude/cli.py:3</code>, <code>launch/listing.py:1</code>, <code>run.py:413</code>. The <code>ServerSigner.configured()</code> fallback at <code>loop.py:798</code> leaves with finding 1; the one in <code>_work</code> stays on this list.</p>
 </lf-component>
 
-<lf-component name="decision" id="f4" title="4. Nothing replays a worker's unpushed evidence after an outage (separate outcome, about one Task)" recommendation="File Task">
-  <p>Unchanged from the plan-stage review, and narrower once finding 1 lands: the outcome survives; the last metrics and console the worker could not push do not. The joined host holds the grant file and run folder; a rental's bucket holds the record.</p>
-  <button data-lf='{"kind":"task.create","title":"Replay retained run evidence to Etude Server after an outage"}'>File this Task</button>
+<lf-component name="decision" id="f4" title="4. Separate outcomes, one Task each (unchanged)" recommendation="File Task">
+  <p>Replay a worker's unpushed metrics and console after an outage. One command for a local server, provisioner and joined machine on loopback.</p>
+  <button data-lf='{"kind":"task.create","title":"Replay retained run evidence to Etude Server after an outage"}'>File replay Task</button>
+  <button data-lf='{"kind":"task.create","title":"One command to start a local Etude Server, provisioner and joined machine on loopback"}'>File local-start Task</button>
 </lf-component>
 
-<lf-component name="decision" id="f5" title="5. Solo first contact is nine steps (separate outcome, about one Task)" recommendation="File Task">
-  <p>The <code>fix=</code> guidance is the agreed floor. One command that starts server, provisioner and a joined local machine on loopback would restore "run this on my computer through the queue".</p>
-  <button data-lf='{"kind":"task.create","title":"One command to start a local Etude Server, provisioner and joined machine on loopback"}'>File this Task</button>
-</lf-component>
-
-<lf-component name="decision" id="f6" title="6. Notes: names that outlived their reason" recommendation="Drop">
-  <p><code>Inbox</code> (bucket) and <code>Outbox</code> (heartbeat) both mean "what the scheduler wants this session to hold"; they differ by transport and by whether work carries a bucket grant (#13). Worth one record if a third transport ever appears, not before. The <code>Control*</code> wire records and <code>launcher_*</code> tables are named for a controller and a launcher that no longer exist as processes; the tables are frozen by merged migrations. <code>LauncherStore</code> is a Protocol with one implementation, kept because <code>etude.launch</code> may not import <code>etude.server</code>. <code>machine join --label</code> records labels nothing selects on (#14).</p>
+<lf-component name="decision" id="f5" title="5. Notes" recommendation="Drop">
+  <p><code>Inbox</code> and <code>Outbox</code> are one concept in two transports (#13). <code>Control*</code> records and <code>launcher_*</code> tables are named for processes that no longer exist; the tables are frozen. <code>attempts.controller_exit</code> now holds the scheduler's exit and keeps its old column name for the same reason. <code>LauncherStore</code> is a Protocol with one implementation, kept by the import rule. <code>machine join --label</code> records labels nothing selects on (#14).</p>
 </lf-component>
 
 <h2>Open questions</h2>
 
-<div data-choice="q1" data-label="1. Which name survives for the one ask">
-  <p>1. <code>launch</code> and <code>queue</code> now do the same thing. Headless, the next pass takes 1a.</p>
-  <button data-value="1a">1a. Keep <code>etude launch</code> / <code>client.launch</code>; delete <code>queue</code></button>
-  <button data-value="1b">1b. Keep <code>etude queue</code> / <code>client.queue</code>; delete <code>launch</code> and move <code>--quote</code></button>
-  <button data-value="1c">1c. Keep both names and give <code>launch</code> back a real refusal when its first wave cannot be placed now</button>
+<div data-choice="q1" data-label="1. Place-now tests">
+  <p>1. Tests that assert a launch call itself raises "cannot launch … refused". Headless, the next pass takes 1a.</p>
+  <button data-value="1a">1a. Keep the provider behaviour under test by asserting the placement wait after a tick; delete tests whose only subject is the refusal at call time</button>
+  <button data-value="1b">1b. Give <code>etude launch</code> back a real place-now-or-refuse check (new behaviour, reverses #19 and #48)</button>
 </div>
 
-<div data-choice="q2" data-label="2. The repair claim on AttemptGrant">
-  <p>2. With the exit written in the database, nothing issues <code>repair: true</code>. Headless, the next pass takes 2a.</p>
-  <button data-value="2a">2a. Remove the field; a grant without it is unchanged on the wire</button>
-  <button data-value="2b">2b. Keep the field accepted but unused until the next grant version</button>
-</div>
-
-<div data-question="q3" data-label="3. Anything else for the next pass"><textarea></textarea></div>
+<div data-question="q2" data-label="2. Anything else for the next pass"><textarea></textarea></div>
