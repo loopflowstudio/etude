@@ -2,6 +2,47 @@
 
 These notes help existing Etude users upgrade their experiments to the next release.
 
+## Unified TLS 1.3 S3/R2 storage without boto3
+
+```sh
+# S3 and R2 bucket access now work in the base install (no boto3 or controller extra)
+uv add etude-sdk
+uv run etude sync --directory ~/.etude/track --to s3://YOUR_BUCKET/runs
+uv run etude report experiment.py --source s3://YOUR_BUCKET/runs --open
+```
+
+```python
+from etude.storage import S3Storage, storage_from_uri
+
+store = storage_from_uri("r2://YOUR_BUCKET/runs")
+same = S3Storage("YOUR_BUCKET", "runs", provider="r2")
+```
+
+Tracking, reports, recovery and launching now use the same signed bucket
+requests. S3, R2 and Etude's AWS STS requests require TLS 1.3 and a trusted
+certificate. The base install includes bucket access and launching. Install
+`etude-sdk[controller]` for Colab. The boto3, botocore and s3transfer
+dependencies are gone.
+
+- **AWS credentials.** S3 and EC2 read environment keys, static profile keys,
+  `credential_process` and EC2 IMDSv2 directly. SSO, role and web-identity
+  credentials require AWS CLI v2. See [credential precedence and profile
+  settings](../docs/tracking.md#storage).
+- **R2 credentials.** Set `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and
+  `R2_SECRET_ACCESS_KEY`. Launcher grants also need `R2_API_TOKEN`.
+- **Endpoints and cache.** Dotted S3 buckets use the regional host with the
+  bucket name in the path. Their first read after upgrade uses the new cache
+  locator. Custom endpoints set by `AWS_ENDPOINT_URL` or
+  `AWS_ENDPOINT_URL_S3` are refused.
+- **Timeouts and retries.** `ETUDE_STORAGE_TIMEOUT_SECONDS`,
+  `ETUDE_STORAGE_BYTES_PER_SECOND` and the caller's deadline apply to
+  bucket requests. Reads and repeatable uploads make up to three attempts
+  on transient failures. `AWS_MAX_ATTEMPTS` no longer applies. An upload
+  can outlive `finish()` without holding Python open. See [storage outages
+  and recovery](../docs/dev/tracking.md#storage-outages-and-recovery).
+- **Python migration.** Replace `S3Storage(client=...)` with a bucket URI or
+  bucket name as shown above.
+
 ## TLS 1.3 floor, Ubuntu 26.04 stock image and SSH hardening
 
 ```sh
@@ -21,9 +62,10 @@ export LIUM_SSH_PUBLIC_KEY="$(cat ~/.ssh/id_ed25519.pub)"
   via `Runtime(python=...)` or shell commands must declare PyTorch in their
   project or pin the previous image as shown above. It still meets the TLS
   1.3 floor; its OpenSSL 3.0 lacks only the hybrid key-exchange group.
-- **TLS 1.3 required for rental and storage traffic.** Provider APIs, S3/R2
-  storage, log publication, Colab WebSockets and EC2/Lambda host `curl` calls
-  require TLS 1.3. Tracking and report reads through boto3 keep its defaults. Vast now
+- **TLS 1.3 required for rental and storage traffic.** Provider APIs, all S3/R2
+  storage (tracking, reports, sync, launcher, workers and guardians), Etude's
+  AWS STS calls, log publication, Colab WebSockets and EC2/Lambda host `curl`
+  calls require TLS 1.3. Vast now
   connects to `https://cloud.vast.ai/` for TLS 1.3 support. OpenSSL 3.5 offers
   the hybrid group `X25519MLKEM768` by default. The group the TLS handshake
   selects depends on what both peers support and prefer.
@@ -750,11 +792,11 @@ and print `server:` links.
   checkpoint reused its ordinal. The checkpoint list shows the latest save
   by wall time for each ordinal. Coverage credits the same sealed play as the
   report.
-- **Role-based extras.** `etude-sdk` base now includes DuckDB for evaluation
-  and local reports. Install `etude-sdk[controller]` for launching and any
-  S3/R2 bucket access (including `storage_from_uri`, `etude sync` and
-  `etude report --source`). Install `etude-sdk[server]` on the server host
-  (Postgres and Alembic, with DuckDB from base). The old
+- **Role-based extras.** `etude-sdk` base now includes DuckDB and the S3/R2
+  storage client for evaluation, local reports, `storage_from_uri`, `etude sync`
+  and `etude report --source`. Install `etude-sdk[controller]` for the
+  controller role (adding Google Colab support). Install `etude-sdk[server]` on
+  the server host (Postgres and Alembic, with DuckDB and S3/R2 from base). The old
   `s3`, `eval`, `train` and `hanabi` extras are removed. Supply
   example libraries such as PyTorch and OpenSpiel in your project or via
   `uv run --with`.
@@ -814,7 +856,7 @@ and print `server:` links.
 | Before | Now |
 | --- | --- |
 | `etude-sdk[eval]` | `etude-sdk` (DuckDB is in base) |
-| `etude-sdk[s3]` | `etude-sdk[controller]` (launcher + S3/R2 bucket access) |
+| `etude-sdk[s3]` | `etude-sdk` (S3/R2 bucket access is in base) |
 | `etude-sdk[train]`, `etude-sdk[hanabi]` | project dependencies or `uv run --with` |
 | `etude database status` / `etude database upgrade` | `etude controller` / `etude controller upgrade` (breaking rename; forwards to SSH controller) |
 | `etude server`, `server set`, `unset`, `run`, `ETUDE_SERVER_LOCAL` | `etude controller`, `controller set`, `unset`, `run`, `ETUDE_CONTROLLER_LOCAL` |

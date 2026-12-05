@@ -1,13 +1,21 @@
-"""Count bytes actually returned by a directory or moto, without simulated latency."""
+"""Count bytes actually returned by a directory or a bucket fixture, without simulated latency."""
 
 from __future__ import annotations
 
-import io
+import hashlib
+import re
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock
-from typing import Any
+from urllib.parse import parse_qs, quote, unquote, urlsplit
+from uuid import uuid4
 
+from etude.aws import Keys
+from etude.s3 import Bucket
 from etude.storage import Storage
+from etude.transport import HTTPReply
 
 
 class MeasuredStorage:
@@ -76,37 +84,161 @@ class MeasuredStorage:
         return self.storage.uri(key)
 
 
-class CountedClient:
-    """A boto3 S3 client that counts the body bytes the bucket actually sends."""
+@dataclass(frozen=True)
+class _Object:
+    body: bytes
+    modified: datetime
 
-    def __init__(self, client: Any) -> None:
-        self.client = client
+    @property
+    def etag(self) -> str:
+        return '"' + hashlib.sha256(self.body).hexdigest() + '"'
+
+
+class MemoryBucket:
+    """A counted S3 wire fixture with conditional reads and paged listings."""
+
+    def __init__(self, name: str, region: str = "us-east-1", *, page_size: int = 1000) -> None:
+        self.bucket = Bucket(name, region, Keys(access_key="fixture", secret_key="fixture"), self)
+        self._objects: dict[str, _Object] = {}
+        self._uploads: dict[str, dict[int, bytes]] = {}
+        self._lock = Lock()
+        self._page_size = page_size
         self.list_pages = 0
-        self._counts_lock = Lock()
         self.bytes = 0
-        self.requests = 0  # reads asked for, a check that sent no body included
-        self.read: dict[str, int] = {}  # body bytes sent, by key
+        self.requests = 0
+        self.read: dict[str, int] = {}
 
-    def get_object(self, **fields: Any) -> Any:
-        with self._counts_lock:
-            self.requests += 1
-        reply = self.client.get_object(**fields)
-        body = reply["Body"].read()
-        with self._counts_lock:
-            self.bytes += len(body)
-            self.read[fields["Key"]] = self.read.get(fields["Key"], 0) + len(body)
-        reply["Body"] = io.BytesIO(body)
-        return reply
+    def stored(self) -> int:
+        with self._lock:
+            return sum(len(item.body) for item in self._objects.values())
 
-    def list_objects_v2(self, **fields: Any) -> Any:
-        with self._counts_lock:
-            self.list_pages += 1
-        return self.client.list_objects_v2(**fields)
+    def versions(self, prefix: str) -> dict[str, str]:
+        with self._lock:
+            return {
+                key: f"{item.etag}:{len(item.body)}:{item.modified}"
+                for key, item in self._objects.items()
+                if key.startswith(prefix)
+            }
 
-    def stored(self, bucket: str) -> int:
-        """Every byte the bucket holds: what has been written there and not replaced."""
-        pages = self.client.get_paginator("list_objects_v2").paginate(Bucket=bucket)
-        return sum(item["Size"] for page in pages for item in page.get("Contents", []))
+    def __call__(
+        self, method: str, url: str, body: bytes | None, headers: dict[str, str]
+    ) -> HTTPReply:
+        address = urlsplit(url)
+        key = unquote(address.path.removeprefix("/"))
+        if re.fullmatch(r"s3\.[a-z0-9-]+\.amazonaws\.com", address.netloc):
+            bucket, _, key = key.partition("/")
+            assert bucket == self.bucket.name
+        query = {
+            name: values[0]
+            for name, values in parse_qs(address.query, keep_blank_values=True).items()
+        }
+        fields = {name.lower(): value for name, value in headers.items()}
+        with self._lock:
+            if method == "GET":
+                if "list-type" in query:
+                    self.list_pages += 1
+                    return self._list(query)
+                self.requests += 1
+                reply = self._get(key, fields)
+                if reply.status in (200, 206):
+                    self.bytes += len(reply.body)
+                    self.read[key] = self.read.get(key, 0) + len(reply.body)
+                return reply
+            if "uploads" in query and method == "POST":
+                upload = uuid4().hex
+                self._uploads[upload] = {}
+                return HTTPReply(status=200, body=f"<UploadId>{upload}</UploadId>".encode())
+            if "uploadId" in query:
+                return self._multipart(method, query, key, body)
+            if method == "PUT":
+                assert body is not None
+                if fields.get("if-none-match") == "*" and key in self._objects:
+                    return HTTPReply(status=412, body=b"")
+                self._objects[key] = _Object(body, datetime.now(UTC))
+                return HTTPReply(status=200, body=b"")
+            if method == "DELETE":
+                self._objects.pop(key, None)
+                return HTTPReply(status=204, body=b"")
+        raise AssertionError(f"unsupported fixture method {method}")
 
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self.client, name)
+    def _get(self, key: str, headers: dict[str, str]) -> HTTPReply:
+        item = self._objects.get(key)
+        if item is None:
+            return HTTPReply(status=404, body=b"<Error><Code>NoSuchKey</Code></Error>")
+        fields = {"etag": item.etag}
+        if headers.get("if-match", item.etag) != item.etag:
+            return HTTPReply(status=412, body=b"", headers=fields)
+        if headers.get("if-none-match") == item.etag:
+            return HTTPReply(status=304, body=b"", headers=fields)
+        body = item.body
+        requested = headers.get("range")
+        if requested is None:
+            return HTTPReply(
+                status=200, body=body, headers={**fields, "content-length": str(len(body))}
+            )
+        start_text, _, end_text = requested.removeprefix("bytes=").partition("-")
+        start = int(start_text)
+        end = min(int(end_text), len(body) - 1) if end_text else len(body) - 1
+        if start > end:
+            return HTTPReply(status=416, body=b"")
+        fields["content-range"] = f"bytes {start}-{end}/{len(body)}"
+        part = body[start : end + 1]
+        return HTTPReply(
+            status=206, body=part, headers={**fields, "content-length": str(len(part))}
+        )
+
+    def _list(self, query: dict[str, str]) -> HTTPReply:
+        prefix = query.get("prefix", "")
+        after = query.get("continuation-token") or query.get("start-after", "")
+        delimiter = query.get("delimiter", "")
+        entries: dict[str, _Object | None] = {}
+        for key, stored in self._objects.items():
+            if not key.startswith(prefix):
+                continue
+            tail = key.removeprefix(prefix)
+            if delimiter and delimiter in tail:
+                entries[prefix + tail.partition(delimiter)[0] + delimiter] = None
+            else:
+                entries[key] = stored
+        keys = sorted(key for key in entries if key > after)
+        size = self._page_size
+        page = ET.Element("ListBucketResult", xmlns="http://s3.amazonaws.com/doc/2006-03-01/")
+        encoded = query.get("encoding-type") == "url"
+        if encoded:
+            ET.SubElement(page, "EncodingType").text = "url"
+        ET.SubElement(page, "IsTruncated").text = "true" if len(keys) > size else "false"
+        if len(keys) > size:
+            ET.SubElement(page, "NextContinuationToken").text = keys[size - 1]
+        for key in keys[:size]:
+            name = quote(key, safe="/") if encoded else key
+            item = entries[key]
+            if item is None:
+                node = ET.SubElement(page, "CommonPrefixes")
+                ET.SubElement(node, "Prefix").text = name
+            else:
+                node = ET.SubElement(page, "Contents")
+                ET.SubElement(node, "Key").text = name
+                ET.SubElement(node, "ETag").text = item.etag
+                ET.SubElement(node, "Size").text = str(len(item.body))
+                ET.SubElement(node, "LastModified").text = item.modified.isoformat()
+        return HTTPReply(status=200, body=ET.tostring(page))
+
+    def _multipart(
+        self, method: str, query: dict[str, str], key: str, body: bytes | None
+    ) -> HTTPReply:
+        upload = query["uploadId"]
+        if method == "DELETE":
+            del self._uploads[upload]
+            return HTTPReply(status=204, body=b"")
+        assert body is not None
+        if method == "PUT":
+            self._uploads[upload][int(query["partNumber"])] = body
+            return HTTPReply(
+                status=200, body=b"", headers={"etag": _Object(body, datetime.now(UTC)).etag}
+            )
+        assert method == "POST"
+        parts = self._uploads.pop(upload)
+        self._objects[key] = _Object(
+            b"".join(parts[number] for number in sorted(parts)), datetime.now(UTC)
+        )
+        return HTTPReply(status=200, body=b"<CompleteMultipartUploadResult/>")

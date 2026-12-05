@@ -455,7 +455,7 @@ def storage_add(
     prefix: Annotated[str, typer.Option(help="the folder in that bucket to use")],
     provider: Annotated[
         Literal["s3", "r2"],
-        typer.Option(help="s3, keys from AWS_*; or r2, account and keys from R2_*"),
+        typer.Option(help="s3, your AWS login; or r2, account and keys from R2_*"),
     ],
     region: Annotated[str | None, typer.Option(help="an S3 bucket's region")] = None,
 ) -> None:

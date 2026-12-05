@@ -15,8 +15,8 @@ from typing import Any
 
 import pytest
 
+from etude.aws import Keys
 from etude.errors import LauncherError
-from etude.launch.aws import Keys
 from etude.launch.database import launcher_file
 from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.listing import show_machines
@@ -26,8 +26,8 @@ from etude.launch.provisioner.providers.runpod.api import PodFact, RunPodAPI
 from etude.launch.provisioner.providers.runpod.machines import STOCK_IMAGE, RunPodMachines
 from etude.launch.records import CPU, GPU, BootstrapLinks, MachineTemplate
 from etude.launch.records import Provider as Account
-from etude.launch.storage.s3 import Bucket
-from etude.launch.storage.transport import HTTPReply
+from etude.s3 import Bucket
+from etude.transport import HTTPReply
 from tests.launch.counting import Counting, Counts
 from tests.launch.fake import bench, claimed_session, open_database
 from tests.launch.test_runpod_machines import RunPod, Storage, signed_url_expiry

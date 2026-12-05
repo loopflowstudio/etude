@@ -174,33 +174,38 @@ uv run etude sync --directory /data/retained-runs --to s3://my-bucket/runs
 ```
 
 This delivers retained files and is safe to repeat. Use the runs directory
-containing the `RUN/` folders. It needs the same bucket credentials and
-`etude-sdk[controller]` installation as other bucket operations; it cannot recover files
-from a machine whose disk is gone.
+containing the `RUN/` folders. It needs the same bucket credentials as other
+bucket operations (bucket access is in the base install); it cannot recover
+files from a machine whose disk is gone.
 
 Failed delivery leaves local files available for a later pass; background
 delivery resumes when storage recovers. Reports reading the bucket show only
 what has arrived there.
 
-SDK-created boto3 clients use 60-second connection and read socket timeouts,
-so a dead connection releases the uploader once boto3's own retries are spent.
-Set `ETUDE_STORAGE_TIMEOUT_SECONDS` to a positive finite number of seconds before
-creating storage to override both. Boto3 streams large uploads in chunks and
-uses multipart transfers; these are socket limits, not a total checkpoint
-transfer deadline. A supplied `S3Storage(client=...)` keeps that client's
-`botocore.config.Config` connection/read timeouts and retry settings. Transport
-failures raise `etude.storage_timeout.StorageUnavailable`; streamed reads retry
-up to three times, and background delivery retries retained files on a later
-pass. Worker and launcher uploads use the [same storage timeout policy](launcher.md#timeout-ownership).
+`S3Storage` uses Etude's shared TLS-1.3 SigV4 transport (`etude.s3.Bucket` and
+`etude.transport`), sharing the
+[same storage timeout and retry policy](launcher.md#timeout-ownership) as
+workers and the launcher. Socket timeouts default to 60 seconds
+(`ETUDE_STORAGE_TIMEOUT_SECONDS`), plus body bytes divided by
+`ETUDE_STORAGE_BYTES_PER_SECOND` (default 1 MiB/s) for uploads. Large files
+upload in 64 MiB multipart chunks, and every request obeys any enclosing
+`limit_time` deadline. Reads, listings and repeatable uploads make up to three
+attempts on transient transport failures and HTTP 429/500/502/503/504, with
+0.1/0.2-second backoff within that deadline. An exhausted request raises
+`etude.storage_timeout.StorageUnavailable`. A timed-out upload can have
+reached the bucket and is left to the next delivery pass.
 
-`run.finish(timeout=10)` seals the run and retries final delivery within its
-allowance. Increase `timeout` in seconds to allow longer for final delivery.
-An upload already in progress keeps its socket timeout; `finish()` can return
-before that upload ends, so expiry does not confirm cancellation or delivery.
-The Python process exits only when boto3's transfer threads end. boto3 retries
-each request itself (five attempts by default; set `AWS_MAX_ATTEMPTS`), so on a
-dead connection exit can wait attempts × `ETUDE_STORAGE_TIMEOUT_SECONDS`: five
-minutes with the defaults.
+Etude's implementation and tests can pass an internal `etude.s3.Bucket` as
+the first argument to `S3Storage` to supply a transport. Application code
+opens storage with `storage_from_uri` or constructs `S3Storage` with a bucket
+name.
+
+`run.finish(timeout=10)` seals the run and retries final delivery under
+`limit_time` within its allowance. Increase `timeout` in seconds to allow longer
+for final delivery. An upload already in progress before `finish()` started
+keeps its own socket allowance; `finish()` can return before it ends, so expiry
+does not confirm cancellation or delivery, though daemon delivery threads do not
+hold Python process exit open after `finish()` returns.
 If files remain undelivered, it reports their local location for `etude sync`.
 For launched runs, the worker owns delivery and its final allowance is capped
 by the rental deadline. Inspect `etude status RUN` and `etude logs --run RUN` for

@@ -186,7 +186,6 @@ def test_an_absent_experiment_names_the_ones_the_source_holds(
 def test_a_bucket_report_is_written_here_and_a_directorys_beside_its_runs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    pytest.importorskip("boto3")
     for name in ("R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"):
         monkeypatch.setenv(name, "testing")
     # Making a client reaches no network: only reading the bucket would.

@@ -153,7 +153,7 @@ KEYS = ("seat", "group", "game", "run", "match")
 SCHEMA = 21
 # New blocks ingested per transaction and checkpoint during catch-up.
 _CATCH_UP_CHUNK = 64
-# Bounded object fetch pool, inside botocore's default 10-connection pool.
+# Maximum concurrent object reads during catch-up.
 _FETCH_WORKERS = 8
 
 # How a match's records order, newest first: by when each was recorded, then by run identity.

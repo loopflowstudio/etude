@@ -20,8 +20,9 @@ from urllib.request import Request
 
 from etude.deadline import call, limit_time, remaining
 from etude.errors import sanitize
-from etude.launch.tls import open_http
 from etude.storage_timeout import socket_timeout
+from etude.tls import open_http
+from etude.transport import log_diagnostics, observe
 
 LIMIT = 1024 * 1024
 OPENING = 4096
@@ -70,13 +71,15 @@ def log_to(path: Path) -> Iterator[None]:
     """Give this producer its own file without changing another thread's environment."""
     token = _path.set(path)
     try:
-        yield
+        with (
+            observe(lambda raw: write_log("transfer", raw), fallback=True),
+            log_diagnostics(write_log),
+        ):
+            yield
     finally:
         _path.reset(token)
 
 
-# Named tuples, not dataclasses: SSH's pre-install loader runs this module before
-# it is in `sys.modules`, where a dataclass cannot be made.
 class Bounded(NamedTuple):
     """Text as retention keeps it: its opening, how many characters after it were
     omitted, and its tail. Unless something was omitted, all of it is the tail."""

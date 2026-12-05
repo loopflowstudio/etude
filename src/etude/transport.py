@@ -9,7 +9,9 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import ssl
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -24,11 +26,13 @@ from uuid import uuid4
 
 from etude.deadline import call, remaining
 from etude.errors import sanitize
-from etude.launch.logging import write_log
-from etude.launch.tls import describe_tls_error, open_http
 from etude.storage_timeout import StorageUnavailable, socket_timeout
+from etude.tls import describe_tls_error, open_http
 
 _sink: ContextVar[Callable[[str], None] | None] = ContextVar("transfer_sink", default=None)
+_diagnostics: ContextVar[Callable[[str, str], None] | None] = ContextVar(
+    "storage_diagnostics", default=None
+)
 _context: ContextVar[dict[str, str]] = ContextVar("transfer_context", default={})
 _size_bytes: ContextVar[int | None] = ContextVar("transfer_size_bytes", default=None)
 
@@ -49,12 +53,32 @@ Send = Callable[[str, str, bytes | None, dict[str, str]], HTTPReply]
 
 
 @contextmanager
-def observe(sink: Callable[[str], None]) -> Iterator[None]:
-    token = _sink.set(sink)
+def observe(sink: Callable[[str], None], *, fallback: bool = False) -> Iterator[None]:
+    token = _sink.set((_sink.get() or sink) if fallback else sink)
     try:
         yield
     finally:
         _sink.reset(token)
+
+
+@contextmanager
+def log_diagnostics(sink: Callable[[str, str], None]) -> Iterator[None]:
+    token = _diagnostics.set(sink)
+    try:
+        yield
+    finally:
+        _diagnostics.reset(token)
+
+
+def diagnose(operation: str, message: str) -> None:
+    sink = _diagnostics.get()
+    if sink is not None:
+        sink(operation, message)
+    else:
+        try:
+            print(f"{operation}: {message}", file=sys.stderr)
+        except (OSError, ValueError):
+            pass
 
 
 @contextmanager
@@ -102,6 +126,8 @@ def emit(
     completed: bool = False,
     reused: int = 0,
 ) -> None:
+    if _sink.get() is None:
+        return
     parts = urllib.parse.urlsplit(url)
     context = _context.get()
     event = {
@@ -131,22 +157,21 @@ def emit(
 
 
 def deliver(raw: str) -> None:
-    """Hand one observation to this thread's sink, or the worker log without one."""
+    """Hand one observation to this thread's retaining owner, if present."""
     sink = _sink.get()
-    if sink is None:
-        write_log("transfer", raw)
-    else:
+    if sink is not None:
         sink(raw)
 
 
-def request(
+def send_http(
     method: str,
     url: str,
     body: bytes | None,
     headers: dict[str, str],
-    consume: Callable[[bytes], object],
-    accept: Callable[[int, Mapping[str, str]], None] | None = None,
-) -> int:
+    *,
+    proxy: bool = True,
+    redirect: bool = False,
+) -> HTTPReply:
     """Read incrementally, retaining partial counts even when a read fails.
 
     No URL, headers, response body or exception text enters an event. Upload
@@ -158,14 +183,19 @@ def request(
     received = 0
     complete = False
 
-    def read() -> int:
+    def read() -> HTTPReply:
         nonlocal status, request_id, received
         outgoing = urllib.request.Request(
             url, data=body, headers={"User-Agent": "etude-sdk", **headers}, method=method
         )
         reply: HTTPResponse | urllib.error.HTTPError
         try:
-            reply = open_http(outgoing, timeout=remaining(socket_timeout(len(body or b""))))
+            reply = open_http(
+                outgoing,
+                timeout=remaining(socket_timeout(len(body or b""))),
+                redirect=redirect,
+                proxy=proxy,
+            )
         except urllib.error.HTTPError as error:
             reply = error
             status = error.code
@@ -178,9 +208,10 @@ def request(
         else:
             status = reply.status
         with reply:
-            request_id = reply.headers.get("x-amz-request-id")
-            if accept is not None:
-                accept(status, {k.lower(): v for k, v in reply.headers.items()})
+            fields = {k.lower(): v for k, v in reply.headers.items()}
+            request_id = fields.get("x-amz-request-id")
+            _check_range(headers, status, fields)
+            output = io.BytesIO()
             timeout = socket_timeout()
             while True:
                 left = remaining(timeout)
@@ -194,11 +225,16 @@ def request(
                 if not chunk:
                     break
                 received += len(chunk)
-                consume(chunk)
-            length = reply.headers.get("Content-Length")
-            if method != "HEAD" and length is not None and received != int(length):
+                output.write(chunk)
+            length = fields.get("content-length")
+            if (
+                method != "HEAD"
+                and status not in (204, 304)
+                and length is not None
+                and received != int(length)
+            ):
                 raise OSError("HTTP response ended before its declared length")
-            return status
+            return HTTPReply(status, output.getvalue(), fields)
 
     # Bound the complete read, but retain its observation on the invoking thread.
     # In particular, a SQLite sink must not run on the deadline worker thread.
@@ -229,7 +265,21 @@ def _range_start(headers: Mapping[str, str]) -> int | None:
     return int(start) if start.isdigit() else None
 
 
-def send(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
-    output = io.BytesIO()
-    status = request(method, url, body, headers, output.write)
-    return HTTPReply(status=status, body=output.getvalue())
+def _check_range(headers: Mapping[str, str], status: int, fields: Mapping[str, str]) -> None:
+    """Refuse an ignored or mismatched byte range before buffering its body."""
+    requested = headers.get("Range", headers.get("range"))
+    if requested is None or not 200 <= status < 300:
+        return
+    if status != 206:
+        raise StorageUnavailable(f"range request refused (status {status})")
+    start, _, end = requested.removeprefix("bytes=").partition("-")
+    given = re.fullmatch(r"bytes (\d+)-(\d+)/(?:\d+|\*)", fields.get("content-range", ""))
+    if given is None or int(given[1]) != int(start) or int(given[2]) < int(start):
+        raise StorageUnavailable("download returned an unexpected range")
+    if end and int(given[2]) > int(end):
+        raise StorageUnavailable("download range is longer than requested")
+    if fields.get("content-length") != str(int(given[2]) - int(start) + 1):
+        raise StorageUnavailable("download range has the wrong length")
+    match = headers.get("If-Match", headers.get("if-match"))
+    if match is not None and fields.get("etag") != match:
+        raise StorageUnavailable("download source identity changed")

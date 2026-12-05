@@ -35,27 +35,60 @@ match table path in [evaluation](evaluation.md).
 
 ## Storage
 
-Local results live below `~/.etude/track`; `ETUDE_HOME` relocates Etude's home.
-Add destinations with
-`storages=[storage_from_uri("s3://bucket/runs")]` (from `etude.storage`).
-Install `etude-sdk[controller]` for S3 or R2 bucket access—including
-`storage_from_uri`, `etude sync`, `etude report --source` and launching. S3
-uses normal AWS configuration; R2 uses `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and
-`R2_SECRET_ACCESS_KEY`. Inject secrets from your secret store; never put them
-in a declaration or checkpoint.
-
-Storage writes files, not an Etude-hosted database. A launched run's courier
-carries those files to its bucket. Readers see only delivered results. Retain
-local files when delivery fails, then retry:
+For R2, inject `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`
+from your secret store before syncing.
 
 ```sh
-uv run etude sync --directory /data/retained-runs --to s3://bucket/runs
-uv run etude checkpoints --source s3://bucket/runs
+uv run etude sync --directory /data/retained-runs --to r2://bucket/runs
 ```
 
-Sync is repeatable and delivers retained files; it cannot recover a lost disk.
-`run.finish(timeout=10)` allows final delivery ten seconds; an active network
-request can outlive that wait. See [limits](limits.md) and the developer
+For S3 with an IAM Identity Center (SSO) profile, sign in with AWS CLI v2.
+
+```sh
+aws sso login --profile work
+AWS_PROFILE=work uv run etude report --experiment prototype --source s3://bucket/runs
+```
+
+Tracking, reports and launching share bucket credentials. For S3 and EC2,
+Etude checks these sources in order.
+
+1. `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, with optional
+   `AWS_SESSION_TOKEN`. Partial environment keys fail immediately.
+2. The active profile (`AWS_PROFILE`, `AWS_DEFAULT_PROFILE`, or `default`)
+   in `~/.aws/credentials` and `~/.aws/config`. Override the file paths
+   with `AWS_SHARED_CREDENTIALS_FILE` and `AWS_CONFIG_FILE`. Etude reads
+   static keys and runs `credential_process` directly. IAM Identity Center
+   (SSO), IAM role and web-identity profiles use AWS CLI v2 to export
+   credentials from the selected profile.
+3. Web identity configured in the environment (`AWS_WEB_IDENTITY_TOKEN_FILE`
+   and `AWS_ROLE_ARN`), through AWS CLI v2.
+4. An EC2 instance role via IMDSv2. Set `AWS_EC2_METADATA_DISABLED=true`
+   to skip it. The probe shares one second by default, configurable with
+   `AWS_METADATA_SERVICE_TIMEOUT`.
+
+S3 uses an explicit region, then `AWS_REGION`, `AWS_DEFAULT_REGION`, the
+profile's `region`, or `us-east-1`. It follows bucket-region hints. Dotted
+bucket names use the regional AWS host and put the bucket name in the path.
+
+S3 rejects `AWS_ENDPOINT_URL_S3` and `AWS_ENDPOINT_URL` with a diagnostic
+naming the variable.
+
+The R2 signing region is `auto`. R2 launcher rental grants also need
+`R2_API_TOKEN`.
+
+Local results live below `~/.etude/track`. `ETUDE_HOME` relocates Etude's home.
+Add bucket destinations in Python with
+`storages=[storage_from_uri("s3://bucket/runs")]` (from `etude.storage`).
+Commands that read results, including `etude checkpoints --source`, accept
+either bucket URI. S3 and R2 access requires TLS 1.3 and a trusted certificate
+and works in the base `etude-sdk` install.
+
+Storage writes files, not an Etude-hosted database. A launched run's courier
+carries those files to its bucket. Readers see only delivered results. Sync is
+repeatable and delivers retained local files after an outage; it cannot recover
+a lost disk. `run.finish(timeout=10)` bounds final delivery to ten seconds (an
+upload already in progress can outlive that wait without holding process exit
+open). See [limits](limits.md) and the developer
 [storage reference](dev/tracking.md#storage-outages-and-recovery).
 
 ## Reading
@@ -114,8 +147,7 @@ build the default report for an experiment written by
 `evaluating(..., experiment=NAME)` (or any stored experiment without a
 declaration file).
 For a folder, it writes one page per experiment file and an `index.html` with
-their scores. `--watch SECONDS` rewrites on change. Passing a bucket `--source`
-uses `etude-sdk[controller]` for S3 or R2 access.
+their scores. `--watch SECONDS` rewrites on change. Pass a bucket URI with `--source` to read delivered results.
 
 Each build lists the source once. Training, tournaments and the evaluation database
 share that listing across the reports in the build. For a large S3 or R2 source, Etude

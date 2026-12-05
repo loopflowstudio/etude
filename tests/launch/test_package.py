@@ -27,10 +27,10 @@ from etude.launch.provisioner.providers.package import (
 from etude.launch.provisioner.providers.runpod import pod
 from etude.launch.provisioner.providers.vast import instance
 from etude.launch.schemas import Packet
-from etude.launch.storage.transport import HTTPReply
 from etude.records import RunProgress as Result
 from etude.records import read_result
 from etude.spec import Job
+from etude.transport import HTTPReply
 from tests.launch.counting import job_text
 
 
@@ -96,7 +96,7 @@ def test_guardian_payload_runs_without_site_packages(
 from datetime import UTC, datetime
 from pathlib import Path
 from etude.launch.provisioner.providers import bootstrap
-from etude.launch.storage.transport import HTTPReply
+from etude.transport import HTTPReply
 import etude.launch.provisioner.providers.{module} as provider
 
 bootstrap.GUARDIAN_MARKER = Path("guardian-started")
@@ -222,8 +222,10 @@ def test_stock_boot_requires_guardian_before_download_and_install(
     monkeypatch.setattr(bootstrap, "ensure_uv", lambda: None)
     monkeypatch.setattr(
         bootstrap,
-        "send",
-        lambda method, url, body, headers: HTTPReply(200, download(url, timeout=60).read()),
+        "send_http",
+        lambda method, url, body, headers, *, redirect=False: HTTPReply(
+            200, download(url, timeout=60).read()
+        ),
     )
     monkeypatch.setattr(bootstrap, "install", install)
     monkeypatch.setattr(rental.GuardianAPI, "delete_self", delete)
@@ -298,7 +300,9 @@ def test_ssh_without_account_keys_explains_setup_without_touching_disk(
 def test_pinned_uv_checksum_is_checked_before_install(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("shutil.which", lambda name: None)
     monkeypatch.setattr(
-        bootstrap, "send", lambda method, url, body, headers: HTTPReply(200, b"changed artifact")
+        bootstrap,
+        "send_http",
+        lambda method, url, body, headers, *, redirect=False: HTTPReply(200, b"changed artifact"),
     )
     with pytest.raises(ValueError, match="checksum"):
         bootstrap.ensure_uv()

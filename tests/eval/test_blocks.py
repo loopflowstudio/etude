@@ -6,10 +6,8 @@ import shutil
 from hashlib import sha256
 from pathlib import Path
 
-import boto3  # type: ignore[import-untyped]
 import duckdb
 import pytest
-from moto import mock_aws
 
 from etude.cache import Cache
 from etude.cli import main
@@ -26,7 +24,7 @@ from etude.storage import DirectoryStorage, S3Storage
 from tests.eval.games import play, play_cards, play_with_evidence
 from tests.eval.per_file import write_per_file
 from tests.eval.playing import play_matches
-from tests.run.storage import CountedClient, MeasuredStorage
+from tests.run.storage import MeasuredStorage, MemoryBucket
 
 DUEL = environment("duel")
 
@@ -101,29 +99,23 @@ def test_an_eval_run_delivers_each_match_with_packed_blobs(
     db.close()
 
 
-def test_blobs_read_from_a_bucket_are_read_once_per_computer(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
-        monkeypatch.setenv(name, "testing")
-    with mock_aws():
-        client = CountedClient(boto3.client("s3", region_name="us-east-1"))
-        client.create_bucket(Bucket="runs")
-        cache = Cache(tmp_path / "cache")
-        play_matches(experiment="cards", environment=DUEL, play=play_with_evidence,
-                 matches=deals(pair(tmp_path), 4), run="a", directory=tmp_path / "a",
-                 storages=[S3Storage("runs", client=client, cache=cache)])  # fmt: skip
-        bucket = S3Storage("runs", client=client, cache=cache)
-        db = statsdb("cards", bucket)
-        named = [digest for (digest,) in db.sql("select sha256 from blobs").fetchall()]
-        before, listings = client.requests, client.list_pages
-        assert len(dict(read_blobs(db, bucket, named))) == 8
-        # All four matches share a pack, read once and kept by cache location.
-        assert client.requests == before + 1
-        assert len(dict(read_blobs(db, S3Storage("runs", client=client, cache=cache), named))) == 8
-        assert client.requests == before + 1
-        assert client.list_pages == listings + 2
-        db.close()
+def test_blobs_read_from_a_bucket_are_read_once_per_computer(tmp_path: Path) -> None:
+    client = MemoryBucket("runs")
+    cache = Cache(tmp_path / "cache")
+    play_matches(experiment="cards", environment=DUEL, play=play_with_evidence,
+             matches=deals(pair(tmp_path), 4), run="a", directory=tmp_path / "a",
+             storages=[S3Storage(client.bucket, cache=cache)])  # fmt: skip
+    bucket = S3Storage(client.bucket, cache=cache)
+    db = statsdb("cards", bucket)
+    named = [digest for (digest,) in db.sql("select sha256 from blobs").fetchall()]
+    before, listings = client.requests, client.list_pages
+    assert len(dict(read_blobs(db, bucket, named))) == 8
+    # All four matches share a pack, read once and kept by cache location.
+    assert client.requests == before + 1
+    assert len(dict(read_blobs(db, S3Storage(client.bucket, cache=cache), named))) == 8
+    assert client.requests == before + 1
+    assert client.list_pages == listings + 2
+    db.close()
 
 
 def test_replays_follow_a_moved_run_folder(tmp_path: Path) -> None:

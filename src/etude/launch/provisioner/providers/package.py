@@ -23,11 +23,10 @@ _GUARDIAN_FILES = {
     "launch/provisioner/providers/http.py",
     "launch/environment.py",
     "launch/logging.py",
-    "launch/tls.py",
+    "tls.py",
     "deadline.py",
     "storage_timeout.py",
-    "launch/storage/__init__.py",
-    "launch/storage/transport.py",
+    "transport.py",
 }
 _ENTRIES: dict[GuardianModule, tuple[str, ...]] = {
     "watchdog": ("watchdog.py",),

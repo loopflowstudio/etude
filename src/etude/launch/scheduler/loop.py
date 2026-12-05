@@ -120,9 +120,8 @@ from etude.launch.schemas import (
     build_exit,
     describe_attempt,
 )
+from etude.launch.storage.bucket import longest_grant
 from etude.launch.storage.download import StoredContentMismatch
-from etude.launch.storage.s3 import longest_grant
-from etude.launch.storage.transport import attribute, observe
 from etude.launch.usage import Usage
 from etude.push import (
     ExperimentCapture,
@@ -135,6 +134,7 @@ from etude.push import (
 from etude.records import Cause, Outcome, RunRecord, RunSubmission
 from etude.spec import Job, Record, RunRequest, expand_runs, job_id
 from etude.storage_timeout import StorageUnavailable
+from etude.transport import attribute, observe
 
 Clock = Callable[[], datetime]
 # How the scheduler reaches a machine you own, or the provider behind an on-demand.
