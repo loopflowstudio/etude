@@ -25,7 +25,7 @@ from etude.push import ExperimentCapture, ServerGrantTarget
 from etude.records import RunRecord
 from etude.spec import Job, RunRequest
 from tests.launch.counting import Counting, Counts, query_plan
-from tests.launch.fake import L4, bench, open_database
+from tests.launch.fake import L4, bench, open_store
 from tests.launch.test_source import git
 from tests.launch.test_source import repository as repository
 
@@ -54,7 +54,7 @@ def _request(
 def test_queue_counts_prior_runs_and_owned_work_can_pass_a_full_limit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     monkeypatch.setattr("etude.launch.client._client", lambda: b.scheduler)
     (first,) = queue(_request("first"), rent="l4")
     assert b.scheduler.set_limit("ppo", Decimal(1)).committed_usd == 1
@@ -68,7 +68,7 @@ def test_queue_counts_prior_runs_and_owned_work_can_pass_a_full_limit(
         queue(_request("second"))
     assert {r.id for r in b.store.runs()} == {first, "ppo/owned"}
     (rejected,) = b.store.launches("ppo/second")
-    reopened = Scheduler(open_database(launcher_file(tmp_path)), {}, clock=b.clock)
+    reopened = Scheduler(open_store(), {}, clock=b.clock)
     with monkeypatch.context() as scope:
         scope.setattr("etude.launch.client._client", lambda: reopened)
         assert main(["logs", "--run", "ppo/second"]) == 0
@@ -97,7 +97,7 @@ def test_queue_counts_prior_runs_and_owned_work_can_pass_a_full_limit(
     ],
 )
 def test_limit_validation(tmp_path: Path, experiment: str, usd: str, message: str) -> None:
-    b = bench(tmp_path)
+    b = bench()
     with pytest.raises(LauncherError, match=message):
         b.scheduler.set_limit(experiment, Decimal(usd))
     assert b.scheduler.limits() == ()
@@ -128,7 +128,7 @@ def test_cli_lists_retained_estimated_commitments_without_provider_keys(
     rate: str,
     displayed: str,
 ) -> None:
-    b = bench(tmp_path, usd_per_hour=rate)
+    b = bench(usd_per_hour=rate)
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
     monkeypatch.delenv("RUNPOD_API_KEY", raising=False)
     (run,) = b.scheduler.launch(_request("finished"), rent="l4")
@@ -166,7 +166,7 @@ def test_limits_requires_an_initialized_database(
 def test_limits_shows_in_flight_dollars_and_warns_when_the_loop_is_stale(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    b = bench(tmp_path, usd_per_hour="0.000001")
+    b = bench(usd_per_hour="0.000001")
     b.clock.now = datetime.now(UTC)
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
     monkeypatch.delenv("RUNPOD_API_KEY", raising=False)
@@ -193,7 +193,7 @@ def test_limits_shows_in_flight_dollars_and_warns_when_the_loop_is_stale(
 
 
 def test_quote_and_launch_refuse_before_source_or_provider_calls(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.scheduler.set_limit("ppo", Decimal(0))
     # The nonexistent checkout would fail source preparation if the limit did not refuse first.
     broken = _request("new", repo=tmp_path / "missing")
@@ -222,7 +222,7 @@ def test_quote_and_launch_refuse_before_source_or_provider_calls(tmp_path: Path)
 def test_cli_resume_replaces_its_prior_commitment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
     monkeypatch.setattr("etude.launch.client._client", lambda: b.scheduler)
     file = tmp_path / "ppo.py"
@@ -256,7 +256,7 @@ def training_jobs() -> list[TrainingJob]:
 def test_server_reserves_before_client_publication_and_releases_a_failed_intent(
     tmp_path: Path,
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     backend = b.scheduler
     submission = LaunchInput(runs=(_request("remote"),), pool=None, rent="l4", queued=True)
     prepare = SubmissionRequest(operation="prepare_launch", submission=submission)
@@ -317,9 +317,9 @@ def test_server_reserves_before_client_publication_and_releases_a_failed_intent(
 
 
 def test_abandoned_preparation_expires_and_fences_the_late_ssh_client(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.scheduler.set_limit("ppo", Decimal(1))
-    other = Scheduler(open_database(launcher_file(tmp_path)), b.scheduler._services, b.clock)
+    other = Scheduler(open_store(), b.scheduler._services, b.clock)
     run = _request("late")
     launch = b.scheduler.prepare_launch((run,), rent="l4")
     assert launch.expires_at is not None
@@ -357,7 +357,7 @@ def test_abandoned_launch_logs_finish_after_retry_before_the_scheduler_sweeps(
     capsys: pytest.CaptureFixture[str],
     historical: bool,
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     monkeypatch.setattr("etude.launch.client._client", lambda: b.scheduler)
     b.scheduler.set_limit("ppo", Decimal(1))
     request = _request("retry")
@@ -402,7 +402,7 @@ def test_staging_renews_admission_between_archives(
     upload_seconds: int,
     limited: bool,
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     repo, _ = repository
     first = git(repo, "rev-parse", "HEAD")
     git(repo, "commit", "--allow-empty", "-m", "Second source archive")
@@ -413,7 +413,7 @@ def test_staging_renews_admission_between_archives(
     )
     if limited:
         b.scheduler.set_limit("ppo", Decimal(2))
-    other = Scheduler(open_database(launcher_file(tmp_path)), b.scheduler._services, b.clock)
+    other = Scheduler(open_store(), b.scheduler._services, b.clock)
     stage = b.service.stage
     expires = upload_seconds > 300
 
@@ -447,10 +447,10 @@ def test_slow_staging_renews_the_reservation_before_placement(
     monkeypatch: pytest.MonkeyPatch,
     repository: tuple[Path, Path],  # noqa: F811
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     repo, _ = repository
     b.scheduler.set_limit("ppo", Decimal(1))
-    other = Scheduler(open_database(launcher_file(tmp_path)), b.scheduler._services, b.clock)
+    other = Scheduler(open_store(), b.scheduler._services, b.clock)
     offer = b.service.offer
 
     def slow_offer() -> Offer:
@@ -471,10 +471,10 @@ def test_slow_staging_renews_the_reservation_before_placement(
 def test_reusing_idle_machines_renews_admission_between_placements(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    b = bench(tmp_path, max_machines=2)
+    b = bench(max_machines=2)
     machines = {b.scheduler.rent("l4", 3) for _ in range(2)}
     b.scheduler.set_limit("ppo", Decimal(2))
-    other = Scheduler(open_database(launcher_file(tmp_path)), {}, clock=b.clock)
+    other = Scheduler(open_store(), {}, clock=b.clock)
     link = b.store.link_launch
 
     def link_after_delay(launch: str, session: str, *, acquired: bool = False) -> None:
@@ -493,9 +493,9 @@ def test_reusing_idle_machines_renews_admission_between_placements(
 def test_unsettled_acquisition_keeps_admission_live_after_lease_expiry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.scheduler.set_limit("ppo", Decimal(1))
-    other = Scheduler(open_database(launcher_file(tmp_path)), {}, clock=b.clock)
+    other = Scheduler(open_store(), {}, clock=b.clock)
     create = b.service.create
 
     def slow_create(
@@ -525,9 +525,9 @@ def test_unsettled_acquisition_keeps_admission_live_after_lease_expiry(
 def test_expired_admission_cannot_record_runs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.scheduler.set_limit("ppo", Decimal(1))
-    other = Scheduler(open_database(launcher_file(tmp_path)), b.scheduler._services, b.clock)
+    other = Scheduler(open_store(), b.scheduler._services, b.clock)
     commit = b.store.launch
 
     def late_commit(
@@ -554,10 +554,10 @@ def test_expired_admission_cannot_record_runs(
 def test_unknown_create_holds_reservation_until_the_rental_is_reconciled(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first_wave: int
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     ceiling = Decimal(first_wave + 1)
     b.scheduler.set_limit("ppo", ceiling)
-    other = Scheduler(open_database(launcher_file(tmp_path)), b.scheduler._services, b.clock)
+    other = Scheduler(open_store(), b.scheduler._services, b.clock)
     create = b.service.create
 
     def lose_last_reply(
@@ -588,7 +588,7 @@ def test_unknown_create_holds_reservation_until_the_rental_is_reconciled(
 
 
 def test_prepared_launch_uses_the_target_it_reserved(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.scheduler.set_limit("ppo", Decimal(0))
     b.scheduler.add_pool(Pool(name="lab"))
     b.scheduler.set_default("lab")
@@ -604,11 +604,9 @@ def test_prepared_launch_uses_the_target_it_reserved(tmp_path: Path) -> None:
 def test_two_launches_racing_for_the_last_dollars_create_one_machine(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.scheduler.add_ondemand(OnDemand(name="other", template=L4, max_machines=1))
-    other = Scheduler(
-        open_database(launcher_file(tmp_path)), {"runpod": lambda held: b.service}, b.clock
-    )
+    other = Scheduler(open_store(), {"runpod": lambda held: b.service}, b.clock)
     b.scheduler.set_limit("ppo", Decimal(1))
     create = b.service.create
 
@@ -631,8 +629,8 @@ def test_two_launches_racing_for_the_last_dollars_create_one_machine(
 def test_a_limit_set_or_bill_revised_during_create_holds_for_the_next_launch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
-    b = bench(tmp_path)
-    other_store = open_database(launcher_file(tmp_path))
+    b = bench()
+    other_store = open_store()
     other = Scheduler(other_store, {}, clock=b.clock)
     (finished,) = b.scheduler.launch(_request("finished"), rent="l4")
     b.run(601)
@@ -665,7 +663,7 @@ def test_a_limit_set_or_bill_revised_during_create_holds_for_the_next_launch(
 
 
 def test_unlimited_admission_and_limited_queries_use_bounded_reads(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     count = Counting(b.store, b.service)
     with count.record():
         b.scheduler.queue(_request("queued"), rent="l4")
@@ -682,7 +680,7 @@ def test_unlimited_admission_and_limited_queries_use_bounded_reads(tmp_path: Pat
 
 
 def test_unfinished_run_commits_its_spend_when_the_bill_exceeds_its_cap(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     (run,) = b.scheduler.launch(_request("running"), rent="l4")
     b.run(1)
     b.clock.advance(30)

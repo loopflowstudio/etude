@@ -134,10 +134,12 @@ def _describe_machine(status: MachineStatus) -> str:
         expiry = "never expires"
         if machine.expires_at is not None:
             verb = "expired" if machine.expired(status.observed_at) else "expires"
-            expiry = f"{verb} {machine.expires_at:%Y-%m-%d %H:%M} UTC"
+            expiry = f"{verb} {machine.expires_at.astimezone(UTC):%Y-%m-%d %H:%M} UTC"
         return f"{status.state}, owned{where}, ${machine.cost_usd:.2f} committed, {expiry}"
     if machine.refused_at is not None:
-        return f"unavailable, nothing rented {machine.refused_at:%Y-%m-%d %H:%M} UTC"
+        return (
+            f"unavailable, nothing rented {machine.refused_at.astimezone(UTC):%Y-%m-%d %H:%M} UTC"
+        )
     spent = status.cost
     assert spent is not None  # A listed rental has either a refusal or a paid window.
     rental = spent.rental
@@ -150,9 +152,9 @@ def _describe_machine(status: MachineStatus) -> str:
             estimated=spent.estimated
         )
     window = (
-        f"rented, ended {machine.deleted_at:%Y-%m-%d %H:%M} UTC"
+        f"rented, ended {machine.deleted_at.astimezone(UTC):%Y-%m-%d %H:%M} UTC"
         if machine.deleted_at
-        else f"rented until {rental.deadline:%Y-%m-%d %H:%M} UTC"
+        else f"rented until {rental.deadline.astimezone(UTC):%Y-%m-%d %H:%M} UTC"
     )
     if status.spot:
         window += ", spot"

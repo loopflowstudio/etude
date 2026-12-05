@@ -23,7 +23,7 @@ from etude.errors import LauncherError
 from etude.jobs import evaluation_group
 from etude.launch import client, database
 from etude.launch.client import _open
-from etude.launch.database import launcher_file, migrations, open_home, upgrade
+from etude.launch.database import migrations, open_home, upgrade
 from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.executor import Execution, Executor, ProviderService
 from etude.launch.listing import show_availability, show_machines, show_quote
@@ -68,7 +68,7 @@ from etude.records import Outcome
 from etude.s3 import GRANT_LIMIT, Bucket
 from etude.spec import Job
 from etude.transport import HTTPReply
-from tests.launch.fake import open_database
+from tests.launch.fake import open_store
 from tests.launch.test_runpod_machines import Storage, released, repository
 
 ENDPOINT = "gpu-l4-s-demo-123456"
@@ -244,7 +244,7 @@ def _scheduler(
     delivery_seconds: float | None = None,
     slots: int = 1,
 ) -> Scheduler:
-    store = open_database(launcher_file(tmp_path))
+    store = open_store()
     place = Place(
         name="evidence", bucket="journal", prefix="etude/launch", provider="s3", region="us-west-2"
     )

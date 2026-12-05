@@ -42,7 +42,7 @@ def test_exit_75_outside_training_is_a_failure(tmp_path: Path, phase: str, comma
 
 @pytest.mark.parametrize("ending", ["attempts", "hours", "cancel"])
 def test_stopped_attempts_obey_remaining_limits(tmp_path: Path, ending: str) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.service.outcome = lambda work: "stopped"
     (run,) = b.scheduler.queue(
         job(
@@ -65,7 +65,7 @@ def test_stopped_attempts_obey_remaining_limits(tmp_path: Path, ending: str) -> 
 
 
 def test_stopped_near_hours_limit_rents_again_for_the_remaining_time(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.service.seconds = 560
     b.service.outcome = lambda work: "stopped"
     (run,) = b.scheduler.queue(job(max_hours=600 / 3600), rent="l4")
@@ -90,7 +90,7 @@ def test_failed_input_delivery_retries_the_whole_initial_directory(tmp_path: Pat
         sha256=sha256(body).hexdigest(),
         size_bytes=len(body),
     )
-    b = bench(tmp_path)
+    b = bench()
     (run,) = b.scheduler.queue(job(inputs=(seed,)), rent="l4")
     b.scheduler.tick()
     first = b.scheduler.attempts(run)[0]

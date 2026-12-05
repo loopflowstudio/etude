@@ -23,7 +23,7 @@ from tests.launch.test_source import git
 
 
 def test_resume_retains_allocations_and_uses_only_remaining_hours(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     spec = job(until=Until(clock="steps", value=10), config='{"lr": 0.1}')
     (identity,) = b.scheduler.launch(RunRequest(job=spec, seed=7), rent="l4")
     b.run(601)
@@ -47,7 +47,7 @@ def test_resume_retains_allocations_and_uses_only_remaining_hours(tmp_path: Path
 def test_refused_resume_preserves_finished_run_and_has_no_external_effects(
     tmp_path: Path, change: str
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     spec = job(until=Until(clock="steps", value=10), config='{"lr": 0.1}')
     (identity,) = b.scheduler.launch(RunRequest(job=spec, seed=7), rent="l4")
     b.run(601)
@@ -81,7 +81,7 @@ def test_refused_resume_preserves_finished_run_and_has_no_external_effects(
 
 
 def test_resume_refuses_a_live_allocation(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     spec = job()
     (identity,) = b.scheduler.launch(spec, rent="l4")
     with pytest.raises(LauncherError, match="allocated attempt"):
@@ -92,7 +92,7 @@ def test_resume_refuses_a_live_allocation(tmp_path: Path) -> None:
 def test_cancelled_capacity_refusals_leave_the_full_attempt_budget_for_resume(
     tmp_path: Path,
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     spec = job(max_attempts=1)
     b.service.refuse = 2
     (identity,) = b.scheduler.queue(spec, rent="l4")
@@ -114,7 +114,7 @@ def test_cancelled_capacity_refusals_leave_the_full_attempt_budget_for_resume(
 
 
 def test_resumed_failure_can_stop_and_retry_without_replaying_old_failures(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.service.outcome = lambda work: "failed"
     spec = job(max_attempts=4, until=Until(clock="steps", value=10))
     (identity,) = b.scheduler.launch(spec, rent="l4")
@@ -195,7 +195,7 @@ with track(clocks=[Clock(name='steps', kind='step', meaning='training steps')], 
 
 
 def test_failed_resume_admission_leaves_the_previous_run_untouched(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     spec = job(until=Until(clock="steps", value=10))
     (identity,) = b.scheduler.launch(spec, rent="l4")
     b.run(601)
@@ -215,7 +215,7 @@ def test_failed_resume_admission_leaves_the_previous_run_untouched(tmp_path: Pat
 
 
 def test_resumed_waiting_query_indexes_supply_and_allocation_number(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.service.outcome = lambda work: "failed"
     spec = job()
     (identity,) = b.scheduler.launch(spec, rent="l4")
@@ -229,7 +229,7 @@ def test_resumed_waiting_query_indexes_supply_and_allocation_number(tmp_path: Pa
 
 
 def test_resume_can_replace_unallocated_queued_work(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     spec = job(command="first recipe")
     (identity,) = b.scheduler.queue(spec, rent="l4")
     request = RunRequest(
@@ -246,7 +246,7 @@ def test_resume_can_replace_unallocated_queued_work(tmp_path: Path) -> None:
 def test_cli_selects_the_stored_job_and_seed_from_hand_built_requests(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     spec = TrainingJob(
         name="recipe",
         train=train_command,
@@ -298,7 +298,7 @@ def test_cli_selects_the_stored_job_and_seed_from_hand_built_requests(
 
 
 def test_run_names_are_scoped_before_source_or_capacity_effects(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     first = RunRequest(job=job(experiment="one"), seed=7, id="baseline-seed-7")
     second = RunRequest(job=job(experiment="two"), seed=7, id="baseline-seed-7")
     assert b.scheduler.queue(first, rent="l4")[0] == "one/baseline-seed-7"
@@ -323,7 +323,7 @@ def test_run_names_are_scoped_before_source_or_capacity_effects(tmp_path: Path) 
 
 
 def test_scoped_run_reads_use_the_experiment_index_at_4096_records(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     specs = [job(experiment=f"e-{index}").model_dump_json() for index in range(128)]
     created = b.scheduler.now().isoformat()
     b.store._db.executemany(

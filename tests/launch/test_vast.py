@@ -24,7 +24,7 @@ from etude.aws import Keys
 from etude.cli import main
 from etude.errors import LauncherError
 from etude.launch.client import _open
-from etude.launch.database import Database, launcher_file, upgrade
+from etude.launch.database import Database, upgrade
 from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.executor import Executor, ProviderService
 from etude.launch.listing import show_availability
@@ -50,7 +50,7 @@ from etude.launch.worker.courier import run as run_courier
 from etude.s3 import Bucket
 from etude.spec import Job
 from etude.transport import HTTPReply
-from tests.launch.fake import Clock, claimed_session, open_database
+from tests.launch.fake import Clock, claimed_session, open_store
 from tests.launch.test_runpod_machines import Storage, released, repository, until
 
 OFFER: dict[str, object] = {
@@ -366,7 +366,7 @@ def test_scheduler_retains_uncertain_acquisition_until_owned_deletion(
     clock.now = datetime.now(UTC)
     market.lost_reply = True
     market.inventory_visible = False
-    store = open_database(launcher_file(tmp_path))
+    store = open_store()
     try:
         scheduler = _scheduler(store, market, storage, clock)
         name = scheduler.rent("4090", hours=1)
@@ -379,7 +379,7 @@ def test_scheduler_retains_uncertain_acquisition_until_owned_deletion(
         # Rebuild the server from retained evidence; process-local state cannot
         # prove ownership or preserve the reservation after a lost create reply.
         store.close()
-        store = open_database(launcher_file(tmp_path))
+        store = open_store()
         scheduler = _scheduler(store, market, storage, clock)
         clock.advance(60 if action == "terminate" else 3601)
         if action == "terminate":
@@ -421,7 +421,7 @@ def test_dollar_only_vast_rental_fits_the_offer_without_extra_startup_time(tmp_p
     market, storage, clock = Marketplace(), Storage(), Clock()
     clock.now = datetime.now(UTC)
     market.offers = [{**OFFER, "end_date": clock.now.timestamp() + 1830}]
-    store = open_database(launcher_file(tmp_path))
+    store = open_store()
     try:
         scheduler = _scheduler(store, market, storage, clock)
         job = Job(command="true", max_usd=Decimal("0.30"))
@@ -445,7 +445,7 @@ def test_scheduler_releases_confirmed_vast_refusal(tmp_path: Path) -> None:
     market, storage, clock = Marketplace(), Storage(), Clock()
     clock.now = datetime.now(UTC)
     market.offers = [{**OFFER, "end_date": clock.now.timestamp() + 5}]
-    store = open_database(launcher_file(tmp_path))
+    store = open_store()
     try:
         scheduler = _scheduler(store, market, storage, clock)
         refused = scheduler.rent("4090", hours=1)
@@ -560,7 +560,7 @@ def test_vast_cohort_uses_the_worker_and_retains_outputs_before_deletion(
 ) -> None:
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "client"))
     market, storage = Marketplace(), Storage()
-    store = open_database(launcher_file(tmp_path))
+    store = open_store()
     scheduler = _scheduler(store, market, storage, lambda: datetime.now(UTC))
     # Only the remote host boundary is replaced; the scheduler, journal, courier,
     # worker, job subprocess and output retention all use their production paths.

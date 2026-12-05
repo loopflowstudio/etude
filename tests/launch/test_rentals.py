@@ -16,8 +16,8 @@ from tests.launch.fake import bench
 
 
 def test_rent_refuses_a_pool_without_external_calls(tmp_path: Path) -> None:
-    b = bench(tmp_path)
-    b.scheduler.add_machine("bench", "fixture")
+    b = bench()
+    b.join("bench")
     counting = Counting(b.store, b.service)
     with counting.record(), pytest.raises(LauncherError, match="no on-demand named 'bench'"):
         b.scheduler.rent("bench", 1)
@@ -29,7 +29,7 @@ def test_rent_refuses_a_pool_without_external_calls(tmp_path: Path) -> None:
 def test_commands_rent_and_terminate_by_machine_name(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     monkeypatch.setattr(cli, "default", lambda: b.scheduler)
     assert main(["rent", "l4", "--hours", "1"]) == 0
     assert "rented until" in capsys.readouterr().out
@@ -54,7 +54,7 @@ def test_commands_rent_and_terminate_by_machine_name(
 
 
 def test_machine_allocation_outlives_its_session(tmp_path: Path) -> None:
-    b = bench(tmp_path, max_machines=1)
+    b = bench(max_machines=1)
     machine = b.scheduler.rent("l4", 1)
     (run,) = b.scheduler.queue(Job(command="train", max_hours=1, max_usd=Decimal(1)), rent="l4")
     b.scheduler.tick()
@@ -76,8 +76,8 @@ def test_machine_allocation_outlives_its_session(tmp_path: Path) -> None:
 
 
 def test_added_session_reuses_capacity_without_a_paid_window(tmp_path: Path) -> None:
-    b = bench(tmp_path)
-    b.scheduler.add_machine("bench", "fixture")
+    b = bench()
+    b.join("bench")
     (first,) = b.scheduler.queue(Job(command="train", max_hours=1), "bench")
     b.scheduler.tick()
     attempt = b.scheduler.attempts(first)[0]

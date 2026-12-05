@@ -361,7 +361,7 @@ def test_launch_makes_machines_that_start_themselves(
     capsys: pytest.CaptureFixture[str],
     cohort: bool,
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     monkeypatch.setattr(import_module("etude.launch.cli"), "default", lambda: b.scheduler)
     monkeypatch.setattr(import_module("etude.launch.client"), "default", lambda: b.scheduler)
     monkeypatch.setattr(
@@ -396,7 +396,7 @@ def test_explicit_rent_uses_the_same_startup_rule(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     monkeypatch.setattr(import_module("etude.launch.cli"), "default", lambda: b.scheduler)
     monkeypatch.setattr(import_module("etude.launch.client"), "default", lambda: b.scheduler)
     monkeypatch.setattr(

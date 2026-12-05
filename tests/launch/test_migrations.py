@@ -458,7 +458,7 @@ def test_contraction_exports_original_facts_before_commit(
 
 
 def test_scheduler_fence_stops_before_provider_actions(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.store._db.execute(
         "INSERT INTO migrations(name,sha256,applied_at,floor,program) VALUES ('future','digest','now','999.0.0',NULL)"
     )

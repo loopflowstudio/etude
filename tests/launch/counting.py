@@ -10,11 +10,14 @@ import subprocess
 from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import Any, Literal
+from typing import Any, Literal, Self
 from unittest.mock import patch
 
-from etude.launch.database import Database
+from psycopg import Cursor
+from psycopg.rows import TupleRow
+
 from etude.launch.records import LogSnapshot
+from etude.server.control import PostgresLauncherStore
 from etude.spec import Record
 from tests.launch.fake import FakeService
 
@@ -28,7 +31,7 @@ class Counts(Record):
 
 
 class Counting:
-    def __init__(self, database: Database, *services: FakeService) -> None:
+    def __init__(self, database: PostgresLauncherStore, *services: FakeService) -> None:
         self.database = database
         self.services = services
         self.calls: Counter[str] = Counter()
@@ -76,27 +79,45 @@ class Counting:
                 self.calls[command[0]] += 1
             return original(*args, **kwargs)
 
-        def statement(sql: str) -> None:
-            self.calls["database"] += 1
-
-        self.database._db.set_trace_callback(statement)
-        try:
+        with _traced(self.database, lambda query, params: self.calls.update(["database"])):
             with patch("subprocess.run", run):
                 yield self
-        finally:
-            self.database._db.set_trace_callback(None)
 
 
-def query_plan(store: Database, call: Callable[[], object]) -> list[str]:
-    """The SQLite plan steps of the one statement `call` runs."""
-    statements: list[str] = []
-    store._db.set_trace_callback(statements.append)
+type _Trace = Callable[[object, object], None]
+
+
+@contextmanager
+def _traced(store: PostgresLauncherStore, trace: _Trace) -> Iterator[None]:
+    """Call `trace` with each statement and its parameters the store's connection runs."""
+
+    class Traced(Cursor[TupleRow]):
+        def execute(self, query: Any, params: Any = None, **options: Any) -> Self:
+            trace(query, params)
+            return super().execute(query, params, **options)
+
+        def executemany(self, query: Any, params_seq: Any, **options: Any) -> None:
+            trace(query, params_seq)
+            super().executemany(query, params_seq, **options)
+
+    original = store._db.cursor_factory
+    store._db.cursor_factory = Traced
     try:
-        call()
+        yield
     finally:
-        store._db.set_trace_callback(None)
-    (statement,) = statements
-    return [row[3] for row in store._db.execute("EXPLAIN QUERY PLAN " + statement)]
+        store._db.cursor_factory = original
+
+
+def query_plan(store: PostgresLauncherStore, call: Callable[[], object]) -> list[str]:
+    """The Postgres plan of the one statement `call` runs, preferring any usable index."""
+    statements: list[tuple[object, object]] = []
+    with _traced(store, lambda query, params: statements.append((query, params))):
+        call()
+    ((query, params),) = statements
+    with store._db.transaction():
+        store._db.execute("SET LOCAL enable_seqscan = off")
+        rows = store._db.execute(f"EXPLAIN {query}", params).fetchall()  # type: ignore[call-overload]
+    return [row[0].strip() for row in rows]
 
 
 def job_text(snapshot: LogSnapshot) -> str:

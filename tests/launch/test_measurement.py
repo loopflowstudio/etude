@@ -34,7 +34,7 @@ from etude.s3 import Bucket
 from etude.spec import Job
 from etude.transport import HTTPReply
 from tests.launch.counting import Counting, Counts, query_plan
-from tests.launch.fake import Bench, bench
+from tests.launch.fake import Bench, bench, join
 from tests.launch.test_source import repository  # noqa: F401
 
 
@@ -58,7 +58,7 @@ def baseline(count: int) -> dict[str, Counts]:
 
 
 def sessions(tmp_path: Path, count: int) -> tuple[Bench, tuple[str, ...], Counting]:
-    b = bench(tmp_path, max_machines=count)
+    b = bench(max_machines=count)
     ids = b.scheduler.queue(
         Job(command="true", max_hours=1, max_usd=Decimal(1)).runs(*range(count)),
         rent="l4",
@@ -113,7 +113,7 @@ def test_command_kinds() -> None:
 
 
 def test_ask_wait_counts(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     counting = Counting(b.store, b.service)
     with counting.record():
         (id,) = b.scheduler.queue(Job(command="true", max_hours=1, max_usd=Decimal(1)), rent="l4")
@@ -133,7 +133,7 @@ def test_ask_wait_counts(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("history", [1, 4096])
 def test_refusal_status_and_pause_query_counts(tmp_path: Path, history: int) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.service.refuse = 1
     (run,) = b.scheduler.queue(Job(command="true", max_hours=1, max_usd=Decimal(1)), rent="l4")
     b.scheduler.tick()
@@ -195,7 +195,7 @@ def test_several_run_git_and_database_counts(
     repository: tuple[Path, Path],  # noqa: F811
 ) -> None:
     repo, _ = repository
-    b = bench(tmp_path)
+    b = bench()
     counting = Counting(b.store, b.service)
     with counting.record():
         b.scheduler.queue(
@@ -395,7 +395,7 @@ def test_counting_covers_physical_transports(
 ) -> None:
     # Installed archives carry provenance without consulting the checkout's Git history.
     monkeypatch.setattr("etude.launch.provisioner.providers.package.frontier", lambda root: b"{}")
-    b = bench(tmp_path)
+    b = bench()
     counting = Counting(b.store, b.service)
 
     def send(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
@@ -429,7 +429,7 @@ def test_idle_pace_query_count_ignores_finished_run_history(
 ) -> None:
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
     (tmp_path / "home").mkdir()
-    b = bench(tmp_path)
+    b = bench()
     b.store.add_pool(Pool(name="history"))
     b.store.add_machine(Machine(name="history", kind="ssh", pool="history", address="fixture"))
     old = (b.clock() - timedelta(days=1)).isoformat()
@@ -473,12 +473,12 @@ def test_idle_pace_query_count_ignores_finished_run_history(
 
 def test_pure_ssh_launch_rpc_counts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("etude.launch.provisioner.providers.package.frontier", lambda root: b"{}")
-    b = bench(tmp_path)
+    b = bench()
     ssh = SSH("lab-host", str(tmp_path / "remote"))
     service = Executor(OwnedMachine("lab-host"), SSHStart(ssh), SSHJournal(ssh))
-    scheduler = Scheduler(b.store, {"ssh": lambda held: service}, clock=b.clock)
+    scheduler = Scheduler(b.store, {"joined": lambda held: service}, clock=b.clock)
     scheduler.add_pool(Pool(name="lab"))
-    scheduler.add_machine("lab-host", "lab-host", pool="lab")
+    join(b.store, "lab-host", pool="lab")
 
     actions: list[str] = []
     add_finishes: list[bool] = []
@@ -543,12 +543,12 @@ def test_owned_pool_unconfirmed_end_retried_by_admit_without_finish_rpc(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("etude.launch.provisioner.providers.package.frontier", lambda root: b"{}")
-    b = bench(tmp_path)
+    b = bench()
     ssh = SSH("lab-host", str(tmp_path / "remote"))
     service = Executor(OwnedMachine("lab-host"), SSHStart(ssh), SSHJournal(ssh))
-    scheduler = Scheduler(b.store, {"ssh": lambda held: service}, clock=b.clock)
+    scheduler = Scheduler(b.store, {"joined": lambda held: service}, clock=b.clock)
     scheduler.add_pool(Pool(name="lab"))
-    scheduler.add_machine("lab-host", "lab-host", pool="lab")
+    join(b.store, "lab-host", pool="lab")
 
     actions: list[str] = []
     fail_end = False

@@ -21,7 +21,7 @@ from etude.cli import main
 from etude.errors import LauncherError
 from etude.launch import cli, database
 from etude.launch.client import _open
-from etude.launch.database import Database, launcher_file, migrations, open_home, upgrade
+from etude.launch.database import Database, migrations, open_home, upgrade
 from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.executor import Executor, ProviderService
 from etude.launch.listing import show_machines
@@ -42,7 +42,7 @@ from etude.s3 import Bucket
 from etude.spec import Job
 from etude.transport import HTTPReply
 from tests.launch.counting import query_plan
-from tests.launch.fake import claimed_session, open_database
+from tests.launch.fake import claimed_session, open_store
 from tests.launch.test_runpod_machines import Storage, released, repository, until
 
 NODE = "89044090-3d31-4c5a-a388-0d0a30aef107"
@@ -625,7 +625,7 @@ def _scheduler(store: Database, market: Marketplace, storage: Storage) -> Schedu
 
 def test_pending_phase_in_readiness_reuses_pod_detail(tmp_path: Path) -> None:
     market, storage = Marketplace(), Storage()
-    store = open_database(launcher_file(tmp_path))
+    store = open_store()
     try:
         scheduler = _scheduler(store, market, storage)
         name = scheduler.rent("5090", hours=0.1, max_usd=Decimal(2))
@@ -655,7 +655,7 @@ def test_pending_phase_in_readiness_reuses_pod_detail(tmp_path: Path) -> None:
 
 def test_public_rental_budget_covers_fallback_timer(tmp_path: Path) -> None:
     market, storage = Marketplace(), Storage()
-    store = open_database(launcher_file(tmp_path))
+    store = open_store()
     try:
         scheduler = _scheduler(store, market, storage)
         with pytest.raises(LauncherError):
@@ -697,7 +697,7 @@ def test_lium_quotes_and_records_startup_reserve_and_cutoff(
     queued: bool,
 ) -> None:
     market, storage = Marketplace(), Storage()
-    store = open_database(launcher_file(tmp_path))
+    store = open_store()
     try:
         scheduler = _scheduler(store, market, storage)
         monkeypatch.setattr(cli, "default", lambda: scheduler)
@@ -726,7 +726,7 @@ def test_lium_quotes_and_records_startup_reserve_and_cutoff(
 @pytest.mark.parametrize("queued", [False, True], ids=["launch", "queue"])
 def test_lium_dollar_only_window_rounds_down_to_whole_hours(tmp_path: Path, queued: bool) -> None:
     market, storage = Marketplace(), Storage()
-    store = open_database(launcher_file(tmp_path))
+    store = open_store()
     try:
         scheduler = _scheduler(store, market, storage)
         job = Job(command="true", max_usd=Decimal("5.00"))
@@ -749,7 +749,7 @@ def test_lium_dollar_only_window_rounds_down_to_whole_hours(tmp_path: Path, queu
 
 def test_lium_dollar_only_job_below_one_hour_is_blocked_before_staging(tmp_path: Path) -> None:
     market, storage = Marketplace(), Storage()
-    store = open_database(launcher_file(tmp_path))
+    store = open_store()
     try:
         scheduler = _scheduler(store, market, storage)
         job = Job(command="sh train.sh", repo=str(repository(tmp_path)), max_usd=Decimal("1.00"))
@@ -811,7 +811,7 @@ def test_lium_executes_and_retains_outputs_before_server_deletion(
 ) -> None:
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "client"))
     market, storage = Marketplace(), Storage()
-    store = open_database(launcher_file(tmp_path))
+    store = open_store()
     scheduler = _scheduler(store, market, storage)
     environments: list[dict[str, str]] = []
 
@@ -1043,7 +1043,7 @@ def test_unacknowledged_timer_still_allows_cleanup_at_startup_deadline(
             return cls.fromtimestamp(clock[0].timestamp(), UTC)
 
     monkeypatch.setattr("etude.launch.provisioner.providers.lium.machines.datetime", Time)
-    store = open_database(launcher_file(tmp_path))
+    store = open_store()
     scheduler = _scheduler(store, market, storage)
     monkeypatch.setattr(scheduler, "_clock", lambda: clock[0])
     scheduler.set_startup("5090", 10)
@@ -1090,7 +1090,7 @@ def test_unreadable_created_pod_is_recorded_and_deleted_by_identity(
         starts.append(str(pod.id))
 
     monkeypatch.setattr("etude.launch.provisioner.providers.lium.machines._start", start)
-    store = open_database(launcher_file(tmp_path))
+    store = open_store()
     try:
         scheduler = _scheduler(store, market, storage)
         monkeypatch.setattr(scheduler, "_clock", lambda: clock[0])
@@ -1168,7 +1168,7 @@ def test_unreadable_pod_startup_deadline_settles_its_runs_as_lost(
     market, storage = Marketplace(), Storage()
     market.invalid_facts = True
     clock = [datetime.now(UTC)]
-    store = open_database(launcher_file(tmp_path))
+    store = open_store()
     try:
         scheduler = _scheduler(store, market, storage)
         monkeypatch.setattr(scheduler, "_clock", lambda: clock[0])
@@ -1211,7 +1211,7 @@ def test_lost_create_with_no_pod_settles_rental_after_provider_timer(
             return cls.fromtimestamp(clock[0].timestamp(), UTC)
 
     monkeypatch.setattr("etude.launch.provisioner.providers.lium.machines.datetime", Time)
-    store = open_database(launcher_file(tmp_path))
+    store = open_store()
     try:
         scheduler = _scheduler(store, market, storage)
         monkeypatch.setattr(scheduler, "_clock", lambda: clock[0])

@@ -8,10 +8,9 @@ import pytest
 from pydantic import ValidationError
 
 from etude.errors import LauncherError
-from etude.launch.database import launcher_file
 from etude.launch.provisioner.images import resolve_image
 from etude.launch.records import Image, MachineTemplate
-from tests.launch.fake import bench, open_database
+from tests.launch.fake import bench, open_store
 
 DIGEST = "sha256:" + "a" * 64
 
@@ -61,7 +60,7 @@ def test_pinned_legacy_input_validates_without_registry_access() -> None:
 
 
 def test_machine_image_survives_ondemand_changes_and_database_restart(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     first = b.scheduler.rent("l4", hours=1)
     original = b.store.machine(first).image
     selected = Image(
@@ -71,7 +70,7 @@ def test_machine_image_survives_ondemand_changes_and_database_restart(tmp_path: 
     )
     b.scheduler.set_ondemand_image("l4", selected)
     second = b.scheduler.rent("l4", hours=1)
-    restarted = open_database(launcher_file(tmp_path))
+    restarted = open_store()
     assert restarted.machine(first).image == original
     assert restarted.machine(second).image == selected
     assert restarted.ondemand("l4").template.image == selected

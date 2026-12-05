@@ -31,7 +31,7 @@ from etude.aws import Keys
 from etude.carriage import restore_set
 from etude.errors import LauncherError
 from etude.jobs import continue_from
-from etude.launch.database import Database, launcher_file
+from etude.launch.database import Database
 from etude.launch.executor import Execution, Executor, ProviderService, local
 from etude.launch.listing import show_machines, show_runs
 from etude.launch.logging import CLOSED, log_to, write_log
@@ -67,7 +67,7 @@ from etude.transport import HTTPReply, emit
 from tests.experiments import authored
 from tests.launch.counting import Counting, Counts, job_text
 from tests.launch.fake import Clock as TestClock
-from tests.launch.fake import open_database
+from tests.launch.fake import open_store
 from tests.train.tracking import open_run
 
 TRAIN = """
@@ -350,7 +350,7 @@ def cloud(
     """
     storage = Storage()
     provider = RunPod(storage, tmp_path / "pod")
-    store = open_database(launcher_file(tmp_path))
+    store = open_store()
     account = Provider(name="runpod", kind="runpod", registry="reg1", storage="west")
     place = (
         Place(name="west", bucket="journals", prefix="etude/t", provider="r2")
@@ -614,7 +614,7 @@ def test_a_pods_checkpoint_reaches_an_owned_host_without_its_storage_from_the_bu
     c.scheduler.add_storage(
         Place(name="east", bucket="other", prefix="etude/e", provider="s3", region="us-east-1")
     )
-    c.scheduler.add_machine("mini", "mini.lan", storage=storage)
+    c.join("mini", storage=storage)
     job = Job(
         experiment="capacity",
         command=f"{sys.executable} train.py",
@@ -666,7 +666,7 @@ def test_a_checkpoint_gone_or_changed_in_the_bucket_ends_the_attempt_undelivered
 ) -> None:
     mini = local(tmp_path / "mini" / "sessions")  # its own disk, and no storage
     c = cloud(tmp_path, owned=mini)
-    c.scheduler.add_machine("mini", "mini.lan")
+    c.join("mini")
     job = Job(
         experiment="capacity",
         command=f"{sys.executable} train.py",
@@ -855,7 +855,7 @@ def test_shared_inputs_are_prepared_once(tmp_path: Path) -> None:
         ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
     ).stdout.strip()
     storage = Storage()
-    counting = Counting(open_database(tmp_path / "counting.db"))
+    counting = Counting(open_store())
     journal = BucketJournal(
         Place(name="west", bucket="journal", prefix="test", provider="s3", region="us-west-2"),
         Bucket(

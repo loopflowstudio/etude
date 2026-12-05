@@ -22,7 +22,7 @@ from tests.launch.fake import bench
 
 
 def test_bills_cover_only_their_hours_and_do_not_change_admission(tmp_path: Path) -> None:
-    b = bench(tmp_path, usd_per_hour="1")
+    b = bench(usd_per_hour="1")
     (run,) = b.scheduler.queue(Job(command="train", max_hours=2, max_usd=Decimal(2)), rent="l4")
     b.scheduler.tick()
     held = b.store.session(b.scheduler.attempts(run)[0].session)
@@ -51,7 +51,7 @@ def test_bills_cover_only_their_hours_and_do_not_change_admission(tmp_path: Path
 
 
 def test_a_host_without_provider_credentials_keeps_estimates_quietly(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.scheduler.rent("l4", hours=1)
     b.run(7200)
 
@@ -67,7 +67,7 @@ def test_a_host_without_provider_credentials_keeps_estimates_quietly(tmp_path: P
 
 
 def test_unexpected_billing_setup_failure_is_diagnosed(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     machine = b.scheduler.rent("l4", hours=1)
 
     def broken_service(held: Machine | OnDemand) -> Execution:
@@ -85,7 +85,7 @@ def test_unexpected_billing_setup_failure_is_diagnosed(tmp_path: Path) -> None:
 def test_wait_bills_hourly_while_status_and_cancel_never_bill(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    b = bench(tmp_path, max_machines=1)
+    b = bench(max_machines=1)
     b.service.seconds = 7200
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
     monkeypatch.setattr(cli, "default", lambda: b.scheduler)
@@ -109,7 +109,7 @@ def test_wait_bills_hourly_while_status_and_cancel_never_bill(
 def test_provider_rate_limit_is_shared_by_background_offers_and_bills(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rate_limited_by: str
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.scheduler.rent("l4", hours=4)
     b.scheduler.rent("l4", hours=4)
     b.scheduler.add_ondemand(
@@ -166,7 +166,7 @@ def test_provider_rate_limit_is_shared_by_background_offers_and_bills(
 
 
 def test_unstarted_machine_is_deleted_after_configured_startup_allowance(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.scheduler.set_startup("l4", 600)
 
     b.service.observe = lambda session_id: Observation(  # type: ignore[method-assign]
@@ -186,7 +186,7 @@ def test_unstarted_machine_is_deleted_after_configured_startup_allowance(tmp_pat
 
 
 def test_actual_create_price_replaces_quote_without_raising_cap(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.service.allocation = lambda session_id: Allocation(  # type: ignore[method-assign]
         id=session_id, address=None, usd_per_hour=Decimal("0.7"), created_at=b.clock()
     )
@@ -201,7 +201,7 @@ def test_actual_create_price_replaces_quote_without_raising_cap(tmp_path: Path) 
 
 
 def test_rented_machine_requires_storage_but_not_a_private_image(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     job = Job(command="train", max_hours=1, max_usd=Decimal(1))
     b.scheduler.add_ondemand(
         OnDemand(name="stock", template=MachineTemplate(provider="ssh"), max_machines=2)
@@ -232,11 +232,11 @@ def test_rented_machine_requires_storage_but_not_a_private_image(tmp_path: Path)
 
 
 def test_missing_autorun_setup_does_not_exclude_an_owned_host(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.scheduler.add_ondemand(
         OnDemand(name="unstored", template=MachineTemplate(provider="ssh"), max_machines=1)
     )
-    b.scheduler.add_machine("host", "owned")
+    b.join("host")
     job = Job(command="train", max_hours=1, max_usd=Decimal(1))
     (first,) = b.scheduler.launch(job, "host", rent="unstored")
     (second,) = b.scheduler.queue(job, "host", rent="unstored")
@@ -249,7 +249,7 @@ def test_missing_autorun_setup_does_not_exclude_an_owned_host(tmp_path: Path) ->
 
 
 def test_unreported_start_intent_prevents_retry_after_machine_loss(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     (run,) = b.scheduler.launch(Job(command="train", max_hours=1, max_usd=Decimal(1)), rent="l4")
     held = b.scheduler.attempts(run)[0].session
     observe = b.service.observe

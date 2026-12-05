@@ -15,9 +15,9 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
-from etude.launch.database import Database, launcher_file, upgrade
+import psycopg
+
 from etude.launch.errors import Refused
 from etude.launch.executor import ProviderService
 from etude.launch.logs import snapshot_stream
@@ -26,10 +26,12 @@ from etude.launch.records import (
     GPU,
     Image,
     LogStream,
+    Machine,
     MachineTemplate,
     Offer,
     OnDemand,
     Output,
+    Pool,
     Provider,
     Session,
     Storage,
@@ -38,6 +40,8 @@ from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import Observation, Packet, Progress, Work
 from etude.push import ServerGrantTarget
 from etude.records import Outcome
+from etude.server.control import PostgresLauncherStore
+from tests.postgres import fresh_database
 
 L4 = MachineTemplate(
     provider="fake",
@@ -326,16 +330,26 @@ class Bench:
     clock: Clock
     service: FakeService
     scheduler: Scheduler
-    store: Database
+    store: PostgresLauncherStore
+    url: str
 
     def run(self, seconds: float) -> None:
         """Let time pass and let the launcher look once."""
         self.clock.advance(seconds)
         self.scheduler.tick()
 
+    def join(
+        self,
+        name: str,
+        pool: str | None = None,
+        *,
+        cost_usd: Decimal = Decimal(0),
+        expires_at: datetime | None = None,
+    ) -> None:
+        join(self.store, name, pool, cost_usd=cost_usd, expires_at=expires_at)
+
 
 def bench(
-    tmp_path: Path,
     *,
     max_machines: int = 4,
     usd_per_hour: str = "0.59",
@@ -345,7 +359,8 @@ def bench(
 ) -> Bench:
     clock = Clock()
     service = FakeService(clock, usd_per_hour)
-    store = open_database(launcher_file(tmp_path))
+    url = fresh_database()
+    store = open_store(url)
     free = FakeService(clock, "0")
     scheduler = Scheduler(
         store,
@@ -355,7 +370,7 @@ def bench(
                 Safeguards(reservation_hours=reservation_hours),
                 startup_seconds=startup_seconds,
             ),
-            "ssh": lambda held: free,
+            "joined": lambda held: free,
         },
         clock=clock,
         sleep=clock.advance,
@@ -365,20 +380,33 @@ def bench(
     )
     scheduler.set_provider(Provider(name="fake", kind="runpod", registry="", storage="test"))
     scheduler.add_ondemand(OnDemand(name="l4", template=L4, max_machines=max_machines, slots=slots))
-    return Bench(clock, service, scheduler, store)
+    return Bench(clock, service, scheduler, store, url)
 
 
-def open_database(path: Path) -> Database:
-    """Initialize a controlled empty fixture explicitly; existing files only validate."""
-    if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(dir=path.parent) as temporary:
-            home = Path(temporary)
-            upgrade(home, development=True)
-            store = Database(launcher_file(home))
-            # Most scheduler fixtures declare their own inventory.
-            store._db.execute("DELETE FROM machines WHERE name='local'")
-            store._db.execute("DELETE FROM pools WHERE name='local'")
-            store.close()
-            launcher_file(home).replace(path)
-    return Database(path)
+def open_store(url: str | None = None) -> PostgresLauncherStore:
+    """The launcher store over `url`, or over a fresh empty database."""
+    return PostgresLauncherStore(
+        psycopg.connect(url or fresh_database(), autocommit=True), owner="fixture"
+    )
+
+
+def join(
+    store: PostgresLauncherStore,
+    name: str,
+    pool: str | None = None,
+    *,
+    cost_usd: Decimal = Decimal(0),
+    expires_at: datetime | None = None,
+) -> None:
+    """Enroll a machine as `etude machine join` would and heartbeat once, just now.
+
+    Without a pool, the machine gets a pool of its own name.
+    """
+    if pool is None:
+        store.add_pool(Pool(name=name))
+    store.add_machine(
+        Machine(
+            name=name, pool=pool or name, kind="joined", cost_usd=cost_usd, expires_at=expires_at
+        )
+    )
+    store._db.execute("UPDATE machines SET seen_at=now() WHERE name=%s", (name,))

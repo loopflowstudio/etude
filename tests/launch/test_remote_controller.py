@@ -59,7 +59,7 @@ class RemoteLauncher:
 
 @pytest.fixture
 def remote_launcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RemoteLauncher:
-    remote = RemoteLauncher(backend=bench(tmp_path / "backend", slots=4), local=tmp_path / "client")
+    remote = RemoteLauncher(backend=bench(slots=4), local=tmp_path / "client")
 
     def exchange(
         address: str, argv: Sequence[str], **options: object
@@ -886,7 +886,7 @@ def test_server_loop_backs_off_while_steady_and_resets_on_change(
 ) -> None:
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
     (tmp_path / "home").mkdir()
-    b = bench(tmp_path)
+    b = bench()
     assert not hasattr(b.scheduler, "pace_state")
     sleeps: list[float] = []
 
@@ -914,7 +914,7 @@ def test_controller_loop_bills_at_most_once_an_hour(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
-    b = bench(tmp_path)
+    b = bench()
     b.scheduler.rent("l4", hours=4)
     start = b.clock()
     gaps = iter((3599, 1))

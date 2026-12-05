@@ -17,7 +17,6 @@ import pytest
 
 from etude.aws import Keys
 from etude.errors import LauncherError
-from etude.launch.database import launcher_file
 from etude.launch.errors import ProviderRejected, ProviderUnavailable, Refused
 from etude.launch.listing import show_machines
 from etude.launch.provisioner.machines import MachineRequest
@@ -29,7 +28,7 @@ from etude.launch.records import Provider as Account
 from etude.s3 import Bucket
 from etude.transport import HTTPReply
 from tests.launch.counting import Counting, Counts
-from tests.launch.fake import bench, claimed_session, open_database
+from tests.launch.fake import bench, claimed_session, open_store
 from tests.launch.test_runpod_machines import RunPod, Storage, signed_url_expiry
 
 POD = {
@@ -286,7 +285,7 @@ def test_runpod_billing_reads_no_receipt_and_stops_at_an_interior_gap(tmp_path: 
     retained = claimed_session("session", "abc123", at)
     first = at.replace(hour=13, minute=0)
     now = first + timedelta(hours=12)  # An old gap is still open without a recorded end.
-    with closing(open_database(launcher_file(tmp_path))) as store:
+    with closing(open_store()) as store:
         counted = Counting(store)
         machines = _billing_machines(counted, _ledger("abc123", first, first + timedelta(hours=2)))
         bill = machines.bill(retained, now)
@@ -313,7 +312,7 @@ def test_deleted_runpod_bill_settles_and_stops_polling(
     poll_hours: tuple[int, ...],
     through_hour: int,
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     with closing(b.store):
         day = b.clock().replace(hour=0)
         b.clock.now = day.replace(hour=10, minute=30)
@@ -363,7 +362,7 @@ def test_stock_create_counts_package_reuse_without_waiting_for_ssh(
             "POST pods": (200, POD),
         }
     )
-    counting = Counting(open_database(launcher_file(tmp_path)))
+    counting = Counting(open_store())
     bucket = Bucket(
         "journal",
         "us-west-2",
@@ -450,7 +449,7 @@ def test_unreadable_inventory_facts_do_not_block_owned_pod_deletion(
         "foreign": {"id": "foreign", "name": "another-session"},
         "abc123": {"id": "abc123", "name": "etude-7f3a", "createdAt": "invalid"},
     }
-    counts = Counting(open_database(launcher_file(tmp_path)))
+    counts = Counting(open_store())
     machines = RunPodMachines(
         Account(name="runpod", kind="runpod", registry="", storage="west"),
         MachineTemplate(provider="runpod", gpu="NVIDIA L4"),
@@ -502,7 +501,7 @@ def test_one_cpu_rental_quotes_creates_and_deletes_with_pinned_provider_calls(
             "DELETE pods/abc123": (200, None),
         }
     )
-    counting = Counting(open_database(launcher_file(tmp_path)))
+    counting = Counting(open_store())
     bucket = Bucket(
         "journal",
         "us-west-2",

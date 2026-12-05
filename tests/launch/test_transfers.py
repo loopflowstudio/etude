@@ -31,7 +31,6 @@ from etude.cache import Artifact, Cache, Content, Fetched
 from etude.deadline import limit_time, remaining
 from etude.errors import LauncherError
 from etude.launch import client
-from etude.launch.database import launcher_file
 from etude.launch.logging import log_to
 from etude.launch.provisioner.providers import bootstrap
 from etude.launch.records import Output, Storage
@@ -64,7 +63,7 @@ from etude.storage import S3Storage
 from etude.storage_timeout import StorageUnavailable, socket_timeout
 from etude.transport import HTTPReply, attribute, observe, send_http
 from tests.launch.counting import Counting, Counts, query_plan
-from tests.launch.fake import bench, open_database
+from tests.launch.fake import bench, open_store
 from tests.run.storage import MemoryBucket
 
 
@@ -526,7 +525,7 @@ def test_runtime_bootstrap_failure_reaches_retained_session_usage(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     (run,) = b.scheduler.launch(Job(command="true", max_hours=1, max_usd=Decimal(1)), rent="l4")
     session = b.scheduler.attempts(run)[0].session
     monkeypatch.setattr("shutil.which", lambda name: None)
@@ -554,7 +553,7 @@ def test_completed_workload_before_and_after(
     http: HTTP, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Real transport and publication; only provisioning and job execution are fake.
-    b = bench(tmp_path, max_machines=1)
+    b = bench(max_machines=1)
     b.scheduler.rent("l4", 1)
     runs = b.scheduler.queue(
         Job(command="true", max_hours=0.25, max_usd=Decimal(1)).runs(1, 2), rent="l4"
@@ -778,7 +777,7 @@ def test_completed_workload_before_and_after(
     # Delete the simulated worker and reopen the database: reports need only
     # retained evidence, with no provider/SSH/git/artifact effects.
     b.service.sessions.clear()
-    store = open_database(launcher_file(tmp_path))
+    store = open_store()
     counting = Counting(store, b.service)
     restored = Scheduler(store, {})
     requests_before = http.requests
@@ -801,7 +800,7 @@ def test_the_launcher_fetches_a_multipart_output_and_retains_each_part(
     # The launcher a command opens, with its own bucket send and database; only
     # provisioning, job execution and the bucket's host are fixtures.
     monkeypatch.setattr(downloads, "PART_BYTES", 16)
-    b = bench(tmp_path)
+    b = bench()
     b.scheduler.rent("l4", 1)
     (run,) = b.scheduler.queue(Job(command="true", max_hours=0.25, max_usd=Decimal(1)), rent="l4")
     b.scheduler.tick()
@@ -1238,7 +1237,7 @@ def test_unchanged_inbox_polls_leave_no_log_lines_or_usage(http: HTTP, tmp_path:
 
 
 def test_polling_a_session_reads_each_version_of_its_files_once(http: HTTP, tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     (run,) = b.scheduler.launch(Job(command="true", max_hours=1, max_usd=Decimal(1)), rent="l4")
     attempt = b.scheduler.attempts(run)[0]
     b.scheduler.tick()
@@ -1492,7 +1491,7 @@ def test_storage_socket_allowance_scales_whole_body_uploads(
 
 
 def test_status_delivery_age_uses_only_retained_successful_writes(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     (run,) = b.scheduler.queue(Job(command="train", max_hours=1, max_usd=Decimal(1)), rent="l4")
     b.scheduler.tick()
     attempt = b.scheduler.attempts(run)[0]

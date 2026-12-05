@@ -11,7 +11,7 @@ import pytest
 from etude.cli import main
 from etude.errors import LauncherError
 from etude.launch.client import launch, queue, wait
-from etude.launch.database import launcher_file, upgrade
+from etude.launch.database import upgrade
 from etude.launch.errors import LaunchError, Refused
 from etude.launch.records import Offer, OnDemand, Pool, Stale
 from etude.launch.scheduler.loop import Scheduler
@@ -23,7 +23,7 @@ from etude.spec import Job, RunRequest, Until
 from etude.storage import DirectoryStorage
 from etude.train.records import ParentRun
 from tests.experiments import authored
-from tests.launch.fake import L4, bench, open_database
+from tests.launch.fake import L4, bench, open_store
 from tests.train.tracking import open_run
 
 
@@ -32,23 +32,21 @@ def job() -> Job:
 
 
 def test_queue_grows_after_restart(tmp_path: Path) -> None:
-    b = bench(tmp_path, max_machines=0)
+    b = bench(max_machines=0)
     (run,) = b.scheduler.queue(job(), rent="l4")
     b.scheduler.tick()
     assert b.scheduler.read(run).phase == "queued"
     # Previously queued rows keep their metadata but gain the corrected scheduling behavior.
     b.store._db.execute("UPDATE runs SET queued=1 WHERE id=?", (run,))
     b.scheduler.set_ondemand_max("l4", 1)
-    reopened = Scheduler(
-        open_database(launcher_file(tmp_path)), {"runpod": lambda held: b.service}, b.clock
-    )
+    reopened = Scheduler(open_store(), {"runpod": lambda held: b.service}, b.clock)
     reopened.tick()
     assert reopened.read(run).phase == "setting_up"
     assert b.service.creates == 1
 
 
 def test_queue_needs_no_capacity(tmp_path: Path) -> None:
-    b = bench(tmp_path, max_machines=0)
+    b = bench(max_machines=0)
     b.scheduler.add_pool(Pool(name="empty"))
     (one,) = b.scheduler.queue(job(), "empty")
     b.scheduler.tick()
@@ -59,7 +57,7 @@ def test_queue_needs_no_capacity(tmp_path: Path) -> None:
 
 
 def test_rented_machine_takes_queued_runs_and_never_replaces_it(tmp_path: Path) -> None:
-    b = bench(tmp_path, max_machines=1)
+    b = bench(max_machines=1)
     machine = b.scheduler.rent("l4", hours=3)
     ids = b.scheduler.queue(job().runs(1, 2), rent="l4")
     b.scheduler.tick()
@@ -75,7 +73,7 @@ def test_rented_machine_takes_queued_runs_and_never_replaces_it(tmp_path: Path) 
 
 
 def test_queue_retry_replaces_lost_capacity(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.scheduler.rent("l4", hours=2)
     (run,) = b.scheduler.queue(job(), rent="l4")
     b.scheduler.tick()
@@ -88,8 +86,8 @@ def test_queue_retry_replaces_lost_capacity(tmp_path: Path) -> None:
 
 
 def test_queue_uses_an_added_machine(tmp_path: Path) -> None:
-    b = bench(tmp_path)
-    b.scheduler.add_machine("owned", "host")
+    b = bench()
+    b.join("owned")
     (run,) = b.scheduler.queue(job(), "owned", rent="l4")
     b.scheduler.tick()
     assert b.scheduler.read(run).machine == "owned"
@@ -105,7 +103,7 @@ def test_cli_queue_records_the_choice(
     capsys: pytest.CaptureFixture[str],
     several: bool,
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     monkeypatch.setattr(import_module("etude.launch.cli"), "default", lambda: b.scheduler)
     monkeypatch.setattr(import_module("etude.launch.client"), "default", lambda: b.scheduler)
     monkeypatch.setattr(
@@ -159,7 +157,7 @@ def test_public_queue_functions_run_locally(
 
 
 def test_tick_moves_an_older_queue_retry(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.service.refuse = 1
     (earlier,) = b.scheduler.queue(job(), rent="l4")
     b.scheduler.tick()
@@ -175,7 +173,7 @@ def test_tick_moves_an_older_queue_retry(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("reason", ["limit", "owned", "price", "job", "provider"])
 def test_launch_refuses_without_recording(tmp_path: Path, reason: str) -> None:
-    b = bench(tmp_path, max_machines=0 if reason == "limit" else 1)
+    b = bench(max_machines=0 if reason == "limit" else 1)
     pool: str | None = None
     rent: str | None = "l4"
     selected = job()
@@ -208,14 +206,14 @@ def test_launch_refuses_without_recording(tmp_path: Path, reason: str) -> None:
 
 
 def test_launch_checks_only_first_parallel_runs_and_queue_drains(tmp_path: Path) -> None:
-    b = bench(tmp_path, max_machines=1)
+    b = bench(max_machines=1)
     ids = b.scheduler.launch(job().runs(*range(6)), rent="l4")
     assert all(s.outcome == "succeeded" for s in b.scheduler.wait(*ids, every=601))
     assert b.service.creates == 1
 
 
 def test_launch_cannot_count_one_machine_twice(tmp_path: Path) -> None:
-    b = bench(tmp_path, max_machines=1)
+    b = bench(max_machines=1)
     ids = b.scheduler.launch(job().runs(1, 2), rent="l4")
     assert b.scheduler.read(ids[0]).machine is not None
     assert b.scheduler.read(ids[1]).phase == "queued"
@@ -229,7 +227,7 @@ def test_cli_continue_waits_without_capacity(
     capsys: pytest.CaptureFixture[str],
     named_source: bool,
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     monkeypatch.setattr(import_module("etude.launch.cli"), "default", lambda: b.scheduler)
     monkeypatch.setattr(import_module("etude.launch.client"), "default", lambda: b.scheduler)
     monkeypatch.setattr(import_module("etude.launch.client"), "_client", lambda: b.scheduler)
@@ -287,7 +285,7 @@ def test_cli_continue_waits_without_capacity(
 
 
 def test_launch_refusal_records_no_run(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.service.refuse = 1
     with pytest.raises(LauncherError, match="provider refused"):
         b.scheduler.launch(job(), rent="l4")
@@ -298,7 +296,7 @@ def test_launch_refusal_records_no_run(tmp_path: Path) -> None:
 
 
 def test_queue_never_calls_provider(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
 
     def unavailable() -> Offer:
         pytest.fail("queue contacted the provider")
@@ -314,7 +312,7 @@ def test_partial_launch_distinguishes_refusal_from_unknown_create(
     tmp_path: Path,
     lost_reply: bool,
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     create = b.service.create
     calls = 0
 
@@ -352,9 +350,9 @@ def test_partial_launch_distinguishes_refusal_from_unknown_create(
 
 
 def test_launch_lock_fences_rivals_and_keeps_other_pools_working(tmp_path: Path) -> None:
-    b = bench(tmp_path, max_machines=1)
-    b.scheduler.add_machine("shed", "owned")
-    other = Scheduler(open_database(launcher_file(tmp_path)), b.scheduler._services, b.clock)
+    b = bench(max_machines=1)
+    b.join("shed")
+    other = Scheduler(open_store(), b.scheduler._services, b.clock)
     create = b.service.create
     queued: list[str] = []
 
@@ -379,8 +377,8 @@ def test_launch_lock_fences_rivals_and_keeps_other_pools_working(tmp_path: Path)
 
 
 def test_expired_launch_cannot_commit_and_orphan_is_cleaned(tmp_path: Path) -> None:
-    b = bench(tmp_path)
-    other = Scheduler(open_database(launcher_file(tmp_path)), b.scheduler._services, b.clock)
+    b = bench()
+    other = Scheduler(open_store(), b.scheduler._services, b.clock)
     create = b.service.create
 
     def delayed(packet: Packet, server_grants: dict[str, ServerGrantTarget] | None = None) -> str:
@@ -406,9 +404,9 @@ def test_expired_launch_cannot_commit_and_orphan_is_cleaned(tmp_path: Path) -> N
 
 
 def test_launch_uses_claimed_added_and_rented_machines(tmp_path: Path) -> None:
-    b = bench(tmp_path, max_machines=1)
+    b = bench(max_machines=1)
     reserved = b.scheduler.rent("l4", 2)
-    b.scheduler.add_machine("owned", "host")
+    b.join("owned")
     ids = b.scheduler.launch(job().runs(1, 2), "owned", rent="l4")
     assert b.scheduler.read(ids[0]).machine == reserved
     assert b.scheduler.read(ids[1]).machine == "owned"
@@ -417,7 +415,7 @@ def test_launch_uses_claimed_added_and_rented_machines(tmp_path: Path) -> None:
 
 
 def test_launch_confirms_first_wave_before_delivering_any_work(tmp_path: Path) -> None:
-    b = bench(tmp_path, max_machines=2)
+    b = bench(max_machines=2)
     add = b.service.add
 
     def delivered(
@@ -446,7 +444,7 @@ def test_launch_confirms_first_wave_before_delivering_any_work(tmp_path: Path) -
 def test_machines_lists_rented_windows_and_terminate_takes_the_machine_name(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     monkeypatch.setattr(import_module("etude.launch.cli"), "default", lambda: b.scheduler)
     monkeypatch.setattr(import_module("etude.launch.client"), "default", lambda: b.scheduler)
     monkeypatch.setattr(
@@ -472,7 +470,7 @@ def test_machines_lists_rented_windows_and_terminate_takes_the_machine_name(
 def test_seeded_jobs_expand_equally_for_file_and_python_clients(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, queued: bool, listed: bool
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     monkeypatch.setattr(import_module("etude.launch.client"), "_client", lambda: b.scheduler)
     file = tmp_path / "chosen.py"
     file.write_text(
@@ -505,7 +503,7 @@ def training_jobs() -> Job:
 def test_singular_python_clients_use_the_jobs_declared_seed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, queued: bool
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     monkeypatch.setattr(import_module("etude.launch.client"), "_client", lambda: b.scheduler)
     submit = queue if queued else launch
     (identity,) = submit(
@@ -516,7 +514,7 @@ def test_singular_python_clients_use_the_jobs_declared_seed(
 
 
 def test_launch_queues_an_unplaceable_first_run_and_places_a_later_one(tmp_path: Path) -> None:
-    b = bench(tmp_path, max_machines=1)
+    b = bench(max_machines=1)
     expensive = job().model_copy(update={"max_usd": Decimal("0.01")})
     ids = b.scheduler.launch(
         [RunRequest(id="too-small", job=expensive), RunRequest(id="fits", job=job())], rent="l4"

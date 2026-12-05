@@ -12,7 +12,6 @@ from typing import Self
 import pytest
 from pydantic import ValidationError
 
-from etude.launch.database import launcher_file
 from etude.launch.environment import install, startup_timeout
 from etude.launch.errors import LaunchError
 from etude.launch.logging import Console
@@ -23,7 +22,7 @@ from etude.launch.records import Pool
 from etude.launch.schemas import Observation, Packet
 from etude.launch.ssh import SSH, LogsRequest, SessionRequest, StartRequest
 from etude.spec import Job
-from tests.launch.fake import bench, open_database
+from tests.launch.fake import bench, open_store
 from tests.launch.test_runpod_machines import cloud
 
 
@@ -31,7 +30,7 @@ from tests.launch.test_runpod_machines import cloud
 def test_startup_policy_survives_restart_and_ondemand_changes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seconds: float | None
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.scheduler.set_startup("l4", seconds)
     monkeypatch.setattr(b.service, "started", lambda session: False)
     monkeypatch.setattr(b.service, "observe", lambda session: Observation(alive=True, progress=()))
@@ -42,7 +41,7 @@ def test_startup_policy_survives_restart_and_ondemand_changes(
     expected = None if seconds is None else b.clock() + timedelta(seconds=seconds)
     assert session.startup_deadline == expected
     b.scheduler.set_startup("l4", 1)
-    reopened = open_database(launcher_file(tmp_path))
+    reopened = open_store()
     assert reopened.session(session.id).startup_deadline == expected
     assert reopened.ondemand("l4").startup_seconds == 1
     b.run((seconds or 600) - 1)

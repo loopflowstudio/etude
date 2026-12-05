@@ -10,14 +10,13 @@ from pathlib import Path
 import pytest
 
 from etude.errors import LauncherError
-from etude.launch.database import launcher_file
 from etude.launch.executor import local as local_service
 from etude.launch.listing import show_quote
 from etude.launch.records import Machine, Pool
 from etude.launch.scheduler.loop import Scheduler
 from etude.spec import Job, RunRequest
 from tests.launch.counting import Counting, Counts
-from tests.launch.fake import bench, open_database, output_bytes
+from tests.launch.fake import bench, open_store, output_bytes
 
 JOB = Job(command="train", max_hours=1, max_usd=Decimal(1))
 UNFUNDED = r"max_usd .* does not cover the requested rental at \$"
@@ -28,7 +27,7 @@ def _hours_usd(seconds: int, price: str = "0.59") -> Decimal:
 
 
 def test_a_machine_takes_waiting_runs_up_to_its_slots(tmp_path: Path) -> None:
-    b = bench(tmp_path, max_machines=2, slots=2)
+    b = bench(max_machines=2, slots=2)
     runs = [
         b.scheduler.queue(JOB.model_copy(update={"name": f"r{i}"}), rent="l4")[0] for i in range(3)
     ]
@@ -50,7 +49,7 @@ def test_a_machine_takes_waiting_runs_up_to_its_slots(tmp_path: Path) -> None:
 def test_shared_dollar_only_runs_fund_one_rental_together(
     tmp_path: Path, queued: bool, kept: bool
 ) -> None:
-    b = bench(tmp_path, max_machines=2, slots=2, usd_per_hour="2")
+    b = bench(max_machines=2, slots=2, usd_per_hour="2")
     b.scheduler.set_startup("l4", 900)
     b.service.seconds = 11 * 3600
     machine = b.scheduler.rent("l4", hours=24) if kept else None
@@ -82,7 +81,7 @@ def test_shared_dollar_only_runs_fund_one_rental_together(
 def test_shared_dollar_only_runs_fund_different_durations(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    b = bench(tmp_path, slots=2, usd_per_hour="2")
+    b = bench(slots=2, usd_per_hour="2")
     b.service.seconds = 8 * 3600
     short = Job(command="train", max_usd=Decimal(4))
     long = Job(command="train", max_usd=Decimal(10))
@@ -107,7 +106,7 @@ def test_shared_dollar_only_runs_fund_different_durations(
 
 
 def test_shared_dollar_only_runs_fund_a_whole_reservation(tmp_path: Path) -> None:
-    b = bench(tmp_path, slots=2, usd_per_hour="2", startup_seconds=1800, reservation_hours=1)
+    b = bench(slots=2, usd_per_hour="2", startup_seconds=1800, reservation_hours=1)
     job = Job(command="train", max_usd=Decimal("1.50"))
     quote = b.scheduler.quote(job.runs(1, 2), rent="l4")
     assert [(q.funded_seconds, q.max_usd) for q in quote.machines] == [(3600, Decimal(1))] * 2
@@ -118,7 +117,7 @@ def test_shared_dollar_only_runs_fund_a_whole_reservation(tmp_path: Path) -> Non
 
 
 def test_dollar_only_run_shares_a_timed_peers_rounded_reservation(tmp_path: Path) -> None:
-    b = bench(tmp_path, slots=2, usd_per_hour="2", startup_seconds=900, reservation_hours=1)
+    b = bench(slots=2, usd_per_hour="2", startup_seconds=900, reservation_hours=1)
     timed = Job(command="train", max_hours=1, max_usd=Decimal(3))
     dollar_only = Job(command="train", max_usd=Decimal("1.60"))
     requests = [*timed.runs(1), *dollar_only.runs(2)]
@@ -133,7 +132,7 @@ def test_dollar_only_run_shares_a_timed_peers_rounded_reservation(tmp_path: Path
 
 
 def test_dollar_only_queue_fills_a_cancelled_runs_slot_at_its_share(tmp_path: Path) -> None:
-    b = bench(tmp_path, max_machines=1, slots=2, usd_per_hour="2")
+    b = bench(max_machines=1, slots=2, usd_per_hour="2")
     b.service.seconds = 25 * 3600
     job = Job(command="train", max_usd=Decimal(10))
     first, peer, waiting = b.scheduler.launch(job.runs(1, 2, 3), rent="l4")
@@ -161,7 +160,7 @@ def test_dollar_only_queue_fills_a_cancelled_runs_slot_at_its_share(tmp_path: Pa
 
 
 def test_dollar_only_attempt_retries_in_place_after_a_later_join(tmp_path: Path) -> None:
-    b = bench(tmp_path, slots=2, usd_per_hour="2")
+    b = bench(slots=2, usd_per_hour="2")
     b.service.seconds = 25 * 3600
     machine = b.scheduler.rent("l4", hours=24)
     job = Job(command="train", max_usd=Decimal(10))
@@ -187,7 +186,7 @@ def test_dollar_only_attempt_retries_in_place_after_a_later_join(tmp_path: Path)
 
 
 def test_waiting_timed_run_extends_a_dollar_only_rental_by_its_hours(tmp_path: Path) -> None:
-    b = bench(tmp_path, max_machines=1, usd_per_hour="2")
+    b = bench(max_machines=1, usd_per_hour="2")
     b.scheduler.set_startup("l4", 900)
     first = Job(command="train", max_usd=Decimal(4))
     waiting = Job(command="train", max_hours=1, max_usd=Decimal(20))
@@ -203,7 +202,7 @@ def test_waiting_timed_run_extends_a_dollar_only_rental_by_its_hours(tmp_path: P
 
 
 def test_dollar_only_stop_is_terminal_below_a_full_reservation(tmp_path: Path) -> None:
-    b = bench(tmp_path, usd_per_hour="1.52", startup_seconds=1800, reservation_hours=1)
+    b = bench(usd_per_hour="1.52", startup_seconds=1800, reservation_hours=1)
     b.service.seconds = 2 * 3600
     (run,) = b.scheduler.queue(Job(command="train", max_usd=Decimal("2.00")), rent="l4")
     b.scheduler.tick()
@@ -216,7 +215,7 @@ def test_dollar_only_stop_is_terminal_below_a_full_reservation(tmp_path: Path) -
 
 
 def test_dollar_only_retry_refusal_names_the_remaining_budget(tmp_path: Path) -> None:
-    b = bench(tmp_path, usd_per_hour="2", startup_seconds=1800, reservation_hours=1)
+    b = bench(usd_per_hour="2", startup_seconds=1800, reservation_hours=1)
     b.service.seconds = 3600
     (run,) = b.scheduler.launch(Job(command="train", max_usd=Decimal("2.50")), rent="l4")
     (attempt,) = b.scheduler.attempts(run)
@@ -231,7 +230,7 @@ def test_dollar_only_retry_refusal_names_the_remaining_budget(tmp_path: Path) ->
 
 
 def test_a_full_machine_leaves_runs_waiting_and_takes_them_as_slots_free(tmp_path: Path) -> None:
-    b = bench(tmp_path, max_machines=1, slots=2)
+    b = bench(max_machines=1, slots=2)
     machine = b.scheduler.rent("l4", 3)
     runs = [b.scheduler.queue(JOB, rent="l4")[0] for _ in range(3)]
     b.scheduler.tick()
@@ -245,7 +244,7 @@ def test_a_full_machine_leaves_runs_waiting_and_takes_them_as_slots_free(tmp_pat
 
 
 def test_runs_sharing_a_machine_split_its_cost_and_cancel_independently(tmp_path: Path) -> None:
-    b = bench(tmp_path, max_machines=1, slots=3)
+    b = bench(max_machines=1, slots=3)
     early, first, second = (b.scheduler.queue(JOB, rent="l4")[0] for _ in range(3))
     b.scheduler.tick()
     b.scheduler.cancel(early)  # cancelled before starting
@@ -267,7 +266,7 @@ def test_runs_sharing_a_machine_split_its_cost_and_cancel_independently(tmp_path
 
 
 def test_finished_places_never_pay_for_the_next_batch(tmp_path: Path) -> None:
-    b = bench(tmp_path, max_machines=1, slots=2, usd_per_hour="0.60")
+    b = bench(max_machines=1, slots=2, usd_per_hour="0.60")
     machine = b.scheduler.rent("l4", 3)
     first, second, later = (b.scheduler.queue(JOB, rent="l4")[0] for _ in range(3))
     b.scheduler.tick()
@@ -280,7 +279,7 @@ def test_finished_places_never_pay_for_the_next_batch(tmp_path: Path) -> None:
 
 
 def test_a_retry_on_the_same_machine_holds_one_share(tmp_path: Path) -> None:
-    b = bench(tmp_path, max_machines=1, slots=2, usd_per_hour="0.60")
+    b = bench(max_machines=1, slots=2, usd_per_hour="0.60")
     machine = b.scheduler.rent("l4", 3)
     (first,) = b.scheduler.queue(JOB, rent="l4")
     b.scheduler.tick()
@@ -300,7 +299,7 @@ def test_a_retry_on_the_same_machine_holds_one_share(tmp_path: Path) -> None:
 
 
 def test_each_run_on_a_shared_machine_publishes_its_own_outputs(tmp_path: Path) -> None:
-    b = bench(tmp_path, max_machines=1, slots=2)
+    b = bench(max_machines=1, slots=2)
     runs = [b.scheduler.queue(JOB, rent="l4")[0] for _ in range(2)]
     b.scheduler.tick()
     b.run(601)
@@ -312,7 +311,7 @@ def test_each_run_on_a_shared_machine_publishes_its_own_outputs(tmp_path: Path) 
 
 
 def test_quote_shows_runs_sharing_one_rental(tmp_path: Path) -> None:
-    b = bench(tmp_path, max_machines=2, slots=2)
+    b = bench(max_machines=2, slots=2)
     job = JOB.model_copy(update={"experiment": "trial", "name": "baseline", "seeds": (1, 2, 3)})
     quote = b.scheduler.quote(job.runs(), rent="l4")
     assert [(q.run, q.alongside) for q in quote.machines] == [
@@ -327,7 +326,7 @@ def test_quote_shows_runs_sharing_one_rental(tmp_path: Path) -> None:
 
 
 def test_launch_places_a_cohort_on_one_machine_when_its_slots_hold_it(tmp_path: Path) -> None:
-    b = bench(tmp_path, max_machines=1, slots=2)
+    b = bench(max_machines=1, slots=2)
     runs = b.scheduler.launch(JOB.runs(1, 2), rent="l4")
     assert len({b.scheduler.read(r).machine for r in runs}) == 1
     b.run(601)
@@ -336,7 +335,7 @@ def test_launch_places_a_cohort_on_one_machine_when_its_slots_hold_it(tmp_path: 
 
 
 def test_one_slot_keeps_running_runs_in_turn(tmp_path: Path) -> None:
-    b = bench(tmp_path, max_machines=1)
+    b = bench(max_machines=1)
     machine = b.scheduler.rent("l4", 3)
     runs = [b.scheduler.queue(JOB, rent="l4")[0] for _ in range(2)]
     b.scheduler.tick()
@@ -359,7 +358,7 @@ def test_a_real_worker_runs_two_slots_at_once_with_their_own_outputs(tmp_path: P
     meet = tmp_path / "meet"
     meet.mkdir()
     service = local_service(tmp_path / "sessions")
-    scheduler = Scheduler(open_database(launcher_file(tmp_path)), {"local": lambda held: service})
+    scheduler = Scheduler(open_store(), {"local": lambda held: service})
     scheduler.add_pool(Pool(name="local", slots=2))
     scheduler._store.add_machine(Machine(name="local", pool="local", kind="local"))
     job = Job(command=RENDEZVOUS.format(meet=meet), max_hours=0.1)
@@ -377,7 +376,7 @@ def test_a_real_worker_runs_two_slots_at_once_with_their_own_outputs(tmp_path: P
 
 @pytest.mark.parametrize("seeds", [1, 3, 4])
 def test_strict_rental_funds_only_the_seeds_placed(tmp_path: Path, seeds: int) -> None:
-    b = bench(tmp_path, slots=3, max_machines=2, usd_per_hour="0.69")
+    b = bench(slots=3, max_machines=2, usd_per_hour="0.69")
     requests = JOB.model_copy(update={"max_usd": Decimal("0.23")}).runs(*range(seeds))
     if seeds == 1:
         with pytest.raises(LauncherError, match=UNFUNDED):
@@ -432,7 +431,7 @@ def test_group_includes_startup_reserve_and_provider_rounding(
 
 
 def test_joining_a_manual_rental_prices_the_peer_time_remaining(tmp_path: Path) -> None:
-    b = bench(tmp_path, slots=3, max_machines=1, usd_per_hour="0.60")
+    b = bench(slots=3, max_machines=1, usd_per_hour="0.60")
     machine = b.scheduler.rent("l4", 2)
     # For the first half hour all three share; the newcomer funds its last half hour alone.
     b.scheduler.launch(JOB.model_copy(update={"max_hours": 0.5}).runs(1, 2), rent="l4")
@@ -449,7 +448,7 @@ def test_joining_a_manual_rental_prices_the_peer_time_remaining(tmp_path: Path) 
 
 @pytest.mark.parametrize(("rate", "window"), [("0.60", 4200), ("0.69", 4121.739130)])
 def test_waiting_run_funds_only_the_extension(tmp_path: Path, rate: str, window: float) -> None:
-    b = bench(tmp_path, max_machines=1, usd_per_hour=rate)
+    b = bench(max_machines=1, usd_per_hour=rate)
     waiting = JOB.model_copy(update={"max_usd": Decimal("0.10")})
     requests = [*JOB.runs(1), *waiting.runs(2)]
     quote = b.scheduler.quote(requests, rent="l4")
@@ -462,7 +461,7 @@ def test_waiting_run_funds_only_the_extension(tmp_path: Path, rate: str, window:
 
 
 def test_unfunded_place_is_replaced_before_another_offer(tmp_path: Path) -> None:
-    b = bench(tmp_path, slots=3, max_machines=1, usd_per_hour="0.69")
+    b = bench(slots=3, max_machines=1, usd_per_hour="0.69")
     poor = JOB.model_copy(update={"max_usd": Decimal("0.01")})
     funded = JOB.model_copy(update={"max_usd": Decimal("0.23")})
     runs = b.scheduler.launch([*poor.runs(0), *funded.runs(1, 2, 3)], rent="l4")
@@ -472,7 +471,7 @@ def test_unfunded_place_is_replaced_before_another_offer(tmp_path: Path) -> None
 
 
 def test_resume_reserves_its_unfinished_share_only_on_other_machines(tmp_path: Path) -> None:
-    b = bench(tmp_path, slots=2, max_machines=2, usd_per_hour="0.60")
+    b = bench(slots=2, max_machines=2, usd_per_hour="0.60")
     b.service.seconds = 3600
     job = JOB.model_copy(update={"experiment": "trial", "max_usd": Decimal("0.30")})
     run, peer = b.scheduler.launch(

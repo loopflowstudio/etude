@@ -119,7 +119,7 @@ def _show(
     if server := ServerClient.configured():
         found = server.runs(experiment, job=job, runs=named, done=done)
         show_runs(found.runs, origin=server.signer.origin if linked else None)
-        print(f"read at {found.observed_at:%Y-%m-%d %H:%M:%S} UTC")
+        print(f"read at {found.observed_at.astimezone(UTC):%Y-%m-%d %H:%M:%S} UTC")
         return
     origin = remote_controller.server_url() if linked else None
     show_runs(standing(experiment, job=job, runs=named, done=done), origin=origin)

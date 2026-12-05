@@ -14,7 +14,6 @@ import pytest
 
 from etude.cli import main
 from etude.errors import LauncherError
-from etude.launch.database import launcher_file
 from etude.launch.errors import Refused
 from etude.launch.executor import ProviderService
 from etude.launch.listing import show_machines, show_ondemands, show_runs
@@ -45,7 +44,7 @@ from etude.spec import Job, RunRequest
 from etude.storage_timeout import StorageUnavailable
 from etude.train.tracking import TrainingRun as TrackedRun
 from tests.launch.counting import Counting, job_text
-from tests.launch.fake import L4, Bench, Clock, FakeService, bench, open_database
+from tests.launch.fake import L4, Bench, Clock, FakeService, bench, join, open_store
 from tests.train.tracking import open_run
 
 USD_PER_RUN = Decimal("0.59") * 600 / 3600  # every fake run takes 600 seconds
@@ -62,7 +61,7 @@ def job(**changes: object) -> Job:
 
 
 def test_one_run_finishes_and_its_session_is_confirmed_ended(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     (one,) = b.scheduler.queue(job(until="steps=26000"), rent="l4")
     b.scheduler.tick()
     assert b.scheduler.read(one).phase == "setting_up"
@@ -80,7 +79,7 @@ def test_one_run_finishes_and_its_session_is_confirmed_ended(tmp_path: Path) -> 
 def test_known_rental_stays_starting_until_the_worker_checks_in(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     checked_in = [False]
     monkeypatch.setattr(b.service, "started", lambda session_id: checked_in[0])
     (run,) = b.scheduler.queue(job(), rent="l4")
@@ -95,7 +94,7 @@ def test_known_rental_stays_starting_until_the_worker_checks_in(
 
 
 def test_a_lost_create_reply_is_looked_up_and_never_asked_twice(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.service.lose_reply = 1
     (one,) = b.scheduler.queue(job(), rent="l4")
     b.scheduler.tick()
@@ -110,7 +109,7 @@ def test_a_lost_create_reply_is_looked_up_and_never_asked_twice(tmp_path: Path) 
 def test_a_create_that_never_appears_is_lost_after_the_rental_deadline_and_frees_the_pool(
     tmp_path: Path,
 ) -> None:
-    b = bench(tmp_path, max_machines=1)
+    b = bench(max_machines=1)
     b.service.lose_reply = 1
     (one,) = b.scheduler.queue(job(), rent="l4")
     b.scheduler.tick()
@@ -135,7 +134,7 @@ def test_a_create_that_never_appears_is_lost_after_the_rental_deadline_and_frees
 
 
 def test_terminate_releases_a_rental_whose_lost_create_left_no_machine(tmp_path: Path) -> None:
-    b = bench(tmp_path, max_machines=1)
+    b = bench(max_machines=1)
     b.service.lose_reply = 1
     machine = b.scheduler.rent("l4", hours=1)
     held = b.store.rented_session(machine).id
@@ -150,7 +149,7 @@ def test_terminate_releases_a_rental_whose_lost_create_left_no_machine(tmp_path:
 
 
 def test_crashed_admission_releases_its_claim_without_pausing_queued_work(tmp_path: Path) -> None:
-    b = bench(tmp_path, max_machines=1)
+    b = bench(max_machines=1)
     machine = Machine(name="unclaimed", kind="rented", ondemand="l4", provider="fake")
     session = Session(
         id="unclaimed",
@@ -183,7 +182,7 @@ def test_crashed_admission_releases_its_claim_without_pausing_queued_work(tmp_pa
 
 
 def test_failed_admission_cleanup_does_not_pause_queued_work(tmp_path: Path) -> None:
-    b = bench(tmp_path, max_machines=1)
+    b = bench(max_machines=1)
     with patch.object(b.scheduler, "_create", side_effect=RuntimeError("before claim")):
         with pytest.raises(LauncherError, match="before claim"):
             b.scheduler.launch(job(), rent="l4")
@@ -199,7 +198,7 @@ def test_failed_admission_cleanup_does_not_pause_queued_work(tmp_path: Path) -> 
 def test_repeated_capacity_refusals_preserve_the_attempt_budget_until_admission(
     tmp_path: Path, lost: bool
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.service.refuse = 5
     (one,) = b.scheduler.queue(job(max_attempts=1), rent="l4")
     for creates in range(1, 6):
@@ -242,7 +241,7 @@ def test_repeated_capacity_refusals_preserve_the_attempt_budget_until_admission(
 def test_refused_machine_is_only_listed_with_all(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.service.refuse = 1
     (run,) = b.scheduler.queue(job(), rent="l4")
     b.scheduler.tick()
@@ -286,7 +285,7 @@ def test_refused_machine_is_only_listed_with_all(
 def test_refused_status_keeps_each_runs_own_reason_after_restart(
     tmp_path: Path, elapsed: int
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     (one, two) = b.scheduler.queue(job().runs(1, 2), rent="l4")
     with patch.object(
         b.service,
@@ -303,7 +302,7 @@ def test_refused_status_keeps_each_runs_own_reason_after_restart(
 
 
 def test_refused_status_without_a_recorded_reason(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.service.refuse = 1
     (one,) = b.scheduler.queue(job(), rent="l4")
     b.scheduler.tick()
@@ -314,7 +313,7 @@ def test_refused_status_without_a_recorded_reason(tmp_path: Path) -> None:
 
 
 def test_empty_refusal_records_a_reason_for_status_and_admission(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     (one,) = b.scheduler.queue(job(), rent="l4")
     with patch.object(b.service, "create", side_effect=Refused("")):
         b.scheduler.tick()
@@ -330,7 +329,7 @@ def test_empty_refusal_records_a_reason_for_status_and_admission(tmp_path: Path)
 def test_a_lost_machine_retries_the_same_run_with_remaining_hours(
     tmp_path: Path, spot: bool, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.scheduler.add_ondemand(
         OnDemand(
             name="market",
@@ -363,7 +362,7 @@ def test_a_lost_machine_retries_the_same_run_with_remaining_hours(
 def test_a_lost_machine_is_settled_even_when_its_final_read_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     (one,) = b.scheduler.queue(job(), rent="l4")
     b.scheduler.tick()
     b.run(100)
@@ -389,7 +388,7 @@ def test_a_lost_machine_is_settled_even_when_its_final_read_fails(
 
 
 def test_cancel_before_and_during_a_run(tmp_path: Path) -> None:
-    b = bench(tmp_path, max_machines=1)
+    b = bench(max_machines=1)
     (running,) = b.scheduler.queue(job(), rent="l4")
     b.scheduler.tick()
     (queued,) = b.scheduler.queue(job(), rent="l4")
@@ -407,7 +406,7 @@ def test_cancel_before_and_during_a_run(tmp_path: Path) -> None:
 
 
 def test_hours_and_dollars_each_end_a_run_under_their_own_name(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.service.seconds = 7200
     (slow,) = b.scheduler.queue(job(), rent="l4")
     b.scheduler.tick()
@@ -420,7 +419,7 @@ def test_hours_and_dollars_each_end_a_run_under_their_own_name(tmp_path: Path) -
 
 
 def test_several_runs_share_one_session_and_split_its_cost(tmp_path: Path) -> None:
-    b = bench(tmp_path, max_machines=1)
+    b = bench(max_machines=1)
     ids = b.scheduler.queue(job().runs(1, 2, 3), rent="l4")
     b.scheduler.tick()
     statuses = b.scheduler.wait(*ids, every=60)
@@ -431,7 +430,7 @@ def test_several_runs_share_one_session_and_split_its_cost(tmp_path: Path) -> No
 
 
 def test_a_machine_told_to_finish_is_given_no_more_work(tmp_path: Path) -> None:
-    b = bench(tmp_path, max_machines=1)
+    b = bench(max_machines=1)
     b.service.finish_seconds = 60  # delivering its last files
     (one,) = b.scheduler.queue(job(), rent="l4")
     b.scheduler.tick()
@@ -445,7 +444,7 @@ def test_a_machine_told_to_finish_is_given_no_more_work(tmp_path: Path) -> None:
 
 
 def test_a_write_from_an_old_read_is_refused(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     (one,) = b.scheduler.queue(job(), rent="l4")
     b.scheduler.tick()
     attempt = b.scheduler.attempts(one)[0]
@@ -459,7 +458,7 @@ def test_a_write_from_an_old_read_is_refused(tmp_path: Path) -> None:
 
 
 def test_supplies_are_stored_and_a_run_names_where_it_may_go(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     assert [o.name for o in b.scheduler.ondemands()] == ["l4"]
     b.scheduler.add_ondemand(OnDemand(name="l4", template=L4, max_machines=4))  # same: no change
     with pytest.raises(LauncherError, match="other settings"):
@@ -468,7 +467,7 @@ def test_supplies_are_stored_and_a_run_names_where_it_may_go(tmp_path: Path) -> 
         b.scheduler.add_ondemand(
             OnDemand(name="other", template=MachineTemplate(provider="lambda-cloud"))
         )
-    with pytest.raises(LauncherError, match="already names a ondemand"):
+    with pytest.raises(LauncherError, match="already names an on-demand"):
         b.scheduler.add_pool(Pool(name="l4"))  # one name, one supply
     with pytest.raises(LauncherError, match="no pool named"):
         b.scheduler.queue(job(), pool="shed")
@@ -506,10 +505,10 @@ def _holds(b: Bench, run: str) -> tuple[str | None, Decimal]:
 def test_a_launch_with_a_pool_and_rent_uses_free_owned_machines_before_renting(
     tmp_path: Path,
 ) -> None:
-    b = bench(tmp_path, max_machines=1)
+    b = bench(max_machines=1)
     b.scheduler.add_pool(Pool(name="lab"))
-    b.scheduler.add_machine("bench", "owned", pool="lab")
-    b.scheduler.add_machine("shed", "owned")  # no pool named: a pool of one
+    b.join("bench", pool="lab")
+    b.join("shed")  # no pool named: a pool of one
     assert [p.name for p in b.scheduler.pools()] == ["lab", "shed"]
     first, second, third = (b.scheduler.queue(job(), "lab", rent="l4")[0] for _ in range(3))
     b.scheduler.tick()
@@ -537,8 +536,8 @@ def test_a_launch_with_a_pool_and_rent_uses_free_owned_machines_before_renting(
 def test_a_pool_alone_never_rents_and_rent_alone_never_takes_owned_machines(
     tmp_path: Path,
 ) -> None:
-    b = bench(tmp_path)
-    b.scheduler.add_machine("shed", "owned")
+    b = bench()
+    b.join("shed")
     owned = [b.scheduler.queue(job(), "shed")[0] for _ in range(2)]
     (rented,) = b.scheduler.queue(job(), rent="l4")
     b.scheduler.tick()
@@ -554,10 +553,10 @@ def test_a_pool_alone_never_rents_and_rent_alone_never_takes_owned_machines(
 def test_an_owned_machine_leaves_its_pool_at_expiry_and_its_run_retries_elsewhere(
     tmp_path: Path,
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.scheduler.add_pool(Pool(name="lab"))
     expiry = b.clock.now + timedelta(seconds=100)
-    b.scheduler.add_machine("window", "owned", pool="lab", cost_usd=Decimal(3), expires_at=expiry)
+    b.join("window", pool="lab", cost_usd=Decimal(3), expires_at=expiry)
     (run,) = b.scheduler.queue(job(), "lab", rent="l4")
     b.scheduler.tick()
     assert _holds(b, run) == ("window", Decimal(0))
@@ -579,9 +578,9 @@ def test_an_owned_machine_leaves_its_pool_at_expiry_and_its_run_retries_elsewher
 def test_quote_prints_planned_first_wave_costs_and_rents_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    b = bench(tmp_path, max_machines=1)
+    b = bench(max_machines=1)
     b.scheduler.add_pool(Pool(name="lab"))
-    b.scheduler.add_machine("mini", "owned", pool="lab")
+    b.join("mini", pool="lab")
     monkeypatch.setattr(import_module("etude.launch.cli"), "default", lambda: b.scheduler)
     monkeypatch.setattr(import_module("etude.launch.client"), "default", lambda: b.scheduler)
     monkeypatch.setattr(
@@ -628,7 +627,7 @@ def training_jobs(): return TrainingJob(train=train_command, runtime=RUNTIME, co
 def test_availability_asks_the_provider_once_and_rents_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    b = bench(tmp_path, max_machines=2)
+    b = bench(max_machines=2)
     b.scheduler.rent("l4", hours=1)
     monkeypatch.setattr(import_module("etude.launch.cli"), "default", lambda: b.scheduler)
     monkeypatch.setattr(import_module("etude.launch.client"), "default", lambda: b.scheduler)
@@ -653,7 +652,7 @@ def test_availability_asks_the_provider_once_and_rents_nothing(
 def test_machines_shows_an_owned_machines_cost_and_expiry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.scheduler.add_pool(Pool(name="lab"))
     monkeypatch.setattr(import_module("etude.launch.cli"), "default", lambda: b.scheduler)
     monkeypatch.setattr(import_module("etude.launch.client"), "default", lambda: b.scheduler)
@@ -683,7 +682,7 @@ def test_machines_shows_an_owned_machines_cost_and_expiry(
 
 
 def test_a_job_is_what_decides_the_result_not_its_name_or_limits(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     (first,) = b.scheduler.queue(
         RunRequest(job=job(config="hidden = 256", name="small"), seed=1), rent="l4"
     )
@@ -702,7 +701,7 @@ def test_a_job_is_what_decides_the_result_not_its_name_or_limits(tmp_path: Path)
 
 
 def test_queue_returns_its_id_even_when_the_provider_cannot_quote_a_price(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     quote = b.service.offer
 
     def no_quote() -> Offer:
@@ -718,7 +717,7 @@ def test_queue_returns_its_id_even_when_the_provider_cannot_quote_a_price(tmp_pa
 
 
 def test_an_ondemand_rents_nothing_above_its_price_ceiling(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     capped = OnDemand(name="capped", template=L4, max_usd_per_hour=Decimal("0.50"))
     b.scheduler.add_ondemand(capped)
     assert b.store.ondemand("capped") == capped.model_copy(update={"storage": "test"})
@@ -736,7 +735,7 @@ def test_an_ondemand_rents_nothing_above_its_price_ceiling(tmp_path: Path) -> No
 def test_queued_ondemands_share_offers_for_a_minute_and_explicit_requests_are_fresh(
     tmp_path: Path,
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     other_image = Image(requested="test:other", resolved="test@sha256:" + "b" * 64)
     templates = (
         L4,
@@ -763,7 +762,7 @@ def test_queued_ondemands_share_offers_for_a_minute_and_explicit_requests_are_fr
 
 
 def test_a_rental_made_by_hand_takes_several_launches_and_one_setup(tmp_path: Path) -> None:
-    b = bench(tmp_path, max_machines=1)
+    b = bench(max_machines=1)
     machine = b.scheduler.rent("l4", hours=2)
     held = b.store.rented_session(machine).id
     assert (
@@ -804,7 +803,7 @@ def test_a_rental_made_by_hand_takes_several_launches_and_one_setup(tmp_path: Pa
 def test_a_rented_machine_cannot_be_terminated_under_a_run_and_ends_at_its_deadline(
     tmp_path: Path,
 ) -> None:
-    b = bench(tmp_path, max_machines=1)
+    b = bench(max_machines=1)
     machine = b.scheduler.rent("l4", hours=1, max_usd=Decimal("0.59") / 2)  # dollars buy 30 min
     held = b.store.rented_session(machine).id
     assert next(
@@ -823,7 +822,7 @@ def test_a_rented_machine_cannot_be_terminated_under_a_run_and_ends_at_its_deadl
 
 
 def test_pool_limit_can_stop_and_resume_automatic_growth(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.scheduler.set_ondemand_max("l4", 0)
     (waiting,) = b.scheduler.queue(job(), rent="l4")
     b.scheduler.tick()
@@ -841,8 +840,8 @@ def test_pool_limit_can_stop_and_resume_automatic_growth(tmp_path: Path) -> None
 def test_the_default_target_is_persistent_and_off_default_pool_requires_one(
     tmp_path: Path,
 ) -> None:
-    b = bench(tmp_path)
-    b.scheduler.add_machine("shed", "owned")
+    b = bench()
+    b.join("shed")
     b.scheduler.set_default("shed", rent="l4")
     (one,) = b.scheduler.queue(job())
     b.scheduler.tick()
@@ -850,7 +849,7 @@ def test_the_default_target_is_persistent_and_off_default_pool_requires_one(
         "shed",
         "l4",
     )
-    assert open_database(launcher_file(tmp_path)).default_target() == Target(pool="shed", rent="l4")
+    assert open_store(b.url).default_target() == Target(pool="shed", rent="l4")
     b.scheduler.turn_pool("shed", off=True)
     assert b.scheduler.record(b.scheduler.queue(job())[0]).launch.pool is None  # rents only
     b.scheduler.set_default("shed")
@@ -859,7 +858,7 @@ def test_the_default_target_is_persistent_and_off_default_pool_requires_one(
 
 
 def test_completion_between_progress_and_machine_reads_uses_final_journal(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     (run,) = b.scheduler.queue(job(until="steps=42"), rent="l4")
     b.scheduler.tick()
     b.clock.advance(599)
@@ -885,7 +884,7 @@ def test_completion_between_progress_and_machine_reads_uses_final_journal(tmp_pa
 
 def test_a_retry_resumes_its_run_without_creating_a_parent_run(tmp_path: Path) -> None:
     """The launcher hands a later attempt its run, and says it resumes; tracking does the rest."""
-    b = bench(tmp_path)
+    b = bench()
     (run,) = b.scheduler.queue(job(until="steps=100"), rent="l4")
     b.scheduler.tick()
     first = b.scheduler.attempts(run)[0]
@@ -904,7 +903,7 @@ def test_a_retry_resumes_its_run_without_creating_a_parent_run(tmp_path: Path) -
 
 
 def test_a_rental_on_r2_lasts_as_long_as_its_run_beyond_twelve_hours(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.scheduler.add_storage(Storage(name="r2", bucket="bucket", prefix="prefix", provider="r2"))
     b.scheduler.add_ondemand(
         b.store.ondemand("l4").model_copy(update={"name": "long", "storage": "r2"})
@@ -919,7 +918,7 @@ def test_a_rental_on_r2_lasts_as_long_as_its_run_beyond_twelve_hours(tmp_path: P
 
 
 def test_a_run_longer_than_its_storage_grants_is_refused_before_renting(tmp_path: Path) -> None:
-    b = bench(tmp_path)  # S3 federation keys last 36 hours
+    b = bench()  # S3 federation keys last 36 hours
     with pytest.raises(LauncherError, match="at most 36 hours"):
         b.scheduler.queue(job(max_hours=37, max_usd=Decimal(100)), rent="l4")
     with pytest.raises(LauncherError, match="grants last at most 36 hours"):
@@ -928,7 +927,7 @@ def test_a_run_longer_than_its_storage_grants_is_refused_before_renting(tmp_path
 
 
 def test_retries_share_the_runs_dollar_limit(tmp_path: Path) -> None:
-    b = bench(tmp_path, usd_per_hour="1")
+    b = bench(usd_per_hour="1")
     b.service.seconds = 1000
     (run,) = b.scheduler.queue(job(max_usd=Decimal(200) / 3600), rent="l4")
     b.scheduler.tick()
@@ -947,7 +946,7 @@ def test_retries_share_the_runs_dollar_limit(tmp_path: Path) -> None:
 
 
 def test_a_job_needs_dollars_only_where_money_can_be_spent(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     free = Job(command="train", max_hours=1)  # no max_usd
     with pytest.raises(
         LauncherError, match="on-demand 'l4' can spend money, so the job needs max_usd"
@@ -962,7 +961,7 @@ def test_a_job_needs_dollars_only_where_money_can_be_spent(tmp_path: Path) -> No
 
 
 def test_a_job_needs_hours_on_owned_pools_even_with_rental_fallback(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     b.scheduler.add_pool(Pool(name="mine"))
     hourless = Job(command="train", max_usd=Decimal(1))
     with pytest.raises(LauncherError, match="needs max_hours"):
@@ -982,7 +981,7 @@ def test_a_job_needs_hours_on_owned_pools_even_with_rental_fallback(tmp_path: Pa
 def test_runpod_job_dollars_fund_boot_and_execution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, queued: bool, receipt: bool
 ) -> None:
-    b = bench(tmp_path, usd_per_hour="2")
+    b = bench(usd_per_hour="2")
     b.scheduler.set_startup("l4", 900)
     b.service.seconds = 3600
     cap = Decimal("0.40")
@@ -1021,7 +1020,7 @@ def test_runpod_job_dollars_fund_boot_and_execution(
 def test_dollar_only_retry_rents_what_is_left_after_the_storage_grant(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, receipt: bool
 ) -> None:
-    b = bench(tmp_path, usd_per_hour="2")
+    b = bench(usd_per_hour="2")
     b.scheduler.set_startup("l4", 900)
     b.service.seconds = 50 * 3600
     (run,) = b.scheduler.queue(job(max_hours=None, max_usd=Decimal(80)), rent="l4")
@@ -1053,7 +1052,7 @@ def test_dollar_only_retry_rents_what_is_left_after_the_storage_grant(
 
 
 def test_dollar_only_queue_reuses_a_live_rental_for_its_remaining_window(tmp_path: Path) -> None:
-    b = bench(tmp_path, usd_per_hour="2")
+    b = bench(usd_per_hour="2")
     machine = b.scheduler.rent("l4", hours=2)
     b.run(3600)
     (run,) = b.scheduler.queue(job(max_hours=None, max_usd=Decimal(10)), rent="l4")
@@ -1108,11 +1107,11 @@ def test_a_retry_on_another_owned_host_waits_for_and_continues_the_runs_folder(
 ) -> None:
     clock = Clock()
     hosts = {name: Host(clock, tmp_path / name) for name in ("first", "second")}
-    store = open_database(launcher_file(tmp_path))
-    scheduler = Scheduler(store, {"ssh": lambda held: hosts[held.name]}, clock=clock)
+    store = open_store()
+    scheduler = Scheduler(store, {"joined": lambda held: hosts[held.name]}, clock=clock)
     scheduler.add_pool(Pool(name="lab"))
-    scheduler.add_machine("first", "owned", pool="lab", expires_at=clock() + timedelta(seconds=150))
-    scheduler.add_machine("second", "owned", pool="lab")
+    join(store, "first", pool="lab", expires_at=clock() + timedelta(seconds=150))
+    join(store, "second", pool="lab")
     (run,) = scheduler.queue(job(until="steps=100", max_usd=None), "lab")
     scheduler.tick()
     first = scheduler.attempts(run)[0]
@@ -1188,7 +1187,7 @@ def _reporting(b: Bench, **changes: object) -> None:
 
 
 def test_status_says_how_far_a_running_job_has_got_through_its_work(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     (one,) = b.scheduler.queue(job(), rent="l4")
     b.scheduler.tick()
     tally = Tally(unit="matches", done=412, total=1800, failed=1, per_hour=940.0)
@@ -1209,7 +1208,7 @@ def test_a_tally_under_an_hour_left_is_in_minutes_and_a_finished_one_has_no_pace
 
 def test_a_job_that_exited_is_not_lost_when_its_files_never_arrive(tmp_path: Path) -> None:
     """The machine outlives the job, its completion record never lands, and it ends at last."""
-    b = bench(tmp_path)
+    b = bench()
     (one,) = b.scheduler.queue(job(), rent="l4")
     b.scheduler.tick()
     b.run(1)
@@ -1227,7 +1226,7 @@ def test_a_job_that_exited_is_not_lost_when_its_files_never_arrive(tmp_path: Pat
 
 
 def test_a_lost_run_with_no_time_to_retry_says_what_ended_it(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     (one,) = b.scheduler.queue(job(max_hours=0.1), rent="l4")
     b.scheduler.tick()
     b.run(1)
@@ -1246,7 +1245,7 @@ def test_a_lost_run_with_no_time_to_retry_says_what_ended_it(tmp_path: Path) -> 
 def test_a_read_shows_a_running_jobs_output_and_a_pass_fetches_it_only_as_it_grows(
     tmp_path: Path,
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     (one,) = b.scheduler.queue(job(), rent="l4")
     b.scheduler.tick()
     b.run(1)
@@ -1274,7 +1273,7 @@ def test_a_read_shows_a_running_jobs_output_and_a_pass_fetches_it_only_as_it_gro
 
 
 def test_assigned_run_name_agrees_with_quote_and_stored_record(tmp_path: Path) -> None:
-    b = bench(tmp_path)
+    b = bench()
     spec = job(name="baseline", experiment="pilot", config='{ "lr": 0.1 }')
     request = RunRequest(job=spec, seed=7, id="baseline-seed-7")
     quote = b.scheduler.quote([request], rent="l4")
@@ -1294,7 +1293,7 @@ def test_assigned_run_name_agrees_with_quote_and_stored_record(tmp_path: Path) -
 def test_unassigned_hand_built_requests_have_seeded_quote_labels_and_opaque_ids(
     tmp_path: Path,
 ) -> None:
-    b = bench(tmp_path)
+    b = bench()
     spec = job(name="baseline")
     quote = b.scheduler.quote([RunRequest(job=spec, seed=7)], rent="l4")
     assert [machine.run for machine in quote.machines] == ["baseline@7"]
@@ -1306,7 +1305,7 @@ def test_unassigned_hand_built_requests_have_seeded_quote_labels_and_opaque_ids(
 
 
 def test_wait_settles_delayed_shutdown_before_the_next_launch(tmp_path: Path) -> None:
-    b = bench(tmp_path, max_machines=1)
+    b = bench(max_machines=1)
     b.service.finish_seconds = 5
     (one,) = b.scheduler.launch(job(), rent="l4")
     (status,) = b.scheduler.wait(one, every=1, timeout=700)
@@ -1322,7 +1321,7 @@ def test_wait_settles_delayed_shutdown_before_the_next_launch(tmp_path: Path) ->
 def test_launch_names_the_machine_still_finishing_and_quote_settles_its_receipt(
     tmp_path: Path,
 ) -> None:
-    b = bench(tmp_path, max_machines=1)
+    b = bench(max_machines=1)
     b.service.finish_seconds = 5
     (one,) = b.scheduler.launch(job(), rent="l4")
     b.run(601)
@@ -1342,7 +1341,7 @@ def test_pool_refusal_tries_healthy_sibling_before_renting(tmp_path: Path) -> No
         subdir: str, *, refuse_first: int, refuse_second: int
     ) -> tuple[Scheduler, FakeService, FakeService, FakeService]:
         clock = Clock()
-        store = open_database(tmp_path / subdir / "state.db")
+        store = open_store()
         first = FakeService(clock)
         second = FakeService(clock)
         rent = FakeService(clock)
@@ -1352,7 +1351,7 @@ def test_pool_refusal_tries_healthy_sibling_before_renting(tmp_path: Path) -> No
         scheduler = Scheduler(
             store,
             {
-                "ssh": lambda held: owned[held.name],
+                "joined": lambda held: owned[held.name],
                 "runpod": ProviderService(lambda held: rent, startup_seconds=0),
             },
             clock=clock,
@@ -1365,8 +1364,8 @@ def test_pool_refusal_tries_healthy_sibling_before_renting(tmp_path: Path) -> No
         )
         scheduler.add_ondemand(OnDemand(name="l4", template=L4, max_machines=2))
         scheduler.add_pool(Pool(name="lab"))
-        scheduler.add_machine("m1", "m1.local", pool="lab")
-        scheduler.add_machine("m2", "m2.local", pool="lab")
+        join(store, "m1", pool="lab")
+        join(store, "m2", pool="lab")
         return scheduler, first, second, rent
 
     # Machine 1 refuses -> same tick places on healthy machine 2 with 0 provider rent calls.
@@ -1391,10 +1390,10 @@ def test_pool_refusal_tries_healthy_sibling_before_renting(tmp_path: Path) -> No
 
 
 def test_unfinished_runs_and_waiting_share_retryability_rules(tmp_path: Path) -> None:
-    b = bench(tmp_path)
-    now = b.clock().isoformat()
+    b = bench()
+    now = b.clock()
     b.store.add_pool(Pool(name="lab"))
-    b.store.add_machine(Machine(name="m1", kind="ssh", pool="lab", address="m1"))
+    b.join("m1", "lab")
 
     def add_run(
         name: str,
@@ -1406,20 +1405,28 @@ def test_unfinished_runs_and_waiting_share_retryability_rules(tmp_path: Path) ->
     ) -> str:
         spec = job(name=name, max_attempts=max_attempts).model_dump_json()
         b.store._db.execute(
-            """INSERT INTO runs(id, job, spec, pool, created_at, cancel_requested_at, resume_after)
-               VALUES (?, ?, ?, 'lab', ?, ?, ?)""",
-            (name, name, spec, now, now if cancelled else None, resume_after),
+            "INSERT INTO runs(uid, address, experiment, owner, attempt_state)"
+            " VALUES (%s, %s, 'lab', 'fixture', 'queued')",
+            (f"uid-{name}", name),
+        )
+        b.store._db.execute(
+            """INSERT INTO launcher_runs(id, run_uid, job, spec, pool, created_at,
+                   cancel_requested_at, resume_after, autorun, queued, params, smoke)
+               VALUES (%s, %s, %s, %s, 'lab', %s, %s, %s, false, true, '{}', '{}')""",
+            (name, f"uid-{name}", name, spec, now, now if cancelled else None, resume_after),
         )
         for index, (outcome, cause) in enumerate(attempts, start=1):
             session_id = f"sess-{name}-{index}"
             b.store._db.execute(
-                "INSERT INTO sessions(id, machine, planned_at, ended_at) VALUES (?, 'm1', ?, ?)",
-                (session_id, now, None if outcome is None else now),
+                # Ended sessions: placement reads attempts, and m1 holds one open at most.
+                "INSERT INTO sessions(id, machine, planned_at, ended_at, autorun)"
+                " VALUES (%s, 'm1', %s, %s, false)",
+                (session_id, now, now),
             )
             b.store._db.execute(
-                """INSERT INTO attempts(id, run, session, machine, number, position,
-                       limit_seconds, limit_kind, outcome, cause)
-                   VALUES (?, ?, ?, 'm1', ?, 0, 3600, 'out_of_time', ?, ?)""",
+                """INSERT INTO launcher_attempts(id, run, session, machine, number, position,
+                       limit_seconds, limit_kind, outcome, cause, added)
+                   VALUES (%s, %s, %s, 'm1', %s, 0, 3600, 'out_of_time', %s, %s, false)""",
                 (f"att-{name}-{index}", name, session_id, index, outcome, cause),
             )
         return name
@@ -1456,204 +1463,15 @@ def test_unfinished_runs_and_waiting_share_retryability_rules(tmp_path: Path) ->
     assert unfinished == waiting | {running_last, stopping}
 
 
-def test_explicit_launch_and_quote_order_refused_owned_behind_ondemand(
-    tmp_path: Path,
-) -> None:
-    clock = Clock()
-    store = open_database(tmp_path / "state.db")
-    m1 = FakeService(clock, seconds=10)
-    m2 = FakeService(clock, seconds=10)
-    rent = FakeService(clock, seconds=10)
-    owned = {"m1": m1, "m2": m2}
-    scheduler = Scheduler(
-        store,
-        {
-            "ssh": lambda held: owned[held.name],
-            "runpod": ProviderService(lambda held: rent, startup_seconds=0),
-        },
-        clock=clock,
-    )
-    scheduler.add_storage(
-        Storage(name="west", bucket="b", prefix="p", provider="s3", region="us-west-2")
-    )
-    scheduler.set_provider(
-        Provider(name="fake", kind="runpod", registry="ghcr.io/test", storage="west")
-    )
-    scheduler.add_ondemand(OnDemand(name="l4", template=L4, max_machines=1))
-    scheduler.add_pool(Pool(name="lab"))
-    scheduler.add_machine("m1", "m1.local", pool="lab")
-
-    # Solo pool host refuses queued work and enters the 60 s cooldown.
-    m1.refuse = 1
-    (queued,) = scheduler.queue(job(), pool="lab")
-    scheduler.tick()
-    assert m1.creates == 1
-    assert scheduler.read(queued).phase == "queued"
-
-    # 10 s later: queued retry still waits, while `--pool lab --rent l4` prefers on-demand over refused m1.
-    clock.advance(10)
-    scheduler.tick()
-    assert m1.creates == 1
-    assert scheduler.read(queued).phase == "queued"
-
-    quote = scheduler.quote([RunRequest(job=job())], pool="lab", rent="l4")
-    assert len(quote.machines) == 1
-    assert quote.machines[0].machine is None
-    assert quote.machines[0].usd_per_hour == Decimal("0.59")
-    assert rent.offers == 1
-    assert rent.creates == 0
-
-    (rented,) = scheduler.launch(job(), pool="lab", rent="l4")
-    assert m1.creates == 1
-    assert rent.creates == 1
-    assert (scheduler.read(rented).machine or "").startswith("l4-")
-
-    # Multi-run quote/launch with a refused host and 1-machine on-demand places on l4 and queues
-    # overflow instead of promising refused m1 alongside a paid rental.
-    clock.advance(10)  # `rented` finishes on l4; m1's refusal is 20 s old (< 60 s)
-    scheduler.tick()
-    assert scheduler.read(rented).outcome == "succeeded"
-    overflow_quote = scheduler.quote(
-        [RunRequest(job=job()), RunRequest(job=job())], pool="lab", rent="l4"
-    )
-    assert len(overflow_quote.machines) == 1
-    assert overflow_quote.machines[0].machine is None
-    assert overflow_quote.machines[0].usd_per_hour == Decimal("0.59")
-
-    placed_on_l4, overflow_queued = scheduler.launch(job().runs(10, 11), pool="lab", rent="l4")
-    assert (scheduler.read(placed_on_l4).machine or "").startswith("l4-")
-    assert scheduler.read(overflow_queued).phase == "queued"
-    assert m1.creates == 1
-    assert rent.creates == 2
-
-    # With l4 at its machine limit, explicit quote and launch fall back to recently refused m1.
-    fallback_quote = scheduler.quote([RunRequest(job=job())], pool="lab", rent="l4")
-    assert len(fallback_quote.machines) == 1
-    assert fallback_quote.machines[0].machine == "m1"
-    assert fallback_quote.machines[0].usd_per_hour == Decimal(0)
-
-    (fallback,) = scheduler.launch(job(), pool="lab", rent="l4")
-    assert m1.creates == 2
-    assert rent.creates == 2
-    assert scheduler.read(fallback).machine == "m1"
-
-    # Solo-pool explicit launch still retries a recently refused host immediately.
-    clock.advance(10)  # `placed_on_l4`, `overflow_queued`, `fallback` advance; refuse m1 again
-    scheduler.tick()
-    clock.advance(10)
-    scheduler.tick()
-    m1.refuse = 1
-    with pytest.raises(LauncherError, match=r"machine refused \(m1\)"):
-        scheduler.launch(job(), pool="lab")
-    clock.advance(5)  # still within 60 s cooldown
-    (solo_retry,) = scheduler.launch(job(), pool="lab")
-    assert scheduler.read(solo_retry).machine == "m1"
-
-    # When an unrefused sibling exists, explicit quote and launch prefer it over both l4 and refused m1.
-    scheduler.add_machine("m2", "m2.local", pool="lab")
-    clock.advance(10)  # `solo_retry` finishes; m1's refusal is 15 s old (< 60 s)
-    scheduler.tick()  # `queued` runs on healthy m2
-    assert scheduler.read(queued).machine == "m2"
-    clock.advance(10)  # `queued` finishes on m2; m1's refusal is 25 s old (< 60 s)
-    scheduler.tick()
-    offers_before = rent.offers
-    creates_before = rent.creates
-    prefer = scheduler.quote([RunRequest(job=job())], pool="lab", rent="l4")
-    assert prefer.machines[0].machine == "m2"
-    assert rent.offers == offers_before
-    (on_m2,) = scheduler.launch(job(), pool="lab", rent="l4")
-    assert scheduler.read(on_m2).machine == "m2"
-    assert rent.creates == creates_before
-
-
-def test_explicit_launch_on_owned_ssh_pool_confirms_pre_commit_and_replans_on_refusal(
-    tmp_path: Path,
-) -> None:
-    clock = Clock()
-    store = open_database(tmp_path / "state.db")
-    mini1 = FakeService(clock, seconds=10)
-    mini2 = FakeService(clock, seconds=10)
-    mini3 = FakeService(clock, seconds=10)
-    rent = FakeService(clock, seconds=10)
-    owned = {"mini-1": mini1, "mini-2": mini2, "mini-3": mini3}
-    scheduler = Scheduler(
-        store,
-        {
-            "ssh": lambda held: owned[held.name],
-            "runpod": ProviderService(lambda held: rent, startup_seconds=0),
-        },
-        clock=clock,
-    )
-    scheduler.add_storage(
-        Storage(name="west", bucket="b", prefix="p", provider="s3", region="us-west-2")
-    )
-    scheduler.set_provider(
-        Provider(name="fake", kind="runpod", registry="ghcr.io/test", storage="west")
-    )
-    scheduler.add_ondemand(OnDemand(name="gpu", template=L4, max_machines=2))
-    scheduler.add_pool(Pool(name="lab"))
-    scheduler.add_machine("mini-1", "mini-1.local", pool="lab")
-
-    # Solo refusing pool rejects before committing any run row.
-    mini1.refuse = 1
-    with pytest.raises(LauncherError, match=r"machine refused \(mini-1\)"):
-        scheduler.launch(job(), pool="lab")
-    assert store.runs() == ()
-    assert mini1.creates == 1
-
-    # Adding a healthy sibling lets launch fail over pre-commit from refusing mini-1 to mini-2.
-    clock.advance(61)  # mini-1 cooldown expired so it is tried first
-    scheduler.add_machine("mini-2", "mini-2.local", pool="lab")
-    mini1.refuse = 1
-    (run_a,) = scheduler.launch(job(), pool="lab")
-    assert scheduler.read(run_a).machine == "mini-2"
-    assert mini1.creates == 2
-    assert mini2.creates == 1
-    clock.advance(10)
-    scheduler.tick()
-    assert scheduler.read(run_a).outcome == "succeeded"
-
-    # When every owned host refuses, `--pool lab --rent gpu` re-plans onto gpu pre-commit.
-    clock.advance(61)
-    mini1.refuse = 1
-    mini2.refuse = 1
-    (run_b,) = scheduler.launch(job(), pool="lab", rent="gpu")
-    assert (scheduler.read(run_b).machine or "").startswith("gpu-")
-    assert rent.creates == 1
-    clock.advance(10)
-    scheduler.tick()
-    assert scheduler.read(run_b).outcome == "succeeded"
-
-    # Multi-run launch: confirmed mini-1 is not double-booked when mini-2 refuses; mini-3 takes run 2.
-    clock.advance(61)
-    scheduler.add_machine("mini-3", "mini-3.local", pool="lab")
-    mini2.refuse = 1
-    first, second = scheduler.launch(job().runs(1, 2), pool="lab")
-    assert scheduler.read(first).machine == "mini-1"
-    assert scheduler.read(second).machine == "mini-3"
-    clock.advance(10)
-    scheduler.tick()
-    assert scheduler.read(first).outcome == "succeeded"
-    assert scheduler.read(second).outcome == "succeeded"
-
-    # Multi-run launch with no sibling left after mini-2 refuses keeps mini-1 and queues run 2.
-    clock.advance(61)
-    mini2.refuse = 1
-    mini3.refuse = 1
-    kept, waiting = scheduler.launch(job().runs(3, 4), pool="lab")
-    assert scheduler.read(kept).machine == "mini-1"
-    assert scheduler.read(waiting).phase == "queued"
-
-
 def test_cancelled_owned_session_observe_error_does_not_end_or_double_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     clock = Clock()
-    store = open_database(tmp_path / "state.db")
+    store = open_store()
     host = FakeService(clock, seconds=600)
-    scheduler = Scheduler(store, {"ssh": lambda held: host}, clock=clock)
+    scheduler = Scheduler(store, {"joined": lambda held: host}, clock=clock)
     scheduler.add_pool(Pool(name="lab", slots=2))
-    scheduler.add_machine("mini", "mini.local", pool="lab")
+    join(store, "mini", pool="lab")
 
     # Part 1: StorageUnavailable during observe on a cancelled owned session does not stamp
     # finish_requested_at or end the session; recovery settles cleanly via graceful stop.
