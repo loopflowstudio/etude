@@ -171,6 +171,9 @@ def test_https_provider_storage_and_log_publication(
                 publish(log, url)
                 if tls_server.maximum_version == ssl.TLSVersion.TLSv1_3:
                     assert send_to_provider("GET", url, None, {}).body == b"ok"
+                    assert (
+                        send_to_provider("GET", f"https://{host}/redirect", None, {}).status == 301
+                    )
                     assert send_http("GET", url, None, {}).body == b"ok"
                     bucket.put("run/model", b"weights")
                     assert bucket.get("run/model") == b"weights"

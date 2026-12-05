@@ -35,6 +35,7 @@ from etude.errors import EtudeError, LauncherError, sanitize
 from etude.identity import SAFE_NAME
 from etude.records import Cause, Digest, Outcome, RunUid, Tally
 from etude.spec import Record, Until
+from etude.tls import loopback
 
 MAX_OBSERVATION_BYTES = 8 * 1024 * 1024
 MAX_FILE_BYTES = 32 * 1024 * 1024
@@ -87,10 +88,6 @@ def split_run_key(key: str) -> tuple[str, str]:
         if member_folder(folder) and evaluation_file(name):
             return folder, name
     raise ValueError("invalid server evidence key")
-
-
-def loopback(origin: str) -> bool:
-    return urlsplit(origin).hostname in ("localhost", "127.0.0.1", "::1")
 
 
 def _origin(value: str) -> str:

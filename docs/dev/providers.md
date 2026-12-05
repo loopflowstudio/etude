@@ -490,8 +490,13 @@ umask 077 && security find-generic-password -s google-colab-cli -a oauth_token -
 
 The provisioner keeps the OAuth credentials. The runtime receives the boot
 environment (`ETUDE_SERVER_URL`, one-time `ETUDE_JOIN_TOKEN`, `ETUDE_GUARDIAN`,
-and signed package/bootstrap-log links); `intent.json` stores no secrets or
-signed URLs. Configuring the account and its on-demands works offline.
+and signed package/bootstrap-log links) over the HTTPS runtime proxy. Etude
+submits the kernel request silently, without broadcasting the cell input or
+saving it in history, and waits for the kernel's busy status. See the
+[Jupyter messaging protocol](https://jupyter-client.readthedocs.io/en/stable/messaging.html#execute).
+
+`intent.json` stores no secrets or signed URLs. Configuring the account and its
+on-demands works offline.
 
 Omit `--gpu` for a CPU runtime, or choose one `T4`, `L4`, `G4`, `A100` or
 `H100`. A request above 16 GB selects High-RAM where available. Colab chooses
@@ -661,7 +666,8 @@ before installing it. The guardian starts before either download.
 
 Every S3/R2 storage request (tracking, reports, sync, launcher, workers and
 guardians), Etude's AWS STS call, provider API, log publication and Colab WebSocket
-requires TLS 1.3 (`etude.tls`). Host `curl` calls on EC2 and Lambda pass
+requires TLS 1.3 (`etude.tls`). Provider API calls never follow redirects.
+Host `curl` calls on EC2 and Lambda pass
 `--tlsv1.3`. OpenSSL 3.5 offers hybrid `X25519MLKEM768` by default,
 and the group that the handshake selects depends on both peers. Etude uses
 the OpenSSL linked to the launcher or worker's Python.
@@ -706,8 +712,11 @@ for its handshake marker), starts key-only OpenSSH on RunPod, ensures `uv`,
 fetches and digest-checks `ETUDE_PACKAGE_URL`, installs with `uv sync --frozen`
 into `~/.etude/programs/DIGEST/.venv`, and runs
 `python -m etude machine join --ephemeral` (passing `ETUDE_SERVER_URL` and
-`ETUDE_JOIN_TOKEN` via environment variables, never argv). Etude is never
-fetched by package name from an index. `etude machine join --ephemeral`
+`ETUDE_JOIN_TOKEN` via environment variables, never argv). The guardian and
+bootstrap retain provider deletion keys. Only bootstrap uses the signed package
+and log links. Neither the installer nor its build processes inherit those
+credentials or the join token. Etude is never fetched by package name from an
+index. `etude machine join --ephemeral`
 exchanges the join token at `POST /api/machines/join` for an in-memory
 machine-scoped HMAC-SHA384 key. It retries transport failures and HTTP 5xx
 only within the remaining startup and rental allowance. Then it pulls its

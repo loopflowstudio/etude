@@ -73,6 +73,7 @@ from etude.launch.schemas import (
     SessionReport,
     StorageDelivery,
     Work,
+    read_progress,
 )
 from etude.launch.storage.bucket import BucketStorage
 from etude.launch.usage import Transfer
@@ -1861,6 +1862,15 @@ def test_a_pool_with_storage_runs_its_work_through_a_courier(
     objects = BucketFixture()
     bucket = Bucket(storage.bucket, "us-east-1", Keys(access_key="a", secret_key="s"), objects)
     monkeypatch.setattr(provisioner, "open_bucket", lambda *args, **kwargs: bucket)
+    boot_credentials = (
+        "RUNPOD_API_KEY",
+        "CONTAINER_API_KEY",
+        "ETUDE_PACKAGE_URL",
+        "ETUDE_BOOTSTRAP_LOG_URL",
+        "ETUDE_JOIN_TOKEN",
+    )
+    for name in boot_credentials:
+        monkeypatch.setenv(name, "fixture-boot-capability")
     archive = BytesIO()
     with tarfile.open(fileobj=archive, mode="w") as tar:
         member = tarfile.TarInfo("train.txt")
@@ -1875,7 +1885,8 @@ def test_a_pool_with_storage_runs_its_work_through_a_courier(
             **Pool(name="mini", storage="bucket").model_dump(mode="json")
         }
         job = Job(
-            command='test -f "$ETUDE_SOURCE_DIR/train.txt" '
+            command=" && ".join(f'test -z "${{{name}+present}}"' for name in boot_credentials)
+            + ' && test -f "$ETUDE_SOURCE_DIR/train.txt" '
             '&& echo kept > "$ETUDE_OUTPUT_DIR/r.txt" && echo bucket-console',
             max_hours=1,
             max_attempts=1,
@@ -1928,6 +1939,15 @@ def test_a_pool_with_storage_runs_its_work_through_a_courier(
         _until(step, lambda: scheduler.read(run).done)
         assert scheduler.read(run).outcome == "succeeded"
         assert [a.machine for a in scheduler.attempts(run)] == ["mini-host"]
+        (attempt,) = scheduler.attempts(run)
+        session = tmp_path / "machine" / "sessions" / attempt.session
+        # Retrying the final dispatch, including after a join restart, cannot
+        # recreate the plaintext courier outbox or erase the delivery receipt.
+        assert not (session / OUTBOX_PATH).exists()
+        restarted = join._Host(pool.joined.signer, "mini-host", tmp_path / "machine")
+        restarted.apply(MachineReply(sessions=(outbox,)))
+        assert not (session / OUTBOX_PATH).exists()
+        assert read_progress(session / "attempts" / attempt.id, require_delivered=True).delivered
         (stream,) = (s for s in client.logs(run=run).streams if s.producer == "job")
         assert "bucket-console\n" in stream.text
 

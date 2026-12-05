@@ -35,6 +35,7 @@ from etude.home import home
 from etude.identity import machine_name
 from etude.launch.environment import startup_timeout
 from etude.launch.schemas import (
+    COURIER_DELIVERED,
     OUTBOX_PATH,
     MachineHeartbeat,
     MachineReply,
@@ -238,6 +239,14 @@ class _Host:
             if not session.is_dir():
                 continue
             courier = (session / "start-claim").exists()
+            if courier:
+                path = session / OUTBOX_PATH
+                if path.exists() and (session / COURIER_DELIVERED).exists():
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError as error:
+                        detail = sanitize(" ".join(str(error).splitlines()))
+                        print(f"session {session.name}: {detail}", file=sys.stderr, flush=True)
             if not courier and not (session / "packet.json").exists() and _ended(session) is None:
                 continue
             if session.name not in self._open and _ended(session) is not None:
@@ -381,6 +390,10 @@ class _Host:
             self._end(session)
             return
         if outbox.storage is not None:
+            # The join alone owns the local outbox. A replay cannot repopulate it
+            # after the courier has recorded final delivery.
+            if (session / COURIER_DELIVERED).exists():
+                return
             path = session / OUTBOX_PATH
             path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
             write(path, outbox.model_dump_json())

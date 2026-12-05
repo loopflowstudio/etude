@@ -141,9 +141,22 @@ def boot(
     delete_self: Callable[[], None] | None,
     start_ssh: Callable[[], None] | None,
 ) -> int:
-    # A readiness handshake makes the guardian precede every download/install.
+    # Start with no boot capabilities in the environment inherited by SSH and uv.
+    guardian_keys = {
+        name: os.environ.pop(name)
+        for name in ("RUNPOD_API_KEY", "CONTAINER_API_KEY")
+        if name in os.environ
+    }
+    package_url = os.environ.pop("ETUDE_PACKAGE_URL", None)
+    log_url = os.environ.pop("ETUDE_BOOTSTRAP_LOG_URL", "")
     join_token = os.environ.pop("ETUDE_JOIN_TOKEN", "")
-    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[4])}
+    join_origin = os.environ.pop("ETUDE_SERVER_URL", "")
+    os.environ.pop("ETUDE_SERVER_KEY", None)
+    guardian_env = {
+        **os.environ,
+        **guardian_keys,
+        "PYTHONPATH": str(Path(__file__).resolve().parents[4]),
+    }
     marker = GUARDIAN_MARKER
     marker.unlink(missing_ok=True)
     log = (
@@ -152,12 +165,12 @@ def boot(
         / os.environ.get("ETUDE_SESSION", "bootstrap")
         / "bootstrap.log"
     )
-    url = os.environ.get("ETUDE_BOOTSTRAP_LOG_URL", "")
-    publishing = start_publication(log, url)
+    publishing = start_publication(log, log_url)
     with log_to(log):
         collected = True
         try:
-            timer = subprocess.Popen([sys.executable, "-m", module, "guard"], env=env)
+            # The guardian's readiness handshake precedes every download/install.
+            timer = subprocess.Popen([sys.executable, "-m", module, "guard"], env=guardian_env)
             seconds = startup_timeout()
             latest = None if seconds is None else time.monotonic() + seconds
             while not marker.exists():
@@ -172,7 +185,9 @@ def boot(
             write_log("package download", "ensuring uv")
             ensure_uv()
             write_log("package download", "fetching client")
-            code = _download(os.environ["ETUDE_PACKAGE_URL"])
+            if package_url is None:
+                raise KeyError("ETUDE_PACKAGE_URL")
+            code = _download(package_url)
             if hashlib.sha256(code).hexdigest() != os.environ["ETUDE_PACKAGE_SHA256"]:
                 raise ValueError("client package digest does not match")
             root = install(code)
@@ -186,14 +201,9 @@ def boot(
                     **{
                         key: value
                         for key, value in os.environ.items()
-                        if key
-                        not in {
-                            "PYTHONPATH",
-                            "ETUDE_LOG_PATH",
-                            "RUNPOD_API_KEY",
-                            "CONTAINER_API_KEY",
-                        }
+                        if key not in {"PYTHONPATH", "ETUDE_LOG_PATH"}
                     },
+                    "ETUDE_SERVER_URL": join_origin,
                     "ETUDE_JOIN_TOKEN": join_token,
                 },
                 stdout=subprocess.PIPE,
@@ -226,7 +236,7 @@ def boot(
             publishing.set()
             # Publication inherits the explicit log/rental allowance.
             try:
-                publish(log, url)
+                publish(log, log_url)
             finally:
                 if delete_self is not None:
                     delete_self()

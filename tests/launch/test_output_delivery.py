@@ -19,6 +19,7 @@ from etude.deadline import limit_time, remaining
 from etude.launch.records import Output
 from etude.launch.records import Storage as Place
 from etude.launch.schemas import (
+    COURIER_DELIVERED,
     OUTBOX_PATH,
     AttemptRecord,
     Finished,
@@ -308,8 +309,11 @@ def test_serve_cleans_session_only_after_confirmed_final_delivery(
     delivery.run(session_dir, transport, every=0.01)
     if fail_final:
         assert (attempts / "a1/outputs/model.pt").read_text() == "hi\n"
+        assert not (session_dir / COURIER_DELIVERED).exists()
+        assert path.is_file()
     else:
         assert read_progress(session_dir / "attempts/a1", require_delivered=True).delivered
+        assert (session_dir / COURIER_DELIVERED).is_file()
         assert not (session_dir / "attempts/a1/outputs").exists()
         assert not (session_dir / "sources").exists()
         assert not (session_dir / "inputs").exists()

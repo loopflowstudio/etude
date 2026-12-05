@@ -42,8 +42,11 @@ presigned read links for sources, inputs and restored state); `etude machine joi
 writes `SESSION/.storage/outbox.json` atomically and runs an out-of-process
 `Courier` to move bulk files between disk and S3/R2, writing
 `attempts/<attempt>/delivered` once each attempt's tracked files, outputs and
-`attempts/<attempt>.json` have landed. Buckets serve the data plane and
-`bootstrap.log` only; control messages travel through Etude Server.
+`attempts/<attempt>.json` have landed. After the courier confirms final delivery,
+the join removes the plaintext outbox and keeps the delivery receipts. If final
+delivery is incomplete, it leaves the local files and outbox for recovery.
+Buckets serve the data plane and `bootstrap.log` only. Control messages travel
+through Etude Server.
 All connections are outbound from the host. An owned pool can omit `--storage`
 to run from local disk or pass `--storage NAME` to retain records in S3 or R2
 independently of its disk.

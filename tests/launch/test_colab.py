@@ -703,7 +703,7 @@ def test_websocket_kernel_channel_loopback() -> None:
 
 
 def test_websocket_execute_in_kernel_loopback() -> None:
-    received: list[str] = []
+    received: list[dict[str, object]] = []
 
     def kernel(channel: ServerConnection) -> None:
         assert channel.request is not None
@@ -711,7 +711,7 @@ def test_websocket_execute_in_kernel_loopback() -> None:
         assert channel.request.path.startswith("/api/kernels/kid-1/channels?")
         message = json.loads(channel.recv(timeout=5))
         assert message["header"]["msg_type"] == "execute_request"
-        received.append(message["content"]["code"])
+        received.append(message["content"])
         channel.ping(b"hi")
         for parent in ("another-request", message["header"]["msg_id"]):
             channel.send(
@@ -733,7 +733,22 @@ def test_websocket_execute_in_kernel_loopback() -> None:
         finally:
             server.shutdown()
             thread.join()
-    assert received == ["print(1)"]
+    (content,) = received
+    assert content["code"] == "print(1)"
+    assert content["silent"] is True and content["store_history"] is False
+
+
+def test_colab_runtime_proxy_refuses_remote_cleartext() -> None:
+    def send(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
+        pytest.fail("refused proxy reached HTTP transport")
+
+    api = ColabAPI(ColabCredentials(access_token="fixture"), send)
+    url = "http://runtime.example.test:8080/prefix"
+    for request in (api.start_kernel, api.list_kernels):
+        with pytest.raises(ProviderUnavailable, match="runtime proxy must use HTTPS"):
+            request(url, PROXY_TOKEN)
+    with pytest.raises(ProviderUnavailable, match="runtime proxy must use HTTPS"):
+        execute_in_kernel(url, PROXY_TOKEN, "kid-1", "print(1)")
 
 
 def test_colab_scheduler_lifecycle_updates_cap_and_displays_cu_and_usd(

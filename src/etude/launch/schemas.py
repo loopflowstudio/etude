@@ -362,6 +362,7 @@ class AttemptRecord(Record):
 
 
 OUTBOX_PATH = Path(".storage/outbox.json")
+COURIER_DELIVERED = OUTBOX_PATH.with_name("delivered")
 
 
 class Outbox(Record):

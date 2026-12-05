@@ -55,7 +55,15 @@ from etude.errors import explain
 from etude.launch.environment import startup_timeout
 from etude.launch.logging import Console, bounded, write_log
 from etude.launch.records import Diagnostic
-from etude.launch.schemas import OUTBOX_PATH, AttemptRecord, Fetch, Finished, Outbox, Work
+from etude.launch.schemas import (
+    COURIER_DELIVERED,
+    OUTBOX_PATH,
+    AttemptRecord,
+    Fetch,
+    Finished,
+    Outbox,
+    Work,
+)
 from etude.launch.storage.download import Download, MissingDownload, StoredContentMismatch, download
 from etude.launch.storage.files import append_usage, write
 from etude.launch.worker.attempts import (
@@ -821,6 +829,7 @@ def _serve(
             if process is not None:
                 _reap(courier, process, left)
                 if _deliver(courier, every, left):
+                    (home / COURIER_DELIVERED).touch()
                     courier.clean_session()
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             _diagnose("final collection", error)

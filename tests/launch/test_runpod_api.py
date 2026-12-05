@@ -19,6 +19,7 @@ from etude.errors import LauncherError
 from etude.launch.errors import ProviderRejected, ProviderUnavailable, Refused
 from etude.launch.listing import show_machines
 from etude.launch.provisioner.machines import MachineRequest
+from etude.launch.provisioner.providers import http
 from etude.launch.provisioner.providers.http import MAX_ERROR_BYTES, send_to_provider
 from etude.launch.provisioner.providers.runpod.api import PodFact, RunPodAPI
 from etude.launch.provisioner.providers.runpod.machines import STOCK_IMAGE, RunPodMachines
@@ -560,11 +561,11 @@ def test_a_create_refusal_carries_bounded_sanitized_provider_words(
 def test_provider_transport_reads_only_a_bounded_error_body(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def fail(request: object, *, timeout: float | None, context: object) -> None:
+    def fail(request: object, *, timeout: float | None, redirect: bool) -> None:
         raise urllib.error.HTTPError(
             "https://fixture", 400, "Bad Request", Message(), io.BytesIO(b"x" * 8192)
         )
 
-    monkeypatch.setattr("urllib.request.urlopen", fail)
+    monkeypatch.setattr(http, "open_http", fail)
     reply = send_to_provider("POST", "https://fixture", b"{}", {})
     assert reply.status == 400 and reply.body == b"x" * MAX_ERROR_BYTES
