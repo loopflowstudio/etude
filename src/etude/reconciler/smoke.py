@@ -31,7 +31,8 @@ from typing import Literal
 from etude.errors import EtudeError, LauncherError
 from etude.eval.records import Benchmark, RoundRobin, TournamentDefinition
 from etude.eval.tournament import played
-from etude.experiment import observe, read_tournament_lines
+from etude.experiment import observe
+from etude.experiment_state import read_tournament_lines
 from etude.jobs import (
     EvalGroup,
     _group_key,
@@ -164,7 +165,9 @@ def _evaluate(
         else:
             tiny = job.model_copy(update={"tournament": _tiny_tournament(tournament)})
             runnable.append((tiny, tiny.recorded(experiment)))
-    lines = read_tournament_lines(listing, state, (recorded for _, recorded in runnable))
+    lines = read_tournament_lines(
+        listing, state, (recorded for _, recorded in runnable), read=observe
+    )
     batches: dict[str, list[Job]] = {}
     path = definition.file
     assert path is not None

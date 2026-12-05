@@ -723,9 +723,9 @@ def build_page(
     offsets = _start_offsets(listing, trained) if report.displace_starts else {}
     if has_evals:
         # Only reports with evaluations need to construct experiment state.
-        from etude.experiment import state_of  # noqa: PLC0415
+        from etude.experiment_state import state_of  # noqa: PLC0415
 
-        state = state_of(data, experiment, retained=(), scoped=listing.scoped)
+        state = state_of(data, experiment, scoped=listing.scoped)
         evals = _read_evals(listing, state, report, wanted, offsets=offsets)
     else:
         _, eval_notes = _selections((), report, outside=False)
@@ -1228,7 +1228,7 @@ def _held_tournaments(
     # Load evaluation queries only where used, as in `_read_evals`.
     from etude.eval.records import TournamentRun, assemble  # noqa: PLC0415
     from etude.eval.tournament import StoredRuns, played  # noqa: PLC0415
-    from etude.experiment import read_tournament_lines  # noqa: PLC0415
+    from etude.experiment_state import read_tournament_lines  # noqa: PLC0415
 
     wanted: dict[str, Tournament] = {}
     for tournament in asked:
@@ -1260,7 +1260,7 @@ def _held_tournaments(
     held_tournaments: dict[str, _HeldTournament] = {}
 
     def add_tournaments(definitions: dict[str, Tournament], stored: StoredRuns) -> None:
-        lines = read_tournament_lines(source, state, definitions.values(), include_standing=False)
+        lines = read_tournament_lines(source, state, definitions.values())
         for name, given in sorted(definitions.items()):
             if name in held_tournaments:
                 continue

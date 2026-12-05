@@ -28,8 +28,9 @@ from etude.cache import Artifact, Content, ContentMismatch, Corrupt
 from etude.call import changed_config, config_type
 from etude.deadline import remaining
 from etude.errors import EtudeError, LauncherError, SourceLocation, explain, sanitize
-from etude.experiment import TrainingRuns, observe
+from etude.experiment import observe
 from etude.experiment_file import git_checkout
+from etude.experiment_state import TrainingRuns
 from etude.identity import machine_name, run_address
 from etude.jobs import ExperimentState, TrainingRunSummary, load_job_function
 from etude.launch import client

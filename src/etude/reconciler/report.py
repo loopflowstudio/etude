@@ -1,6 +1,6 @@
 """Build a local report from an authored declaration and stored run evidence."""
 
-from etude.experiment import stored_state
+from etude.experiment_state import stored_state
 from etude.page import Page, build_page
 from etude.reconciler.declarations import declare_experiment
 from etude.reconciler.experiment import ExperimentFile

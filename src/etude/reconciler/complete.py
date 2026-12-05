@@ -25,7 +25,7 @@ from typer import BadParameter
 
 from etude.deadline import limit_time, remaining
 from etude.errors import LauncherError, RetryRequested, display_path, explain, sanitize
-from etude.experiment import find_eval_groups
+from etude.experiment_state import find_eval_groups
 from etude.launch import client
 from etude.launch.commands import ProviderKind
 from etude.launch.errors import SchemaAdvanced

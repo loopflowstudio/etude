@@ -36,7 +36,8 @@ from etude.eval.records import (
 )
 from etude.eval.result import Emit, Tables
 from etude.eval.tournament import StoredRuns, evaluating, played, scores
-from etude.experiment import observe, state_of
+from etude.experiment import observe
+from etude.experiment_state import state_of
 from etude.hardware import available_cpus, memory_bytes
 from etude.jobs import EvalGroup, EvalJob, ExperimentState, evaluation_group, hold_group
 from etude.launch import client
