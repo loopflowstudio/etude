@@ -609,7 +609,8 @@ What appears in the browser:
   run is queued or active.
 - **`/runs/UID`** shows the scheduler's state for a managed run, including
   dispatch failures before a worker starts. While the run is queued, it shows
-  the latest sanitized diagnostic for its on-demand, when available.
+  why its on-demand is waiting as of the last completed provisioner pass
+  (`Waiting · at its machine limit`); the reason clears when the wait does.
   **Cancel** records a request for the provisioner to handle.
 - **`/machines`** lists each machine's pool or on-demand assignment and active
   cloud rentals alongside joined hosts. **Terminate** requests deletion and

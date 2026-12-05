@@ -784,7 +784,7 @@ set `ETUDE_SERVER_URL` so it can sign worker grants for the run's owner. See
 - **Hosted spending and controls.** The experiment Status tab shows the
   spending ceiling and in-flight commitments from the moment a run is queued.
   Each run's billed spend reduces its outstanding reservation. Queued runs
-  show their on-demand's latest diagnostic when available.
+  show why their on-demand is waiting as of the last provisioner pass.
   Cancel records a request for the provisioner. Machines lists active rentals
   with Terminate, which also cancels the rental's unfinished managed runs.
   The rental stays visible until the provider confirms deletion.
