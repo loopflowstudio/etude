@@ -54,14 +54,17 @@ from etude.launch.records import (
     Target,
     require_spending_limit,
 )
+from etude.launch.scheduler.costs import Place
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.scheduler.placement import validate_rental_job
+from etude.launch.schemas import SourceArchive
 from etude.launch.source import submitted_run, validate_commit
 from etude.launch.storage.bucket import longest_grant
 from etude.launch.store import LauncherStore
 from etude.launch.usage import Transfer
 from etude.push import ExperimentCapture
 from etude.records import Cause, Outcome, RunRecord, RunWriter, Tally
+from etude.server.billing import billing_hours
 from etude.server.schema import check
 from etude.spec import Record, RunRequest
 
@@ -210,9 +213,16 @@ def _writers(attempt: RunAttempt, writers: tuple[RunWriter, ...]) -> Jsonb:
 class PostgresLauncherStore(LauncherStore):
     """Schedule against a caller-owned connection, normally in autocommit mode."""
 
-    def __init__(self, db: Connection[TupleRow], *, owner: str | None = None) -> None:
+    def __init__(
+        self,
+        db: Connection[TupleRow],
+        *,
+        owner: str | None = None,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
         self._db = db
         self._owner = owner
+        self._clock = clock
         self._locks: dict[str, tuple[str, Callable[[], datetime]]] = {}
 
     def _query(self, statement: str, *args: object) -> Cursor[DictRow]:
@@ -1236,16 +1246,12 @@ class PostgresLauncherStore(LauncherStore):
                 ):
                     raise Stale(f"on-demand {demand.name!r} changed before placement")
                 # Storage updates hold an exclusive row lock while checking open sessions.
-                self._db.execute(
-                    """SELECT s.name FROM storages s JOIN providers p
-                       ON s.name=coalesce(%s,p.storage) WHERE p.name=%s FOR SHARE OF s""",
-                    (demand.storage, demand.template.provider),
-                )
+                storage = self._placement_storage(demand.storage, demand.template.provider)
                 limit = demand.max_machines
                 manual = rental is not None and rental.kept and limit == 0
                 if not manual and len(self.unsettled_sessions(supply=session.supply)) >= limit:
                     raise Stale(f"on-demand {session.supply!r} is at its machine limit")
-                self.add_machine(rented)
+                self.add_machine(rented.model_copy(update={"storage": storage.name}))
             inserted = self._db.execute(
                 """INSERT INTO sessions(id,machine,planned_at,autorun)
                    VALUES (%s,%s,%s,%s) ON CONFLICT (machine)
@@ -1274,22 +1280,49 @@ class PostgresLauncherStore(LauncherStore):
                 )
             if launch is not None:
                 self.link_launch(launch, session.id, acquired=True)
-            self._place(attempts)
+            self._place(attempts, storage=storage if rented is not None else None)
 
     def place(self, session: Session, attempts: Sequence[RunAttempt]) -> None:
         with self._db.transaction():
             self.check_lock(session.supply)
             self._change("sessions", session.id, session.version)
-            self._place(attempts)
+            machine = self.machine(session.machine)
+            storage = (
+                self._placement_storage(machine.storage, machine.provider)
+                if machine.kind == "rented"
+                else None
+            )
+            self._place(attempts, storage=storage)
 
-    def _place(self, attempts: Sequence[RunAttempt]) -> None:
+    def _placement_storage(self, name: str | None, provider: str | None) -> Storage:
+        storage = self._record(
+            Storage,
+            """SELECT s.* FROM storages s JOIN providers p
+               ON s.name=coalesce(%s,p.storage) WHERE p.name=%s FOR SHARE OF s""",
+            name,
+            provider,
+        )
+        if storage is None:
+            raise Stale("rental storage changed before placement")
+        return storage
+
+    def _place(self, attempts: Sequence[RunAttempt], *, storage: Storage | None = None) -> None:
         # Pool and rental leases are independent, but a run may target both.
         for run in sorted({attempt.run for attempt in attempts}):
             row = self._db.execute(
-                "SELECT cancel_requested_at FROM launcher_runs WHERE id=%s FOR UPDATE", (run,)
+                """SELECT cancel_requested_at,source_archive_sha256
+                   FROM launcher_runs WHERE id=%s FOR UPDATE""",
+                (run,),
             ).fetchone()
             if row is None or row[0] is not None:
                 raise Stale(f"run {run!r} no longer takes attempts")
+            if storage is not None and (digest := row[1]) is not None:
+                uploaded = self._db.execute(
+                    """SELECT FROM source_uploads WHERE sha256=%s AND storage=%s AND key=%s""",
+                    (digest, storage.name, storage.source_key(digest)),
+                ).fetchone()
+                if uploaded is None:
+                    raise Stale(f"source destination for run {run!r} changed before placement")
         for attempt in attempts:
             slots = self._db.execute(
                 """SELECT coalesce(p.slots, (o.body ->> 'slots')::integer)
@@ -1363,6 +1396,8 @@ class PostgresLauncherStore(LauncherStore):
                     finished_at=attempt.finished_at,
                     outcome=attempt.outcome,
                 )
+            if any(attempt.outcome is not None for attempt in attempts):
+                self._record_rental_hours(session, self._clock())
 
     def record_bill(self, session: Session, usd: Decimal, through: datetime) -> None:
         with self._db.transaction():
@@ -1370,6 +1405,88 @@ class PostgresLauncherStore(LauncherStore):
             self._db.execute(
                 "UPDATE rentals SET billed_usd=%s,billed_through=%s WHERE machine=%s",
                 (usd, through, session.machine),
+            )
+            self._record_rental_hours(session, self._clock())
+
+    def record_active_billing(self, now: datetime) -> None:
+        for (session_id,) in self._db.execute(
+            """SELECT s.id FROM sessions s JOIN rentals r ON r.machine=s.machine
+               WHERE s.ended_at IS NULL AND s.refused_at IS NULL AND s.provider_id IS NOT NULL"""
+        ):
+            with self._db.transaction():
+                if (session := self._lock_session(session_id)).ended_at is None:
+                    self._record_rental_hours(session, now)
+
+    def _lock_session(self, session_id: str) -> Session:
+        return self._require(
+            self._record(Session, f"{_SESSIONS} WHERE w.id=%s FOR UPDATE OF w", session_id),
+            "session",
+            session_id,
+        )
+
+    def _record_rental_hours(self, session: Session, at: datetime) -> None:
+        # The caller locks this session and commits the ledger with any attempt
+        # exit, so admission cannot see the reservation disappear before its bill.
+        if session.provider_id is None or session.claimed_at is None:
+            return
+        machine = self.machine(session.machine)
+        rental = self.rental_for(session)
+        if rental is None or machine.provider is None:
+            return
+        provider = self._require(self.find_provider(machine.provider), "provider", machine.provider)
+        end = machine.deleted_at or min(at, rental.deadline)
+        experiments: dict[str, str] = dict(
+            self._db.execute(
+                """SELECT a.run,e.experiment FROM launcher_attempts a
+                   JOIN launcher_runs r ON r.id=a.run JOIN runs e ON e.uid=r.run_uid
+                   WHERE a.session=%s""",
+                (session.id,),
+            )
+        )
+        places = [
+            Place.from_attempt(attempt, session, end)
+            for attempt in self.attempts(session=session.id)
+            if (attempt.planned_at or session.claimed_at) < end
+        ]
+        hours = billing_hours(rental, machine, places, experiments, at)
+        self._db.execute(
+            """DELETE FROM billing_hours b WHERE b.rental_machine=%s AND NOT EXISTS (
+                   SELECT FROM unnest(%s::timestamptz[],%s::text[]) k(hour_start,experiment)
+                   WHERE (k.hour_start,k.experiment)=(b.hour_start,b.experiment)
+               )""",
+            (
+                session.machine,
+                [hour.hour_start for hour in hours],
+                [hour.experiment for hour in hours],
+            ),
+        )
+        with self._db.cursor() as cursor:
+            cursor.executemany(
+                """INSERT INTO billing_hours AS b
+                       (rental_machine,hour_start,ondemand_name,provider_kind,experiment,
+                        usd,unit,units,estimated,source,updated_at)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                   ON CONFLICT (rental_machine,hour_start,experiment) DO UPDATE
+                   SET usd=excluded.usd,units=excluded.units,estimated=excluded.estimated,
+                       source=excluded.source,updated_at=excluded.updated_at
+                   WHERE (b.usd,b.units,b.estimated) IS DISTINCT FROM
+                       (excluded.usd,excluded.units,excluded.estimated)""",
+                [
+                    (
+                        session.machine,
+                        hour.hour_start,
+                        session.supply,
+                        provider.kind,
+                        hour.experiment,
+                        hour.usd,
+                        rental.unit,
+                        hour.units,
+                        hour.estimated,
+                        "rate" if hour.estimated else "provider_bill",
+                        at,
+                    )
+                    for hour in hours
+                ],
             )
 
     def rental_for(self, session: Session) -> Rental | None:
@@ -1448,7 +1565,9 @@ class PostgresLauncherStore(LauncherStore):
         self._change("sessions", session.id, session.version, finish_requested_at=at)
 
     def confirm_ended(self, session: Session, at: datetime) -> None:
-        self._change("sessions", session.id, session.version, ended_at=at)
+        with self._db.transaction():
+            self._change("sessions", session.id, session.version, ended_at=at)
+            self._record_rental_hours(session, at)
 
     def session(self, id: str) -> Session:
         return self._require(self._record(Session, f"{_SESSIONS} WHERE w.id=%s", id), "session", id)
@@ -1497,26 +1616,26 @@ class PostgresLauncherStore(LauncherStore):
         tally: Tally | None = None,
         writers: tuple[RunWriter, ...] = (),
     ) -> None:
-        self._change(
-            "launcher_attempts",
-            attempt.id,
-            attempt.version,
-            finished_at=at,
-            outcome=outcome,
-            cause=cause,
-            clocks=Jsonb(clocks or {}),
-            outputs=Jsonb([output.model_dump(mode="json") for output in outputs]),
-            exit_code=exit_code,
-            prepared=_json(prepared),
-            tally=_json(tally),
-            writers=_writers(attempt, writers),
-        )
+        with self._db.transaction():
+            session = self._lock_session(attempt.session)
+            self._change(
+                "launcher_attempts",
+                attempt.id,
+                attempt.version,
+                finished_at=at,
+                outcome=outcome,
+                cause=cause,
+                clocks=Jsonb(clocks or {}),
+                outputs=Jsonb([output.model_dump(mode="json") for output in outputs]),
+                exit_code=exit_code,
+                prepared=_json(prepared),
+                tally=_json(tally),
+                writers=_writers(attempt, writers),
+            )
+            self._record_rental_hours(session, self._clock())
 
     def session_storage(self, session: Session) -> str | None:
-        machine = self.machine(session.machine)
-        return (
-            self.ondemand(session.supply).storage if machine.kind == "rented" else machine.storage
-        )
+        return self.machine(session.machine).storage
 
     def attempts(
         self, *, run: str | None = None, session: str | None = None
@@ -1625,15 +1744,27 @@ class PostgresLauncherStore(LauncherStore):
         )
         return digest
 
-    def pending_source_archive(self, run: str, storage: str, key: str) -> bytes | None:
+    def pending_source_archive(self, digest: str, storage: str, key: str) -> bytes | None:
         row = self._db.execute(
-            """SELECT a.body FROM launcher_runs r JOIN source_archives a ON a.sha256=r.source_archive_sha256
-               WHERE r.id=%s AND NOT EXISTS (
+            """SELECT a.body FROM source_archives a WHERE a.sha256=%s AND NOT EXISTS (
                    SELECT FROM source_uploads u WHERE u.sha256=a.sha256 AND u.storage=%s AND u.key=%s
                )""",
-            (run, storage, key),
+            (digest, storage, key),
         ).fetchone()
         return None if row is None else bytes(row[0])
+
+    def source_archive(self, run: str) -> SourceArchive:
+        return self._require(
+            self._record(
+                SourceArchive,
+                """SELECT a.sha256,octet_length(a.body) AS size_bytes
+                   FROM launcher_runs r JOIN source_archives a ON a.sha256=r.source_archive_sha256
+                   WHERE r.id=%s""",
+                run,
+            ),
+            "staged archive for run",
+            run,
+        )
 
     def record_source_upload(self, digest: str, storage: Storage, key: str, at: datetime) -> bool:
         """Retain the receipt only if its destination still names the uploaded location."""
@@ -1672,11 +1803,22 @@ class PostgresLauncherStore(LauncherStore):
         """Discard a quote if configuration changed while the provider was answering."""
         return (
             self._db.execute(
-                """UPDATE ondemands SET offer=%s,offer_observed_at=%s WHERE name=%s AND body=%s
+                """UPDATE ondemands SET offer=%s,offer_observed_at=%s,offer_requested_at=NULL
+                   WHERE name=%s AND body=%s
                    AND (offer_observed_at IS NULL OR offer_observed_at<%s)""",
                 (_json(offer), at, demand.name, _json(demand), at),
             ).rowcount
             == 1
+        )
+
+    def offers_due(self, before: datetime) -> tuple[OnDemand, ...]:
+        return tuple(
+            OnDemand.model_validate(body)
+            for (body,) in self._db.execute(
+                """SELECT body FROM ondemands WHERE offer_requested_at IS NOT NULL
+                   OR offer_observed_at IS NULL OR offer_observed_at<=%s ORDER BY name""",
+                (before,),
+            )
         )
 
     def record_provisioner_heartbeat(self, at: datetime) -> None:

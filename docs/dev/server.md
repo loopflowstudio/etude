@@ -383,7 +383,8 @@ or `none`, returning `403 server_origin_refused` on mismatch):
 ## Provisioner and secrets
 
 `etude server provisioner` runs headless with no HTTP listener and accepts
-`--database-url`, `--poll-seconds` and `--once` (one pass, then exit). Each pass
+`--database-url`, `--poll-seconds` (five seconds between passes by default) and
+`--once` (one pass, then exit). Each pass
 updates the heartbeat in `launcher_settings` (`provisioner_last_pass_at`) so
 `/experiments/NAME`, `/machines` and `GET /api/status` warn `"work is waiting
 and no pass has completed in 30 seconds"` when queued or active work is waiting
@@ -435,7 +436,9 @@ and stdlib deadline guardians. It uses supply placement `locks` and versioned
 - **Offer refresh, control asks and billing**: refreshes `ondemands.offer` and
   `ondemands.offer_observed_at` for on-demands with pending `offer_requested_at`
   or stale offers, acts on `cancel_requested_at` and `terminate_requested_at`,
-  settles exits and retries, and attributes hourly spend into `billing_hours`.
+  and settles exits and retries. It attributes rental costs to experiments in
+  UTC hours, including startup and delivery time. Provider bills replace the
+  covered portion of each estimate as they arrive.
 
 ## Storage and reads
 

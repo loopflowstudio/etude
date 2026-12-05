@@ -21,7 +21,7 @@ import os
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -34,7 +34,7 @@ from etude.launch.executor import Execution, Executor, ProviderService, local
 from etude.launch.provisioner.machines import Machines, OwnedMachine, Safeguards
 from etude.launch.provisioner.providers.colab.api import ColabAPI, validate_template
 from etude.launch.provisioner.providers.colab.http import load_credentials
-from etude.launch.provisioner.providers.colab.machines import ColabMachines
+from etude.launch.provisioner.providers.colab.machines import ColabKernels, ColabMachines
 from etude.launch.provisioner.providers.ec2.api import EC2API, location
 from etude.launch.provisioner.providers.ec2.machines import EC2Machines
 from etude.launch.provisioner.providers.lambda_cloud.api import LambdaAPI
@@ -142,6 +142,21 @@ def _ec2(
     )
 
 
+def _colab(
+    account: Provider,
+    template: MachineTemplate,
+    bucket: Bucket,
+    storage: Storage,
+    send: Send,
+    read: Callable[[str], str | None],
+    *,
+    kernels: ColabKernels | None = None,
+) -> Machines:
+    return ColabMachines(
+        template, ColabAPI(load_credentials(read)), bucket, storage.prefix, kernels=kernels
+    )
+
+
 RENTAL_PROVIDERS: dict[ProviderKind, RentalProvider] = {
     "runpod": RentalProvider(
         lambda account, template, bucket, storage, send, read: RunPodMachines(
@@ -188,9 +203,7 @@ RENTAL_PROVIDERS: dict[ProviderKind, RentalProvider] = {
     ),
     "ec2": RentalProvider(_ec2, EC2Machines.safeguards, EC2Machines.startup_seconds, spot=True),
     "colab": RentalProvider(
-        lambda _, template, bucket, storage, send, read: ColabMachines(
-            template, ColabAPI(load_credentials(read)), bucket, storage.prefix
-        ),
+        _colab,
         ColabMachines.safeguards,
         ColabMachines.startup_seconds,
         stock_image=False,
@@ -204,10 +217,17 @@ def rental_services(
     *,
     read: Callable[[str], str | None] = os.environ.get,
     send: Send = send_http,
+    colab_kernels: ColabKernels | None = None,
 ) -> dict[str, ProviderService]:
     """Compose the same cloud services for either launcher store."""
 
-    def for_provider(service: RentalProvider) -> ProviderService:
+    def for_provider(kind: ProviderKind, service: RentalProvider) -> ProviderService:
+        machines = (
+            partial(_colab, kernels=colab_kernels)
+            if kind == "colab" and colab_kernels is not None
+            else service.machines
+        )
+
         def rented(held: Machine | OnDemand) -> Execution:
             if not isinstance(held, OnDemand) or held.storage is None:
                 raise LauncherError("rentals need an on-demand with storage")
@@ -220,7 +240,7 @@ def rental_services(
                 storage.bucket, storage.provider, region=storage.region, send=send, read=read
             )
             return Executor(
-                service.machines(account, held.template, bucket, storage, send, read),
+                machines(account, held.template, bucket, storage, send, read),
                 None,
                 BucketJournal(storage, bucket),
             )
@@ -233,7 +253,7 @@ def rental_services(
             startup_seconds=service.startup_seconds,
         )
 
-    return {kind: for_provider(service) for kind, service in RENTAL_PROVIDERS.items()}
+    return {kind: for_provider(kind, service) for kind, service in RENTAL_PROVIDERS.items()}
 
 
 @cache

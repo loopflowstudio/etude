@@ -91,7 +91,7 @@ class Place(Record):
         return cls(run=attempt.run, start=start, active_until=active, held_until=held)
 
 
-def _occupied_intervals(
+def occupied_intervals(
     places: Collection[Place],
 ) -> Iterator[tuple[datetime, datetime, Counter[str]]]:
     """Yield each interval with its live share counts. Empty machines release every place."""
@@ -132,7 +132,7 @@ def _occupied_intervals(
 def run_share(run: str, places: Collection[Place], rental: Rental, machine: Machine) -> Spend:
     rate = rental.units_per_hour if rental.unit != "usd" else None
     dollars = units = Decimal(0)
-    for start, end, counts in _occupied_intervals(places):
+    for start, end, counts in occupied_intervals(places):
         if run in counts:
             dollars += cost_between(rental, machine, start, end) / len(counts)
             if rate is not None:
@@ -157,7 +157,7 @@ def group_shares(
     window = reservation_window if reservation_window is not None else max(seconds.values())
     billed = rental_cost(price, window, reservation_hours)
     shares = dict.fromkeys(seconds, Decimal(0))
-    for start, end, counts in _occupied_intervals(places):
+    for start, end, counts in occupied_intervals(places):
         if end <= now:
             continue
         duration_seconds = Decimal(str((end - max(start, now)).total_seconds()))

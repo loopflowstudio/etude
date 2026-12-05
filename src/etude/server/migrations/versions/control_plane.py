@@ -8,6 +8,9 @@ down_revision = "role_scoped_keys_and_join_tokens"
 
 def upgrade() -> None:
     op.execute("""
+        CREATE INDEX active_operator_keys_by_owner
+            ON issuer_keys(owner, created_at DESC, key_id)
+            WHERE role='operator' AND revoked_at IS NULL;
         CREATE TABLE storages (
             name text PRIMARY KEY,
             provider text NOT NULL CHECK (provider IN ('s3', 'r2')),

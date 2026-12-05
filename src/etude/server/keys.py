@@ -25,6 +25,7 @@ from psycopg.rows import TupleRow, class_row
 from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
 
 from etude.errors import EtudeError, LauncherError
+from etude.launch.errors import DispatchRefused
 from etude.push import (
     IssuerKey,
     MachineJoinRequest,
@@ -319,6 +320,21 @@ def read_issuers(db: Connection[TupleRow], keyring: EncryptionKeyring) -> Issuer
                 )
             )
     return IssuerKeys(active=active, revoked=frozenset(revoked))
+
+
+def run_issuer(db: Connection[TupleRow], keyring: EncryptionKeyring, uid: str) -> IssuerKey:
+    """Unwrap the run owner's newest active operator key for worker grants."""
+    with db.cursor(row_factory=class_row(_WrappedKey)) as cursor:
+        row = cursor.execute(
+            """SELECT k.key_id AS kid,k.owner,k.role,k.machine_name,k.wrapped_key
+               FROM runs r JOIN issuer_keys k ON k.owner=r.owner
+               WHERE r.uid=%s AND k.role='operator' AND k.revoked_at IS NULL
+               ORDER BY k.created_at DESC,k.key_id LIMIT 1""",
+            (uid,),
+        ).fetchone()
+    if row is None:
+        raise DispatchRefused("run owner's operator issuer key was revoked or is missing")
+    return keyring.unwrap(row).key
 
 
 def rewrap_keys(url: str | None) -> int:

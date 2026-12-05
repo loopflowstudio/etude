@@ -173,6 +173,7 @@ def test_postgres_admission_stages_source_and_termination_retains_the_rental(
     clock = Clock()
     now = clock()
     archive = b"opaque archive"
+    digest = sha256(archive).hexdigest()
     key = IssuerKey.generate()
     create_key(postgres_database, key, owner="fixture")
     with (
@@ -225,10 +226,10 @@ def test_postgres_admission_stages_source_and_termination_retains_the_rental(
         web.finish_preparation(launch.id, clock)
         web.launch((run,), launch=launch.id, clock=clock, source_archive=archive)
         assert worker.waiting("l4") == (run,)
-        assert worker.pending_source_archive(run.id, storage.name, "source.tar") == archive
-        assert worker.record_source_upload(sha256(archive).hexdigest(), storage, "source.tar", now)
-        assert worker.pending_source_archive(run.id, storage.name, "source.tar") is None
-        assert worker.pending_source_archive(run.id, storage.name, "other.tar") == archive
+        assert worker.pending_source_archive(digest, storage.name, "source.tar") == archive
+        assert worker.record_source_upload(digest, storage, "source.tar", now)
+        assert worker.pending_source_archive(digest, storage.name, "source.tar") is None
+        assert worker.pending_source_archive(digest, storage.name, "other.tar") == archive
 
         older = Transfer(
             id="earlier",
@@ -303,10 +304,8 @@ def test_postgres_admission_stages_source_and_termination_retains_the_rental(
             assert web.rentals(held_only=True) == ()
 
             operator_request(signer, "PUT", storage_route, body=change)
-            assert not worker.record_source_upload(
-                sha256(archive).hexdigest(), storage, "source.tar", now
-            )
-            assert worker.pending_source_archive(run.id, storage.name, "source.tar") == archive
+            assert not worker.record_source_upload(digest, storage, "source.tar", now)
+            assert worker.pending_source_archive(digest, storage.name, "source.tar") == archive
             db.execute(
                 """INSERT INTO billing_hours(rental_machine,hour_start,ondemand_name,provider_kind,
                        experiment,usd,unit,estimated,source,updated_at)
@@ -592,7 +591,10 @@ def test_operator_quotes_and_admits_under_the_shared_ceiling(
         assert db.execute("SELECT sha256,body FROM source_archives").fetchall() == [
             (sha256(archive).hexdigest(), archive)
         ]
-        assert launcher.pending_source_archive(run.id, "primary", "source.tar") == archive
+        assert (
+            launcher.pending_source_archive(sha256(archive).hexdigest(), "primary", "source.tar")
+            == archive
+        )
         log = tmp_path / "sql.log"
         mark = log.stat().st_size
         status = operator_request(signer, "GET", "/api/status")

@@ -152,6 +152,9 @@ class Storage(Record):
         """Where it is, as tracking names a bucket folder: `s3://BUCKET/PREFIX` or `r2://...`."""
         return f"{self.provider}://{self.bucket}/{self.prefix}"
 
+    def source_key(self, digest: str) -> str:
+        return f"{self.prefix}/sources/{digest}.tar"
+
     def require_unambiguous_source(self) -> None:
         """A CLI source name must identify either this bucket or a path."""
         path = Path(self.name)

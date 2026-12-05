@@ -261,11 +261,11 @@ class Courier:
         with observe(self._retain_transfer), attribute(session=self._home.name):
             try:
                 with limit_time(_until_deadline()):
-                    for commit, source in fetch.sources.items():
+                    for name, source in fetch.sources.items():
                         with attribute(purpose="source"):
                             download(
                                 source,
-                                self._home / "sources" / f"{commit}.tar",
+                                self._home / "sources" / f"{name}.tar",
                                 send=self._send,
                                 cache=self._cache,
                             )
