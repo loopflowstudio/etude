@@ -394,13 +394,15 @@ and prints a `server:` link:
   controller's `ETUDE_SERVER_URL` (including over SSH) and print the link.
 
 `train --json` prints the link on stderr. `quote` prints no link. A declared
-run uses `EXPERIMENT/JOB@SEED` (such as `prototype/prototype@0`); a plain
-`train(config)` file uses `EXPERIMENT` (such as `prototype`). Without a
-configured server, `etude run` prints an `etude report` export command. Run it
-against stored runs from any date. To add earlier runs to a running server, push
-each one with `etude push run` or `etude push run --root PATH_OR_URI`.
+run uses `EXPERIMENT/JOB@SEED` (such as `prototype/prototype@0`), and a plain
+`train(config)` file uses `EXPERIMENT` (such as `prototype`).
 
-The link names your run by its UID, which it keeps across retries and
+`etude run` closes with a link to the experiment report on the configured
+server. Without a server, it prints an `etude report` export command, which
+also works with earlier stored runs. To add earlier runs to a running server,
+push each one with `etude push run` or `etude push run --root PATH_OR_URI`.
+
+Each run link uses the run's UID, which it keeps across retries and
 resumes, even after moving to another bucket. Runs with the same address from
 different checkouts or records directories are separate runs on the server:
 the experiment lists each under its address with its first push time

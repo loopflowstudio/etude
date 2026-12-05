@@ -162,7 +162,13 @@ def test_run_plays_an_eval_only_file(
     assert main(["run", str(file)]) == 0
     output = capsys.readouterr().out
     assert "1 played" in output
-    assert "report: " not in output
+    assert shlex.split(output.splitlines()[-1]) == [
+        "report:",
+        "etude",
+        "report",
+        str(file),
+        "--open",
+    ]
 
 
 @pytest.mark.parametrize("fail_seed", [False, True])
@@ -343,7 +349,15 @@ def test_local_interrupt_resumes_at_its_saved_step(
     if declared:
         assert "step 1:1" in out and "8 played" in out
     report = records.resolve() / "reports/local_stop.html"
-    assert "report: " not in out
+    assert shlex.split(out.splitlines()[-1]) == [
+        "report:",
+        "etude",
+        "report",
+        str(file),
+        "--source",
+        str(records),
+        "--open",
+    ]
     assert not report.exists()
 
 
@@ -1441,7 +1455,9 @@ def test_gpu_run_persists_only_the_winner_and_reopens_without_probing(
     assert automatic.offers == [("NVIDIA L4", False), ("L4", False)]
     assert "renting from ec2 at $0.39/hour; records in s3://bucket/prefix" in output
     assert "automatic/base@0 | log of " in output
-    assert "report: " not in output
+    assert output.splitlines()[-1] == (
+        "report: etude report automatic.py --source s3://bucket/prefix --open"
+    )
     assert automatic.service.creates == 1
     scheduler = client.default()
     (storage,) = scheduler.storages()

@@ -90,7 +90,6 @@ class Pass:
     submitted: tuple[str, ...]
     refused: tuple[str, ...]
     failed_training: tuple[FailedTraining, ...]
-    server_origin: str | None
 
     def require_eval_delivery(self) -> None:
         stopped = {run for each in self.tournaments for run in each.stopped}
@@ -429,13 +428,7 @@ def advance(
                 print_server(uids[address], origin=origin)
     if failed_here is not None:
         raise failed_here
-    return Pass(
-        tuple(decisions),
-        submitted,
-        tuple(refused),
-        tuple(failed_training),
-        origin,
-    )
+    return Pass(tuple(decisions), submitted, tuple(refused), tuple(failed_training))
 
 
 def _play_here(

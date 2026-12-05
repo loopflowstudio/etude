@@ -32,7 +32,7 @@ from etude.launch.errors import SchemaAdvanced
 from etude.launch.listing import describe_status
 from etude.launch.logs import LogCursor
 from etude.launch.records import RunObservation, Standing
-from etude.launch.remote_controller import selected
+from etude.launch.remote_controller import selected, server_url
 from etude.launch.rental import AutomaticRental
 from etude.launch.scheduler.loop import Pacer, pace_state
 from etude.launch.target import ConfiguredTarget
@@ -425,7 +425,7 @@ def _finish(
     if summary:
         print(f"{experiment}: {', '.join(summary)}", flush=True)
     result.require_eval_delivery()
-    _show_report_location(definition, result.server_origin, report_source)
+    _show_report_location(definition, server_url(), report_source)
     return int(
         bool(
             result.refused
