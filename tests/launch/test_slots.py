@@ -12,11 +12,11 @@ import pytest
 from etude.errors import LauncherError
 from etude.launch.executor import local as local_service
 from etude.launch.listing import show_quote
-from etude.launch.records import Machine, Pool
+from etude.launch.records import Pool
 from etude.launch.scheduler.loop import Scheduler
 from etude.spec import Job, RunRequest
 from tests.launch.counting import Counting, Counts
-from tests.launch.fake import bench, open_store, output_bytes
+from tests.launch.fake import bench, join, open_store, output_bytes
 
 JOB = Job(command="train", max_hours=1, max_usd=Decimal(1))
 UNFUNDED = r"max_usd .* does not cover the requested rental at \$"
@@ -145,7 +145,7 @@ def test_dollar_only_queue_fills_a_cancelled_runs_slot_at_its_share(tmp_path: Pa
     b.scheduler.tick()
     with Counting(b.store, b.service).record() as counting:
         b.scheduler.tick()
-    assert counting.snapshot() == Counts(provider=1, bucket=2, database=61)
+    assert counting.snapshot() == Counts(provider=1, bucket=2, database=44)
     (joined,) = b.scheduler.attempts(waiting)
     assert joined.machine == rental.machine and joined.limit_seconds == (10 * 3600 + 1200)
     assert b.scheduler.read(peer).phase == "running"
@@ -358,9 +358,10 @@ def test_a_real_worker_runs_two_slots_at_once_with_their_own_outputs(tmp_path: P
     meet = tmp_path / "meet"
     meet.mkdir()
     service = local_service(tmp_path / "sessions")
-    scheduler = Scheduler(open_store(), {"local": lambda held: service})
+    store = open_store()
+    scheduler = Scheduler(store, {"joined": lambda held: service})
     scheduler.add_pool(Pool(name="local", slots=2))
-    scheduler._store.add_machine(Machine(name="local", pool="local", kind="local"))
+    join(store, "local", "local")
     job = Job(command=RENDEZVOUS.format(meet=meet), max_hours=0.1)
     runs = scheduler.queue(job.runs(1, 2), "local")
     for _ in range(400):
@@ -411,7 +412,6 @@ def test_group_includes_startup_reserve_and_provider_rounding(
     tmp_path: Path, increment: int, share: str
 ) -> None:
     b = bench(
-        tmp_path,
         slots=3,
         max_machines=1,
         usd_per_hour="0.69",

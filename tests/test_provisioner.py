@@ -3,7 +3,6 @@
 import tarfile
 from base64 import b64encode
 from collections.abc import Callable
-from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
@@ -45,7 +44,7 @@ from etude.server.provisioner import rental_services, run_provisioner
 from etude.server.secrets import read_secret
 from etude.spec import Job, RunRequest
 from etude.transport import HTTPReply
-from tests.launch.fake import L4, Clock, FakeService, open_database
+from tests.launch.fake import L4, Clock, FakeService, open_store
 from tests.run.storage import MemoryBucket
 from tests.test_control_plane import _browser_ask
 from tests.test_server import _dump_postgres, _get, _live_server
@@ -626,21 +625,21 @@ def test_all_cloud_drivers_can_construct_from_mounted_secrets(
         monkeypatch.delenv(name + "_FILE", raising=False)
         (tmp_path / name).write_text("fixture-value\n")
 
-    with closing(open_database(tmp_path / "launcher.sqlite")) as store:
-        store.add_storage(
-            Storage(name="test", provider="s3", bucket="example", prefix="runs", region="us-east-1")
+    store = open_store()
+    store.add_storage(
+        Storage(name="test", provider="s3", bucket="example", prefix="runs", region="us-east-1")
+    )
+    services = rental_services(store, read=read_secret)
+    kinds: tuple[ProviderKind, ...] = ("runpod", "vast", "lium", "lambda", "ec2", "colab")
+    assert set(services) == set(kinds)
+    for kind in kinds:
+        store.set_provider(Provider(name=kind, kind=kind, storage="test", registry=""))
+        ondemand = OnDemand(
+            name=kind, storage="test", template=MachineTemplate(provider=kind, gpu="L4")
         )
-        services = rental_services(store, read=read_secret)
-        kinds: tuple[ProviderKind, ...] = ("runpod", "vast", "lium", "lambda", "ec2", "colab")
-        assert set(services) == set(kinds)
-        for kind in kinds:
-            store.set_provider(Provider(name=kind, kind=kind, storage="test", registry=""))
-            ondemand = OnDemand(
-                name=kind, storage="test", template=MachineTemplate(provider=kind, gpu="L4")
-            )
-            assert isinstance(services[kind](ondemand), Executor)
-        (tmp_path / "RUNPOD_API_KEY").unlink()
-        with pytest.raises(LauncherError, match="RUNPOD_API_KEY is not set"):
-            services["runpod"](
-                OnDemand(name="runpod", storage="test", template=MachineTemplate(provider="runpod"))
-            )
+        assert isinstance(services[kind](ondemand), Executor)
+    (tmp_path / "RUNPOD_API_KEY").unlink()
+    with pytest.raises(LauncherError, match="RUNPOD_API_KEY is not set"):
+        services["runpod"](
+            OnDemand(name="runpod", storage="test", template=MachineTemplate(provider="runpod"))
+        )

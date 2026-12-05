@@ -19,7 +19,7 @@ from etude.carriage import put_back, restore_set
 from etude.errors import LauncherError
 from etude.jobs import checkpoint_inputs_for, continue_from
 from etude.launch.executor import local as local_service
-from etude.launch.records import Machine, Pool, Status
+from etude.launch.records import Pool, Status
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.worker.attempts import remove_tree
 from etude.records import Clock
@@ -30,9 +30,10 @@ from etude.train.read import read
 from etude.train.report import training
 from tests.experiments import authored
 from tests.launch.counting import job_text
-from tests.launch.fake import open_store
+from tests.launch.fake import join, open_store
 from tests.launch.test_source import git
 from tests.launch.test_source import repository as repository
+from tests.postgres import fresh_database
 from tests.run.storage import MeasuredStorage
 from tests.train.tracking import open_run
 
@@ -45,11 +46,15 @@ printf '{"clocks": {"%s": %s, "wall_time_ms": 1500}}' \\
 """
 
 
-def local(tmp_path: Path) -> Scheduler:
+def local(tmp_path: Path, url: str | None = None) -> Scheduler:
+    """A scheduler running a joined machine's worker here; `url` may name one already set up."""
     service = local_service(tmp_path / "sessions")
-    scheduler = Scheduler(open_store(), {"local": lambda held: service})
-    scheduler.add_pool(Pool(name="local"))
-    scheduler._store.add_machine(Machine(name="local", pool="local", kind="local"))
+    store = open_store(url)
+    scheduler = Scheduler(store, {"joined": lambda held: service})
+    if not store.pools():
+        scheduler.add_pool(Pool(name="local"))
+        join(store, "local", "local")
+        scheduler.set_default("local")
     return scheduler
 
 
@@ -198,13 +203,14 @@ def test_runs_queue_through_one_machine_and_cancel_stops_the_running_one(tmp_pat
 
 
 def test_a_run_past_its_hours_is_ended_on_the_machine_with_nobody_watching(tmp_path: Path) -> None:
-    scheduler = local(tmp_path)
+    url = fresh_database()
+    scheduler = local(tmp_path, url)
     (one,) = scheduler.launch(
         Job(experiment="capacity", command="sleep 30", max_hours=1.5 / 3600, max_usd=Decimal(1))
     )
     del scheduler  # nobody is watching while the limit passes
     time.sleep(3)
-    (status,) = local(tmp_path).wait(one, every=0.05, timeout=30)
+    (status,) = local(tmp_path, url).wait(one, every=0.05, timeout=30)
     assert (status.outcome, status.rental_ended) == ("out_of_time", None)
 
 

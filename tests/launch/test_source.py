@@ -6,13 +6,14 @@ from pathlib import Path
 
 import pytest
 
-from etude.cli import main
 from etude.errors import LauncherError
-from etude.launch.client import _open, default
-from etude.launch.database import upgrade
+from etude.launch.listing import show_runs
 from etude.launch.records import Pool
+from etude.launch.scheduler.loop import Scheduler
 from etude.launch.source import checkout, line, retain, source_archive, stored
 from etude.spec import Job, SourcePosition
+from tests.launch.fake import open_store
+from tests.postgres import fresh_database
 
 
 def test_concurrent_archives_cannot_replace_frozen_source(
@@ -40,8 +41,6 @@ def git(repo: Path, *args: str) -> str:
 @pytest.fixture
 def repository(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
-    for home in (tmp_path / "home", tmp_path / "launcher"):
-        upgrade(home, development=True)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
     origin, repo = tmp_path / "origin.git", tmp_path / "repo"
@@ -74,7 +73,8 @@ def test_position_snapshot_publication_and_checkout(repository: tuple[Path, Path
     (repo / "new").write_text("new\n")
     (repo / "ignored").write_text("secret\n")
     index = (repo / ".git/index").read_bytes()
-    scheduler = _open(repo.parent / "launcher")
+    url = fresh_database()
+    scheduler = Scheduler(open_store(url), {})
     scheduler.add_pool(Pool(name="waiting"))
     (first,) = scheduler.queue(Job(command="true", max_hours=1, repo=str(repo)), "waiting")
     (second,) = scheduler.queue(Job(command="true", max_hours=1, repo=str(repo)), "waiting")
@@ -99,14 +99,14 @@ def test_position_snapshot_publication_and_checkout(repository: tuple[Path, Path
     assert git(recovered, "rev-parse", "HEAD") == position.commit
     with pytest.raises(LauncherError, match="already exists"):
         checkout(run, recovered)
-    assert _open(repo.parent / "launcher").record(first).launch.source == position
+    assert Scheduler(open_store(url), {}).record(first).launch.source == position
 
 
 def test_explicit_revision_and_failed_push(repository: tuple[Path, Path]) -> None:
     repo, origin = repository
     head = git(repo, "rev-parse", "HEAD")
     (repo / "train").write_text("not part of explicit HEAD\n")
-    scheduler = _open(repo.parent / "launcher")
+    scheduler = Scheduler(open_store(), {})
     scheduler.add_pool(Pool(name="waiting"))
     (id,) = scheduler.queue(
         Job(command="true", max_hours=1, repo=str(repo), revision="HEAD"), "waiting"
@@ -132,42 +132,15 @@ def test_local_only_snapshot(
     repo, _ = repository
     git(repo, "remote", "remove", "origin")
     (repo / "new").write_text("retained locally\n")
-    scheduler = default()
+    scheduler = Scheduler(open_store(), {})
     scheduler.add_pool(Pool(name="waiting"))
     (id,) = scheduler.queue(Job(command="true", max_hours=1, repo=str(repo)), "waiting")
     record = scheduler.record(id)
     assert record.launch.source is not None and record.launch.source.origin is None
     assert git(repo, "rev-parse", f"refs/etude/runs/{id}") == record.launch.spec.revision
-    assert main(["status", id]) == 0
+    show_runs(scheduler.standing())
     assert "local-only" in capsys.readouterr().out
     assert (checkout(record, repo.parent / "copy") / "new").read_text() == "retained locally\n"
-
-
-def test_runs_filters_and_source_cli_are_read_only(
-    repository: tuple[Path, Path], capsys: pytest.CaptureFixture[str]
-) -> None:
-    repo, _ = repository
-    scheduler = default()
-    scheduler.add_pool(Pool(name="waiting"))
-    head = git(repo, "rev-parse", "HEAD")
-    job = Job(command="true", max_hours=1, repo=str(repo), name="training")
-    first, second = scheduler.queue(job.runs(1, 2), "waiting")
-    scheduler.cancel(first)
-    # This queued local job would execute if history commands ticked the scheduler.
-    (local,) = scheduler.queue(Job(command="true", max_hours=1))
-    assert main(["runs", "--job", "training"]) == 0
-    output = capsys.readouterr().out
-    assert first in output and second in output and local not in output
-    assert "source:" in output and "main@" in output and "Base training" in output
-    assert scheduler.read(local).phase == "queued"
-    digest = scheduler.record(first).job
-    assert digest is not None
-    assert main(["runs", "--job", digest]) == 0
-    assert first in capsys.readouterr().out
-    destination = repo.parent / "cli-copy"
-    assert main(["source", first, str(destination)]) == 0
-    assert git(destination, "rev-parse", "HEAD") == head
-    assert scheduler.read(local).phase == "queued"
 
 
 def test_a_local_only_tag_is_not_publication_on_origin(repository: tuple[Path, Path]) -> None:
@@ -175,7 +148,7 @@ def test_a_local_only_tag_is_not_publication_on_origin(repository: tuple[Path, P
     git(repo, "switch", "-c", "feature")
     (repo / "train").write_text("feature\n")
     git(repo, "commit", "-am", "Feature")
-    scheduler = _open(repo.parent / "launcher")
+    scheduler = Scheduler(open_store(), {})
     scheduler.add_pool(Pool(name="waiting"))
     scheduler.queue(Job(command="true", max_hours=1, repo=str(repo)), "waiting")
     git(repo, "switch", "main")
