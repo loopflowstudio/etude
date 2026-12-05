@@ -57,3 +57,6 @@ Use a storage-less joined pool so the revision-change test reads the saved state
 
 ## 36. Keep the served CLI's storage and continuation boundaries (3h)
 Use `--source` to read a joined parent's files from a directory the CLI can reach. The old implicit launcher relay is gone. Test a continuation on the actual joined host, and leave byte-for-byte laptop fetch in the bucket-backed transfer cases. The server's storage PUT already permits updates when no session uses the name (`storage_in_use` otherwise). Keep that API rather than reviving the SQLite add-only restriction in this pass, and check that separate on-demands still keep independent storage when the provider default changes.
+
+## 37. A joined session keeps the console source it started with (3i)
+Use the pushed attempt's bounded console for sessions without a bucket journal. Keep bucket logs authoritative where present so cursors never switch coordinate systems. A raw-byte jump advances the sanitized cursor by one gap position, not by a guessed number of characters. `--job-only --follow` waits for final job output and settlement. Startup and worker files on a storage-less host stay local and are not marked complete by inference.
