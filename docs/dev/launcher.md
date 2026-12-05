@@ -9,41 +9,44 @@ author CLI (reconciler + thin HTTP client, OperatorGrant)
 etude server run (Web; zero cloud/bucket keys) ──▶ Postgres
                                                      ▲  │
 etude server provisioner (sole Scheduler) ───────────┘  │
-  │                                                     │
-  ├──▶ owned pool (OwnedMachine + PostgresJournal)      │
-  │      sessions.outbox ──▶ Web ──▶ etude machine join ──▶ etude worker (isolated child)
-  │      sessions.report ◀─────── Web ◀── heartbeat ─────────┘
+  │  PostgresJournal (+ BucketStorage data plane when configured)
+  │  seals sessions.outbox + outbox_sha256; mints rental join token
   │
-  └──▶ cloud rental (6 providers + BucketJournal)
-         bootstrap URL ──▶ guardian + etude worker + courier ──▶ S3/R2 + Web (/api/attempts, /api/files)
+  ├──▶ owned pool (`etude machine join`)
+  └──▶ cloud rental (6 providers: stdlib guardian + bootstrap.py ──▶ `etude machine join --ephemeral`)
+         │  outbound HTTPS: POST /api/machines/join, PUT /api/machines/{name} (SessionReport ⇄ Outbox)
+         ├──▶ isolated `etude worker DIRECTORY` ──▶ Web (POST /api/attempts, POST /api/files)
+         └──▶ local `Courier` (when storage-backed) ──▶ S3/R2 (sources, restore, checkpoints, out/, outputs/, attempts/<id>.json)
 ```
 
 ## The worker and its bucket
 
-The worker is the one command a machine runs, whether started by
-`etude machine join`, at rental boot, or locally by `etude smoke`:
+The worker is the one command that executes a session folder, whether spawned by
+`etude machine join` (on an owned host or a cloud rental) or run locally by
+`etude smoke`:
 
 ```sh
 etude worker DIRECTORY
-etude worker --bootstrap URL --root /path/to/sessions
 ```
 
-`DIRECTORY` already contains the session packet and source files (placed by
-`etude machine join` on a storage-less owned host). A bootstrap link supplies
-the packet, source links, inbox link and the grants for its folders (used by
-rented machines and storage-backed owned pools). The worker opens no launcher
-database. A bootstrap worker carries records to the bucket; on RunPod it deletes
-its own pod when delivery finishes, with an independent guardian bounding its
-lifetime. Supplying links for machines Etude did not make is outside this build.
+`DIRECTORY` holds the session packet, sources and per-attempt `AttemptGrant`s.
+The worker opens no launcher database and talks to no cloud provider.
 
-The bucket (or `sessions.outbox`/`sessions.report` in Postgres for joined
-hosts) carries control messages, and buckets retain results after a rented
-machine is deleted. The scheduler writes work and stop requests to the inbox.
-The worker reads it and uploads logs, progress and outputs, and pushes live
-observations to Etude Server via its per-attempt `AttemptGrant`. All connections
-are outbound from the worker and joined host. An owned pool can omit
-`--storage` to run from local disk or pass `--storage NAME` to retain records in
-S3 or R2 independently of its disk.
+Control messages (`Outbox` and `SessionReport`) travel over outbound HTTPS
+between `etude machine join` (`--ephemeral` on rentals) and Etude Server
+(`sessions.outbox` and `sessions.report` in Postgres). For storage-less owned
+pools, `etude machine join` downloads source archives from Web and lays out
+`DIRECTORY` directly. For storage-backed owned pools and all cloud rentals,
+`Outbox.storage` carries `StorageDelivery` (per-run S3/R2 write grants and
+presigned read links for sources, inputs and restored state); `etude machine join`
+writes `SESSION/.storage/outbox.json` atomically and runs an out-of-process
+`Courier` to move bulk files between disk and S3/R2, writing
+`attempts/<attempt>/delivered` once each attempt's tracked files, outputs and
+`attempts/<attempt>.json` have landed. Buckets serve the data plane and
+`bootstrap.log` only; control messages travel through Etude Server.
+All connections are outbound from the host. An owned pool can omit `--storage`
+to run from local disk or pass `--storage NAME` to retain records in S3 or R2
+independently of its disk.
 
 ## Retained launch evidence
 
@@ -59,12 +62,10 @@ A run log includes launch preparation, shared machine startup, every execution
 attempt and cleanup. It keeps that meaning before admission and after machine
 deletion. `--experiment NAME` and `--job NAME` select several runs, as for `etude runs`. Machine logs
 contain operational output; run logs select only that run's job output and
-attempt diagnostics. The worker's log says what changed, such as an inbox with
-new work or a delivery that failed, not every poll: an inbox read that finds
-nothing new leaves no line and no usage record, and every other transfer goes
-to the session's usage journal (`etude usage`), not the log.
+attempt diagnostics. Transfers go to the session's usage journal (`etude usage`),
+not the log.
 
-If storage stops responding, requests time out and the worker logs the failure.
+If storage stops responding, requests time out and the courier logs the failure.
 Status reports delivery age from retained evidence. Training can keep writing
 locally while bucket-backed reports and remote logs fall behind; an unchanged
 metric is not proof that training stopped.
@@ -89,14 +90,16 @@ including when an experiment or job selects several runs. The server returns
 one snapshot of retained `log_streams`, `attempts` console tails and
 `diagnostics`, with shared launch and session evidence shown once. It stamps
 the snapshot and each collected stream without calling a provider or bucket.
-For bucket journals, the provisioner retains new job output at most every 30
-seconds and final output when the session ends. Collection uses the supply's
-`log_seconds`, or 30 seconds without one. In a pool without storage, the
-worker publishes a bounded job console directly to Etude Server. Startup and
-worker logs remain on the host. `--follow` polls the same selection until the
+Every new session (`pushed_console = True`) publishes its bounded job console
+directly to Etude Server (`POST /api/attempts`); cloud rentals also upload
+`bootstrap.log` to their bucket (`PREFIX/sessions/SESSION/out/bootstrap.log`),
+which the provisioner collects using the on-demand's `log_seconds` (or 30
+seconds without one). Historical `pushed_console = False` sessions remain
+readable from retained bucket streams. On owned hosts, host-side join and
+courier logs stay on the host. `--follow` polls the same selection until the
 snapshot is complete, with no time limit unless `--timeout 30` bounds it. Use
 `--job-only --follow` to wait for the jobs' final output without waiting for
-startup or worker logs.
+startup or cleanup streams.
 Follow uses positions in each sanitized producer, stops at its time limit,
 and never schedules or retries work. It prints new evidence without
 replaying already seen output. Job exit alone does not close startup or cleanup
@@ -110,21 +113,17 @@ marked. Direct job consoles keep at most 500 recent lines within the same byte
 limit. Worker observations retain producer timestamps separately from scheduler
 observation times; clocks on different machines do not establish a total order.
 
-Bootstrap uses a write-only capability for one log object, independent of reading
-the bootstrap packet or installing dependencies. The bootstrap publishes it
-at most once every 15 seconds and once at closure, under `log_seconds` on its pool or on-demand
-(default `None`) and the remaining rental allowance. The worker's own log goes,
-once it has read its bootstrap, to its session's `out/` in appended pieces like a
-job's, below; a worker that never read it sends its log whole, once, at exit. The guardian starts first and remains independent of publication.
+Rental bootstrap uses a write-only capability (`ETUDE_BOOTSTRAP_LOG_URL`) for
+one log object (`PREFIX/sessions/SESSION/out/bootstrap.log`), independent of
+joining Etude Server or installing dependencies. `bootstrap.py` publishes it
+at most once every 15 seconds and once at closure (`CLOSED`), under
+`log_seconds` on its on-demand (default `None`) and the remaining rental
+allowance, capturing guardian start, SSH, `uv`, client install,
+`etude machine join --ephemeral` console, exit and cleanup. The guardian starts
+first and remains independent of publication.
 A storage outage or death before bootstrap runs can leave an explicit evidence
-gap. Reading logs never needs a live machine after its bucket evidence was
-published or its output cached by the scheduler.
-
-A job's output reaches storage as appended pieces, each sent once and never
-rewritten, and the attempt's record names them; a reader reads each piece once.
-New output is sealed into a piece after 15 seconds at first, waiting longer as
-the attempt ages, to at most 5 minutes, so a 12-hour attempt leaves about two
-hundred pieces. The last piece goes with the attempt's ending.
+gap. Reading logs never needs a live machine after its evidence was published
+or retained.
 
 <!-- implementation-reference -->
 ```python
@@ -502,8 +501,7 @@ stored before experiments had folders stay at `PREFIX/RUN/` and read the same:
 
 ```text
 PREFIX/EXPERIMENT/JOB@SEED/           everything about one run
-  attempts/ATTEMPT.log/OFFSET    what the job printed, in pieces named by first byte
-  attempts/ATTEMPT.json          when it started, its progress, how it ended, its pieces
+  attempts/ATTEMPT.json          when it started, its progress, how it ended, its outputs
   attempts/ATTEMPT/NAME          files the job left in its output directory
   run.json  outcome.json  metrics/ the run's tracked files, as they are
   checkpoints/                   checkpoint files copied from outside out
@@ -512,10 +510,8 @@ PREFIX/EXPERIMENT/JOB@SEED/           everything about one run
     state/save-N/                one save by run.save(), whole and never changed; replaced ones are removed
     checkpoints/CLOCK-VALUE/     each published checkpoint, never changed
   out.json                       keys, SHA256 digests and byte lengths in the last carried out
-PREFIX/sessions/SESSION/         one machine's instructions, inbox and notes
-  out/worker.log/OFFSET          the worker's own log, in pieces named by first byte
-  out/worker-log.json            where its pieces end
-  out/ended                      the end receipt, sent after everything else
+PREFIX/sessions/SESSION/         rental bootstrap log and provider reconciliation receipts
+  out/bootstrap.log              pre-join boot, install, `etude machine join --ephemeral` console and cleanup
 PREFIX/sources/SHA256.tar        a commit's source archive, named by its digest
 ```
 
@@ -558,10 +554,15 @@ the matches of every tournament it plays:
 running, 412/1800 matches, 940/hour, ~1.5 hours left, ~$0.31
 ```
 
-The courier publishes how the job ended as soon as it knows, then final outputs,
-then the completion note. A machine that ends before the note arrives leaves the
-run with the outcome the job reported, and a diagnostic that its files were not
-confirmed stored, rather than a lost attempt.
+After the job writes `finished.json`, `Courier` uploads `track/<run>/`,
+`outputs/`, and `attempts/ATTEMPT.json`, then writes the local
+`attempts/<attempt>/delivered` marker. `etude machine join` reports
+`delivered=False` until that marker exists, so the scheduler never finishes or
+deletes a rental before final bucket uploads land. If a rented machine is
+deleted during a server outage after uploading `attempts/ATTEMPT.json`,
+`PostgresJournal.observe()` reads that record once through
+`BucketStorage.record(run, attempt)` and adopts an `exited` + `delivered`
+record as the attempt's final progress rather than marking the attempt `lost`.
 
 The other job-written handoff is any file ending `.removed` in the run's
 tracking folder, such as `metrics/0123456789ab.removed`, listing paths
@@ -671,25 +672,28 @@ provisioning and execution, while provisioners and workers remain independent.
   limits. It runs inside `etude server provisioner`, placing owned pools before
   cloud rentals so a free joined machine is used before anything is rented.
   `costs.py` holds dollar arithmetic and `placement.py` holds placement values;
-  neither owns lifecycle state. `executor.py` composes `OwnedMachine` with
-  `PostgresJournal` (or `BucketJournal` + `control=PostgresJournal` for
-  storage-backed pools) and cloud providers with `BucketJournal`. `source.py`
-  freezes git source into bounded archives. These modules read no experiment
-  file.
+  neither owns lifecycle state. `executor.py` composes both `OwnedMachine` and
+  all six cloud providers through `Executor(machines, journal)` with
+  `PostgresJournal` (plus optional `BucketStorage` for the S3/R2 data plane).
+  `source.py` freezes git source into bounded archives. These modules read no
+  experiment file.
 - **Provisioner.** `provisioner/machines.py` defines allocations, requests,
-  safeguards and definite capacity refusal. Provider implementations obtain
-  machines, supply stock-image boot, read prices/bills and terminate exact
-  identities. `Machines.find` answers with the provider's id alone;
-  `Machines.allocation` reads the facts and may fail without hiding the
+  safeguards, `JoinBootstrap` and definite capacity refusal. Provider
+  implementations obtain machines, supply stock-image boot with an independent
+  deadline guardian and `etude machine join --ephemeral`, read prices/bills and
+  terminate exact identities. `Machines.find` answers with the provider's id
+  alone; `Machines.allocation` reads the facts and may fail without hiding the
   machine. `Machines.bill(session, now)` returns the amount and time covered
   when a provider can establish both. RunPod reads the pod ID and timestamps
   from the retained session, saving a bucket read. `OwnedMachine` represents a
-  joined host behind `PostgresJournal`. Provisioning knows nothing of jobs or
-  runs. Rented machines start themselves; joined hosts poll outbound over HTTPS.
-- **Worker.** `worker/attempts.py` executes packets; `worker/courier.py` moves
-  inboxes and evidence. Neither places runs nor acquires machines. The
-  standard-library guardian enforces the rental deadline independently of
-  dependency installation and job execution.
+  joined owned host behind `PostgresJournal`. Provisioning knows nothing of
+  jobs or runs. Every host—owned or rented—polls Etude Server outbound over
+  HTTPS.
+- **Worker.** `worker/attempts.py` executes packets; `worker/courier.py` reads
+  local `SESSION/.storage/outbox.json` and moves data-plane files between disk
+  and S3/R2. Neither places runs nor acquires machines. The standard-library
+  guardian enforces the rental deadline independently of dependency
+  installation and job execution.
 
 All launcher records live in Postgres (see [Etude Server](server.md#storage-and-reads)).
 Versioned writes (`WHERE id = %s AND version = %s`) claim each session once. A
@@ -724,31 +728,47 @@ For owned pools, the scheduler places work onto eligible joined machines before
 renting from any on-demand supply. `_free_owned` skips machines that are `off`,
 stale (heartbeat older than 120 seconds), or incompatible with the job's
 hardware (`runtime.cuda` requires `accelerator == 'cuda'`) or required labels.
-`PostgresJournal` wraps the session's `Outbox` (packet, added work and control
-notes) under `ETUDE_SERVER_ENCRYPTION_KEY` in `sessions.outbox`. Web unwraps it
-for the host's next `PUT /api/machines/{name}` heartbeat and stores the host's
-`SessionReport`, including its `Observation`, in `sessions.report`. Because
+For every machine (owned and rented), `PostgresJournal` seals the session's
+`Outbox` (packet, `AttemptGrant`s, optional `StorageDelivery`, added work and
+control notes) under `ETUDE_SERVER_ENCRYPTION_KEY` in `sessions.outbox`
+alongside `sessions.outbox_sha256`, refusing any sealed outbox larger than
+4 MiB (`MAX_MACHINE_REPLY_BYTES`) before calling a provider. Web unwraps and
+sends an `Outbox` on `PUT /api/machines/{name}` only when its digest differs
+from the host's `SessionReport.outbox`, listing unchanged open sessions in
+`MachineReply.unchanged`, stamping `sessions.outbox_sent_at` on the first
+delivery, and storing the host's `SessionReport` in `sessions.report`. While
+`report IS NULL`, `PostgresJournal.observe()` sets
+`start_unknown = (outbox_sent_at IS NOT NULL)`, distinguishing
+`machine_lost_before_start` from `create_unconfirmed`. Owned sessions treat a
+heartbeat older than 120 seconds as `alive=False`; rented sessions never expire
+on the 120-second window (liveness comes from `report.observation.alive`,
+provider `machines.alive()`, `startup_deadline` and `rental.deadline`). Because
 `etude machine join` keeps the real session folder on disk and reads progress
-with `etude.launch.schemas.read_progress`, a job that exits during a server
-outage reports its real exit on the next heartbeat. Only `Scheduler._record`
-writes `launcher_attempts` outcomes: a heartbeat older than 120 seconds reads as
-`alive=False`, and the existing settlement rules choose `cancelled`, the limit
-kind, or `lost` with its cause. Attempts ending as `capacity_refused` remain in
-the history with their original numbers but do not count toward `max_attempts`.
+with `etude.launch.schemas.read_progress`, an owned host that finishes a job
+during a server outage reports its real exit on the next heartbeat; if a rented
+machine is deleted before reconnecting, `PostgresJournal.observe()` reads
+`<run>/attempts/<attempt>.json` once from the bucket to recover any delivered
+exit. Only `Scheduler._record` writes `launcher_attempts` outcomes, choosing
+`cancelled`, the limit kind, or `lost` with its cause. Attempts ending as
+`capacity_refused` remain in the history with their original numbers but do not
+count toward `max_attempts`.
 
 A joined host retries a failed local stop write on the next heartbeat. On a
-bucket-backed pool, the host reports the session as alive while its courier
-finishes delivery, even after the worker has written its end note.
+storage-backed host (owned or rented), `etude machine join` reports the session
+as alive while its local courier finishes delivery, even after `etude worker`
+has written `ended`, and `read_progress(..., require_delivered=True)` reports
+`delivered=False` until `attempts/<attempt>/delivered` exists.
 
 Disk cleanup on hosts has two owners. Just before writing `finished.json` on
 every host, `attempts.py` deletes the attempt's working trees (`src/`,
 `prepared-source/`, `prepared-inputs/` and `inputs/`), so a full disk still
 leaves room for the outcome, keeping outputs, logs and journal files, and
 removes the session's `sources/` on storage-less joined hosts when the session's
-attempts finish. On bucket-backed hosts, `courier.py` removes an attempt's
+attempts finish. On storage-backed hosts, `courier.py` removes an attempt's
 `outputs/` once its delivery is confirmed and removes the session's `sources/`,
-`inputs/` and remaining attempt directories after confirmed final delivery,
-keeping only the small control files; unconfirmed delivery keeps local files.
+`inputs/` and `outputs/` after confirmed final delivery, preserving the tiny
+`attempts/<attempt>/{claim,finished.json,delivered,run}` files needed by
+`_Host.reports()`; unconfirmed delivery keeps local files.
 
 A lost attempt requires evidence that its process or provider machine is gone.
 Infrastructure losses retry up to `max_attempts`, including confirmed loss after
@@ -774,7 +794,7 @@ The provisioner confirms session end and machine deletion together and
 collects final logs. A kept rental (`etude rent`) is never told to finish and does
 not hold `wait`. A `wait` that times out names the machines still finishing.
 Started workers execute their delivered work independently; a rented machine
-with an inbox is cleaned up on the next provisioner pass or at its own deadline.
+finishes when `outbox.finish = True` is delivered or at its own deadline.
 `etude server provisioner` keeps matching new work continuously. Sweeps remain
 open.
 
@@ -790,7 +810,7 @@ etude/
   tls.py  transport.py  aws.py  s3.py  push.py  join.py
   reconciler/  advance.py  declarations.py  smoke.py  local.py
   train/  eval/
-  server/      http.py  control.py  store.py  pages.py  machines.py
+  server/      http.py  control.py  store.py  pages.py  machines.py  journal.py
                keys.py  postgres.py  schema.py  secrets.py  provisioner.py
                migrations/
   launch/
@@ -820,7 +840,7 @@ etude/
   costs and placement modules cannot import the loop, store, execution, client
   or providers.
 - Concrete cloud providers are composed only in `etude.server.provisioner`;
-  generic cleanup and package manifests keep provider choices out of workers.
+  package manifests and outbound join keep provider choices out of workers.
 - Guardian imports, including `etude.tls`, `etude.transport`,
   `etude.storage_timeout`, `provisioner/providers/runpod/pod.py`,
   `environment.py` and `logging.py`, use only the standard library.
@@ -836,16 +856,19 @@ etude/
 
 Shared records and bootstrap facts stay outside level folders so their consumers
 need no reverse dependency. `launch/records.py` owns launcher records;
-`launch/schemas.py` owns packet, result, bootstrap and inbox models.
+`launch/schemas.py` owns packet, `Outbox`, `StorageDelivery`, `SessionReport`,
+`MachineHeartbeat`, `MachineReply` and attempt result models.
 `executor.py` owns `Executor` and its `Execution` interface.
+`storage/bucket.py` owns `BucketStorage` data-plane operations.
 
 Inside `provisioner/providers/`, `bootstrap.py` starts the guardian before
-installing the client. RunPod and Vast use instance-scoped credentials for
-deletion. Lium, EC2 and Lambda use `watchdog.py` to stop the process group.
-EC2 and Lambda also arm a host timer to terminate the machine.
-`package.py` builds the client archive and its standard-library bootstrap
-subset. A session's packet, journal folder and bucket keys are named by its
-session id.
+installing the client, runs `etude machine join --ephemeral`, publishes final
+`bootstrap.log`, and deletes the machine in `finally`. RunPod and Vast use
+instance-scoped credentials for deletion. Lium, EC2 and Lambda use `watchdog.py`
+to stop the process group. EC2 and Lambda also arm a host timer to terminate the
+machine. `package.py` builds the client archive and its standard-library
+bootstrap subset. A session's packet, journal folder and bucket keys are named
+by its session id.
 
 ## Command expectations
 
@@ -1289,16 +1312,17 @@ uploads it adds body bytes divided by the configured rate: a 64 MiB part gets
 as bytes arrive, so a progressing large download has no short total limit.
 Every socket allowance is capped by an enclosing operation deadline. Set these
 variables in `etude server provisioner`'s environment before launching; rentals
-and storage-backed joined workers receive its explicit settings in their
-bootstrap environment. Job variables alone do not configure the parent uploader.
-Bootstrap log publication uses the same policy. `S3Storage` shares this policy;
-see [tracking](tracking.md#storage-outages-and-recovery).
+receive explicit settings in their boot environment, and storage-backed sessions
+pass them to their courier. Job variables alone do not configure the parent
+uploader. Bootstrap log publication uses the same policy. `S3Storage` shares
+this policy; see [tracking](tracking.md#storage-outages-and-recovery).
 
 Status's delivery age comes from the latest retained successful write for the
 current attempt, or its allocation time before any write is observed. Failed
 requests and successful reads do not reset it. The scheduler may simply have
-stopped collecting evidence; use the worker log to distinguish that from a
-storage outage. Completed and local-only attempts have no delivery-age warning.
+stopped collecting evidence; use the session's bootstrap log or diagnostics to
+distinguish that from a storage outage. Completed and local-only attempts have
+no delivery-age warning.
 
 Finite HTTP operations also bound waiting for the complete response, even when
 a connection keeps streaming bytes. Expiry leaves the in-flight outcome unknown:
