@@ -24,7 +24,7 @@ from pydantic import TypeAdapter
 from etude.deadline import limit_time, remaining
 from etude.errors import EtudeError, LauncherError, explain
 from etude.identity import SAFE_NAME
-from etude.launch.records import ExperimentCeiling, OnDemand, Pool, Provider, Storage
+from etude.launch.records import ExperimentCeiling, OnDemand, Provider, Storage
 from etude.push import (
     MACHINE_JOIN_ROUTE,
     MAX_FILE_BYTES,
@@ -61,7 +61,7 @@ _DISCONNECTED = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 _MACHINE_ROUTE = re.compile(r"/api/machines/([^/]+)")
 _CANCEL_ROUTE = re.compile(r"/runs/([^/]+)/cancel")
 _TERMINATE_ROUTE = re.compile(r"/machines/([^/]+)/terminate")
-_CONFIG_ROUTE = re.compile(r"/api/(storages|providers|pools|ondemands|limits)/([^/]+)")
+_CONFIG_ROUTE = re.compile(r"/api/(storages|providers|ondemands|limits)/([^/]+)")
 _MACHINE_NAME = TypeAdapter(MachineName)
 type _GrantKind = type[AttemptGrant] | type[ExperimentGrant] | type[MachineGrant]
 _EVIDENCE_ROUTES: dict[str, tuple[str, int, _GrantKind]] = {
@@ -433,13 +433,10 @@ class _ServerHandler(BaseHTTPRequestHandler):
                     raise EtudeError("incomplete_server_request", 422)
                 if sha256(data).hexdigest() != grant.sha256:
                     raise EtudeError("server_grant_refused", 403)
-                with store.control(grant=grant) as control:
+                with store.control(grant=grant, read=action in ("status", "quote")) as control:
                     if limit and self.headers.get_content_type() != "application/json":
                         raise EtudeError("expected_json", 415)
                     result = self._control(control, action, name, data)
-            # Commit the request to refresh an absent offer before replying.
-            if action == "quote" and result is None:
-                raise EtudeError("ondemand_offer_unavailable", 409)
         except SpendingRefused as error:
             details = error.limit.model_dump(mode="json", exclude={"estimated", "set_at"})
             return self._reply(
@@ -495,10 +492,6 @@ class _ServerHandler(BaseHTTPRequestHandler):
                 provider = Provider.model_validate({**body, "name": name}, extra="forbid")
                 control.set_provider(provider)
                 return provider
-            case "pools":
-                pool = Pool.model_validate({**body, "name": name}, extra="forbid")
-                control.set_pool(pool)
-                return pool
             case "ondemands":
                 demand = OnDemand.model_validate({**body, "name": name}, extra="forbid")
                 return control.set_ondemand(demand)

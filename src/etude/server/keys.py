@@ -333,7 +333,7 @@ def run_issuer(db: Connection[TupleRow], keyring: EncryptionKeyring, uid: str) -
             (uid,),
         ).fetchone()
     if row is None:
-        raise DispatchRefused("run owner's operator issuer key was revoked or is missing")
+        raise DispatchRefused("run owner has no active operator key")
     return keyring.unwrap(row).key
 
 

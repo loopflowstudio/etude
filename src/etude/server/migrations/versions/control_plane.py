@@ -50,9 +50,9 @@ def upgrade() -> None:
                 REFERENCES storages(name),
             offer jsonb,
             offer_observed_at timestamptz,
-            offer_requested_at timestamptz,
             created_at timestamptz NOT NULL DEFAULT now(),
-            updated_at timestamptz NOT NULL DEFAULT now()
+            updated_at timestamptz NOT NULL DEFAULT now(),
+            CHECK ((offer IS NULL) = (offer_observed_at IS NULL))
         );
         CREATE INDEX ondemands_by_provider ON ondemands(provider);
         CREATE TABLE limits (
@@ -201,25 +201,30 @@ def upgrade() -> None:
         CREATE UNIQUE INDEX open_attempt_by_run ON launcher_attempts(run) WHERE outcome IS NULL;
         CREATE INDEX open_attempts_by_session ON launcher_attempts(session) WHERE outcome IS NULL;
         CREATE INDEX open_attempts_by_machine ON launcher_attempts(machine) WHERE outcome IS NULL;
-        ALTER TABLE attempts
-            ADD COLUMN machine_name text REFERENCES machines(name) ON DELETE SET NULL,
-            ADD COLUMN session_id text REFERENCES sessions(id) ON DELETE SET NULL;
         CREATE TABLE billing_hours (
             rental_machine text REFERENCES rentals(machine) ON DELETE CASCADE,
             hour_start timestamptz,
             ondemand_name text NOT NULL REFERENCES ondemands(name),
             provider_kind text NOT NULL,
-            experiment text,
+            experiment text NOT NULL,
+            run text NOT NULL,
             usd numeric NOT NULL,
             unit text NOT NULL,
             units numeric,
             estimated boolean NOT NULL,
             source text NOT NULL CHECK (source IN ('rate', 'provider_bill')),
             updated_at timestamptz NOT NULL,
-            PRIMARY KEY (rental_machine, hour_start, experiment)
+            PRIMARY KEY (rental_machine, hour_start, run)
         );
-        CREATE INDEX billing_hours_experiment ON billing_hours(experiment, hour_start DESC);
-        CREATE TABLE diagnostics (id text PRIMARY KEY, body jsonb NOT NULL);
+        CREATE INDEX billing_hours_experiment ON billing_hours(experiment, run);
+        CREATE TABLE diagnostics (
+            id text PRIMARY KEY,
+            last_seen_at timestamptz NOT NULL,
+            body jsonb NOT NULL
+        );
+        CREATE INDEX diagnostics_recent ON diagnostics(last_seen_at DESC, id DESC);
+        CREATE INDEX diagnostics_by_supply
+            ON diagnostics ((body ->> 'supply'), last_seen_at DESC, id DESC);
         CREATE TABLE log_streams (id text PRIMARY KEY, body jsonb NOT NULL);
         CREATE TABLE transfers (
             id text PRIMARY KEY,

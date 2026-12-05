@@ -173,22 +173,22 @@ def test_limits_shows_in_flight_dollars_and_warns_when_the_loop_is_stale(
     assert main(["limit", "set", "ppo", "--max-usd", "0.005"]) == 0
     assert "limited to $0.005" in capsys.readouterr().out
     b.scheduler.queue(_request("queued", usd="0.001"), rent="l4")
-    b.scheduler.prepare_launch((_request("preparing", usd="0.0000001"),), rent="l4")
+    b.scheduler.prepare_launch((_request("preparing", usd="0.0002"),), rent="l4")
     assert main(["limit", "set", "ppo", "--max-usd", "0.005"]) == 0
     assert capsys.readouterr().out == (
-        "ppo  limited to $0.005; $0.001 committed ($0.0000001 in flight)\n"
+        "ppo  limited to $0.005; $0.0012 committed ($0.0012 in flight)\n"
     )
     assert main(["limits"]) == 0
     captured = capsys.readouterr()
     assert captured.out == (
-        "ppo  $0.001 of $0.005 committed ($0.0000001 in flight)\nlast loop: never\n"
+        "ppo  $0.0012 of $0.005 committed ($0.0012 in flight)\nlast loop: never\n"
     )
     assert "work is waiting; no controller loop has run recently" in captured.err
     with pytest.raises(LauncherError, match=r"limited to \$0.005: .* asks \$0.0041"):
         b.scheduler.queue(_request("above", usd="0.0041"), rent="l4")
     with pytest.raises(LauncherError) as refused:
         b.scheduler.queue(_request("held", usd="0.004"), rent="l4")
-    assert "$0.001 committed ($0.0000001 in flight)" in str(refused.value)
+    assert "$0.0012 committed ($0.0012 in flight)" in str(refused.value)
     assert "Retry after in-flight launches settle" in str(refused.value)
 
 
@@ -241,7 +241,7 @@ def training_jobs() -> list[TrainingJob]:
     file.write_text(recipe.replace("max_usd=1", "max_usd=2"))
     b.scheduler.set_limit("ppo", Decimal(1))
     assert main([*argv, "--resume"]) == 1
-    assert "committed and this launch asks $1.00" in capsys.readouterr().err
+    assert "$1.00 committed ($1.00 in flight) and this launch asks $1.00" in capsys.readouterr().err
     assert b.store.runs() == (prior,)
     b.scheduler.set_limit("ppo", Decimal(2))
     assert main([*argv, "--resume"]) == 0
@@ -347,7 +347,7 @@ def test_abandoned_preparation_expires_and_fences_the_late_ssh_client(tmp_path: 
     assert count.snapshot().provider == count.snapshot().bucket == count.snapshot().git == 0
     assert b.store.launch_evidence(launch.id).state == "failed"
     assert other.limits()[0].committed_usd == 1
-    assert other.limits()[0].reserved_usd == 0
+    assert other.limits()[0].reserved_usd == 1
 
 
 @pytest.mark.parametrize("historical", [False, True], ids=["expired", "predates-leases"])
@@ -439,7 +439,7 @@ def test_staging_renews_admission_between_archives(
         assert b.service.staged == [(commit, 0) for commit in sorted((first, second))]
         assert b.service.creates == 2
     if limited:
-        assert other.limits()[0].reserved_usd == 0
+        assert other.limits()[0].reserved_usd == (1 if expires else 2)
 
 
 def test_slow_staging_renews_the_reservation_before_placement(
@@ -464,7 +464,7 @@ def test_slow_staging_renews_the_reservation_before_placement(
     assert b.scheduler.launch(_request("slow", repo=repo, revision="HEAD"), rent="l4") == (
         "ppo/slow",
     )
-    assert other.limits()[0].reserved_usd == 0
+    assert other.limits()[0].reserved_usd == 1
     assert b.service.creates == 1
 
 
@@ -487,7 +487,7 @@ def test_reusing_idle_machines_renews_admission_between_placements(
     assert {b.scheduler.attempts(run)[0].machine for run in runs} == machines
     assert b.service.creates == 2
     assert other.limits()[0].committed_usd == 2
-    assert other.limits()[0].reserved_usd == 0
+    assert other.limits()[0].reserved_usd == 2 - sum(other.read(run).usd for run in runs)
 
 
 def test_unsettled_acquisition_keeps_admission_live_after_lease_expiry(
@@ -517,7 +517,7 @@ def test_unsettled_acquisition_keeps_admission_live_after_lease_expiry(
     (run,) = b.scheduler.launch(_request("slow"), rent="l4")
     assert b.scheduler.attempts(run)[0].added
     assert other.limits()[0].committed_usd == 1
-    assert other.limits()[0].reserved_usd == 0
+    assert other.limits()[0].reserved_usd == 1 - other.read(run).usd
     (session,) = b.service.sessions.values()
     assert session.killed_at is None
 
@@ -547,7 +547,7 @@ def test_expired_admission_cannot_record_runs(
         b.scheduler.queue(_request("late"), rent="l4")
     assert [run.id for run in b.store.runs()] == ["ppo/replacement"]
     assert other.limits()[0].committed_usd == 1
-    assert other.limits()[0].reserved_usd == 0
+    assert other.limits()[0].reserved_usd == 1
 
 
 @pytest.mark.parametrize("first_wave", [0, 1])

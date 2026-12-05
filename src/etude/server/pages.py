@@ -76,12 +76,16 @@ class Pages:
         )
         if chart.error:
             message += f" · {chart.error}"
+        waiting = chart.supply_diagnostic if chart.launcher_state == "queued" else None
+        if waiting is not None:
+            message += f" · Waiting · {waiting.message}"
         details = (
             chart.error,
             chart.parent.uid if chart.parent else None,
             chart.launcher_attempt,
             chart.launcher_cause,
             chart.cancel_requested_at is not None,
+            waiting.id if waiting is not None else None,
         )
         token = f"{chart.revision}-{_version(details)}"
         if tab in ("files", "overview", "console", "config"):

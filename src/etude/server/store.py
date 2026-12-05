@@ -57,6 +57,7 @@ from etude.records import BUILT_IN_NAMES, RunOutcome, RunRecord, RunWriter
 from etude.report import Report
 from etude.run import DeclarationCache, LocatedRun, RunListing
 from etude.server.control import (
+    DIAGNOSTIC_BODY,
     RETRY_CAUSES,
     RUN_PLACEMENT_COLUMNS,
     RUN_PLACEMENT_JOIN,
@@ -598,10 +599,12 @@ class ServerStore:
         return issuer.owner
 
     @contextmanager
-    def control(self, *, grant: OperatorGrant | None) -> Iterator[PostgresLauncherStore]:
+    def control(
+        self, *, grant: OperatorGrant | None, read: bool = False
+    ) -> Iterator[PostgresLauncherStore]:
         """Keep one transaction for a signed call or an origin-checked browser ask."""
         with self.pool.connection(timeout=remaining()) as db:
-            if grant is not None and grant.method == "GET":
+            if read:
                 db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             if (seconds := remaining()) is not None:
                 db.execute(
@@ -1263,7 +1266,13 @@ class Snapshot:
                            e.state,summary,reached,attempt_progress AS progress,run_clock,
                            {facts},{parent} AS parent,
                            {attempt} AS attempt,{marks} AS checkpoints,e.experiment,e.kind,{files} AS files,
-                           (e.accepted_rev>0 OR e.latest_attempt_number>0) AS has_evidence,{RUN_PLACEMENT_COLUMNS}
+                           (e.accepted_rev>0 OR e.latest_attempt_number>0) AS has_evidence,
+                           {RUN_PLACEMENT_COLUMNS},
+                           CASE WHEN r.id IS NOT NULL AND (a.id IS NULL OR a.outcome IS NOT NULL) THEN (
+                               SELECT {DIAGNOSTIC_BODY} FROM diagnostics
+                               WHERE (body ->> 'supply')=coalesce(r.rent,r.pool)
+                               ORDER BY last_seen_at DESC,id DESC LIMIT 1
+                           ) END AS supply_diagnostic
                     FROM runs e {join} LEFT JOIN attempts ON attempts.run_uid=e.uid
                         AND attempts.number=e.latest_attempt_number {RUN_PLACEMENT_JOIN} WHERE e.uid=%s""",
                 (*payload_args, *RETRY_CAUSES, uid),

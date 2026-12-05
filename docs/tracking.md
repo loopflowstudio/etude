@@ -588,7 +588,7 @@ cloud provider and bucket keys fresh on each client build from `<NAME>_FILE`,
 them in Postgres. Replacing a mounted secret file takes effect automatically on
 the next pass without restarting.
 
-Operators configure storages, providers, pools, on-demands and spending limits,
+Operators configure storages, providers, on-demands and spending limits,
 request quotes, submit runs with bounded source archives (staged in Postgres and
 uploaded to the target bucket by the provisioner so laptops and
 `etude server run` need no bucket write keys) and inspect status through the
@@ -596,9 +596,9 @@ uploaded to the target bucket by the provisioner so laptops and
 tokens from an `operator` key; see the
 [control-plane API reference](dev/server.md#control-plane-api). When
 `ETUDE_SERVER_URL` is configured, the provisioner unwraps the run owner's active
-`operator` issuer key to sign worker `AttemptGrant`s; if that key was revoked
-between admission and dispatch, dispatch fails clearly rather than starting a
-bucket-only rental.
+`operator` issuer key to sign worker `AttemptGrant`s. Dispatch fails if the
+run owner has no active operator key. Queued runs can use a replacement key
+issued to the same owner.
 
 What appears in the browser:
 
@@ -607,8 +607,9 @@ What appears in the browser:
   before any worker pushes evidence, and provides **Cancel** while a managed
   run is queued or active.
 - **`/runs/UID`** shows the scheduler's state for a managed run, including
-  dispatch failures before a worker starts. **Cancel** records a request for
-  the provisioner to handle.
+  dispatch failures before a worker starts. While the run is queued, it shows
+  the latest sanitized diagnostic for its on-demand, when available.
+  **Cancel** records a request for the provisioner to handle.
 - **`/machines`** lists each machine's pool or on-demand assignment and active
   cloud rentals alongside joined hosts. **Terminate** records a request and
   the rental stays listed until termination is confirmed.

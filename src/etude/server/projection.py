@@ -11,6 +11,7 @@ from typing import Self
 
 from pydantic import Json
 
+from etude.launch.records import Diagnostic
 from etude.push import AttemptExit, AttemptObservation, AttemptStatus
 from etude.records import Continuation, Tally
 from etude.report import Report
@@ -120,6 +121,7 @@ class RunDetail(_RunStatus):
     checkpoints: str | None
     kind: str | None
     files: tuple[str, ...]
+    supply_diagnostic: Diagnostic | None = None
 
 
 def _format_position(clocks: dict[str, float], preferred: str | None, target: Until | None) -> str:

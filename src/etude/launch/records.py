@@ -793,10 +793,9 @@ def require_spending_limit(experiment: str, limit: ExperimentCeiling | None) -> 
 class ExperimentLimit(ExperimentCeiling):
     """A spending ceiling with the commitments measured at read time."""
 
-    # The total compared against `max_usd`: recorded runs plus `reserved_usd`,
-    # unlike `ExperimentState.committed_usd`, which counts recorded runs only.
+    # The total compared against `max_usd`: attributed spend plus `reserved_usd`.
     committed_usd: Decimal
-    # Held by launches still preparing, admitting or settling a rental.
+    # Committed dollars beyond the spend already attributed, including pending launches.
     reserved_usd: Decimal
     estimated: bool
 
@@ -865,9 +864,11 @@ class Launch(Record):
 class Diagnostic(Record):
     id: str
     observed_at: datetime
+    last_seen_at: datetime | None = None
     produced_at: datetime | None = None
     operation: str
     message: str
+    supply: str | None = None
     launch: str | None = None
     session: str | None = None
     attempt: str | None = None

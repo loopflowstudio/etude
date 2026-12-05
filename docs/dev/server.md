@@ -97,9 +97,8 @@ local setup, control-plane pages and machine joining.
   on-demand offers, settles exits, retries, cancellations, terminations and
   hourly `billing_hours`, and unwraps each run owner's active `operator` issuer
   key via `ETUDE_SERVER_ENCRYPTION_KEY` to sign worker `AttemptGrant`s when
-  `ETUDE_SERVER_URL` is configured (failing dispatch clearly if the owner's key
-  was revoked between admission and dispatch rather than downgrading to
-  bucket-only).
+  `ETUDE_SERVER_URL` is configured. Dispatch fails if the run owner has no
+  active operator key. A replacement key for the same owner can sign queued work.
 - The **worker** runs training or evaluation with the base install. It delivers
   the portable record to your bucket and publishes live attempt evidence.
 - The **local or SSH controller** launches work from your laptop or an SSH host
@@ -307,7 +306,6 @@ operator_request(
     "/api/providers/runpod",
     body={"kind": "runpod", "storage": "primary"},
 )
-operator_request(signer, "PUT", "/api/pools/owned-lab", body={"slots": 1})
 operator_request(
     signer,
     "PUT",
@@ -358,18 +356,17 @@ admitted = operator_request(
 | --- | --- | --- |
 | `PUT /api/storages/{name}` | `OperatorGrant` (ask) | Register or update S3/R2 storage metadata (bucket, prefix, region). Active rentals prevent a location change (`409 storage_in_use`). A location change clears upload receipts for that storage. |
 | `PUT /api/providers/{name}` | `OperatorGrant` (ask) | Register or update a cloud provider account (`kind`, `storage`, optional `registry` or `usd_per_unit`). Missing storage returns `404 storage_not_found`. On-demands that use the account prevent a change of kind (`409 provider_in_use`). |
-| `PUT /api/pools/{name}` | `OperatorGrant` (ask) | Register or update an owned-machine pool (`slots`, `off`, timing allowances). Invalid config returns `422 invalid_server_config`. |
-| `PUT /api/ondemands/{name}` | `OperatorGrant` (ask) | Register or update a cloud on-demand (`template`, `max_machines`, `max_usd_per_hour`, `slots`, timing allowances, optional `storage`). The template names a registered provider. Changed settings request an offer refresh. Active rentals prevent moving the on-demand to another provider or storage (`409 ondemand_in_use`). |
+| `PUT /api/ondemands/{name}` | `OperatorGrant` (ask) | Register or update a cloud on-demand (`template`, `max_machines`, `max_usd_per_hour`, `slots`, timing allowances, optional `storage`). The template names a registered provider. Changed settings clear the cached offer. Active rentals prevent moving the on-demand to another provider or storage (`409 ondemand_in_use`). |
 | `PUT /api/limits/{experiment}` | `OperatorGrant` (ask) | Store or update the shared spending ceiling (`max_usd`) for `experiment`. |
-| `POST /api/quote` | `OperatorGrant` (read) | Dry-run placement using the provisioner's last cached offer, returning `offer_observed_at`. A missing offer requests a refresh and returns `409 ondemand_offer_unavailable`. If the cached offer and current capacity cannot place work, the route returns `409 quote_unavailable`. |
-| `POST /api/launch` | `OperatorGrant` (ask) | Admit structured runs and an optional bounded source archive (staged in `source_archives`; `413 payload_too_large` over 32 MiB) into `runs` (`state='queued'`) and `launcher_runs` under a per-experiment `pg_advisory_xact_lock`, enforcing `limits.max_usd` against `billing_hours` plus open reservations (`409 experiment_limit_exceeded` with `experiment`, `max_usd`, `committed_usd`, `reserved_usd`, `ask_usd`). |
-| `GET /api/status` | `OperatorGrant` (read) | Return storages, providers, pools, on-demands, limits (with committed and in-flight spend), queued/active runs, active rentals, and `observed_at` plus the provisioner's last completed pass time. |
+| `POST /api/quote` | `OperatorGrant` (read) | Dry-run rental placement using the last cached offer, returning `offer_observed_at`. A missing offer returns `409 ondemand_offer_unavailable`. If the cached offer and current capacity cannot place work, the route returns `409 quote_unavailable`. |
+| `POST /api/launch` | `OperatorGrant` (ask) | Admit structured runs on an on-demand with an optional source archive (staged in `source_archives`). Requests over 32 MiB return `413 payload_too_large`. Admission checks the ceiling under a per-experiment lock and returns `409 experiment_limit_exceeded` with `experiment`, `max_usd`, `committed_usd`, `reserved_usd` and `ask_usd` if it would exceed the limit. |
+| `GET /api/status` | `OperatorGrant` (read) | Return configuration, limits, queued and active runs, active rentals, `observed_at`, the last completed pass, and up to 20 sanitized diagnostics ordered by `last_seen_at`. |
 | `POST /api/runs/{uid}/cancel` | `OperatorGrant` (ask) | Record `launcher_runs.cancel_requested_at` for a managed run with zero provider calls (`404 run_not_found`, `409 run_not_managed`, `200` idempotently when already done). |
 | `POST /api/machines/{name}/terminate` | `OperatorGrant` (ask) | Record `sessions.terminate_requested_at` for an active rental by machine name with zero provider calls (`404 machine_not_found`, `409 machine_not_rented`, `200` idempotently when already ended). |
 
-An unfinished rental run reserves its full dollar cap against any stored
-experiment ceiling. Committed spend includes accumulated hourly bills and
-those reservations. The reservation is released when the run settles.
+An unfinished rental run commits the greater of its hourly ledger spend and
+its dollar cap. A finished run commits its retained spend. `reserved_usd`
+is the portion of the commitment still in flight.
 
 Browser controls mirror the cancellation and termination asks on HTML pages and
 use the same-origin guard (`Origin`/`Referer` plus `Sec-Fetch-Site: same-origin`
@@ -407,9 +404,9 @@ the environment every time a provider or bucket client is constructed:
    `credential_process`, EC2 IMDSv2 and AWS CLI v2 for SSO, IAM roles and web
    identity).
 
-Missing secrets record a sanitized diagnostic on the affected supply or run
-without stopping other providers, and clear automatically on the next pass once
-the secret file appears.
+Missing secrets record a sanitized diagnostic without stopping other
+providers. Work can proceed on the next pass after the secret file appears.
+A queued run page shows its supply's most recently seen diagnostic.
 
 The provisioner wires `PostgresLauncherStore` (the Postgres implementation of
 `LauncherStore`), `etude.server.secrets` and `etude.server.keys` into the
@@ -431,14 +428,13 @@ and stdlib deadline guardians. It uses supply placement `locks` and versioned
   guardian remains the independent backstop.
 - **Per-owner `AttemptGrant` signing**: when `ETUDE_SERVER_URL` is configured,
   unwraps the run owner's active `role=operator` issuer key using
-  `ETUDE_SERVER_ENCRYPTION_KEY` to sign worker `AttemptGrant`s. If the owner's
-  key was revoked between admission and dispatch, dispatch fails clearly with a
-  sanitized diagnostic and does not create a rental or downgrade to bucket-only
-  delivery.
+  `ETUDE_SERVER_ENCRYPTION_KEY` to sign worker `AttemptGrant`s. If the run owner
+  has no active operator key, the provisioner records a dispatch failure before
+  starting a rental.
 - **Offer refresh, control asks and billing**: refreshes `ondemands.offer` and
-  `ondemands.offer_observed_at` for on-demands with pending `offer_requested_at`
-  or stale offers, acts on `cancel_requested_at` and `terminate_requested_at`,
-  and settles exits and retries. It attributes rental costs to experiments in
+  `ondemands.offer_observed_at` for missing offers or offers at least 60 seconds
+  old, acts on `cancel_requested_at` and `terminate_requested_at`, and settles
+  exits and retries. It attributes rental costs to individual runs in
   UTC hours, including startup and delivery time. Provider bills replace the
   covered portion of each estimate as they arrive.
 
@@ -457,7 +453,7 @@ Hosted reports stage Parquet from Postgres for sandboxed DuckDB reads.
 | `issuer_keys` | Each wrapped issuer key with its owner, role, optional pinned machine name and revocation |
 | `join_tokens` | SHA-384 digests of single-use join tokens with owner, optional machine pin and pool, expiry and burn time |
 | `runs` | Run identity, active attempt, state, liveness and projection diagnostics |
-| `attempts` | Ordered worker observations, controller exits and links to `machine_name` and `session_id` |
+| `attempts` | Ordered worker observations and controller exits |
 | `run_files` | Validated run files, sealed training metrics and evaluation files |
 | `run_charts` | Projected training series |
 | `experiments` | Latest issuer-authorized report and wanted tournaments per experiment, with capture time and owner |
@@ -466,14 +462,14 @@ Hosted reports stage Parquet from Postgres for sandboxed DuckDB reads.
 | `storages` | S3 and R2 bucket locations (provider, bucket, prefix, region; never credentials) |
 | `providers` | Cloud provider accounts (`kind`, `storage`, optional `registry` or `usd_per_unit`; never credentials) |
 | `pools` | Owned-machine pool definitions (`slots`, `off`, timing allowances) |
-| `ondemands` | Cloud rental templates, machine/hourly limits and provisioner-cached `offer` / `offer_observed_at` / `offer_requested_at` |
+| `ondemands` | Cloud rental templates, machine/hourly limits and provisioner-cached `offer` and `offer_observed_at` |
 | `limits` | Shared per-experiment dollar ceilings (`max_usd`) |
 | `source_archives`, `source_uploads` | Bounded launch archives keyed by SHA256, with upload receipts per storage and object key |
 | `launcher_runs` | Scheduler submissions linked 1:1 to the owner and identity in `runs(uid)`, with a target supply, optional staged archive and cancellation time |
 | `sessions` | Internal per-start execution sessions with provider IDs, claim/start/refusal/end timestamps and `terminate_requested_at` |
 | `rentals` | Paid cloud rental windows keyed by `machine`, with the rate, dollar cap, deadline and billed totals |
 | `launcher_attempts` | Scheduler `RunAttempt` lifecycle, separate from evidence ingest in `attempts` |
-| `billing_hours` | Per-rental, per-hour, per-experiment attributed spend (`rate` or `provider_bill`) |
+| `billing_hours` | Attributed spend by rental, UTC hour and run UID (`rate` or `provider_bill`), indexed by experiment |
 | `locks`, `launches`, `launcher_settings`, `diagnostics`, `log_streams`, `transfers`, `launcher_experiment_declarations` | Scheduler placement locks, launch records, provisioner pass heartbeat (`provisioner_last_pass_at`) and retained launcher evidence |
 
 `http.py` owns the routes, `control.py` owns `PostgresLauncherStore` (the

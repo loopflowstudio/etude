@@ -109,6 +109,7 @@ RUN_PLACEMENT_COLUMNS = f"""CASE WHEN r.id IS NOT NULL THEN
          WHEN r.cancel_requested_at IS NOT NULL AND a.id IS NULL THEN 'cancelled'
          ELSE a.outcome END END AS launcher_state,
     r.cancel_requested_at, a.number AS launcher_attempt, a.cause AS launcher_cause"""
+DIAGNOSTIC_BODY = "body || jsonb_build_object('last_seen_at',last_seen_at)"
 RETRY_CAUSES = (sorted(RETRYABLE), list(TRY_EXEMPT))
 _PASS_SETTING = "provisioner_last_pass_at"
 _PENDING = "l.body ->> 'state' IN ('preparing', 'admitting')"
@@ -124,11 +125,10 @@ _Name = Annotated[str, Field(pattern=SAFE_NAME.pattern)]
 _PASS_STALE = timedelta(seconds=30)
 
 
-class QuoteRequest(Target):
+class QuoteRequest(Record):
     model_config = ConfigDict(extra="forbid")
 
     experiment: _Name
-    pool: _Name | None = None
     rent: _Name | None = None
     runs: tuple[RunRequest, ...] = Field(min_length=1)
 
@@ -168,7 +168,7 @@ class ControlQuote(Quote):
     experiment: str
     ask_usd: Decimal
     observed_at: datetime
-    offer_observed_at: datetime | None
+    offer_observed_at: datetime
 
 
 class ControlRun(Record):
@@ -197,7 +197,6 @@ class ControlRental(Rental):
 class ControlOnDemand(OnDemand):
     offer: Offer | None
     offer_observed_at: datetime | None
-    offer_requested_at: datetime | None
 
 
 class ControlStatus(Record):
@@ -211,6 +210,7 @@ class ControlStatus(Record):
     limits: tuple[ExperimentLimit, ...]
     runs: tuple[ControlRun, ...]
     rentals: tuple[ControlRental, ...]
+    diagnostics: tuple[Diagnostic, ...]
 
 
 class ProvisionerStatus(Record):
@@ -451,12 +451,6 @@ class PostgresLauncherStore(LauncherStore):
         self._db.execute("SELECT pg_advisory_xact_lock(hashtext('etude:supply:' || %s))", (name,))
 
     def add_pool(self, pool: Pool) -> None:
-        self._write_pool(pool, replace=False)
-
-    def set_pool(self, pool: Pool) -> None:
-        self._write_pool(pool, replace=True)
-
-    def _write_pool(self, pool: Pool, *, replace: bool) -> None:
         with self._db.transaction():
             self._supply_namespace(pool.name)
             if (
@@ -464,16 +458,9 @@ class PostgresLauncherStore(LauncherStore):
                 is not None
             ):
                 raise LauncherError(f"{pool.name!r} already names an on-demand")
-            conflict = (
-                """DO UPDATE SET off=excluded.off, startup_seconds=excluded.startup_seconds,
-                   delivery_seconds=excluded.delivery_seconds, log_seconds=excluded.log_seconds,
-                   slots=excluded.slots, updated_at=now()"""
-                if replace
-                else "DO NOTHING"
-            )
             self._db.execute(
-                f"""INSERT INTO pools(name,off,startup_seconds,delivery_seconds,log_seconds,slots)
-                   VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT(name) {conflict}""",
+                """INSERT INTO pools(name,off,startup_seconds,delivery_seconds,log_seconds,slots)
+                   VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT(name) DO NOTHING""",
                 (
                     pool.name,
                     pool.off,
@@ -483,7 +470,7 @@ class PostgresLauncherStore(LauncherStore):
                     pool.slots,
                 ),
             )
-            if not replace and self.pool(pool.name) != pool:
+            if self.pool(pool.name) != pool:
                 raise LauncherError(f"pool {pool.name!r} already exists with other settings")
 
     def pool(self, name: str) -> Pool:
@@ -503,7 +490,7 @@ class PostgresLauncherStore(LauncherStore):
             ):
                 raise LauncherError(f"{ondemand.name!r} already names a pool")
             self._db.execute(
-                """INSERT INTO ondemands(name,body,offer_requested_at) VALUES (%s,%s,now())
+                """INSERT INTO ondemands(name,body) VALUES (%s,%s)
                    ON CONFLICT(name) DO NOTHING""",
                 (ondemand.name, _json(ondemand)),
             )
@@ -515,7 +502,7 @@ class PostgresLauncherStore(LauncherStore):
     def change_ondemand(self, ondemand: OnDemand) -> None:
         if not self._db.execute(
             """UPDATE ondemands SET body=%s, offer=NULL, offer_observed_at=NULL,
-               offer_requested_at=now(), updated_at=now() WHERE name=%s""",
+               updated_at=now() WHERE name=%s""",
             (_json(ondemand), ondemand.name),
         ).rowcount:
             raise LauncherError(f"no on-demand named {ondemand.name!r}")
@@ -696,22 +683,27 @@ class PostgresLauncherStore(LauncherStore):
             )
 
     def experiment_limits(self, experiment: str | None = None) -> tuple[ExperimentLimit, ...]:
-        # A live run reserves its full cap. Bills may be corrected after observation,
-        # and a shared rental's hourly bill cannot be deducted from an individual run.
+        # Only the unspent portion of an unfinished run's cap is still reserved.
+        # Keep charging bills whose run no longer has a launcher row.
         return self._records(
             ExperimentLimit,
-            f"""SELECT l.experiment,l.max_usd,l.set_at,held.usd AS reserved_usd,
-                       held.usd+billed.usd AS committed_usd, billed.estimated
+            f"""SELECT l.experiment,l.max_usd,l.set_at,spend.reserved_usd,
+                       spend.committed_usd,spend.estimated
                 FROM limits l
                 CROSS JOIN LATERAL (
-                    SELECT coalesce(sum((r.spec ->> 'max_usd')::numeric),0) AS usd
-                    FROM runs e JOIN launcher_runs r ON r.run_uid=e.uid
-                    WHERE e.experiment=l.experiment AND r.rent IS NOT NULL AND {_UNFINISHED}
-                ) held
-                CROSS JOIN LATERAL (
-                    SELECT coalesce(sum(usd),0) AS usd, coalesce(bool_or(estimated),false) AS estimated
-                    FROM billing_hours WHERE experiment=l.experiment
-                ) billed
+                    SELECT coalesce(sum(greatest(held.cap-coalesce(billed.usd,0),0)),0) AS reserved_usd,
+                           coalesce(sum(greatest(held.cap,coalesce(billed.usd,0))),0) AS committed_usd,
+                           coalesce(bool_or(billed.estimated AND (held.cap IS NULL OR billed.usd>=held.cap)),false)
+                               AS estimated
+                    FROM (
+                        SELECT r.run_uid AS run,(r.spec ->> 'max_usd')::numeric AS cap
+                        FROM runs e JOIN launcher_runs r ON r.run_uid=e.uid
+                        WHERE e.experiment=l.experiment AND r.rent IS NOT NULL AND {_UNFINISHED}
+                    ) held FULL JOIN (
+                        SELECT run,sum(usd) AS usd,bool_or(estimated) AS estimated
+                        FROM billing_hours WHERE experiment=l.experiment GROUP BY run
+                    ) billed USING (run)
+                ) spend
                 WHERE (%s::text IS NULL OR l.experiment=%s) ORDER BY l.experiment""",
             *RETRY_CAUSES,
             experiment,
@@ -725,24 +717,16 @@ class PostgresLauncherStore(LauncherStore):
 
     def _prepare_order(
         self, order: QuoteRequest
-    ) -> tuple[Target, tuple[RunRequest, ...], OnDemand | None, Provider | None]:
-        target = Target(pool=order.pool, rent=order.rent)
-        if order.pool is None and order.rent is None:
-            target = self.default_target()
-            if target.pool is None and target.rent is None:
-                raise ValueError("choose a pool or an on-demand")
-        pool = self.pool(target.pool) if target.pool is not None else None
-        if pool is not None and pool.off:
-            raise LauncherError("pool is turned off")
-        demand = self.ondemand(target.rent) if target.rent is not None else None
-        account = self.find_provider(demand.template.provider) if demand is not None else None
-        if demand is not None and account is None:
+    ) -> tuple[tuple[RunRequest, ...], OnDemand, Provider]:
+        rent = order.rent or self.default_target().rent
+        if rent is None:
+            raise ValueError("choose an on-demand")
+        demand = self.ondemand(rent)
+        account = self.find_provider(demand.template.provider)
+        if account is None:
             raise RuntimeError("on-demand has no provider")
-        longest = 0
-        startup = 0.0
-        if demand is not None and account is not None:
-            longest = longest_grant(self.storage(demand.storage or account.storage))
-            startup = demand.startup_reserve(RentalTerms.for_provider(account.kind).startup_seconds)
+        longest = longest_grant(self.storage(demand.storage or account.storage))
+        startup = demand.startup_reserve(RentalTerms.for_provider(account.kind).startup_seconds)
         runs = []
         for run in order.runs:
             if run.resume:
@@ -751,43 +735,33 @@ class PostgresLauncherStore(LauncherStore):
                 raise ValueError("seed is outside the supported range")
             if run.job.max_attempts >= 2**63:
                 raise ValueError("max_attempts is outside the supported range")
-            if pool is not None:
-                run.job.require_hours()
-            if demand is not None:
-                validate_rental_job(run.job, demand, longest, startup)
+            validate_rental_job(run.job, demand, longest, startup)
             address = run_address(run.id or uuid4().hex[:12], order.experiment)
             runs.append(run.model_copy(update={"id": address}))
         if len({run.id for run in runs}) != len(runs):
             raise ValueError("a launch cannot request the same run ID twice")
-        return target, tuple(runs), demand, account
+        return tuple(runs), demand, account
 
-    def quote_request(self, order: QuoteRequest, at: datetime) -> ControlQuote | None:
-        target, runs, demand, account = self._prepare_order(order)
+    def quote_request(self, order: QuoteRequest, at: datetime) -> ControlQuote:
+        runs, demand, account = self._prepare_order(order)
+        target = Target(rent=demand.name)
         ask = sum((target.ask_usd(run.job) for run in runs), Decimal(0))
         self._check_spending(order.experiment, ask)
-        offer: Offer | None = None
-        offer_at: datetime | None = None
-        terms = None
-        if demand is not None and account is not None:
-            row = self._db.execute(
-                "SELECT offer,offer_observed_at FROM ondemands WHERE name=%s", (demand.name,)
-            ).fetchone()
-            if row is None:
-                raise RuntimeError("on-demand disappeared while quoting")
-            if row[0] is None:
-                self._db.execute(
-                    """UPDATE ondemands SET offer_requested_at=%s
-                       WHERE name=%s AND offer_requested_at IS NULL AND offer IS NULL""",
-                    (at, demand.name),
-                )
-                return None
-            offer = Offer.model_validate(row[0]).priced(account)
-            offer_at = row[1]
-            terms = RentalTerms.for_provider(account.kind)
+        row = self._db.execute(
+            "SELECT offer,offer_observed_at FROM ondemands WHERE name=%s", (demand.name,)
+        ).fetchone()
+        if row is None:
+            raise RuntimeError("on-demand disappeared while quoting")
+        offer, offer_at = row
+        if offer is None:
+            raise EtudeError("ondemand_offer_unavailable", 409)
         records = tuple(submitted_run(run, target, at) for run in runs)
         try:
             quote = Scheduler(self, {}, clock=lambda: at).preview(
-                records, target, offer=offer, terms=terms
+                records,
+                target,
+                offer=Offer.model_validate(offer).priced(account),
+                terms=RentalTerms.for_provider(account.kind),
             )
         except LauncherError:
             raise EtudeError("quote_unavailable", 409) from None
@@ -804,7 +778,8 @@ class PostgresLauncherStore(LauncherStore):
     def submit_request(self, order: LaunchOrder, clock: Callable[[], datetime]) -> LaunchAdmission:
         archive = order.archive()
         with self._db.transaction():
-            target, runs, _, _ = self._prepare_order(order)
+            runs, demand, _ = self._prepare_order(order)
+            target = Target(rent=demand.name)
             now = clock()
             launch = Launch(
                 id=uuid4().hex,
@@ -827,7 +802,7 @@ class PostgresLauncherStore(LauncherStore):
                     uid=run.uid,
                     address=run.id,
                     experiment=run.experiment,
-                    pool=target.pool,
+                    pool=None,
                     rent=target.rent,
                     state="queued",
                 )
@@ -873,11 +848,10 @@ class PostgresLauncherStore(LauncherStore):
                     **body,
                     "offer": offer,
                     "offer_observed_at": observed,
-                    "offer_requested_at": requested,
                 }
             )
-            for body, offer, observed, requested in self._db.execute(
-                """SELECT body,offer,offer_observed_at,offer_requested_at FROM ondemands
+            for body, offer, observed in self._db.execute(
+                """SELECT body,offer,offer_observed_at FROM ondemands
                    ORDER BY created_at,name"""
             )
         )
@@ -893,6 +867,7 @@ class PostgresLauncherStore(LauncherStore):
             limits=self.experiment_limits(),
             runs=runs,
             rentals=rentals,
+            diagnostics=self.diagnostics(recent=20),
         )
 
     def provisioner_status(self, at: datetime, *, work_waiting: bool | None) -> ProvisionerStatus:
@@ -1469,38 +1444,41 @@ class PostgresLauncherStore(LauncherStore):
             return
         provider = self._require(self.find_provider(machine.provider), "provider", machine.provider)
         end = machine.deleted_at or min(at, rental.deadline)
-        experiments: dict[str, str] = dict(
-            self._db.execute(
-                """SELECT a.run,e.experiment FROM launcher_attempts a
+        runs: dict[str, tuple[str, str]] = {
+            run: (uid, experiment)
+            for run, uid, experiment in self._db.execute(
+                """SELECT DISTINCT a.run,e.uid,e.experiment FROM launcher_attempts a
                    JOIN launcher_runs r ON r.id=a.run JOIN runs e ON e.uid=r.run_uid
                    WHERE a.session=%s""",
                 (session.id,),
             )
-        )
+        }
         places = [
             Place.from_attempt(attempt, session, end)
             for attempt in self.attempts(session=session.id)
             if (attempt.planned_at or session.claimed_at) < end
         ]
-        hours = billing_hours(rental, machine, places, experiments, at)
+        hours = billing_hours(rental, machine, places, at)
         self._db.execute(
-            """DELETE FROM billing_hours b WHERE b.rental_machine=%s AND NOT EXISTS (
-                   SELECT FROM unnest(%s::timestamptz[],%s::text[]) k(hour_start,experiment)
-                   WHERE (k.hour_start,k.experiment)=(b.hour_start,b.experiment)
+            """DELETE FROM billing_hours b WHERE b.rental_machine=%s AND b.run=ANY(%s)
+               AND NOT EXISTS (
+                   SELECT FROM unnest(%s::timestamptz[],%s::text[]) k(hour_start,run)
+                   WHERE (k.hour_start,k.run)=(b.hour_start,b.run)
                )""",
             (
                 session.machine,
+                [uid for uid, _ in runs.values()],
                 [hour.hour_start for hour in hours],
-                [hour.experiment for hour in hours],
+                [runs[hour.run][0] for hour in hours],
             ),
         )
         with self._db.cursor() as cursor:
             cursor.executemany(
                 """INSERT INTO billing_hours AS b
-                       (rental_machine,hour_start,ondemand_name,provider_kind,experiment,
+                       (rental_machine,hour_start,ondemand_name,provider_kind,run,experiment,
                         usd,unit,units,estimated,source,updated_at)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                   ON CONFLICT (rental_machine,hour_start,experiment) DO UPDATE
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                   ON CONFLICT (rental_machine,hour_start,run) DO UPDATE
                    SET usd=excluded.usd,units=excluded.units,estimated=excluded.estimated,
                        source=excluded.source,updated_at=excluded.updated_at
                    WHERE (b.usd,b.units,b.estimated) IS DISTINCT FROM
@@ -1511,7 +1489,7 @@ class PostgresLauncherStore(LauncherStore):
                         hour.hour_start,
                         session.supply,
                         provider.kind,
-                        hour.experiment,
+                        *runs[hour.run],
                         hour.usd,
                         rental.unit,
                         hour.units,
@@ -1748,15 +1726,31 @@ class PostgresLauncherStore(LauncherStore):
 
     def retain_diagnostic(self, diagnostic: Diagnostic) -> None:
         self._db.execute(
-            "INSERT INTO diagnostics(id,body) VALUES (%s,%s) ON CONFLICT(id) DO NOTHING",
-            (diagnostic.id, _json(diagnostic)),
+            """INSERT INTO diagnostics(id,last_seen_at,body) VALUES (%s,%s,%s)
+               ON CONFLICT(id) DO UPDATE SET last_seen_at=excluded.last_seen_at
+               WHERE diagnostics.last_seen_at<excluded.last_seen_at""",
+            (
+                diagnostic.id,
+                diagnostic.observed_at,
+                Jsonb(
+                    diagnostic.model_copy(
+                        update={"message": bounded(diagnostic.message)}
+                    ).model_dump(mode="json", exclude={"last_seen_at"})
+                ),
+            ),
         )
 
-    def diagnostics(self) -> tuple[Diagnostic, ...]:
+    def diagnostics(self, *, recent: int | None = None) -> tuple[Diagnostic, ...]:
+        order = (
+            "(body ->> 'observed_at')::timestamptz,id"
+            if recent is None
+            else "last_seen_at DESC,id DESC"
+        )
         return tuple(
             Diagnostic.model_validate(body)
             for (body,) in self._db.execute(
-                "SELECT body FROM diagnostics ORDER BY (body ->> 'observed_at')::timestamptz,id"
+                f"SELECT {DIAGNOSTIC_BODY} FROM diagnostics ORDER BY {order} LIMIT %s",
+                (recent,),
             )
         )
 
@@ -1837,7 +1831,7 @@ class PostgresLauncherStore(LauncherStore):
         """Discard a quote if configuration changed while the provider was answering."""
         return (
             self._db.execute(
-                """UPDATE ondemands SET offer=%s,offer_observed_at=%s,offer_requested_at=NULL
+                """UPDATE ondemands SET offer=%s,offer_observed_at=%s
                    WHERE name=%s AND body=%s
                    AND (offer_observed_at IS NULL OR offer_observed_at<%s)""",
                 (_json(offer), at, demand.name, _json(demand), at),
@@ -1849,8 +1843,8 @@ class PostgresLauncherStore(LauncherStore):
         return tuple(
             OnDemand.model_validate(body)
             for (body,) in self._db.execute(
-                """SELECT body FROM ondemands WHERE offer_requested_at IS NOT NULL
-                   OR offer_observed_at IS NULL OR offer_observed_at<=%s ORDER BY name""",
+                """SELECT body FROM ondemands WHERE offer_observed_at IS NULL
+                   OR offer_observed_at<=%s ORDER BY name""",
                 (before,),
             )
         )

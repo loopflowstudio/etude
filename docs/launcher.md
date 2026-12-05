@@ -595,11 +595,12 @@ ppo  no spending limit
 label in one launcher database, including runs recorded before you set it.
 Clients sharing an `etude controller` share its limit. Use `etude limits` to read
 totals and the last loop time from the database. This read needs no provider
-keys or provider calls. A `~` marks an estimated total, and `in flight` shows
-the portion held by launches awaiting admission or rental reconciliation.
+keys or provider calls. A `~` marks an estimated total. `in flight` shows the
+committed dollars beyond the spend already attributed.
 
-For the Postgres control plane, the experiment's Status tab shows the stored
-ceiling, retained hourly costs and the caps held by unfinished rental runs.
+The Postgres control plane quotes and admits cloud rentals by on-demand. The
+experiment's Status tab shows the stored ceiling and the same committed and
+in-flight totals, with spend attributed from the hourly ledger.
 See [Etude Server control plane](tracking.md#control-plane).
 
 An unfinished paid run commits the greater of its attributed spend and its

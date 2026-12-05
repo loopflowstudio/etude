@@ -488,20 +488,22 @@ class Scheduler:
         if standing is None:
             standing = self.standing(limit.experiment)
         commitments = {item.record.id: item.committed_usd for item in standing}
-        reserved = _additional_usd(self._store.reservations(limit.experiment, now), commitments)
+        pending = _additional_usd(self._store.reservations(limit.experiment, now), commitments)
+        committed = sum(commitments.values(), Decimal(0)) + pending
+        spent = sum((item.status.usd for item in standing), Decimal(0))
         measured = ExperimentLimit(
             experiment=limit.experiment,
             max_usd=limit.max_usd,
             set_at=limit.set_at,
-            committed_usd=sum(commitments.values(), Decimal(0)) + reserved,
-            reserved_usd=reserved,
+            committed_usd=committed,
+            reserved_usd=committed - spent,
             estimated=any(item.commitment_estimated for item in standing),
         )
         ask = _additional_usd(requests, commitments)
         if not limit.allows(measured.committed_usd, ask):
             suggestion = (
                 "Retry after in-flight launches settle, or use"
-                if limit.allows(measured.committed_usd - reserved, ask)
+                if limit.allows(measured.committed_usd - pending, ask)
                 else "Use"
             )
             raise LauncherError(
@@ -1048,21 +1050,24 @@ class Scheduler:
         message: str,
         error: BaseException | None = None,
         *,
+        supply: str | None = None,
         launch: str | None = None,
         session: str | None = None,
         attempt: str | None = None,
         exit_code: int | None = None,
     ) -> None:
         message = bounded(message + ("; " + explain(error) if error else ""))
-        identity = hashlib.sha256(
-            json.dumps([launch, session, attempt, operation, message]).encode()
-        ).hexdigest()
+        context = [launch, session, attempt, operation, message]
+        if supply is not None:
+            context.append(supply)
+        identity = hashlib.sha256(json.dumps(context).encode()).hexdigest()
         self._store.retain_diagnostic(
             Diagnostic(
                 id=identity,
                 observed_at=self._clock(),
                 operation=operation,
                 message=message,
+                supply=supply,
                 launch=launch,
                 session=session,
                 attempt=attempt,
@@ -1690,6 +1695,7 @@ class Scheduler:
                     diagnostic.model_copy(
                         update={
                             "session": session.id,
+                            "supply": None,
                             "produced_at": diagnostic.observed_at,
                             "observed_at": self._clock(),
                         }
@@ -2227,7 +2233,9 @@ class Scheduler:
         try:
             self._stage(supply, [planned.run for planned in batch])
         except (OSError, EtudeError, LauncherError, StorageUnavailable) as error:
-            self._diagnose("source upload", f"{supply.name}: upload pending", error)
+            self._diagnose(
+                "source upload", f"{supply.name}: upload pending", error, supply=supply.name
+            )
             self._trouble[supply.name] = PlacementWait("source upload failed")
             return False
         return True
@@ -2302,7 +2310,9 @@ class Scheduler:
             try:
                 at, offer = self._observed_offer(ondemand)
             except (OSError, EtudeError, LauncherError, StorageUnavailable, ValueError) as error:
-                self._diagnose("offer", f"{ondemand.name}: offer refresh pending", error)
+                self._diagnose(
+                    "offer", f"{ondemand.name}: offer pending", error, supply=ondemand.name
+                )
                 return
             retain(ondemand, offer, at)
 
@@ -2353,6 +2363,10 @@ class Scheduler:
                 name = type(trouble).__name__
                 detail = explain(trouble).partition("\n")[0].removeprefix(f"{name}: ")
                 self._trouble[ondemand.name] = PlacementWait(detail or name)
+                if background:
+                    self._diagnose(
+                        "offer", f"{ondemand.name}: offer pending", trouble, supply=ondemand.name
+                    )
                 return None
             problem = refusal(ondemand, in_use, offer, manual=manual)
         if problem is not None and problem.message == "at its machine limit":

@@ -30,7 +30,7 @@ from etude.launch.worker.attempts import _lay_out
 from etude.push import AttemptGrant, IssuerKey, ServerGrantTarget, ServerSigner, operator_request
 from etude.s3 import Bucket
 from etude.server import provisioner
-from etude.server.control import PostgresLauncherStore
+from etude.server.control import ControlStatus, LaunchAdmission, PostgresLauncherStore
 from etude.server.keys import create_key, revoke_key
 from etude.server.provisioner import run_provisioner
 from etude.server.secrets import read_secret
@@ -41,6 +41,78 @@ from tests.run.storage import MemoryBucket
 from tests.test_control_plane import _browser_ask
 from tests.test_server import _dump_postgres, _get, _live_server
 from tests.test_server import postgres_database as postgres_database
+
+
+def test_queued_run_explains_a_missing_secret_and_quotes_only_read_cached_offers(
+    postgres_database: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert main(["server", "upgrade"]) == 0
+    clock = Clock()
+    clock.now = datetime.now(UTC)
+    key = IssuerKey.generate()
+    create_key(postgres_database, key, owner="alice")
+    secret = tmp_path / "provider-key"
+    monkeypatch.setenv("RUNPOD_API_KEY_FILE", str(secret))
+    cloud = FakeService(clock)
+    signed_url = "https://provider.invalid/quote?token=fixture-token"
+
+    def reach(held: Machine | OnDemand) -> FakeService:
+        try:
+            read_secret("RUNPOD_API_KEY")
+        except LauncherError as error:
+            raise LauncherError(f"{error}. Provider request {signed_url}") from None
+        return cloud
+
+    monkeypatch.setattr(provisioner, "rental_services", lambda *a, **kw: {"runpod": reach})
+    with _live_server(postgres_database) as origin:
+        monkeypatch.setenv("ETUDE_SERVER_URL", origin)
+        signer = ServerSigner(origin, key)
+        _configure(signer)
+        order = _order(source=False)
+        admitted = LaunchAdmission.model_validate(
+            operator_request(signer, "POST", "/api/launch", body=order)
+        )
+        (run,) = admitted.runs
+        path = f"/runs/{run.uid}"
+
+        first = clock()
+        run_provisioner(postgres_database, once=True, clock=clock)
+        missing = "RUNPOD_API_KEY_FILE does not point to a secret file"
+        log = tmp_path / "sql.log"
+        for suffix in ("", "?observe=1", "?tab=files"):
+            mark = log.stat().st_size
+            page = _get(origin + path + suffix)
+            assert missing in page and signed_url not in page
+            assert log.read_bytes()[mark:].count(b": SELECT") == 3
+
+        clock.advance(1)
+        secret.touch()
+        run_provisioner(postgres_database, once=True, clock=clock)
+        assert "secret file for RUNPOD_API_KEY is empty" in _get(origin + path)
+        clock.advance(1)
+        secret.unlink()
+        run_provisioner(postgres_database, once=True, clock=clock)
+        assert missing in _get(origin + path)
+        status = ControlStatus.model_validate(operator_request(signer, "GET", "/api/status"))
+        repeated, other = status.diagnostics
+        assert repeated.supply == other.supply == "gpu"
+        assert repeated.observed_at == first and repeated.last_seen_at == clock()
+        assert "[redacted URL]" in repeated.message and signed_url not in status.model_dump_json()
+        assert missing in repeated.message and cloud.offers == cloud.creates == 0
+
+        operator_request(signer, "POST", f"/api/runs/{run.uid}/cancel")
+        assert missing not in _get(origin + path)
+        secret.write_text("fixture-key")
+        run_provisioner(postgres_database, once=True, clock=clock)
+        assert cloud.offers == 1
+        clock.advance(59)
+        quote = operator_request(signer, "POST", "/api/quote", body=order)
+        assert quote["ask_usd"] == "10"
+        run_provisioner(postgres_database, once=True, clock=clock)
+        assert cloud.offers == 1
+        clock.advance(1)
+        run_provisioner(postgres_database, once=True, clock=clock)
+        assert cloud.offers == 2 and cloud.creates == 0
 
 
 def _configure(signer: ServerSigner, template: MachineTemplate = L4) -> None:
@@ -266,8 +338,9 @@ def test_provisioner_delivers_source_retries_and_settles_browser_requests(
             run_provisioner(postgres_database, clock=clock)
         run_provisioner(postgres_database, once=True, clock=clock)
         assert db.execute(
-            "SELECT sum(usd), bool_or(estimated), bool_and(source='provider_bill') FROM billing_hours"
-        ).fetchone() == (Decimal("0.20"), False, True)
+            """SELECT run,sum(usd),bool_or(estimated),bool_and(source='provider_bill')
+               FROM billing_hours GROUP BY run"""
+        ).fetchall() == [(store.run("demo/train@0").uid, Decimal("0.20"), False, True)]
         (limit,) = store.experiment_limits("demo")
         assert limit.committed_usd == Decimal("0.20") and limit.reserved_usd == 0
         assert "$0.20 of $15.00 committed" in _get(origin + "/experiments/demo")
@@ -321,7 +394,7 @@ def test_provisioner_settles_refused_dispatch_without_renting(
             assert f">{attempt.outcome}</span>" in page
             assert f'action="{run_path}/cancel"' not in page
         if revoke:
-            assert any("operator issuer key was revoked" in d.message for d in store.diagnostics())
+            assert any("owner has no active operator key" in d.message for d in store.diagnostics())
 
 
 def test_all_cloud_drivers_can_construct_from_mounted_secrets(

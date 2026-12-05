@@ -1,7 +1,7 @@
-"""Hourly attribution of the scheduler's rental costs to hosted experiments."""
+"""Hourly attribution of rental costs to the runs sharing a machine."""
 
 from collections import Counter
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -14,26 +14,25 @@ HOUR = timedelta(hours=1)
 
 class BillingHour(Record):
     hour_start: datetime
-    experiment: str
+    run: str
     usd: Decimal
     units: Decimal | None
     estimated: bool
 
 
 def _charged_intervals(
-    start: datetime, end: datetime, places: Sequence[Place], experiments: Mapping[str, str]
+    start: datetime, end: datetime, places: Sequence[Place]
 ) -> Iterator[tuple[datetime, datetime, Counter[str]]]:
     # Charge startup and idle time to the adjacent work. Keep charging the
     # last occupants while the machine delivers its files and is deleted.
     first = min(place.start for place in places)
-    owners = Counter(experiments[p.run] for p in places if p.start == first)
+    owners = Counter(p.run for p in places if p.start == first)
     cursor = start
     for arrived, left, counts in occupied_intervals(places):
         if cursor < arrived:
             yield cursor, arrived, owners
-        owners = Counter()
-        for run, count in counts.items():
-            owners[experiments[run]] += count
+        # The occupancy iterator updates its counter in place.
+        owners = counts.copy()
         yield arrived, left, owners
         cursor = left
     if cursor < end:
@@ -44,7 +43,6 @@ def billing_hours(
     rental: Rental,
     machine: Machine,
     places: Sequence[Place],
-    experiments: Mapping[str, str],
     at: datetime,
 ) -> tuple[BillingHour, ...]:
     start = machine.claimed_at
@@ -53,7 +51,7 @@ def billing_hours(
         return ()
     totals: dict[tuple[datetime, str], BillingHour] = {}
     rate = rental.units_per_hour if rental.unit != "usd" else None
-    for left, right, owners in _charged_intervals(start, end, places, experiments):
+    for left, right, owners in _charged_intervals(start, end, places):
         shares = sum(owners.values())
         cursor = left
         while cursor < right:
@@ -62,16 +60,16 @@ def billing_hours(
             usd = cost_between(rental, machine, cursor, until)
             seconds = Decimal(str((until - cursor).total_seconds()))
             estimated = rental.billed_through is None or until > rental.billed_through
-            for experiment, count in owners.items():
-                prior = totals.get((hour, experiment))
+            for run, count in owners.items():
+                prior = totals.get((hour, run))
                 units = None
                 if rate is not None:
                     units = rate * seconds * count / (3600 * shares)
                     if prior is not None and prior.units is not None:
                         units += prior.units
-                totals[hour, experiment] = BillingHour(
+                totals[hour, run] = BillingHour(
                     hour_start=hour,
-                    experiment=experiment,
+                    run=run,
                     usd=usd * count / shares + (prior.usd if prior is not None else Decimal(0)),
                     units=units,
                     estimated=estimated or (prior is not None and prior.estimated),

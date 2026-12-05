@@ -99,9 +99,9 @@ failure recovery requires.
   Postgres. Bounded launch source archives (up to 32 MiB per `POST /api/launch`
   request) are staged in Postgres and uploaded to the target bucket by the
   provisioner before renting, so neither laptops nor `etude server run` need
-  bucket write keys. If a run owner's issuer key is revoked between admission
-  and dispatch while `ETUDE_SERVER_URL` is configured, dispatch fails before
-  creating a rental. Browser **Cancel** and **Terminate** buttons on
+  bucket write keys. When `ETUDE_SERVER_URL` is configured, dispatch fails
+  before creating a rental if the run owner has no active operator key.
+  Browser **Cancel** and **Terminate** buttons on
   `/experiments/NAME`, `/runs/UID` and `/machines` check same-origin headers.
   On a shared deployment, anyone who passes the authentication proxy can
   cancel runs and terminate rentals from the UI. Control-plane API routes
@@ -139,9 +139,9 @@ failure recovery requires.
   scheduling loop (`etude run`, `etude wait`, `etude controller run`, or
   `etude server provisioner` for the Postgres control plane) to keep advancing;
   otherwise a rented machine runs to its deadline guardian.
-  On the hosted Status tab, `in flight` includes each unfinished rental run's
-  full cap from admission. `committed` adds the costs retained in the hourly
-  ledger. Cancel and Terminate record requests for the provisioner to settle.
+  On the hosted Status tab, `committed` includes hourly ledger spend and the
+  unspent caps of unfinished rental runs. `in flight` shows the part still
+  reserved. Cancel and Terminate record requests for the provisioner to settle.
 - Etude requires TLS 1.3 for all S3/R2 storage traffic (tracking, reports,
   `etude sync`, `etude push run`, the launcher, workers and guardians),
   Etude's STS calls, provider APIs, log publication and Colab WebSockets. The TLS

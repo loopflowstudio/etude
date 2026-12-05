@@ -36,6 +36,7 @@ from etude.launch.records import (
     Stale,
     Storage,
 )
+from etude.launch.scheduler.costs import Place
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.store import LauncherStore
 from etude.launch.usage import Transfer
@@ -48,6 +49,7 @@ from etude.push import (
     operator_request,
 )
 from etude.records import RunRecord, RunSubmission
+from etude.server.billing import billing_hours
 from etude.server.control import PostgresLauncherStore
 from etude.server.keys import (
     Issuer,
@@ -154,9 +156,9 @@ def test_control_plane_upgrade_preserves_slice_two_rows(postgres_database: str) 
         assert db.execute("SELECT uid,address,owner FROM runs").fetchall() == [
             ("run", "lab/a", "alice")
         ]
-        assert db.execute(
-            "SELECT run_uid,number,attempt_id,machine_name,session_id FROM attempts"
-        ).fetchall() == [("run", 1, "attempt", None, None)]
+        assert db.execute("SELECT run_uid,number,attempt_id FROM attempts").fetchall() == [
+            ("run", 1, "attempt")
+        ]
         assert db.execute("SELECT key_id,owner,wrapped_key FROM issuer_keys").fetchall() == [
             ("issuer", "alice", b"key")
         ]
@@ -164,6 +166,25 @@ def test_control_plane_upgrade_preserves_slice_two_rows(postgres_database: str) 
         assert db.execute("SELECT name,labels,kind FROM machines").fetchall() == [
             ("mini", ["lab"], "joined")
         ]
+
+
+def test_hourly_rental_cost_preserves_each_run_share() -> None:
+    start = datetime(2026, 10, 11, 12, tzinfo=UTC)
+    joined = start + timedelta(minutes=15)
+    stopped = start + timedelta(minutes=45)
+    end = start + timedelta(hours=1)
+    rental = Rental(machine="gpu", usd_per_hour=Decimal(1), cap_usd=Decimal(1), deadline=end)
+    machine = Machine(name="gpu", kind="rented", claimed_at=start, deleted_at=end)
+    places = [
+        Place(run="demo/a", start=start, active_until=stopped, held_until=stopped),
+        Place(run="demo/b", start=joined, active_until=stopped, held_until=stopped),
+    ]
+    hours = billing_hours(rental, machine, places, end)
+    assert {hour.run: hour.usd for hour in hours} == {
+        "demo/a": Decimal("0.625"),
+        "demo/b": Decimal("0.375"),
+    }
+    assert {hour.hour_start for hour in hours} == {start}
 
 
 def test_postgres_admission_stages_source_and_termination_retains_the_rental(
@@ -200,7 +221,7 @@ def test_postgres_admission_stages_source_and_termination_retains_the_rental(
             uid="source-run",
             experiment="demo",
             submission=RunSubmission(
-                spec=Job(command="train", max_hours=1, max_usd=Decimal(5), experiment="demo"),
+                spec=Job(command="train", max_hours=3, max_usd=Decimal(3), experiment="demo"),
                 rent="l4",
                 created_at=now,
                 queued=True,
@@ -266,15 +287,15 @@ def test_postgres_admission_stages_source_and_termination_retains_the_rental(
         rental = Rental(
             machine=machine.name,
             usd_per_hour=Decimal(1),
-            cap_usd=Decimal(1),
-            deadline=now + timedelta(hours=1),
+            cap_usd=Decimal(3),
+            deadline=now + timedelta(hours=3),
         )
         with worker.lock("l4", clock) as acquired:
             assert acquired
             with web.lock("l4", clock) as competing:
                 assert not competing
             worker.plan(session, rented=machine, rental=rental)
-        web.set_limit(ExperimentCeiling(experiment="demo", max_usd=Decimal(6), set_at=now))
+        web.set_limit(ExperimentCeiling(experiment="demo", max_usd=Decimal(5), set_at=now))
         with _live_server(postgres_database) as origin:
             signer = ServerSigner(origin, key)
             db.execute("INSERT INTO machines(name) VALUES ('joined')")
@@ -308,12 +329,16 @@ def test_postgres_admission_stages_source_and_termination_retains_the_rental(
             assert worker.pending_source_archive(digest, storage.name, "source.tar") == archive
             db.execute(
                 """INSERT INTO billing_hours(rental_machine,hour_start,ondemand_name,provider_kind,
-                       experiment,usd,unit,estimated,source,updated_at)
-                   VALUES (%s,%s,'l4','runpod','demo',2,'usd',false,'provider_bill',%s)""",
-                (machine.name, now, now),
+                       run,experiment,usd,unit,estimated,source,updated_at)
+                   SELECT %s,hour,'l4','runpod',%s,'demo',1,'usd',true,'rate',%s
+                   FROM unnest(%s::timestamptz[]) AS hour""",
+                (machine.name, run.uid, now, [now, now + timedelta(hours=1)]),
             )
             (limit,) = web.experiment_limits("demo")
-            assert limit.committed_usd == 7 and limit.reserved_usd == 5
+            assert limit.committed_usd == 3 and limit.reserved_usd == 1 and not limit.estimated
+            assert "$3.00 of $5.00 committed ($1.00 in flight)" in _get(
+                origin + "/experiments/demo"
+            )
             with pytest.raises(EtudeError, match="experiment_limit_exceeded"):
                 operator_request(
                     signer,
@@ -328,13 +353,18 @@ def test_postgres_admission_stages_source_and_termination_retains_the_rental(
                                 job=Job(
                                     command="train",
                                     max_hours=1,
-                                    max_usd=Decimal(1),
+                                    max_usd=Decimal(3),
                                     experiment="demo",
                                 ),
                             ).model_dump(mode="json")
                         ],
                     },
                 )
+            operator_request(signer, "POST", f"/api/runs/{run.uid}/cancel")
+            (settled,) = web.experiment_limits("demo")
+            assert settled.committed_usd == 2 and settled.reserved_usd == 0 and settled.estimated
+            db.execute("DELETE FROM runs WHERE uid=%s", (run.uid,))
+            assert web.experiment_limits("demo") == (settled,)
 
 
 def test_credential_construction_reads_rotated_files(
@@ -420,7 +450,6 @@ def test_operator_grants_bind_each_request_and_require_an_active_operator(
         ("POST", "/api/machines/mini/terminate"),
         ("PUT", "/api/storages/primary"),
         ("PUT", "/api/providers/cloud"),
-        ("PUT", "/api/pools/owned"),
         ("PUT", "/api/ondemands/gpu"),
         ("PUT", "/api/limits/demo"),
     )
@@ -536,8 +565,9 @@ def test_operator_quotes_and_admits_under_the_shared_ceiling(
                 body={"template": {"provider": "notebooks", "gpu": "L4", "spot": True}},
             )
         operator_request(signer, "PUT", "/api/ondemands/gpu", body=demand)
-        operator_request(signer, "PUT", "/api/pools/owned", body={"slots": 1})
-        operator_request(signer, "PUT", "/api/pools/owned", body={"slots": 2})
+        with pytest.raises(EtudeError) as pool_route:
+            operator_request(signer, "PUT", "/api/pools/owned", body={"slots": 1})
+        assert pool_route.value.status == 404
         operator_request(signer, "PUT", "/api/limits/demo", body={"max_usd": "5"})
 
         job = Job(
@@ -554,11 +584,17 @@ def test_operator_quotes_and_admits_under_the_shared_ceiling(
             "rent": "gpu",
             "runs": [request.model_dump(mode="json")],
         }
-        db.execute("UPDATE ondemands SET offer_requested_at=NULL WHERE name='gpu'")
+        for route in ("/api/quote", "/api/launch"):
+            with pytest.raises(EtudeError, match="invalid_server_config"):
+                operator_request(signer, "POST", route, body={**quote_body, "pool": "owned"})
+        log = tmp_path / "sql.log"
+        mark = log.stat().st_size
         with pytest.raises(EtudeError, match="ondemand_offer_unavailable"):
             operator_request(signer, "POST", "/api/quote", body=quote_body)
-        assert db.execute("SELECT offer_requested_at IS NOT NULL FROM ondemands").fetchone() == (
-            True,
+        missing_offer_sql = log.read_bytes()[mark:]
+        assert all(
+            verb not in missing_offer_sql
+            for verb in (b"UPDATE ", b"INSERT ", b"DELETE ", b"COMMIT")
         )
         now = datetime.now(UTC)
         launcher = PostgresLauncherStore(db)
@@ -611,15 +647,15 @@ def test_operator_quotes_and_admits_under_the_shared_ceiling(
             launcher.pending_source_archive(sha256(archive).hexdigest(), "primary", "source.tar")
             == archive
         )
-        log = tmp_path / "sql.log"
         mark = log.stat().st_size
         status = operator_request(signer, "GET", "/api/status")
         queries = log.read_bytes()[mark:].decode()
-        assert queries.count(": SELECT") == 10
+        assert queries.count(": SELECT") == 11
         assert all(table not in queries for table in ("source_archives", "run_files", "run_charts"))
         assert status["runs"] == admitted["runs"]
         assert status["warning"] == "work is waiting and no pass has completed in 30 seconds"
         assert status["rentals"] == []
+        assert status["diagnostics"] == []
         run_path = f"/runs/{run.uid}"
         cancel = run_path + "/cancel"
         for path in ("/experiments/demo", "/experiments/demo/status"):
