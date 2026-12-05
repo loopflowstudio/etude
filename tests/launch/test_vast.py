@@ -18,13 +18,10 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from etude.launch.database import Database, upgrade
 from pydantic import TypeAdapter
 
 from etude.aws import Keys
-from etude.cli import main
 from etude.errors import LauncherError
-from etude.launch.client import _open
 from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.executor import Executor, ProviderService
 from etude.launch.listing import show_availability
@@ -48,10 +45,12 @@ from etude.launch.scheduler.loop import Scheduler
 from etude.launch.storage.bucket import BucketJournal
 from etude.launch.worker.courier import run as run_courier
 from etude.s3 import Bucket
+from etude.server.control import PostgresLauncherStore
 from etude.spec import Job
 from etude.transport import HTTPReply
 from tests.launch.fake import Clock, claimed_session, open_store
 from tests.launch.test_runpod_machines import Storage, released, repository, until
+from tests.postgres import fresh_database
 
 OFFER: dict[str, object] = {
     "id": 7,
@@ -340,7 +339,10 @@ def test_unconfirmed_create_and_foreign_labels_never_trigger_paid_retries_or_del
 
 
 def _scheduler(
-    store: Database, market: Marketplace, storage: Storage, clock: Callable[[], datetime]
+    store: PostgresLauncherStore,
+    market: Marketplace,
+    storage: Storage,
+    clock: Callable[[], datetime],
 ) -> Scheduler:
     bucket = Bucket(
         "journal", "us-west-2", Keys(access_key="fixture", secret_key="fixture"), storage
@@ -366,100 +368,89 @@ def test_scheduler_retains_uncertain_acquisition_until_owned_deletion(
     clock.now = datetime.now(UTC)
     market.lost_reply = True
     market.inventory_visible = False
-    store = open_store()
-    try:
-        scheduler = _scheduler(store, market, storage, clock)
-        name = scheduler.rent("4090", hours=1)
-        held = store.rented_session(name)
-        rental = store.rental_for(held)
-        assert rental is not None
-        intent = storage.objects[f"test/sessions/{held.id}/offer.json"]
-        assert 12 in market.instances and market.counts == {"POST": 1, "PUT": 1}
+    url = fresh_database()
+    store = open_store(url)
+    scheduler = _scheduler(store, market, storage, clock)
+    name = scheduler.rent("4090", hours=1)
+    held = store.rented_session(name)
+    rental = store.rental_for(held)
+    assert rental is not None
+    intent = storage.objects[f"test/sessions/{held.id}/offer.json"]
+    assert 12 in market.instances and market.counts == {"POST": 1, "PUT": 1}
 
-        # Rebuild the server from retained evidence; process-local state cannot
-        # prove ownership or preserve the reservation after a lost create reply.
-        store.close()
-        store = open_store()
-        scheduler = _scheduler(store, market, storage, clock)
-        clock.advance(60 if action == "terminate" else 3601)
-        if action == "terminate":
-            with pytest.raises(ProviderUnavailable, match="awaiting reconciliation"):
-                scheduler.terminate(name)
-        else:
-            scheduler.tick()
-            scheduler.tick()
-        assert market.counts == {"POST": 1, "PUT": 1, "GET": 4}
-        pending = store.rented_session(name)
-        assert (
-            pending.provider_id is None and pending.refused_at is None and pending.ended_at is None
-        )
-        assert [s.id for s in store.unsettled_sessions()] == [held.id]
-        assert store.rental_for(pending) == rental
-        assert scheduler.rentals()[0].usd > 0
-        assert storage.objects[f"test/sessions/{held.id}/offer.json"] == intent
-        with pytest.raises(LauncherError, match="at its machine limit"):
-            scheduler.rent("4090", hours=1)
-        assert market.counts["PUT"] == 1 and market.counts["DELETE"] == 0
-
-        market.inventory_visible = True
-        if action == "terminate":
+    # Rebuild the server from retained evidence; process-local state cannot
+    # prove ownership or preserve the reservation after a lost create reply.
+    store = open_store(url)
+    scheduler = _scheduler(store, market, storage, clock)
+    clock.advance(60 if action == "terminate" else 3601)
+    if action == "terminate":
+        with pytest.raises(ProviderUnavailable, match="awaiting reconciliation"):
             scheduler.terminate(name)
-        else:
-            scheduler.tick()  # recover the receipt
-            scheduler.tick()  # enforce the elapsed deadline
-        ended = store.rented_session(name)
-        assert ended.id == held.id and ended.provider_id == "12"
-        assert ended.ended_at is not None and ended.refused_at is None
-        assert not store.unsettled_sessions() and market.instances == {}
-        assert market.counts["PUT"] == 1 and market.counts["DELETE"] == 1
-        assert scheduler.rentals()[0].usd > 0
-    finally:
-        store.close()
+    else:
+        scheduler.tick()
+        scheduler.tick()
+    assert market.counts == {"POST": 1, "PUT": 1, "GET": 4}
+    pending = store.rented_session(name)
+    assert pending.provider_id is None and pending.refused_at is None and pending.ended_at is None
+    assert [s.id for s in store.unsettled_sessions()] == [held.id]
+    assert store.rental_for(pending) == rental
+    assert scheduler.rentals()[0].usd > 0
+    assert storage.objects[f"test/sessions/{held.id}/offer.json"] == intent
+    with pytest.raises(LauncherError, match="at its machine limit"):
+        scheduler.rent("4090", hours=1)
+    assert market.counts["PUT"] == 1 and market.counts["DELETE"] == 0
+
+    market.inventory_visible = True
+    if action == "terminate":
+        scheduler.terminate(name)
+    else:
+        scheduler.tick()  # recover the receipt
+        scheduler.tick()  # enforce the elapsed deadline
+    ended = store.rented_session(name)
+    assert ended.id == held.id and ended.provider_id == "12"
+    assert ended.ended_at is not None and ended.refused_at is None
+    assert not store.unsettled_sessions() and market.instances == {}
+    assert market.counts["PUT"] == 1 and market.counts["DELETE"] == 1
+    assert scheduler.rentals()[0].usd > 0
 
 
 def test_dollar_only_vast_rental_fits_the_offer_without_extra_startup_time(tmp_path: Path) -> None:
     market, storage, clock = Marketplace(), Storage(), Clock()
     clock.now = datetime.now(UTC)
     market.offers = [{**OFFER, "end_date": clock.now.timestamp() + 1830}]
-    store = open_store()
-    try:
-        scheduler = _scheduler(store, market, storage, clock)
-        job = Job(command="true", max_usd=Decimal("0.30"))
-        quote = scheduler.quote(job.runs(), rent="4090")
-        assert quote.max_usd == Decimal("0.30") and market.created is None
-        (run,) = scheduler.launch(job, rent="4090")
-        (attempt,) = scheduler.attempts(run)
-        rental = store.rental_for(store.session(attempt.session))
-        assert attempt.limit_seconds == 1800
-        assert rental is not None and rental.cap_usd == quote.max_usd
-        assert rental.deadline == clock.now + timedelta(minutes=30)
-        assert (
-            datetime.fromisoformat(market.boot_environment()["ETUDE_DEADLINE"]) == rental.deadline
-        )
-        assert market.counts["PUT"] == 1
-    finally:
-        store.close()
+    url = fresh_database()
+    store = open_store(url)
+    scheduler = _scheduler(store, market, storage, clock)
+    job = Job(command="true", max_usd=Decimal("0.30"))
+    quote = scheduler.quote(job.runs(), rent="4090")
+    assert quote.max_usd == Decimal("0.30") and market.created is None
+    (run,) = scheduler.launch(job, rent="4090")
+    (attempt,) = scheduler.attempts(run)
+    rental = store.rental_for(store.session(attempt.session))
+    assert attempt.limit_seconds == 1800
+    assert rental is not None and rental.cap_usd == quote.max_usd
+    assert rental.deadline == clock.now + timedelta(minutes=30)
+    assert datetime.fromisoformat(market.boot_environment()["ETUDE_DEADLINE"]) == rental.deadline
+    assert market.counts["PUT"] == 1
 
 
 def test_scheduler_releases_confirmed_vast_refusal(tmp_path: Path) -> None:
     market, storage, clock = Marketplace(), Storage(), Clock()
     clock.now = datetime.now(UTC)
     market.offers = [{**OFFER, "end_date": clock.now.timestamp() + 5}]
-    store = open_store()
-    try:
-        scheduler = _scheduler(store, market, storage, clock)
-        refused = scheduler.rent("4090", hours=1)
-        assert store.machine(refused).refused_at is not None
-        assert not store.unsettled_sessions()
-        assert scheduler.rentals()[0].usd == 0
-        assert market.counts == {"POST": 1}
-        market.offers = [OFFER.copy()]
-        acquired = scheduler.rent("4090", hours=1)
-        assert acquired != refused and store.rented_session(acquired).provider_id == "12"
-        scheduler.terminate(acquired)
-        assert market.instances == {} and market.counts["PUT"] == market.counts["DELETE"] == 1
-    finally:
-        store.close()
+    url = fresh_database()
+    store = open_store(url)
+    scheduler = _scheduler(store, market, storage, clock)
+    refused = scheduler.rent("4090", hours=1)
+    assert store.machine(refused).refused_at is not None
+    assert not store.unsettled_sessions()
+    assert scheduler.rentals()[0].usd == 0
+    assert market.counts == {"POST": 1}
+    market.offers = [OFFER.copy()]
+    acquired = scheduler.rent("4090", hours=1)
+    assert acquired != refused and store.rented_session(acquired).provider_id == "12"
+    scheduler.terminate(acquired)
+    assert market.instances == {} and market.counts["PUT"] == market.counts["DELETE"] == 1
 
 
 @pytest.mark.parametrize("change", ["expired", "budget", "capacity", "lifetime"])
@@ -519,25 +510,6 @@ def test_guardian_shortens_budget_and_deletes_after_caller_loss() -> None:
     )
     assert clock[0] == 6 and market.instances == {}
     assert market.counts == {"GET": 1, "DELETE": 1}
-
-
-def test_configured_vast_reads_need_no_provider_credentials(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("VAST_API_KEY", raising=False)
-    monkeypatch.delenv("RUNPOD_API_KEY", raising=False)
-    upgrade(tmp_path, development=True)
-    scheduler = _open(tmp_path)
-    scheduler.add_storage(
-        Place(name="evidence", bucket="fixture", prefix="test", provider="s3", region="us-west-2")
-    )
-    scheduler.set_provider(Provider(name="vast", kind="vast", registry="", storage="evidence"))
-    scheduler.add_ondemand(OnDemand(name="4090", template=TEMPLATE))
-    assert scheduler.providers()[0].kind == "vast"
-    assert scheduler.ondemands()[0].template == TEMPLATE
-    assert isinstance(scheduler._store, Database)
-    scheduler._store.close()
 
 
 def test_default_cleanup_uses_only_the_active_instance(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -612,7 +584,6 @@ def test_vast_cohort_uses_the_worker_and_retains_outputs_before_deletion(
         if worker is not None:
             worker.join(timeout=10)
             assert not worker.is_alive(), "fixture worker did not terminate"
-        store.close()
     assert errors == []
 
 
@@ -735,54 +706,6 @@ def test_quote_prices_the_requested_disk_allocation() -> None:
     assert api.offers(TEMPLATE)[0].dph_total == Decimal("0.6")
     larger = TEMPLATE.model_copy(update={"disk_gb": 80})
     assert api.offers(larger)[0].dph_total == Decimal("0.7")
-
-
-def test_vast_cli_configuration_is_local(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
-    upgrade(tmp_path, development=True)
-    monkeypatch.delenv("VAST_API_KEY", raising=False)
-    assert (
-        main(
-            [
-                "storage",
-                "add",
-                "evidence",
-                "--bucket",
-                "fixture",
-                "--prefix",
-                "test",
-                "--provider",
-                "s3",
-                "--region",
-                "us-west-2",
-            ]
-        )
-        == 0
-    )
-    assert main(["provider", "set", "vast", "--kind", "vast", "--storage", "evidence"]) == 0
-    assert (
-        main(
-            [
-                "ondemand",
-                "add",
-                "4090",
-                "--provider",
-                "vast",
-                "--gpu",
-                "RTX 4090",
-                "--max-usd-per-hour",
-                "0.80",
-            ]
-        )
-        == 0
-    )
-    assert "Vast" not in capsys.readouterr().err
-    assert main(["providers"]) == 0
-    assert "vast  vast  storage evidence" in capsys.readouterr().out
 
 
 def test_memory_uses_vasts_allocated_mb_without_scaling_by_gpu_fraction_again() -> None:
