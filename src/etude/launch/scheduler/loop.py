@@ -2103,20 +2103,20 @@ class Scheduler:
         A one-slot owned session exits after that work without another scheduler
         pass. Return false if dispatch is permanently refused.
         """
+        execution = self._service(session)
         try:
-            handoff = self._work(self._store.run(attempt.run), attempt, session)
+            work, grant = self._work(self._store.run(attempt.run), attempt, session)
+            self._stage_owned(session, [attempt.run])
+            finish = (
+                self._store.rental_for(session) is None
+                and self._store.supply(session.supply).slots == 1
+            )
+            execution.add(session.id, work, grant, finish=finish)
         except DispatchRefused as error:
-            # The worker may already have read a previous inbox delivery.
-            self._service(session).stop(session.id, attempt.id)
+            # An earlier dispatch may have reached the worker.
+            execution.stop(session.id, attempt.id)
             self._reject_dispatch(session, attempt, error)
             return False
-        work, grant = handoff
-        self._stage_owned(session, [attempt.run])
-        finish = (
-            self._store.rental_for(session) is None
-            and self._store.supply(session.supply).slots == 1
-        )
-        self._service(session).add(session.id, work, grant, finish=finish)
         return True
 
     def _stage_owned(self, session: Session, runs: Sequence[str]) -> None:

@@ -731,9 +731,9 @@ hardware (`runtime.cuda` requires `accelerator == 'cuda'`) or required labels.
 For every machine (owned and rented), `PostgresJournal` seals the session's
 `Outbox` (packet, `AttemptGrant`s, optional `StorageDelivery`, added work and
 control notes) under `ETUDE_SERVER_ENCRYPTION_KEY` in `sessions.outbox`
-alongside `sessions.outbox_sha256`, refusing any sealed outbox larger than
-4 MiB (`MAX_MACHINE_REPLY_BYTES`) before calling a provider. Web unwraps and
-sends an `Outbox` on `PUT /api/machines/{name}` only when its digest differs
+alongside `sessions.outbox_sha256`, refusing dispatches whose heartbeat reply
+would exceed 4 MiB (`MAX_MACHINE_REPLY_BYTES`) before calling a provider. Web
+unwraps and sends an `Outbox` on `PUT /api/machines/{name}` only when its digest differs
 from the host's `SessionReport.outbox`, listing unchanged open sessions in
 `MachineReply.unchanged`, stamping `sessions.outbox_sent_at` on the first
 delivery, and storing the host's `SessionReport` in `sessions.report`. While
@@ -766,8 +766,8 @@ leaves room for the outcome, keeping outputs, logs and journal files, and
 removes the session's `sources/` on storage-less joined hosts when the session's
 attempts finish. On storage-backed hosts, `courier.py` removes an attempt's
 `outputs/` once its delivery is confirmed and removes the session's `sources/`,
-`inputs/` and `outputs/` after confirmed final delivery, preserving the tiny
-`attempts/<attempt>/{claim,finished.json,delivered,run}` files needed by
+`inputs/` and remaining delivered attempt payloads after confirmed final delivery,
+preserving the tiny `attempts/<attempt>/{claim,finished.json,delivered,run}` files needed by
 `_Host.reports()`; unconfirmed delivery keeps local files.
 
 A lost attempt requires evidence that its process or provider machine is gone.

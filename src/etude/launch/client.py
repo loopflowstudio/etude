@@ -176,7 +176,7 @@ class ServerClient:
         storage = files.storage
         bucket = open_bucket(storage.bucket, storage.provider, region=storage.region)
         journal = BucketJournal(storage, bucket)
-        return journal.fetch(files.session, files.attempt, name, destination)
+        return journal.fetch(files.session, files.run, files.attempt, name, destination)
 
     def quote(
         self, runs: Sequence[RunRequest], pool: str | None = None, *, rent: str | None = None

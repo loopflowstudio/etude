@@ -624,25 +624,44 @@ class ServerStore:
             self._authorize(db, grant.kid, machine=grant.name)
             if saved.rowcount != 1:
                 raise EtudeError("machine_name_in_use", 409)
-            # A report names its session; the machine's pin keeps it to its own.
-            for session, report in heartbeat.sessions.items():
+            # The partial unique index bounds this to one open session per machine.
+            # Leave a large unchanged outbox in TOAST rather than fetching or opening it.
+            row = db.execute(
+                """SELECT id, CASE WHEN outbox_sha256 IS NULL
+                                    OR outbox_sha256 IS DISTINCT FROM (%s::jsonb ->> id)
+                               THEN outbox END AS changed, outbox_sent_at IS NULL AS unsent,
+                          outbox_sha256
+                   FROM sessions WHERE machine=%s AND outbox IS NOT NULL
+                     AND ended_at IS NULL AND refused_at IS NULL""",
+                (
+                    Jsonb({name: report.outbox for name, report in heartbeat.sessions.items()}),
+                    grant.name,
+                ),
+            ).fetchone()
+            if row is None:
+                return MachineReply()
+            session, sealed, unsent, digest = row
+            report = heartbeat.sessions.get(session)
+            if sealed is None:
+                reply = MachineReply(unchanged=(session,))
+            else:
+                reply = MachineReply(
+                    sessions=(open_outbox(self._keyring, session, grant.name, sealed),),
+                    digest=digest,
+                )
+            if report is not None:
                 db.execute(
                     """UPDATE sessions SET report=%s, reported_at=statement_timestamp()
-                       WHERE id=%s AND machine=%s AND outbox IS NOT NULL""",
-                    (Jsonb(report.model_dump(mode="json")), session, grant.name),
+                       WHERE id=%s AND ended_at IS NULL AND refused_at IS NULL""",
+                    (Jsonb(report.model_dump(mode="json")), session),
                 )
-            rows = db.execute(
-                """SELECT id, outbox FROM sessions
-                   WHERE machine=%s AND outbox IS NOT NULL
-                     AND ended_at IS NULL AND refused_at IS NULL
-                   ORDER BY seq""",
-                (grant.name,),
-            ).fetchall()
-        return MachineReply(
-            sessions=tuple(
-                open_outbox(self._keyring, session, grant.name, sealed) for session, sealed in rows
-            )
-        )
+            if unsent and sealed is not None:
+                db.execute(
+                    """UPDATE sessions SET outbox_sent_at=statement_timestamp()
+                       WHERE id=%s AND outbox_sent_at IS NULL""",
+                    (session,),
+                )
+        return reply
 
     def machine_source(self, grant: MachineGrant, digest: str) -> bytes:
         """A source archive, only for the machine holding an open attempt that runs it."""

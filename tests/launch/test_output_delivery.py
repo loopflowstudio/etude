@@ -16,7 +16,7 @@ from etude.aws import Keys
 from etude.deadline import limit_time, remaining
 from etude.launch.records import Output
 from etude.launch.records import Storage as Place
-from etude.launch.schemas import AttemptRecord, Finished, Packet, Work
+from etude.launch.schemas import AttemptRecord, Finished, Packet, Work, read_progress
 from etude.launch.storage.bucket import BucketJournal
 from etude.launch.worker import courier as delivery
 from etude.launch.worker.courier import Courier
@@ -130,11 +130,13 @@ def test_failed_output_keeps_completion_absent_and_retry_keeps_delivered_bytes(
     monkeypatch.setattr(delivery, "_OUTPUT_UPLOADS", 2)
     files = _Files(gated=True)
     files.failed = "/b"
-    courier, _ = _courier(tmp_path, files)
+    courier, outputs = _courier(tmp_path, files)
     with pytest.raises(StorageUnavailable):
         courier.carry_out()
     assert files.peak == 2
     assert not files.delivered()
+    pending = read_progress(outputs.parent, require_delivered=True)
+    assert pending.outcome == "succeeded" and not pending.delivered
     journal = tmp_path / "sessions/session/usage.jsonl"
     observations = [json.loads(line) for line in journal.read_text().splitlines()]
     assert any(not row["completed"] and row["supplied_bytes"] > 0 for row in observations)
@@ -143,6 +145,7 @@ def test_failed_output_keeps_completion_absent_and_retry_keeps_delivered_bytes(
     for name in "abcd":
         assert files.objects[f"runs/study/attempts/a1/{name}"] == name.encode()
     assert files.delivered()
+    assert read_progress(outputs.parent, require_delivered=True).delivered
     assert files.peak <= 2
 
 
@@ -239,7 +242,7 @@ def test_confirmed_final_delivery_cleans_session_while_failed_delivery_keeps_fil
     assert (home / "inputs/deadbeef").is_file()
     assert (home / "attempts/a1").is_dir()
 
-    # Confirmed final delivery removes outputs, sources, inputs, and attempts, keeping control files.
+    # Confirmed final delivery reclaims large files without losing the attempt report.
     files.failed = ""
     assert delivery._deliver(
         courier,
@@ -253,7 +256,13 @@ def test_confirmed_final_delivery_cleans_session_while_failed_delivery_keeps_fil
     courier.clean_session()
     assert not (home / "sources").exists()
     assert not (home / "inputs").exists()
-    assert not (home / "attempts").exists()
+    assert {entry.name for entry in outputs.parent.iterdir()} == {
+        "claim",
+        "finished.json",
+        "delivered",
+        "run",
+    }
+    assert read_progress(outputs.parent, require_delivered=True).delivered
     assert (home / "packet.json").is_file()
     assert (home / "ended").is_file()
 
@@ -308,7 +317,8 @@ def test_serve_cleans_session_only_after_confirmed_final_delivery(
     if fail_final:
         assert (session_dir / "attempts").is_dir()
     else:
-        assert not (session_dir / "attempts").exists()
+        assert read_progress(session_dir / "attempts/a1", require_delivered=True).delivered
+        assert not (session_dir / "attempts/a1/outputs").exists()
         assert not (session_dir / "sources").exists()
         assert not (session_dir / "inputs").exists()
         assert (session_dir / "packet.json").is_file()

@@ -787,6 +787,7 @@ def test_fetch_reads_the_bucket_on_the_client_and_verifies_outputs(
     monkeypatch.setattr(b.service, "observe", journal.observe)
     b.run(1)
     assert b.scheduler.read(run).outcome == "succeeded"
+    del http.objects["/" + root + "packet.json"]  # fetch needs no session control objects
 
     out_payload = b"published checkpoint"
     members = tuple(
@@ -817,7 +818,7 @@ def test_fetch_reads_the_bucket_on_the_client_and_verifies_outputs(
         assert (target / "checkpoint.pt").read_bytes() == payload  # preferred over out
         assert capsys.readouterr().out.strip() == str(target / "checkpoint.pt")
         bucket_requests = http.requests - before_requests
-        assert bucket_requests == 6  # three bucket records, three parts
+        assert bucket_requests == 4  # one attempt record, three parts
         assert counting.snapshot() == Counts(http=1 + bucket_requests, database=4)
         parts = [e for e in events if e.purpose == "result"]
         assert sorted(e.range_start or 0 for e in parts) == [0, 16, 32]
@@ -826,13 +827,13 @@ def test_fetch_reads_the_bucket_on_the_client_and_verifies_outputs(
 
         before = (http.requests, len(http.ranges))
         assert client.fetch(run, "checkpoint.pt", tmp_path / "warm").read_bytes() == payload
-        assert (http.requests, len(http.ranges)) == (before[0] + 3, before[1])
+        assert (http.requests, len(http.ranges)) == (before[0] + 1, before[1])
         assert client.usage(run=run) == retained  # laptop traffic is not provisioner evidence
 
         monkeypatch.setattr(downloads, "PART_BYTES", 1024)
         before_requests = http.requests
         assert client.fetch(run, "coin.json", target).read_bytes() == out_payload
-        assert http.requests - before_requests == 5  # three records, membership, object
+        assert http.requests - before_requests == 3  # attempt record, membership, object
         with pytest.raises(
             LauncherError, match="has no output 'missing'; it has: checkpoint.pt, coin.json"
         ):

@@ -198,7 +198,7 @@ class _Host:
         self._signer, self._name = signer, name
         self._sessions = root.resolve() / "sessions"
         self._sources = root / "sources"  # archives by SHA256, shared by sessions
-        self._open: set[str] = set()  # sessions the last reply still held open
+        self._open: dict[str, str | None] = {}  # open sessions and their last applied digest
         self._children: dict[str, Popen[bytes]] = {}
 
     def reports(self) -> dict[str, SessionReport]:
@@ -210,7 +210,8 @@ class _Host:
             return {}
         reports: dict[str, SessionReport] = {}
         for session in sorted(self._sessions.iterdir()):
-            if not any((session / name).exists() for name in ("packet.json", "start-claim")):
+            courier = (session / "start-claim").exists()
+            if not courier and not (session / "packet.json").exists():
                 continue
             if session.name not in self._open and _ended(session) is not None:
                 continue
@@ -225,12 +226,15 @@ class _Host:
             reports[session.name] = SessionReport(
                 observation=Observation(
                     alive=alive,
-                    progress=tuple(read_progress(attempt) for attempt in names),
+                    progress=tuple(
+                        read_progress(attempt, require_delivered=courier) for attempt in names
+                    ),
                     transfers=parse_transfers(usage),
                 ),
                 started=(session / "pid").exists(),
                 # A courier owns the session through its worker's exit and final delivery.
                 ended_at=None if alive else _ended(session),
+                outbox=self._open.get(session.name),
             )
         return reports
 
@@ -257,14 +261,19 @@ class _Host:
                 os.kill(pid, signal.SIGTERM)
 
     def apply(self, reply: MachineReply) -> None:
-        self._open = {outbox.packet.session for outbox in reply.sessions}
+        previous = self._open
+        self._open = {name: previous.get(name) for name in reply.unchanged}
         for outbox in reply.sessions:
+            name = outbox.packet.session
+            self._open[name] = previous.get(name)
             try:
                 self._apply(outbox)
             except (OSError, EtudeError) as error:
                 # The next heartbeat brings the same outbox again.
                 detail = sanitize(" ".join(str(error).splitlines()))
-                print(f"session {outbox.packet.session}: {detail}", file=sys.stderr, flush=True)
+                print(f"session {name}: {detail}", file=sys.stderr, flush=True)
+            else:
+                self._open[name] = reply.digest
 
     def drain(self) -> None:
         """Stop local workers and let their couriers finish within the rental window."""
@@ -473,7 +482,7 @@ def join_machine(
         try:
             response = MachineReply.model_validate_json(reply)
             host.apply(response)
-            closed = ephemeral and not response.sessions
+            closed = ephemeral and not (response.sessions or response.unchanged)
         except ValidationError:
             print("Etude Server: invalid heartbeat reply", file=sys.stderr, flush=True)
         return True

@@ -272,15 +272,14 @@ machine's labels, hardware and heartbeat time (never altering `kind`,
 `ondemand` or `pool`), and stores each `SessionReport` on its `sessions` row
 (`sessions.report`, `sessions.reported_at`) without touching
 `launcher_attempts`. Web compares each report's `outbox` digest against
-`sessions.outbox_sha256`: it unwraps `sessions.outbox` with `EncryptionKeyring`
-(AAD `[session, machine]`) and returns the `Outbox` in `MachineReply.sessions`
-only where the digests differ, listing every other open session in
-`MachineReply.unchanged` and stamping `sessions.outbox_sent_at` on the first
-reply carrying an outbox (`WHERE outbox_sent_at IS NULL`). Both `SessionReport.outbox`
-and `MachineReply.unchanged` default (`None`, `()`) so hosts from the previous
-release keep receiving whole outboxes. A lost reply costs one resend on the
-next heartbeat. The exchange is idempotent: the host acknowledges received work
-by reporting the attempt in its next `Observation`. A live heartbeat after a
+`sessions.outbox_sha256`. Postgres computes this version from the sealed bytes
+whenever they are written, including by older provisioners. Web unwraps the
+body with `EncryptionKeyring` (AAD `[session, machine]`) only when the digest
+differs, and returns it with `MachineReply.digest`. Matching sessions are listed
+in `MachineReply.unchanged`. Web stamps `sessions.outbox_sent_at` on the first
+reply carrying the body. A host echoes the digest in `SessionReport.outbox`
+after applying the change, so a lost reply is retried and older hosts that do
+not acknowledge a digest keep receiving whole outboxes. A live heartbeat after a
 clean stop starts a new join on an owned host. If an owned machine row was
 deleted, the next heartbeat recreates it.
 
@@ -512,9 +511,10 @@ stdlib deadline guardians. It uses supply placement `locks` and versioned
   providers) dispatches through `PostgresJournal`. `prepare`/`add`/`stop`/`finish`
   stage `StorageDelivery` (when bucket-backed) and seal the session's `Outbox`
   under `ETUDE_SERVER_ENCRYPTION_KEY` (AAD `[session, machine]`) into
-  `sessions.outbox` alongside `sessions.outbox_sha256`, refusing any sealed
-  outbox larger than 4 MiB (`MAX_MACHINE_REPLY_BYTES`) before calling a
-  provider. `observe` reads `sessions.report`:
+  `sessions.outbox` alongside `sessions.outbox_sha256`. A dispatch that would
+  make the heartbeat reply exceed 4 MiB (`MAX_MACHINE_REPLY_BYTES`), including
+  enough room to stop every placed attempt, is refused before calling a provider.
+  `observe` reads `sessions.report`:
   - **Owned machines (`owned=True`)**: treat a heartbeat older than 120 seconds
     as `alive=False`; `_free_owned` skips machines that are `off`, stale, or
     lack required hardware (`runtime.cuda` requires `accelerator == 'cuda'`).

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from collections import deque
+from contextlib import suppress
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -300,18 +301,24 @@ class ConsoleTail:
         )
 
 
-def read_progress(home: Path) -> Progress:
-    """Read the attempt journal, preferring the final result as soon as it exists."""
+def read_progress(home: Path, *, require_delivered: bool = False) -> Progress:
+    """Read the attempt journal, using the courier's receipt when storage owns delivery."""
     claim, finished, log = home / "claim", home / "finished.json", home / "log"
     started = datetime.fromisoformat(claim.read_text()) if claim.exists() else None
     if not finished.exists():
-        return Progress.running(
+        size = 0
+        with suppress(FileNotFoundError):
+            size = log.stat().st_size  # final delivery may have just removed the log
+        progress = Progress.running(
             home.name,
             started,
             read_result(home / "outputs"),
-            log_bytes=log.stat().st_size if log.exists() else 0,
+            log_bytes=size,
         )
-    return Finished.model_validate_json(finished.read_text()).progress(home.name, started)
+        return progress.model_copy(update={"delivered": False}) if require_delivered else progress
+    return Finished.model_validate_json(finished.read_text()).progress(
+        home.name, started, delivered=not require_delivered or (home / "delivered").exists()
+    )
 
 
 class Fetch(Record):
@@ -425,8 +432,7 @@ class Inbox(Record):
 class Outbox(Record):
     """Everything a joined machine's session should hold so far.
 
-    Cumulative, so the host applies the whole of it on every heartbeat and a
-    lost reply costs nothing.
+    Cumulative, so a host can apply the latest outbox without earlier replies.
     """
 
     packet: Packet
@@ -446,6 +452,7 @@ class SessionReport(Record):
     observation: Observation
     started: bool  # the worker process was spawned
     ended_at: datetime | None = None
+    outbox: str | None = None  # last body applied by the host, not just received
 
 
 class MachineHeartbeat(Record):
@@ -461,9 +468,11 @@ class MachineHeartbeat(Record):
 
 
 class MachineReply(Record):
-    """The heartbeat's answer: the outbox of each session the machine still holds."""
+    """Open sessions, with outbox bodies only where the host has not applied them."""
 
     sessions: tuple[Outbox, ...] = ()
+    unchanged: tuple[str, ...] = ()
+    digest: str | None = None  # Web's version of the single changed outbox
 
 
 # Operator requests and replies of Etude Server's launch, quote, cancel and limit routes.

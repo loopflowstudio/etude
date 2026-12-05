@@ -43,6 +43,7 @@ from etude.errors import EtudeError, LauncherError
 from etude.experiment_declaration import ExperimentDeclaration
 from etude.home import home
 from etude.launch import client
+from etude.launch.errors import DispatchRefused, Refused
 from etude.launch.executor import Executor, ProviderService
 from etude.launch.logging import log_to
 from etude.launch.logs import LogCursor
@@ -71,6 +72,7 @@ from etude.launch.schemas import (
     Packet,
     QuoteRequest,
     SessionReport,
+    Work,
 )
 from etude.launch.worker import courier
 from etude.push import (
@@ -102,6 +104,7 @@ from etude.server.keys import (
     create_join_token,
     create_rental_join_token,
     generate_encryption_key,
+    outbox_context,
     run_issuer,
 )
 from etude.server.provisioner import rent_requested, run_provisioner
@@ -712,6 +715,7 @@ def test_rental_join_is_scoped_to_its_open_session(
         keyring = configured_encryption_keyring(postgres)
         journal = PostgresJournal(db, lambda: keyring)
         journal.start(Allocation(id="fixture", address=None, created_at=now), packet, None)
+        assert not journal.observe("rental").start_unknown
         previous = create_rental_join_token(db, "rental", deadline)
         token = create_rental_join_token(db, "rental", deadline)
         bearer = "Bearer " + token
@@ -742,7 +746,9 @@ def test_rental_join_is_scoped_to_its_open_session(
         assert _join_request(url, bearer, request) == (401, "join_token_used")
         status, reply = _put(url, "gpu", grant, body, length=size)
         assert status == 200
-        assert MachineReply.model_validate_json(reply).sessions == (Outbox(packet=packet),)
+        (outbox,) = MachineReply.model_validate_json(reply).sessions
+        assert outbox == Outbox(packet=packet)
+        assert journal.observe("rental").start_unknown
         report = SessionReport(observation=Observation(alive=True, progress=()), started=True)
         report_body = heartbeat.model_copy(update={"sessions": {"rental": report}})
         sent = report_body.model_dump_json().encode()
@@ -767,6 +773,128 @@ def test_rental_join_is_scoped_to_its_open_session(
     dump = _dump_postgres(postgres)
     if any(value.encode() in dump for value in (previous, token, unused, membership.key)):
         pytest.fail("Postgres retained raw rental credentials")
+
+
+def test_heartbeat_repeats_a_dispatch_only_until_applied(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("etude.server.store._KEY_REFRESH_SECONDS", float("inf"))
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        db = pool.db
+        now = datetime.now(UTC)
+        root = tmp_path / "machine/sessions/change"
+        root.mkdir(parents=True)
+        packet = Packet(session="change", deadline=None, work=(), kept=True)
+        # Lay out the initial empty packet as a host with a worker already running would.
+        packet.place(root, {})
+        db.execute(
+            """INSERT INTO sessions(id,machine,planned_at,autorun)
+               VALUES ('change',%s,%s,false)""",
+            (pool.joined.name, now),
+        )
+        journal = PostgresJournal(db, lambda: configured_encryption_keyring(postgres))
+        allocation = Allocation(id="fixture", address=None, created_at=now)
+
+        def poll(body: MachineHeartbeat) -> bytes:
+            return put_heartbeat(
+                pool.joined.signer, pool.joined.name, body.model_dump_json().encode(), seconds=5
+            )
+
+        beat = MachineHeartbeat(hardware=HARDWARE)
+        work = Work(
+            attempt="next",
+            command="true # " + "fixture" * 512,
+            limit_seconds=60,
+            limit_kind="out_of_time",
+            seed=None,
+            until=None,
+            config=None,
+            repo=None,
+            commit=None,
+            run="exp/run",
+        )
+        with monkeypatch.context() as small:
+            small.setattr("etude.server.journal.MAX_MACHINE_REPLY_BYTES", 2048)
+            with pytest.raises(Refused, match="exp/run: session outbox exceeds 4 MiB"):
+                large = packet.model_copy(update={"work": (work,)})
+                journal.start(allocation, large, None)
+            assert MachineReply.model_validate_json(poll(beat)) == MachineReply()
+            journal.start(allocation, packet, None)
+            first = poll(beat)
+            with pytest.raises(DispatchRefused, match="exp/run: session outbox exceeds 4 MiB"):
+                journal.add("change", work)
+            assert poll(beat) == first
+        assert poll(beat) == first  # lost reply, or an older host
+        decoded = MachineReply.model_validate_json(first)
+        pool.joined.host.apply(decoded)
+        report = pool.joined.host.reports()["change"]
+        assert report.outbox == decoded.digest
+        assert report.outbox is not None
+        journal.add("change", work)
+        sent = beat.model_copy(update={"sessions": {"change": report}})
+        updated = poll(sent)
+        again = poll(sent)
+        assert updated == again
+        assert MachineReply.model_validate_json(updated).sessions[0].work == (work,)
+        blocked = root / "work"
+        blocked.touch()
+        pool.joined.host.apply(MachineReply.model_validate_json(updated))
+        assert pool.joined.host.reports()["change"].outbox == report.outbox
+        blocked.unlink()
+        pool.joined.host.apply(MachineReply.model_validate_json(updated))
+        assert Work.model_validate_json((root / "work/next.json").read_bytes()) == work
+        (root / "ended").write_text(now.isoformat())
+        ack = beat.model_copy(update={"sessions": pool.joined.host.reports()})
+        log = tmp_path / "sql.log"
+        mark = log.stat().st_size
+        unchanged = poll(ack)
+        statements = log.read_bytes()[mark:]
+        assert len(unchanged) * 50 < len(updated)
+        assert MachineReply.model_validate_json(unchanged) == MachineReply(unchanged=("change",))
+        assert statements.count(b"FROM sessions WHERE machine=") == 1
+        assert statements.count(b"UPDATE sessions SET report=") == 1
+        assert b"UPDATE sessions SET outbox_sent_at=" not in statements
+        pool.joined.host.apply(MachineReply.model_validate_json(unchanged))
+        assert pool.joined.host.reports()["change"].ended_at == now
+        journal.add("change", work)  # retrying the same handoff does not produce a new version
+        assert poll(ack) == unchanged
+
+        # A provisioner from the preceding release updates only the sealed bytes.
+        keyring = configured_encryption_keyring(postgres)
+        prior = MachineReply.model_validate_json(updated).sessions[0]
+        stopped = prior.model_copy(update={"stop": (work.attempt,)})
+        db.execute(
+            "UPDATE sessions SET outbox=%s WHERE id='change'",
+            (
+                keyring.seal(
+                    stopped.model_dump_json().encode(), outbox_context("change", pool.joined.name)
+                ),
+            ),
+        )
+        changed = MachineReply.model_validate_json(poll(ack))
+        assert changed.sessions == (stopped,)
+        assert changed.digest != ack.sessions["change"].outbox
+
+
+def test_ephemeral_join_waits_for_an_unchanged_open_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host_class = join._Host
+    monkeypatch.setattr(
+        join, "_Host", lambda signer, name, root: host_class(signer, name, tmp_path)
+    )
+    monkeypatch.setattr(join, "_probe_hardware", lambda: HARDWARE)
+    monkeypatch.setattr(
+        join, "_join_credentials", lambda *args, **kw: (ServerSigner(_ORIGIN, KEY), "gpu", True)
+    )
+    replies = iter((MachineReply(unchanged=("rental",)), MachineReply()))
+    monkeypatch.setattr(
+        join, "put_heartbeat", lambda *args, **kw: next(replies).model_dump_json().encode()
+    )
+    monkeypatch.setattr(join, "select", lambda *args: None)
+    join.join_machine(token="ephemeral", ephemeral=True)
+    assert next(replies, None) is None
 
 
 def test_ephemeral_machine_join_never_uses_owned_membership(

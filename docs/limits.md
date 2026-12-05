@@ -106,8 +106,8 @@ failure recovery requires.
   Postgres. Renting cloud machines requires `ETUDE_SERVER_URL` to be set on the
   provisioner to an HTTPS origin reachable from rented machines (unset refuses
   before any provider call; an unreachable origin fails join and deletes the
-  rental). A sealed session outbox larger than 4 MiB is also refused before any
-  provider call. Bounded launch source archives (up to 32 MiB per `POST /api/launch`
+  rental). A dispatch whose heartbeat reply would exceed 4 MiB is also refused
+  before any provider call. Bounded launch source archives (up to 32 MiB per `POST /api/launch`
   request) are staged in Postgres: the provisioner uploads them to the target
   bucket before renting, or serves them to the assigned joined machine over
   authenticated HTTP, so neither laptops nor `etude server run` need bucket

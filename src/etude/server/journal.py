@@ -19,20 +19,31 @@ from psycopg import Connection
 from psycopg.rows import TupleRow
 
 from etude.errors import LauncherError
+from etude.launch.errors import DispatchRefused, Refused
 from etude.launch.logs import snapshot_stream
 from etude.launch.provisioner.machines import Allocation
 from etude.launch.records import BootstrapLinks, LogStream
-from etude.launch.schemas import Observation, Outbox, Packet, SessionReport, Work
-from etude.push import ServerGrantTarget
+from etude.launch.schemas import MachineReply, Observation, Outbox, Packet, SessionReport, Work
+from etude.push import MAX_MACHINE_REPLY_BYTES, ServerGrantTarget
 from etude.server.keys import EncryptionKeyring, outbox_context
 
 # A host heartbeats every 5 seconds while it holds a session; past this, it is gone.
 _QUIET = "interval '120 seconds'"
 
 
-def seal_outbox(keyring: EncryptionKeyring, machine: str, outbox: Outbox) -> bytes:
-    session = outbox.packet.session
-    return keyring.seal(outbox.model_dump_json().encode(), outbox_context(session, machine))
+def _works(outbox: Outbox) -> tuple[Work, ...]:
+    return (*outbox.packet.work, *outbox.work)
+
+
+def _encode_outbox(outbox: Outbox, runs: str) -> bytes:
+    # Reserve space to stop every placed attempt, even if the outbox is full.
+    stopped = outbox.model_copy(
+        update={"stop": tuple(dict.fromkeys((*outbox.stop, *(w.attempt for w in _works(outbox)))))}
+    )
+    reply = MachineReply(sessions=(stopped,), digest="0" * 64)
+    if len(reply.model_dump_json().encode()) > MAX_MACHINE_REPLY_BYTES:
+        raise Refused(f"{runs}: session outbox exceeds 4 MiB")
+    return outbox.model_dump_json().encode()
 
 
 def open_outbox(keyring: EncryptionKeyring, session: str, machine: str, sealed: bytes) -> Outbox:
@@ -59,13 +70,20 @@ class PostgresJournal:
         server_grants: dict[str, ServerGrantTarget] | None = None,
     ) -> None:
         outbox = Outbox(packet=packet, grants=server_grants or {}, bootstrap=bootstrap)
+        runs = ", ".join(w.run for w in packet.work) or packet.session
+        data = _encode_outbox(outbox, runs)
         with self._db.transaction():
-            name = self._machine(packet.session)
+            name, sealed = self._outbox_row(packet.session)
+            if sealed is not None:
+                return
             self._db.execute(
                 """UPDATE sessions SET outbox=%s, reported_at=statement_timestamp(),
-                   pushed_console=%s
-                   WHERE id=%s AND outbox IS NULL""",
-                (seal_outbox(self._keyring(), name, outbox), bootstrap is None, packet.session),
+                   pushed_console=%s WHERE id=%s""",
+                (
+                    self._keyring().seal(data, outbox_context(packet.session, name)),
+                    bootstrap is None,
+                    packet.session,
+                ),
             )
 
     def prepare(
@@ -76,25 +94,33 @@ class PostgresJournal:
     ) -> BootstrapLinks | None:
         return None
 
-    def _machine(self, session: str) -> str:
+    def _outbox_row(self, session: str) -> tuple[str, bytes | None]:
         row = self._db.execute(
-            "SELECT machine FROM sessions WHERE id=%s FOR UPDATE", (session,)
+            "SELECT machine, outbox FROM sessions WHERE id=%s FOR UPDATE", (session,)
         ).fetchone()
         if row is None:
             raise LauncherError(f"no session named {session!r}")
-        return str(row[0])
+        return str(row[0]), row[1]
 
-    def _change(self, session: str, change: Callable[[Outbox], Outbox]) -> None:
+    def _change(
+        self, session: str, change: Callable[[Outbox], Outbox], *, run: str | None = None
+    ) -> None:
         with self._db.transaction():
-            name = self._machine(session)
-            row = self._db.execute("SELECT outbox FROM sessions WHERE id=%s", (session,)).fetchone()
-            if row is None or row[0] is None:
+            name, sealed = self._outbox_row(session)
+            if sealed is None:
                 return  # never started: nothing is waiting for it
             keyring = self._keyring()
-            changed = change(open_outbox(keyring, session, name, row[0]))
+            original = open_outbox(keyring, session, name, sealed)
+            changed = change(original)
+            if changed == original:
+                return
+            # Only placing work can grow the reply past the reserved stop budget.
+            data = (
+                changed.model_dump_json().encode() if run is None else _encode_outbox(changed, run)
+            )
             self._db.execute(
                 "UPDATE sessions SET outbox=%s WHERE id=%s",
-                (seal_outbox(keyring, name, changed), session),
+                (keyring.seal(data, outbox_context(session, name)), session),
             )
 
     def add(
@@ -106,7 +132,7 @@ class PostgresJournal:
         finish: bool = False,
     ) -> None:
         def add(outbox: Outbox) -> Outbox:
-            placed = {w.attempt for w in (*outbox.packet.work, *outbox.work)}
+            placed = {w.attempt for w in _works(outbox)}
             update: dict[str, object] = {"finish": outbox.finish or finish}
             if work.attempt not in placed:
                 update["work"] = (*outbox.work, work)
@@ -114,14 +140,17 @@ class PostgresJournal:
                     update["grants"] = {**outbox.grants, work.attempt: server_grant}
             return outbox.model_copy(update=update)
 
-        self._change(session_id, add)
+        try:
+            self._change(session_id, add, run=work.run)
+        except Refused as error:
+            raise DispatchRefused(str(error)) from error
 
     def stop(self, session_id: str, attempt: str) -> None:
         self._change(
             session_id,
             lambda outbox: (
                 outbox
-                if attempt in outbox.stop
+                if attempt in outbox.stop or all(w.attempt != attempt for w in _works(outbox))
                 else outbox.model_copy(update={"stop": (*outbox.stop, attempt)})
             ),
         )
@@ -133,32 +162,32 @@ class PostgresJournal:
     def end(self, session_id: str) -> datetime | None:
         """Ask the host to stop the worker; ended once it says so or has gone quiet."""
         self._change(session_id, lambda outbox: outbox.model_copy(update={"end": True}))
-        report, fresh, reported_at = self._report(session_id)
+        report, fresh, reported_at, _ = self._report(session_id)
         if report is not None and report.ended_at is not None:
             return report.ended_at
         return None if fresh else reported_at
 
-    def _report(self, session_id: str) -> tuple[SessionReport | None, bool, datetime | None]:
+    def _report(self, session_id: str) -> tuple[SessionReport | None, bool, datetime | None, bool]:
         row = self._db.execute(
-            f"""SELECT report, reported_at > statement_timestamp() - {_QUIET}, reported_at
+            f"""SELECT report, reported_at > statement_timestamp() - {_QUIET}, reported_at,
+                       outbox_sent_at IS NOT NULL
                 FROM sessions WHERE id=%s""",
             (session_id,),
         ).fetchone()
         if row is None:
             raise LauncherError(f"no session named {session_id!r}")
         report = None if row[0] is None else SessionReport.model_validate(row[0])
-        return report, bool(row[1]), row[2]
+        return report, bool(row[1]), row[2], row[3]
 
     def observe(self, session_id: str) -> Observation:
-        report, fresh, _ = self._report(session_id)
+        report, fresh, _, sent = self._report(session_id)
         if report is None:
-            # Handed out, but the host has not said it holds the session yet.
-            return Observation(alive=fresh, progress=(), start_unknown=True)
+            return Observation(alive=fresh, progress=(), start_unknown=sent)
         seen = report.observation
         return seen.model_copy(update={"alive": seen.alive and fresh})
 
     def started(self, session_id: str) -> bool:
-        report, _, _ = self._report(session_id)
+        report, _, _, _ = self._report(session_id)
         return report is not None and report.started
 
     def claimed(self, session_id: str) -> bool:
@@ -168,7 +197,7 @@ class PostgresJournal:
         return row is not None and bool(row[0])
 
     def ended(self, session_id: str) -> datetime | None:
-        report, _, _ = self._report(session_id)
+        report, _, _, _ = self._report(session_id)
         return None if report is None else report.ended_at
 
     def stage(self, repo: str, commit: str) -> None:

@@ -483,11 +483,8 @@ class BucketJournal:
         )
 
     @_attribute_session
-    def fetch(self, session_id: str, attempt: str, name: str, destination: Path) -> Path:
-        run = self._runs(session_id).get(attempt)
-        record = None if run is None else self._record(session_id, run, attempt)
-        if run is None:
-            raise LauncherError(f"session {session_id} was not given attempt {attempt}")
+    def fetch(self, session_id: str, run: str, attempt: str, name: str, destination: Path) -> Path:
+        record = self._record(session_id, run, attempt)
         if record is None or record.exited is None or not record.delivered:
             raise LauncherError(f"run {run}'s latest attempt has not delivered its files yet")
 

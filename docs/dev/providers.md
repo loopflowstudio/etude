@@ -681,8 +681,9 @@ session logs under it. On versioned S3 buckets, expire noncurrent versions as we
 
 Before calling any provider API, the provisioner requires `ETUDE_SERVER_URL` to
 be set (refusing cleanly before renting if unset), stages `StorageDelivery` and
-seals the session's `Outbox` into Postgres `sessions.outbox` (refusing sealed
-outboxes larger than 4 MiB), and calls the provider's `Startup.prepare()`.
+seals the session's `Outbox` into Postgres `sessions.outbox` (refusing dispatches
+whose heartbeat reply would exceed 4 MiB), and calls the provider's
+`Startup.prepare()`.
 `Startup.prepare()` stores the private client package in the on-demand's
 storage under `PREFIX/programs/DIGEST.zip` once per digest, signs
 `ETUDE_PACKAGE_URL` and `ETUDE_BOOTSTRAP_LOG_URL`

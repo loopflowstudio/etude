@@ -230,7 +230,6 @@ class Courier:
         self._sent: dict[tuple[str, str], str | tuple[int, float]] = {}
         self._logs: dict[str, _Log] = {}
         self._publishers: dict[str, AttemptPublisher] = {}
-        self._delivered: set[str] = set()  # attempts whose completion record is stored
         self._console_position = 0
         self._console = Console("worker output")
         self._inbox: Fetched | None = None  # the inbox as last read
@@ -696,7 +695,7 @@ class Courier:
         with observe(self._retain_transfer), attribute(session=self._home.name):
             self.carry_console()
             for home in sorted(attempts.iterdir()) if attempts.is_dir() else []:
-                if home.name in self._delivered or not (home / "run").exists():
+                if (home / "delivered").exists() or not (home / "run").exists():
                     continue
                 try:
                     run = (home / "run").read_text()
@@ -774,14 +773,21 @@ class Courier:
                 publisher.finish()
                 self._publishers.pop(attempt)
         if done:
-            self._delivered.add(attempt)
+            (home / "delivered").touch()
             remove_tree(outputs)
 
     def clean_session(self) -> None:
         """Remove session payloads after confirmed final delivery, keeping small control files."""
         self.close_publishers()
-        for name in ("sources", "inputs", "attempts"):
+        for name in ("sources", "inputs"):
             remove_tree(self._home / name)
+        attempts = self._home / "attempts"
+        for attempt in attempts.iterdir() if attempts.is_dir() else ():
+            if not (attempt / "delivered").exists():
+                continue
+            for entry in attempt.iterdir():
+                if entry.name not in {"claim", "finished.json", "delivered", "run"}:
+                    remove_tree(entry)
 
     def close_publishers(self) -> None:
         for publisher in self._publishers.values():
