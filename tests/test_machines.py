@@ -47,6 +47,7 @@ from etude.launch.executor import Executor, ProviderService
 from etude.launch.logging import log_to
 from etude.launch.provisioner.machines import OwnedMachine, Safeguards
 from etude.launch.records import Offer, OnDemand, Pool, Provider, Storage, Target
+from etude.launch.rental import AutomaticRental
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import (
     ControlQuote,
@@ -1676,4 +1677,60 @@ def test_thin_continue_reads_its_parent_and_queues_its_child_through_etude_serve
             f"GET /api/runs?run={named}",
             "POST /api/launch",
             f"GET /api/runs?run={quote(child, safe='')}",
+        ]
+
+
+def test_thin_gpu_launches_through_a_stored_ondemand_from_one_status_read(
+    postgres: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        pool.scheduler.add_storage(
+            Storage(name="bucket", provider="s3", bucket="b", prefix="p", region="us-west-2")
+        )
+        pool.scheduler.set_provider(
+            Provider(name="fake", kind="runpod", registry="", storage="bucket")
+        )
+        pool.scheduler.add_ondemand(OnDemand(name="l4", template=L4, max_machines=1))
+        (demand,) = pool.scheduler.ondemands()
+        offer = Offer(available=True, hardware=None, usd_per_hour=Decimal("0.5"))
+        store = PostgresLauncherStore(pool.db, owner="fixture")
+        assert store.record_ondemand_offer(demand, offer, datetime.now(UTC))
+        pool.scheduler.set_limit("demo", Decimal("5"))
+        job = Job(command="true", max_hours=1, max_usd=Decimal(1), experiment="demo", name="g")
+        runs = [RunRequest(job=job, seed=0)]
+
+        requests: list[str] = []
+        exchange = push._response
+
+        def counted(
+            method: OperatorMethod, origin: str, token: str, route: str, *rest: Any
+        ) -> AbstractContextManager[HTTPResponse]:
+            requests.append(f"{method} {route}")
+            return exchange(method, origin, token, route, *rest)
+
+        monkeypatch.setattr(push, "_response", counted)
+        capsys.readouterr()
+        rental = AutomaticRental("l4", provider=None, spot=False, source=None)
+        assert rental.preview(runs).max_usd is not None
+        (run,) = rental.submit(runs, "demo", queued=True)
+        assert "runpod  NVIDIA L4  $0.5/hour  rentable now" in capsys.readouterr().out
+        # The launch names the stored on-demand; the provisioner rents, never this computer.
+        assert pool.scheduler.record(run).launch.rent == "l4"
+        assert pool.rentals.creates == 0
+
+        # Nothing stored rents an H100: the one read is all it asks, and it says what to add.
+        with pytest.raises(LauncherError) as refused:
+            AutomaticRental("H100", provider=None, spot=True, source=None).preview(runs)
+        assert refused.value.fix == (
+            "etude ondemand add runpod-h100-spot --provider fake "
+            "--gpu 'NVIDIA H100 80GB HBM3' --spot --storage bucket"
+        )
+        assert requests == [
+            "GET /api/status",
+            "POST /api/quote",
+            "POST /api/launch",
+            "GET /api/status",
         ]
