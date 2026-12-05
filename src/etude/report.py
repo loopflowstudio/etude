@@ -47,6 +47,8 @@ __all__ = (
     "Scorecard",
     "Ranking",
     "Anchors",
+    "BradleyTerry",
+    "Leaderboard",
     "ML",
     "Crosstable",
     "Series",
@@ -198,6 +200,41 @@ class Anchors(Record):
     matches: Matches | None = None
 
 
+class BradleyTerry(Record):
+    """Seat-aware Bradley-Terry Elo rating configuration with block bootstrap CIs."""
+
+    kind: Literal["bradley_terry"] = "bradley_terry"
+    anchor: str = Field(min_length=1)
+    origin: float = 1000.0
+    scale: float = Field(default=400.0, gt=0)
+    seat_aware: bool = True
+    bootstrap_replicates: int = Field(default=1000, ge=0)
+    seed: int = 0
+
+
+class Leaderboard(Record):
+    """Ranked population standings, compute-efficiency axis, payoff matrix and replay links."""
+
+    kind: Literal["leaderboard"] = "leaderboard"
+    tournament: str = Field(min_length=1)
+    title: str = "Leaderboard"
+    panel: str = "standing"
+    rating: BradleyTerry
+    score: Score | None = None
+    matches: Matches | None = None
+    efficiency_column: TableIdentifier | None = None
+    efficiency_label: str = "ms / decision"
+    group_by_author: bool = True
+    replay_blob: str | None = None
+    replay_viewer_url: str | None = None
+
+    @model_validator(mode="after")
+    def _default_matches(self) -> Self:
+        if self.matches is None:
+            object.__setattr__(self, "matches", Matches(tournament=self.tournament))
+        return self
+
+
 class Series(Record):
     """Logged metrics on one axis, so give keys of one unit; absent keys are listed, not drawn."""
 
@@ -252,7 +289,8 @@ class Attempts(Record):
 
 
 type EvalPanel = Annotated[
-    Curve | Matrix | Scorecard | Ranking | Crosstable | Anchors, Field(discriminator="kind")
+    Curve | Matrix | Scorecard | Ranking | Crosstable | Anchors | Leaderboard,
+    Field(discriminator="kind"),
 ]
 type MetricPanel = Annotated[
     Series | Counters | Flame | Pace | Elapsed | Attempts, Field(discriminator="kind")
@@ -301,7 +339,9 @@ class Report(Record):
         """Page score order, with defaults first and each pinned measure once."""
         defaults = (self.score,) if self.score is not None else discovered
         pinned = (
-            p.score for p in self.evals if isinstance(p, Curve | Scorecard) and p.score is not None
+            p.score
+            for p in self.evals
+            if isinstance(p, Curve | Scorecard | Leaderboard) and p.score is not None
         )
         return tuple(dict.fromkeys((*defaults, *pinned)))
 

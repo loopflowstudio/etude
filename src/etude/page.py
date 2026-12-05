@@ -78,8 +78,8 @@ import threading
 import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field, replace
 from functools import cache, cached_property
 from html import escape
 from importlib.util import cache_from_source
@@ -91,9 +91,11 @@ from pydantic import JsonValue, ValidationError
 
 from etude.errors import EtudeError, explain
 from etude.eval.records import (
+    _PLAYER,
     Benchmark,
     Environment,
     Gap,
+    Player,
     Scenario,
     Scenarios,
     Scheduled,
@@ -110,6 +112,7 @@ from etude.report import (
     Curve,
     Flame,
     Include,
+    Leaderboard,
     Matches,
     MetricPanel,
     Report,
@@ -415,6 +418,7 @@ class Page(Record):
     cells: tuple[Cell, ...]
     points: tuple[Point, ...] = ()
     scorecards: Scorecards = Scorecards()
+    leaderboards: dict[str, dict[str, JsonValue]] = {}
     coverage: tuple[Coverage, ...]
     failures: tuple[Failure, ...]
     latest_result_ms: int | None
@@ -1491,6 +1495,7 @@ def _assemble(
         cells=evals.cells,
         points=evals.points,
         scorecards=evals.scorecards,
+        leaderboards=evals.leaderboards,
         coverage=evals.coverage,
         failures=evals.failures,
         latest_result_ms=evals.latest_result_ms,
@@ -1609,6 +1614,7 @@ class _Evals:
     cells: tuple[Cell, ...] = ()
     points: tuple[Point, ...] = ()
     scorecards: Scorecards = Scorecards()
+    leaderboards: dict[str, dict[str, JsonValue]] = field(default_factory=dict)
     coverage: tuple[Coverage, ...] = ()
     failures: tuple[Failure, ...] = ()
     latest_result_ms: int | None = None
@@ -1688,6 +1694,7 @@ def _read_evals(
             commits=commits,
             cells=tuple(c for c in cells if players[c.subject].placed or c.is_anchor(players)),
             scorecards=scored.scorecards,
+            leaderboards=scored.leaderboards,
             points=(
                 *points,
                 *(
@@ -2497,6 +2504,7 @@ class _ScoredEvals:
     cells: list[Cell]
     points: list[tuple[tuple[object, ...], Point]]
     scorecards: Scorecards
+    leaderboards: dict[str, dict[str, JsonValue]]
     absent: tuple[Absent, ...]
     notes: tuple[str, ...]
     overlaps: set[_Overlap]
@@ -2671,7 +2679,120 @@ def _score_evals(
     cards, overlaps = _scorecards(
         db, report, scores, selections, columns, selection_sets, held_idx, failures, kept, scenarios,
     )  # fmt: skip
-    return _ScoredEvals(scores, kept, points, cards, tuple(dict.fromkeys(absent)), notes, overlaps)
+    boards = _leaderboards(db, report, scores)
+    return _ScoredEvals(
+        scores, kept, points, cards, boards, tuple(dict.fromkeys(absent)), notes, overlaps
+    )
+
+
+def _leaderboards(
+    db: duckdb.DuckDBPyConnection,
+    report: Report,
+    scores: Sequence[Score],
+) -> dict[str, dict[str, JsonValue]]:
+    """Compute Bradley-Terry `RatingTable` payloads for every declared `Leaderboard` panel."""
+    panels = [(i, panel) for i, panel in enumerate(report.evals) if isinstance(panel, Leaderboard)]
+    if not panels:
+        return {}
+    # Only reports with leaderboard panels load the NumPy Bradley-Terry fitter.
+    from etude.eval.ladder import MatchOutcome, fit_bradley_terry  # noqa: PLC0415
+
+    existing_tables = {str(row[0]) for row in db.sql("show tables").fetchall()}
+    player_names = {
+        str(row[0]): str(row[1]) for row in db.sql("select player, name from players").fetchall()
+    }
+    raw_players: dict[str, Player] = {}
+    seat_cols = {str(col[0]) for col in db.sql("describe seats").fetchall()}
+    if "player_json" in seat_cols:
+        for player_key, player_json in db.sql(
+            "select distinct s.player, s.player_json from seats s"
+        ).fetchall():
+            with suppress(Exception):
+                raw_players[str(player_key)] = _PLAYER.validate_json(str(player_json))
+
+    boards: dict[str, dict[str, JsonValue]] = {}
+    for index, panel in panels:
+        score = panel.score or (scores[0] if scores else None)
+        if score is None or score.table not in existing_tables:
+            continue
+        table_cols = {str(row[0]) for row in db.sql(f'describe "{score.table}"').fetchall()}
+        if score.value not in table_cols:
+            continue
+        eff_col = (
+            panel.efficiency_column
+            if panel.efficiency_column and panel.efficiency_column in table_cols
+            else None
+        )
+        eff_sql = f', avg(t."{eff_col}"::double) as eff' if eff_col else ", null as eff"
+        tourn_rows = db.execute(
+            "select count(*) from schedule where tournament = ?", [panel.tournament]
+        ).fetchone()
+        use_schedule = bool(tourn_rows and int(tourn_rows[0]) > 0)
+        join_sql = (
+            "join schedule sc on sc.match = m.match and sc.tournament = ? " if use_schedule else ""
+        )
+        params: list[object] = [panel.tournament] if use_schedule else []
+        rows = db.execute(
+            f"""
+            with per_seat as (
+                select t.run, t.match, t.seat, avg(t."{score.value}"::double) as val {eff_sql}
+                from "{score.table}" t
+                group by t.run, t.match, t.seat
+            ),
+            seated as (
+                select m.match, m.state, s.seat, s.player, ps.val, ps.eff
+                from matches m
+                {join_sql}
+                join seats s on s.run = m.run and s.match = m.match
+                left join per_seat ps on ps.run = m.run and ps.match = m.match and ps.seat = s.seat
+                where m.newest
+            )
+            select a.match, a.state, a.player, b.player, a.val, a.eff, b.eff
+            from seated a
+            join seated b on a.match = b.match and a.seat = 0 and b.seat = 1
+            order by a.match
+            """,
+            params,
+        ).fetchall()
+        replays_by_match: dict[str, str] = {}
+        if panel.replay_blob and "blobs" in existing_tables:
+            for mkey, digest_val in db.execute(
+                "select match, sha256 from blobs where name like ? order by match, name",
+                [f"{panel.replay_blob}%"],
+            ).fetchall():
+                replays_by_match.setdefault(str(mkey), str(digest_val))
+
+        outcomes = [
+            MatchOutcome(
+                match_key=str(mkey),
+                seat_a=str(sa),
+                seat_b=str(sb),
+                score_a=float(val) if state == "done" and val is not None else None,
+                block=str(mkey),
+                efficiency_a=float(ea) if ea is not None else None,
+                efficiency_b=float(eb) if eb is not None else None,
+                replay_digest=replays_by_match.get(str(mkey)),
+            )
+            for mkey, state, sa, sb, val, ea, eb in rows
+        ]
+        if not outcomes or any(item.score_a is None for item in outcomes):
+            continue
+        try:
+            table = fit_bradley_terry(
+                outcomes,
+                anchor=panel.rating.anchor,
+                origin=panel.rating.origin,
+                scale=panel.rating.scale,
+                seat_aware=panel.rating.seat_aware,
+                bootstrap_replicates=panel.rating.bootstrap_replicates,
+                seed=panel.rating.seed,
+                players=raw_players,
+                names=player_names,
+            )
+        except EtudeError:
+            continue
+        boards[str(index)] = table.model_dump(mode="json")
+    return boards
 
 
 def _scorecard_rows(

@@ -22,7 +22,7 @@ from etude.errors import (
     LauncherError,
     SourceLocation,
 )
-from etude.eval.records import Match, RoundRobin, TournamentKind
+from etude.eval.records import Ladder, Match, RoundRobin, TournamentKind
 from etude.eval.tournament import StoredRuns, played
 from etude.eval.worker import _released_import_fix
 from etude.experiment import TrainingRuns, read_tournament_lines, stored_state
@@ -221,7 +221,7 @@ def _plan_tournament(job: Job, spec: Evaluation) -> PlannedTournament:
     held = spec.tournament
     # Several seatings can describe the same match.
     matches = {match.key: match for match in spec.matches}
-    robin = isinstance(held.tournament, RoundRobin)
+    robin = isinstance(held.tournament, (RoundRobin, Ladder))
     return PlannedTournament(
         name=held.tournament.name,
         kind=held.tournament.kind,

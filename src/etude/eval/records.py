@@ -38,6 +38,7 @@ import json
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime
+from decimal import Decimal
 from hashlib import sha256
 from itertools import combinations, islice, product
 from math import prod
@@ -81,6 +82,16 @@ __all__ = (
     "EntrantRuntime",
     "EntrantMetadata",
     "Entrant",
+    "ResourceLimits",
+    "Qualifying",
+    "Panel",
+    "RoundRobinPairing",
+    "AdaptivePairing",
+    "PairingPolicy",
+    "Ladder",
+    "SubmissionStatus",
+    "AdmissionReceipt",
+    "Submission",
     "CheckpointSlot",
     "checkpoint_player",
     "Composition",
@@ -484,7 +495,10 @@ class Entrant(Record):
         """Runtime provenance matching the uniform `Player.version` contract."""
         if isinstance(self.runtime, UvRuntime):
             return Version(commit=self.runtime.revision, source=self.runtime.lock_sha256)
-        return Version(commit=self.runtime.digest, source=self.runtime.image)
+        return Version(
+            commit=self.runtime.image,
+            source=self.runtime.digest.removeprefix("sha256:"),
+        )
 
     @property
     def key(self) -> str:
@@ -1778,8 +1792,229 @@ class RoundRobin(Record, Generic[_SeatingConfig]):
         ]
 
 
-type TournamentDefinition = Benchmark | RoundRobin
-type TournamentKind = Literal["benchmark", "round_robin"]
+class ResourceLimits(Record):
+    """Per-entrant isolation and timing bounds enforced by the tournament harness."""
+
+    max_wall_seconds: float | None = Field(default=None, gt=0)
+    max_decision_seconds: float | None = Field(default=None, gt=0)
+    max_memory_mb: int | None = Field(default=None, ge=16)
+    max_vram_mb: int | None = Field(default=None, ge=16)
+    startup_seconds: float = Field(default=30.0, gt=0)
+    max_frame_bytes: int = Field(default=64 * 1024 * 1024, ge=1024)
+    network: Literal["none"] = "none"
+    pids_limit: int | None = Field(default=256, ge=1)
+
+
+def panel_commitment(config: Config, base_seed: int) -> Digest:
+    """Cryptographic commitment to a panel's match config and base seed."""
+    return digest({"config": config, "base_seed": base_seed})
+
+
+class Qualifying(Record):
+    """Cheap admission gate run on every new entrant before spending rated pool compute."""
+
+    opponents: tuple[Player, ...] = Field(min_length=1)
+    config: _GivenConfig = {}
+    base_seed: int = 0
+    games: int = Field(default=16, ge=1)
+    limits: ResourceLimits = ResourceLimits()
+    min_score: float | None = None
+    max_usd: Decimal | None = Field(default=None, gt=0)
+
+    def matches(self, entrant: Player) -> list[Match]:
+        """Generate indexed qualifying matches seating `entrant` against each gate opponent."""
+        return [
+            Match(
+                players=(entrant, opponent),
+                config=as_config(self.config),
+                index=index,
+                base_seed=self.base_seed,
+            )
+            for opponent in self.opponents
+            for index in range(self.games)
+        ]
+
+
+class Panel(Record):
+    """ARC-AGI style evaluation tier (`public`, `semi_private`, or blind `private`)."""
+
+    name: Name
+    visibility: Literal["public", "semi_private", "private"] = "public"
+    config: _GivenConfig | None = None
+    config_sha256: Digest = ""
+    base_seed: int | None = None
+    games_per_pair: int = Field(default=32, ge=1)
+    publish_replays: int = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def _seal_commitment(self) -> Self:
+        if self.visibility == "public" and self.config is None:
+            raise ValueError("public_panel_requires_config")
+        if self.config is not None:
+            seed = 0 if self.base_seed is None else self.base_seed
+            expected = panel_commitment(self.config, seed)
+            if not self.config_sha256:
+                object.__setattr__(self, "config_sha256", expected)
+            elif self.config_sha256 != expected:
+                raise ValueError("panel_config_sha256_mismatch")
+        elif not self.config_sha256:
+            raise ValueError("held_out_panel_requires_config_sha256")
+        return self
+
+    def verify(self, config: Config, base_seed: int) -> None:
+        """Confirm a host-supplied held-out panel matches the public `config_sha256`."""
+        actual = panel_commitment(config, base_seed)
+        if actual != self.config_sha256:
+            raise EtudeError(
+                "panel_commitment_mismatch",
+                422,
+                detail=f"panel {self.name!r}: expected {self.config_sha256[:12]}, got {actual[:12]}",
+            )
+
+    def public_view(self) -> Panel:
+        """Return a declaration safe to publish publicly without leaking held-out seeds."""
+        if self.visibility == "public":
+            return self
+        return self.model_copy(update={"config": None, "base_seed": None})
+
+
+class RoundRobinPairing(Record):
+    """Pair every unordered pair of active participants up to `panel.games_per_pair`."""
+
+    kind: Literal["round_robin"] = "round_robin"
+
+
+class AdaptivePairing(Record):
+    """Anchor-first, uncertainty-targeted pairing bounded by per-entrant compute budgets."""
+
+    kind: Literal["adaptive"] = "adaptive"
+    anchor_games: int = Field(default=16, ge=1)
+    target_ci_width: float = Field(default=25.0, gt=0)
+    max_opponents: int = Field(default=8, ge=1)
+    min_games_per_pair: int = Field(default=8, ge=1)
+    per_entrant_max_usd: Decimal | None = Field(default=None, gt=0)
+
+
+type PairingPolicy = Annotated[RoundRobinPairing | AdaptivePairing, Field(discriminator="kind")]
+
+
+type SubmissionStatus = Literal["pending_review", "qualifying", "admitted", "rejected", "withdrawn"]
+
+
+class AdmissionReceipt(Record):
+    """Immutable outcome of running an entrant through a Ladder's Qualifying gate."""
+
+    submission_id: str = Field(min_length=1)
+    entrant_key: str = Field(min_length=1)
+    passed: bool
+    eval_run_uid: str = ""
+    score: float | None = None
+    p95_decision_ms: float | None = None
+    peak_memory_mb: float | None = None
+    replay_verified: bool = True
+    games_played: int = Field(default=0, ge=0)
+    reason: str | None = None
+    finished_at: datetime
+
+
+class Submission(Record):
+    """Immutable ask entering an external `Entrant` into an open `Ladder`."""
+
+    id: str = Field(min_length=1)
+    ladder: str = Field(min_length=1)
+    entrant: Entrant
+    submitted_by: Name
+    submitted_at: datetime
+    status: SubmissionStatus = "pending_review"
+    receipt: AdmissionReceipt | None = None
+
+
+class Ladder(Record):
+    """Open, growing competitive league with qualifying, tiered panels and budget-bounded pairing."""
+
+    kind: ClassVar[Literal["ladder"]] = "ladder"
+    name: str = Field(min_length=1, max_length=200)
+    environment: Environment
+    rollups: tuple[Rollup, ...] = Field(default=(), exclude_if=lambda rollups: not rollups)
+    anchors: tuple[Player, ...] = Field(min_length=1)
+    anchor_origin: tuple[str, float]
+    qualifying: Qualifying
+    panels: tuple[Panel, ...] = Field(min_length=1)
+    pairing: PairingPolicy = RoundRobinPairing()
+    divisions: tuple[Name, ...] = ()
+
+    @model_validator(mode="after")
+    def _unique_panels(self) -> Self:
+        names = [panel.name for panel in self.panels]
+        if len(set(names)) != len(names):
+            raise ValueError("duplicate_ladder_panel_name")
+        return self
+
+    def panel(self, name: str | None = None) -> Panel:
+        """Select a named panel, defaulting to `'standing'` when present else the first panel."""
+        if name is None:
+            for item in self.panels:
+                if item.name == "standing":
+                    return item
+            return self.panels[0]
+        for item in self.panels:
+            if item.name == name:
+                return item
+        raise EtudeError("ladder_panel_not_found", 404, detail=f"{self.name}: no panel {name!r}")
+
+    def public_view(self) -> Ladder:
+        """Strip private/semi-private panel configs and seeds while preserving commitments."""
+        return self.model_copy(update={"panels": tuple(item.public_view() for item in self.panels)})
+
+    def matches(
+        self,
+        entrants: Iterable[Player],
+        *,
+        panel: str | None = None,
+        panel_config: Config | None = None,
+        panel_base_seed: int | None = None,
+    ) -> list[Match]:
+        """Static schedule for `panel`: all pairs under RoundRobin, or anchor matches under Adaptive."""
+        target = self.panel(panel)
+        cfg = (
+            as_config(target.config)
+            if panel_config is None and target.config is not None
+            else panel_config
+        )
+        seed = (
+            (0 if target.base_seed is None else target.base_seed)
+            if panel_base_seed is None
+            else panel_base_seed
+        )
+        if cfg is None:
+            raise EtudeError(
+                "held_out_panel_config_required",
+                422,
+                detail=f"panel {target.name!r} is {target.visibility}; pass panel_config and panel_base_seed",
+            )
+        target.verify(cfg, seed)
+        anchor_map = {player.key: player for player in self.anchors}
+        pool = {**anchor_map, **{player.key: player for player in entrants}}
+        ordered = sorted(pool.items())
+        if isinstance(self.pairing, AdaptivePairing):
+            # Static schedule covers anchor calibration; adaptive waves add neighbor matches via plan_ladder.
+            games = min(self.pairing.anchor_games, target.games_per_pair)
+            anchor_keys = set(anchor_map)
+            return [
+                Match(players=(a, b), config=cfg, index=index, base_seed=seed)
+                for (key_a, a), (key_b, b) in combinations(ordered, 2)
+                if key_a in anchor_keys or key_b in anchor_keys
+                for index in range(games)
+            ]
+        return [
+            Match(players=(a, b), config=cfg, index=index, base_seed=seed)
+            for (_, a), (_, b) in combinations(ordered, 2)
+            for index in range(target.games_per_pair)
+        ]
+
+
+type TournamentDefinition = Benchmark | RoundRobin | Ladder
+type TournamentKind = Literal["benchmark", "round_robin", "ladder"]
 
 
 class Share(Record):
@@ -1945,7 +2180,7 @@ class Tournament(Record):
         A relative seating waits for recorded pairings. Other seatings play
         every game in one pairing until then.
         """
-        if isinstance(self.definition, RoundRobin):
+        if isinstance(self.definition, (RoundRobin, Ladder)):
             return [Scheduled(match=match) for match in self.definition.matches(self.entrants)]
         found = {(each.seating, str(each.checkpoint)): each for each in self.seated}
         scheduled = [
@@ -2050,6 +2285,9 @@ def _checkpoint_refs(run: TournamentRun) -> Iterable[CheckpointRef]:
     players: list[Seat] = list(run.entrants)
     if isinstance(run.tournament, Benchmark):
         players.extend(p for seating in run.tournament.seatings for p in seating.players)
+    elif isinstance(run.tournament, Ladder):
+        players.extend(run.tournament.anchors)
+        players.extend(run.tournament.qualifying.opponents)
     yield from (c for p in players for c in player_checkpoints(p))
 
 
@@ -2059,6 +2297,10 @@ def _tournament_differences(first: TournamentDefinition, given: TournamentDefini
         changed.append("kind")
     if first.environment.identity != given.environment.identity:
         changed.append("environment")
+    if isinstance(first, Ladder) and isinstance(given, Ladder):
+        if first.anchor_origin != given.anchor_origin:
+            changed.append("anchor_origin")
+        return changed
     if not isinstance(first, RoundRobin) or not isinstance(given, RoundRobin):
         return changed
     excluded = {"environment"}

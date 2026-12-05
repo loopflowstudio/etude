@@ -13,14 +13,17 @@ ROOT = Path(__file__).resolve().parents[1]
 # Changing support is a deliberate API decision, separate from adding a definition.
 SURFACE: dict[str, tuple[str, ...]] = {
     "etude": tuple(
-        "Benchmark CheckpointPlayer CheckpointRecord CheckpointRef CheckpointSlot "
-        "Code Composition ContainerRuntime Emit Entrant EntrantChannel EntrantFault "
-        "EntrantMetadata EntrantRuntime EntrantUsage Environment Estimate EvalJob "
-        "ExperimentState Match PinnedArtifact Record Report ResourceLimits Result "
-        "RetryRequested RoundRobin Scenario Scenarios Score Seat Seating Stopped "
-        "Tables TrainingJob TrainingRunSummary Until UvRuntime checkpoint_player "
-        "compare compose continue_from environment open_entrants push_experiment "
-        "push_run restore statsdb track".split()
+        "AdaptivePairing AdmissionReceipt Benchmark BradleyTerry CheckpointPlayer "
+        "CheckpointRecord CheckpointRef CheckpointSlot Code Composition ContainerRuntime "
+        "DrainResult Emit Entrant EntrantChannel EntrantFault EntrantMetadata "
+        "EntrantRuntime EntrantUsage Environment Estimate EvalJob ExperimentState "
+        "Ladder Leaderboard Match MatchOutcome MatchupCell PairingPolicy Panel "
+        "PinnedArtifact Qualifying RatedPlayer RatingTable Record Report ResourceLimits "
+        "Result RetryRequested RoundRobin RoundRobinPairing Scenario Scenarios Score "
+        "Seat Seating Stopped Submission SubmissionStatus Tables TrainingJob "
+        "TrainingRunSummary Until UvRuntime check_entrant checkpoint_player compare "
+        "compose continue_from drain_ladder environment fit_bradley_terry open_entrants "
+        "plan_ladder push_experiment push_run restore statsdb track".split()
     ),
     "etude.reconciler.declarations": ("push_experiment",),
     "etude.jobs": tuple(
@@ -41,7 +44,9 @@ SURFACE: dict[str, tuple[str, ...]] = {
     "etude.deadline": ("limit_time",),
     "etude.eval.records": tuple(
         "CheckpointPlayer Code PinnedArtifact UvRuntime ContainerRuntime EntrantRuntime "
-        "EntrantMetadata Entrant CheckpointSlot checkpoint_player Composition compose "
+        "EntrantMetadata Entrant ResourceLimits Qualifying Panel RoundRobinPairing "
+        "AdaptivePairing PairingPolicy Ladder SubmissionStatus AdmissionReceipt Submission "
+        "CheckpointSlot checkpoint_player Composition compose "
         "restore Benchmark RoundRobin Seating Seat Earlier Fraction At Final Aligned "
         "Match Environment Scenario Scenarios Player Rollup".split()
     ),
@@ -49,15 +54,20 @@ SURFACE: dict[str, tuple[str, ...]] = {
         "HfRef parse_hf_uri resolve_hf_url stage_artifact stage_artifacts".split()
     ),
     "etude.eval.sandbox": tuple(
-        "ResourceLimits EntrantUsage EntrantFault EntrantChannel "
+        "EntrantUsage EntrantFault EntrantChannel "
         "build_container_command open_entrants serve_channel".split()
+    ),
+    "etude.eval.ladder": tuple(
+        "MatchOutcome RatedPlayer MatchupCell RatingTable DrainResult "
+        "fit_bradley_terry plan_ladder outcomes_from_db check_entrant drain_ladder".split()
     ),
     "etude.eval.match": ("environment",),
     "etude.eval.result": tuple("Tables Row Value Result Emit".split()),
     "etude.eval.tournament": tuple("evaluating scores ScorePoint Scores".split()),
     "etude.eval.query": tuple("statsdb read_blobs estimate compare Estimate Comparison".split()),
     "etude.report": tuple(
-        "Report Include Score Matches Curve Matrix Scorecard Ranking Anchors ML Crosstable "
+        "Report Include Score Matches Curve Matrix Scorecard Ranking Anchors "
+        "BradleyTerry Leaderboard ML Crosstable "
         "Series Counters Flame Pace Elapsed Attempts".split()
     ),
     "etude.spec": tuple(

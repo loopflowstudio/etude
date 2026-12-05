@@ -25,7 +25,7 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Protocol
 
 from pydantic import Field
 
@@ -33,12 +33,11 @@ from etude.cache import Cache
 from etude.deadline import remaining
 from etude.errors import EtudeError, sanitize
 from etude.eval.artifacts import stage_artifacts
-from etude.eval.records import ContainerRuntime, Entrant, UvRuntime
+from etude.eval.records import ContainerRuntime, Entrant, ResourceLimits, UvRuntime
 from etude.home import home
 from etude.records import Record
 
 __all__ = (
-    "ResourceLimits",
     "EntrantUsage",
     "EntrantFault",
     "EntrantChannel",
@@ -142,19 +141,6 @@ def main():
 if __name__ == "__main__":
     main()
 """.strip()
-
-
-class ResourceLimits(Record):
-    """Per-entrant isolation and timing bounds enforced by the tournament harness."""
-
-    max_wall_seconds: float | None = Field(default=None, gt=0)
-    max_decision_seconds: float | None = Field(default=None, gt=0)
-    max_memory_mb: int | None = Field(default=None, ge=16)
-    max_vram_mb: int | None = Field(default=None, ge=16)
-    startup_seconds: float = Field(default=30.0, gt=0)
-    max_frame_bytes: int = Field(default=64 * 1024 * 1024, ge=1024)
-    network: Literal["none"] = "none"
-    pids_limit: int | None = Field(default=256, ge=1)
 
 
 class EntrantUsage(Record):

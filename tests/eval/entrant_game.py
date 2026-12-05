@@ -6,9 +6,9 @@ import json
 import os
 from collections.abc import Sequence
 
-from etude.eval.records import Entrant, Match, player_entrants
+from etude.eval.records import Entrant, Match, ResourceLimits, player_entrants
 from etude.eval.result import Emit, Tables
-from etude.eval.sandbox import ResourceLimits, open_entrants
+from etude.eval.sandbox import open_entrants
 
 
 def play_entrant_batch(matches: Sequence[Match], emit: Emit) -> None:

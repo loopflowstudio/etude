@@ -527,6 +527,83 @@ def server_upgrade(
 push_app = launch_cli._app(help="Send an experiment declaration or recover one run's evidence.")
 app.add_typer(push_app, name="push")
 
+ladder_app = launch_cli._app(help="Inspect open-invite ladder standings from retained runs.")
+app.add_typer(ladder_app, name="ladder")
+
+
+@ladder_app.command("standings")
+@kind(Kind.read)
+def ladder_standings(
+    experiment: Annotated[str, typer.Argument(help="experiment name holding the ladder runs")],
+    anchor: Annotated[str, typer.Option(help="anchor player key or name pinned to origin")],
+    origin: Annotated[float, typer.Option(help="anchor Elo origin")] = 1000.0,
+    table: Annotated[str, typer.Option(help="eval table holding match scores")] = "scores",
+    value: Annotated[str, typer.Option(help="score column in [0, 1]")] = "won",
+    efficiency: Annotated[str | None, typer.Option(help="optional efficiency column")] = None,
+    tournament: Annotated[str | None, typer.Option(help="filter to one tournament name")] = None,
+    source: SourceOption = None,
+    format: Annotated[Literal["text", "json"], typer.Option(help="output format")] = "text",
+) -> None:
+    """Compute Bradley-Terry Elo standings from retained evaluation runs."""
+    # Entry points load only the command being run.
+    from etude.eval.ladder import fit_bradley_terry, outcomes_from_db
+
+    outcomes, names = outcomes_from_db(
+        experiment,
+        source,
+        table=table,
+        score_column=value,
+        efficiency_column=efficiency,
+        tournament=tournament,
+    )
+    rating_table = fit_bradley_terry(outcomes, anchor=anchor, origin=origin, names=names)
+    if format == "json":
+        print(rating_table.model_dump_json(indent=2))
+        return
+    header = f"{'#':>2}  {'player':28}  {'elo':>6}  {'95% CI':15}  {'games':>5}"
+    if any(row.efficiency is not None for row in rating_table.standings):
+        header += f"  {efficiency or 'eff':>8}"
+    print(header)
+    for rank, row in enumerate(rating_table.standings, start=1):
+        ci = f"[{row.low:.0f}, {row.high:.0f}]"
+        line = f"{rank:>2}  {row.name[:28]:28}  {row.rating:6.1f}  {ci:15}  {row.games:>5}"
+        if row.efficiency is not None:
+            line += f"  {row.efficiency:8.1f}"
+        print(line)
+
+
+entrant_app = launch_cli._app(help="Validate external entrant manifests locally.")
+app.add_typer(entrant_app, name="entrant")
+
+
+@entrant_app.command("verify")
+@kind(Kind.read)
+def entrant_verify(
+    manifest: Annotated[Path, typer.Argument(help="JSON entrant manifest file")],
+    format: Annotated[Literal["text", "json"], typer.Option(help="output format")] = "text",
+) -> None:
+    """Validate an entrant manifest JSON and print its immutable execution key."""
+    # Entry points load only the command being run.
+    import json
+
+    from etude.eval.records import Entrant
+
+    entrant = Entrant.model_validate_json(manifest.read_bytes())
+    if format == "json":
+        print(
+            json.dumps(
+                {
+                    "label": entrant.label,
+                    "key": entrant.key,
+                    "compute_class": entrant.compute_class,
+                    "artifacts": len(entrant.artifacts),
+                },
+                indent=2,
+            )
+        )
+        return
+    print(f"{entrant.label}  {entrant.key}  class={entrant.compute_class}")
+
 
 @push_app.command("experiment")
 @kind(Kind.wait)
@@ -953,6 +1030,8 @@ _HERE = (
     "server",
     "source",
     "fetch",
+    "ladder",
+    "entrant",
     "worker",
     "logs",
     "report",

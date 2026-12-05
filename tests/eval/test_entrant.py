@@ -27,6 +27,7 @@ from etude.eval.records import (
     EntrantMetadata,
     Match,
     PinnedArtifact,
+    ResourceLimits,
     RoundRobin,
     UvRuntime,
     compose,
@@ -35,7 +36,6 @@ from etude.eval.records import (
 )
 from etude.eval.sandbox import (
     EntrantFault,
-    ResourceLimits,
     build_container_command,
     open_entrants,
 )
