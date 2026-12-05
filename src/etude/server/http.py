@@ -42,6 +42,7 @@ from etude.push import (
     MachineName,
     OperatorGrant,
     OperatorMethod,
+    run_path,
     split_run_key,
 )
 from etude.server.control import LaunchOrder, PostgresLauncherStore, QuoteRequest, SpendingRefused
@@ -58,8 +59,8 @@ from etude.storage_timeout import StorageUnavailable
 
 _DISCONNECTED = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 _MACHINE_ROUTE = re.compile(r"/api/machines/([^/]+)")
-_CANCEL_ROUTE = re.compile(r"/api/runs/([^/]+)/cancel")
-_TERMINATE_ROUTE = re.compile(r"/api/machines/([^/]+)/terminate")
+_CANCEL_ROUTE = re.compile(r"/runs/([^/]+)/cancel")
+_TERMINATE_ROUTE = re.compile(r"/machines/([^/]+)/terminate")
 _CONFIG_ROUTE = re.compile(r"/api/(storages|providers|pools|ondemands|limits)/([^/]+)")
 _MACHINE_NAME = TypeAdapter(MachineName)
 type _GrantKind = type[AttemptGrant] | type[ExperimentGrant] | type[MachineGrant]
@@ -71,10 +72,12 @@ _EVIDENCE_ROUTES: dict[str, tuple[str, int, _GrantKind]] = {
 }
 
 
-def _security_headers(https: bool) -> tuple[tuple[str, str], ...]:
+def _security_headers(
+    https: bool, referrer_policy: str = "no-referrer"
+) -> tuple[tuple[str, str], ...]:
     headers = (
         ("X-Content-Type-Options", "nosniff"),
-        ("Referrer-Policy", "no-referrer"),
+        ("Referrer-Policy", referrer_policy),
         ("X-Frame-Options", "SAMEORIGIN"),
     )
     if https:
@@ -175,11 +178,13 @@ def serve(server: EtudeServer) -> None:
 class _ServerHandler(BaseHTTPRequestHandler):
     server: EtudeServer
 
-    def send_response(self, code: int, message: str | None = None) -> None:
+    def send_response(
+        self, code: int, message: str | None = None, *, referrer_policy: str = "no-referrer"
+    ) -> None:
         super().send_response(code, message)
         headers = getattr(self, "headers", None)
         forwarded = headers is not None and headers.get("X-Forwarded-Proto", "").lower() == "https"
-        for name, value in _security_headers(self.server.https or forwarded):
+        for name, value in _security_headers(self.server.https or forwarded, referrer_policy):
             self.send_header(name, value)
 
     def do_GET(self) -> None:  # noqa: N802
@@ -192,9 +197,16 @@ class _ServerHandler(BaseHTTPRequestHandler):
             return
         self._respond(refresh=False)
 
-    def _reply(self, status: int, body: str | bytes = "", media: str = "text/plain") -> None:
+    def _reply(
+        self,
+        status: int,
+        body: str | bytes = "",
+        media: str = "text/plain",
+        *,
+        referrer_policy: str = "no-referrer",
+    ) -> None:
         data = body.encode() if isinstance(body, str) else body
-        self.send_response(status)
+        self.send_response(status, referrer_policy=referrer_policy)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Content-Type", media + "; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
@@ -293,7 +305,16 @@ class _ServerHandler(BaseHTTPRequestHandler):
             if report and rail is not None and not refresh:
                 return self._reply(code, report_error_page(report[1], reason, rail), "text/html")
             return self._reply(code, reason)
-        self._reply(code, html or "Not found.", "text/html")
+        # A native form navigation needs its origin. Suppress referrers to other origins.
+        controls = not report and (
+            path == "/machines" or path.startswith(("/runs/", "/experiments/"))
+        )
+        self._reply(
+            code,
+            html or "Not found.",
+            "text/html",
+            referrer_policy="same-origin" if controls else "no-referrer",
+        )
 
     def do_POST(self) -> None:  # noqa: N802
         path = urlsplit(self.path).path
@@ -301,10 +322,17 @@ class _ServerHandler(BaseHTTPRequestHandler):
             return self._operator("POST", "quote", limit=MAX_QUOTE_REQUEST_BYTES)
         if path == "/api/launch":
             return self._operator("POST", "launch", limit=MAX_LAUNCH_REQUEST_BYTES)
-        if match := _CANCEL_ROUTE.fullmatch(path):
-            return self._operator("POST", "cancel", unquote(match[1]))
-        if match := _TERMINATE_ROUTE.fullmatch(path):
-            return self._operator("POST", "terminate", unquote(match[1]))
+        control_path = path.removeprefix("/api")
+        if match := _CANCEL_ROUTE.fullmatch(control_path):
+            uid = unquote(match[1])
+            if path != control_path:
+                return self._operator("POST", "cancel", uid)
+            return self._browser_control("cancel", uid, run_path(uid))
+        if match := _TERMINATE_ROUTE.fullmatch(control_path):
+            name = unquote(match[1])
+            if path != control_path:
+                return self._operator("POST", "terminate", name)
+            return self._browser_control("terminate", name, "/machines")
         if self.path == MACHINE_JOIN_ROUTE:
             return self._join()
         if REPORT_ROUTE.fullmatch(unquote(urlsplit(self.path).path)):
@@ -359,6 +387,33 @@ class _ServerHandler(BaseHTTPRequestHandler):
             raise EtudeError(f"incomplete_server_{evidence}", 422)
         return data
 
+    def _browser_control(self, action: str, name: str, location: str) -> None:
+        site = self.headers.get_all("Sec-Fetch-Site")
+        if site not in (["same-origin"], ["none"]) or not self._same_origin():
+            return self._reply(403, "server_origin_refused")
+        try:
+            with limit_time(self.server.request_timeout):
+                if "Content-Length" in self.headers or "Transfer-Encoding" in self.headers:
+                    self._content_length(0, too_large="payload_too_large")
+                with self.server.store.control(grant=None) as control:
+                    self._control(control, action, name, b"")
+        except EtudeError as error:
+            return self._reply(error.status, error.code)
+        except (ValueError, LauncherError, DataError, CheckViolation):
+            return self._reply(422, "invalid_server_config")
+        except (TimeoutError, QueryCanceled):
+            return self._reply(408, "server_request_timeout")
+        except _DISCONNECTED:
+            raise
+        except Exception as error:
+            print(explain(error), file=sys.stderr, flush=True)
+            return self._reply(503, "server_unavailable")
+        self.send_response(303)
+        self.send_header("Location", location)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def _operator(
         self, method: OperatorMethod, action: str, name: str = "", *, limit: int = 0
     ) -> None:
@@ -378,7 +433,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
                     raise EtudeError("incomplete_server_request", 422)
                 if sha256(data).hexdigest() != grant.sha256:
                     raise EtudeError("server_grant_refused", 403)
-                with store.operator(grant) as control:
+                with store.control(grant=grant) as control:
                     if limit and self.headers.get_content_type() != "application/json":
                         raise EtudeError("expected_json", 415)
                     result = self._control(control, action, name, data)

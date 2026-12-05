@@ -60,7 +60,7 @@ from etude.server.schema import _migrations
 from etude.server.secrets import read_secret
 from etude.spec import Job, RunRequest
 from tests.launch.fake import L4, Clock, FakeService, open_database
-from tests.test_server import _dump_postgres, _live_server
+from tests.test_server import _dump_postgres, _get, _live_server
 from tests.test_server import postgres_database as postgres_database
 
 
@@ -381,6 +381,22 @@ def _operator_http(
             return response.status, json.loads(response.read())
 
 
+def _browser_ask(
+    origin: str, route: str, *, headers: dict[str, str] | None = None
+) -> tuple[int, str | None, str]:
+    url = urlsplit(origin)
+    assert url.hostname is not None
+    with closing(HTTPConnection(url.hostname, url.port, timeout=3)) as http:
+        http.request(
+            "POST",
+            route,
+            b"",
+            {"Origin": origin, "Sec-Fetch-Site": "same-origin"} if headers is None else headers,
+        )
+        with http.getresponse() as response:
+            return response.status, response.getheader("Location"), response.read().decode()
+
+
 def test_operator_grants_bind_each_request_and_require_an_active_operator(
     postgres_database: str,
 ) -> None:
@@ -604,12 +620,29 @@ def test_operator_quotes_and_admits_under_the_shared_ceiling(
         assert status["runs"] == admitted["runs"]
         assert status["warning"] == "work is waiting and no pass has completed in 30 seconds"
         assert status["rentals"] == []
+        run_path = f"/runs/{run.uid}"
+        cancel = run_path + "/cancel"
+        for path in ("/experiments/demo", "/experiments/demo/status"):
+            page = _get(origin + path)
+            assert "$3.00 of $5.00 committed ($3.00 in flight)" in page
+            assert f'action="{cancel}"' in page and ">queued</span>" in page
+            assert status["warning"] in page
+        run_page = _get(origin + run_path)
+        assert f'action="{cancel}"' in run_page
+        assert "No evidence received yet." in run_page and ">queued</span>" in run_page
+        assert status["warning"] in _get(origin + "/machines")
         launcher.record_provisioner_heartbeat(now)
         status = operator_request(signer, "GET", "/api/status")
         assert (
             status["warning"] is None
             and status["provisioner_last_pass_at"] == quote["offer_observed_at"]
         )
+        assert "no pass has completed" not in _get(origin + "/experiments/demo/status")
+        db.execute(
+            "UPDATE launcher_settings SET value=%s WHERE name='provisioner_last_pass_at'",
+            ((now - timedelta(seconds=31)).isoformat(),),
+        )
+        assert "no pass has completed" in _get(origin + "/machines/status")
 
         with pytest.raises(EtudeError, match="run_not_found"):
             operator_request(signer, "POST", "/api/runs/absent/cancel")
@@ -618,10 +651,33 @@ def test_operator_quotes_and_admits_under_the_shared_ceiling(
         )
         with pytest.raises(EtudeError, match="run_not_managed"):
             operator_request(signer, "POST", "/api/runs/evidence/cancel")
-        assert operator_request(signer, "POST", f"/api/runs/{run.uid}/cancel") == {}
+        for headers in (
+            {"Origin": "https://elsewhere.example", "Sec-Fetch-Site": "same-origin"},
+            {"Origin": origin, "Sec-Fetch-Site": "same-site"},
+            {"Origin": origin},
+            {"Sec-Fetch-Site": "same-origin"},
+        ):
+            for route in (cancel, "/machines/absent/terminate"):
+                assert _browser_ask(origin, route, headers=headers) == (
+                    403,
+                    None,
+                    "server_origin_refused",
+                )
+        assert launcher.run(run.id).launch.cancel_requested_at is None
+        assert _browser_ask(origin, "/runs/evidence/cancel") == (409, None, "run_not_managed")
+        assert 'method="post"' not in _get(origin + "/runs/evidence")
+        assert _browser_ask(
+            origin,
+            cancel,
+            headers={"Referer": origin + "/experiments/demo", "Sec-Fetch-Site": "none"},
+        ) == (303, run_path, "")
         requested = launcher.run(run.id).launch.cancel_requested_at
         assert requested is not None
-        operator_request(signer, "POST", f"/api/runs/{run.uid}/cancel")
+        assert operator_request(signer, "POST", f"/api/runs/{run.uid}/cancel") == {}
         assert launcher.run(run.id).launch.cancel_requested_at == requested
         assert launcher.waiting("gpu") == ()
+        page = _get(origin + "/experiments/demo")
+        assert "$0.00 of $5.00 committed" in page and ">cancelled</span>" in page
+        assert f'action="{cancel}"' not in page
+        assert "no pass has completed" not in _get(origin + "/machines")
         assert secret.encode() not in _dump_postgres(postgres_database)

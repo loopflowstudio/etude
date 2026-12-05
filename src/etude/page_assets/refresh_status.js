@@ -7,6 +7,21 @@
   const error = document.getElementById("status-error");
   const statusPath = location.pathname.replace(/\/$/, "") + "/status";
   const path = railOnly || initialVersion ? location.pathname : statusPath;
+  let submitting;
+
+  document.addEventListener("submit", event => {
+    if (!event.target.matches("form.control")) return;
+    if (submitting) {
+      event.preventDefault();
+      return;
+    }
+    submitting = event.submitter;
+    if (submitting) submitting.disabled = true;
+  });
+  window.addEventListener("pageshow", () => {
+    if (submitting) submitting.disabled = false;
+    submitting = undefined;
+  });
 
   function replace(current, next) {
     const focus = document.activeElement;
@@ -95,7 +110,7 @@
   async function check() {
     let navigating = false;
     try {
-      if (document.hidden) return;
+      if (document.hidden || submitting) return;
       const current = document.getElementById(id);
       const {version} = current.dataset;
       const params = new URLSearchParams(location.search);
@@ -110,7 +125,7 @@
         next = await fragment(statusPath);
         if (next?.id !== id || !next.dataset.version) throw new Error("Invalid observation");
       }
-      if (document.hidden) return;
+      if (document.hidden || submitting) return;
 
       if (hasRail) {
         const nav = next.nextElementSibling;

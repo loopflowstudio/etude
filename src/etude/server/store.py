@@ -56,7 +56,12 @@ from etude.push import (
 from etude.records import BUILT_IN_NAMES, RunOutcome, RunRecord, RunWriter
 from etude.report import Report
 from etude.run import DeclarationCache, LocatedRun, RunListing
-from etude.server.control import PostgresLauncherStore
+from etude.server.control import (
+    RETRY_CAUSES,
+    RUN_PLACEMENT_COLUMNS,
+    RUN_PLACEMENT_JOIN,
+    PostgresLauncherStore,
+)
 from etude.server.keys import (
     EncryptionKeyring,
     configured_encryption_keyring,
@@ -593,17 +598,17 @@ class ServerStore:
         return issuer.owner
 
     @contextmanager
-    def operator(self, grant: OperatorGrant) -> Iterator[PostgresLauncherStore]:
-        """Authorize the issuer and keep one transaction for its control-plane operation."""
+    def control(self, *, grant: OperatorGrant | None) -> Iterator[PostgresLauncherStore]:
+        """Keep one transaction for a signed call or an origin-checked browser ask."""
         with self.pool.connection(timeout=remaining()) as db:
-            if grant.method == "GET":
+            if grant is not None and grant.method == "GET":
                 db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             if (seconds := remaining()) is not None:
                 db.execute(
                     "SELECT set_config('statement_timeout', %s, true)",
                     (f"{max(1, int(seconds * 1000))}ms",),
                 )
-            owner = self._authorize(db, grant.kid)
+            owner = self._authorize(db, grant.kid) if grant is not None else None
             yield PostgresLauncherStore(db, owner=owner)
             remaining()
 
@@ -1124,6 +1129,7 @@ class ServerStore:
 class Snapshot:
     def __init__(self, db: Connection) -> None:
         self.db = db
+        self.control = PostgresLauncherStore(db)
         row = db.execute("SELECT now()").fetchone()
         assert row is not None
         self.now: datetime = row[0]
@@ -1142,15 +1148,23 @@ class Snapshot:
         # Only the full cards render downsampled headlines. The experiment table needs the latest values.
         headline = "headline" if experiment is None and not observe else "NULL AS headline"
         latest = "latest" if experiment is not None else "NULL AS latest"
-        where = "" if experiment is None else "WHERE experiment=%s"
+        where = "" if experiment is None else "WHERE e.experiment=%s"
+        allocation = "" if experiment is None else RUN_PLACEMENT_JOIN
+        placement = (
+            "e.job,e.machine"
+            if experiment is None
+            else f"coalesce(e.job,r.job) AS job,coalesce(a.machine,e.machine) AS machine,{RUN_PLACEMENT_COLUMNS}"
+        )
         with self.db.cursor(row_factory=dict_row) as cursor:
             rows = cursor.execute(
-                f"""SELECT uid,address,experiment,owner,first_push_at,job,kind,state,last_push_at AS received,
-                       last_progress_at,reached,attempt_progress AS progress,run_clock,machine,
+                f"""SELECT e.uid,e.address,e.experiment,e.owner,e.first_push_at,e.kind,e.state,
+                       e.last_push_at AS received,e.last_progress_at,e.reached,
+                       e.attempt_progress AS progress,e.run_clock,e.latest_attempt_number AS attempt_number,
+                       (e.accepted_rev>0 OR e.latest_attempt_number>0) AS has_evidence,{placement},
                        published_rev AS revision,panel_order AS "order",
                        panel_definition || ':' || run_clock AS definition,{headline},{latest}
-                    FROM runs {where} ORDER BY experiment,address,first_push_at,uid""",
-                () if experiment is None else (experiment,),
+                    FROM runs e {allocation} {where} ORDER BY e.experiment,e.address,e.first_push_at,e.uid""",
+                () if experiment is None else (*RETRY_CAUSES, experiment),
             )
             return [RunRow.model_validate(row) for row in rows]
 
@@ -1201,15 +1215,13 @@ class Snapshot:
             payload = "overview" if tab == "overview" else "payload"
         marks = "checkpoints" if not observe and tab in ("overview", "checkpoints") else "NULL"
         join = (
-            ""
-            if marks == payload == "NULL"
-            else "LEFT JOIN run_charts ON run_charts.run_uid=runs.uid"
+            "" if marks == payload == "NULL" else "LEFT JOIN run_charts ON run_charts.run_uid=e.uid"
         )
-        args: tuple[str, ...] = (uid,)
+        payload_args: tuple[str, ...] = ()
         if mounted and payload != "NULL":
             # Publication advances this revision for both evidence and changed panel definitions.
-            args = (mounted, uid)
-            payload = f"CASE WHEN runs.uid || '-' || published_rev::text <> %s THEN {payload} END"
+            payload_args = (mounted,)
+            payload = f"CASE WHEN e.uid || '-' || published_rev::text <> %s THEN {payload} END"
         attempt = "NULL"
         if not observe and tab != "files":
             attempt = (
@@ -1224,7 +1236,7 @@ class Snapshot:
                 else "CASE WHEN kind='evaluation' THEN coalesce(controller_exit,observation)::text END"
             )
         files = (
-            """ARRAY(SELECT key FROM run_files WHERE run_uid=runs.uid ORDER BY key)"""
+            """ARRAY(SELECT key FROM run_files WHERE run_uid=e.uid ORDER BY key)"""
             if tab == "files" and not observe
             else "ARRAY[]::text[]"
         )
@@ -1237,22 +1249,23 @@ class Snapshot:
         # A parent can publish after its child, so resolve the recorded UID on polls too.
         parent = (
             """(SELECT jsonb_build_object('uid',source.uid,'address',source.address)
-                FROM runs AS source WHERE source.uid=runs.continuation->>'parent_uid'
-                  AND source.experiment=runs.experiment AND source.uid<>runs.uid
+                FROM runs AS source WHERE source.uid=e.continuation->>'parent_uid'
+                  AND source.experiment=e.experiment AND source.uid<>e.uid
                   AND source.job IS NOT NULL AND source.kind IS DISTINCT FROM 'evaluation')"""
             if tab == "overview"
             else "NULL"
         )
         with self.db.cursor(row_factory=dict_row) as cursor:
             row = cursor.execute(
-                f"""SELECT runs.uid,address,owner,published_rev AS revision,accepted_rev AS evidence_revision,
-                           last_push_at AS received,last_progress_at,projection_error AS error,
-                           {payload} AS payload,latest_attempt_number AS attempt_number,producer_seq AS sequence,
-                           state,summary,reached,attempt_progress AS progress,run_clock,
+                f"""SELECT e.uid,e.address,e.owner,published_rev AS revision,accepted_rev AS evidence_revision,
+                           e.last_push_at AS received,e.last_progress_at,projection_error AS error,
+                           {payload} AS payload,e.latest_attempt_number AS attempt_number,producer_seq AS sequence,
+                           e.state,summary,reached,attempt_progress AS progress,run_clock,
                            {facts},{parent} AS parent,
-                           {attempt} AS attempt,{marks} AS checkpoints,experiment,kind,{files} AS files
-                    FROM runs {join} LEFT JOIN attempts ON attempts.run_uid=runs.uid
-                        AND attempts.number=runs.latest_attempt_number WHERE runs.uid=%s""",
-                args,
+                           {attempt} AS attempt,{marks} AS checkpoints,e.experiment,e.kind,{files} AS files,
+                           (e.accepted_rev>0 OR e.latest_attempt_number>0) AS has_evidence,{RUN_PLACEMENT_COLUMNS}
+                    FROM runs e {join} LEFT JOIN attempts ON attempts.run_uid=e.uid
+                        AND attempts.number=e.latest_attempt_number {RUN_PLACEMENT_JOIN} WHERE e.uid=%s""",
+                (*payload_args, *RETRY_CAUSES, uid),
             ).fetchone()
         return RunDetail.model_validate(row) if row is not None else None

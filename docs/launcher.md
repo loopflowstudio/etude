@@ -598,6 +598,10 @@ totals and the last loop time from the database. This read needs no provider
 keys or provider calls. A `~` marks an estimated total, and `in flight` shows
 the portion held by launches awaiting admission or rental reconciliation.
 
+For the Postgres control plane, the experiment's Status tab shows the stored
+ceiling, retained hourly costs and the caps held by unfinished rental runs.
+See [Etude Server control plane](tracking.md#control-plane).
+
 An unfinished paid run commits the greater of its attributed spend and its
 job's `max_usd`. A finished run commits its attributed spend. Training,
 evaluation, retries, continuations and smoke stages all count. A resume

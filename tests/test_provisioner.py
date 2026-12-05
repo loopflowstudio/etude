@@ -38,7 +38,8 @@ from etude.spec import Job, RunRequest
 from etude.transport import HTTPReply
 from tests.launch.fake import L4, Clock, FakeService, open_database
 from tests.run.storage import MemoryBucket
-from tests.test_server import _dump_postgres, _live_server
+from tests.test_control_plane import _browser_ask
+from tests.test_server import _dump_postgres, _get, _live_server
 from tests.test_server import postgres_database as postgres_database
 
 
@@ -80,7 +81,7 @@ def _order(*, source: bool = True) -> dict[str, object]:
     }
 
 
-def test_provisioner_delivers_source_retries_and_settles_operator_requests(
+def test_provisioner_delivers_source_retries_and_settles_browser_requests(
     postgres_database: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     assert main(["server", "upgrade"]) == 0
@@ -224,11 +225,23 @@ def test_provisioner_delivers_source_retries_and_settles_operator_requests(
                 first, retry = store.attempts(run="demo/train@0")
                 assert first.outcome == "lost" and retry.number == 2 and cloud.creates == 2
                 run = store.run(retry.run)
-                operator_request(signer, "POST", f"/api/runs/{run.uid}/cancel")
+                run_path = f"/runs/{run.uid}"
+                cancel = run_path + "/cancel"
+                assert f'action="{cancel}"' in _get(origin + run_path)
+                assert _browser_ask(origin, cancel) == (303, run_path, "")
+                assert retry.id not in cloud.sessions[retry.session].stops
+                assert "Cancellation requested" in _get(origin + run_path)
             elif pass_number == 5:
                 retry = store.attempts(run="demo/train@0")[-1]
                 assert retry.id in cloud.sessions[retry.session].stops
-                operator_request(signer, "POST", f"/api/machines/{retry.machine}/terminate")
+                terminate = f"/machines/{retry.machine}/terminate"
+                machine_page = _get(origin + "/machines")
+                assert f'action="{terminate}"' in machine_page
+                assert f'href="/runs/{store.run(retry.run).uid}"' in machine_page
+                assert "<td>gpu<small>Until" in machine_page
+                assert _browser_ask(origin, terminate) == (303, "/machines", "")
+                assert cloud.confirmations == 0
+                assert "Termination requested" in _get(origin + "/machines/status")
             elif pass_number == 6:
                 retry = store.attempts(run="demo/train@0")[-1]
                 assert store.session(retry.session).ended_at is None
@@ -257,6 +270,8 @@ def test_provisioner_delivers_source_retries_and_settles_operator_requests(
         ).fetchone() == (Decimal("0.20"), False, True)
         (limit,) = store.experiment_limits("demo")
         assert limit.committed_usd == Decimal("0.20") and limit.reserved_usd == 0
+        assert "$0.20 of $15.00 committed" in _get(origin + "/experiments/demo")
+        assert "Termination requested" not in _get(origin + "/machines")
         dump = _dump_postgres(postgres_database)
         assert b"initial-fixture-key" not in dump and b"rotated-fixture-key" not in dump
         assert b"fixture-session" not in dump
@@ -289,6 +304,7 @@ def test_provisioner_settles_refused_dispatch_without_renting(
         assert main(["server", "provisioner", "--once"]) == 0
         store = PostgresLauncherStore(db)
         (planned,) = store.attempts(run="demo/train@0")
+        run_path = f"/runs/{store.run(planned.run).uid}"
         assert store.session(planned.session).claimed_at is None and planned.outcome is None
         if revoke:
             revoke_key(postgres_database, key.kid)
@@ -300,6 +316,10 @@ def test_provisioner_settles_refused_dispatch_without_renting(
         (attempt,) = store.attempts(run="demo/train@0")
         assert attempt.outcome == ("failed" if revoke else "cancelled") and cloud.creates == 0
         assert store.rentals(held_only=True) == ()
+        for path in (run_path, "/experiments/demo"):
+            page = _get(origin + path)
+            assert f">{attempt.outcome}</span>" in page
+            assert f'action="{run_path}/cancel"' not in page
         if revoke:
             assert any("operator issuer key was revoked" in d.message for d in store.diagnostics())
 

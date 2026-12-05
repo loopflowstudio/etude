@@ -781,6 +781,10 @@ bills in Postgres. Give that process the provider and bucket credentials and
 set `ETUDE_SERVER_URL` so it can sign worker grants for the run's owner. See
 [Etude Server deployment](../docs/dev/server.md).
 
+- **Hosted spending and controls.** The experiment Status tab shows the
+  spending ceiling and in-flight commitments from the moment a run is queued.
+  Cancel records a request for the provisioner. Machines lists active rentals
+  with Terminate and keeps them visible until the provisioner confirms deletion.
 - **Bounded server requests.** Configure simultaneous requests and read
   timeouts with `--request-limit` and `--request-timeout`. Browser report
   refresh uses the server's origin. Charts update in the background after

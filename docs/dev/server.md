@@ -373,7 +373,9 @@ those reservations. The reservation is released when the run settles.
 
 Browser controls mirror the cancellation and termination asks on HTML pages and
 use the same-origin guard (`Origin`/`Referer` plus `Sec-Fetch-Site: same-origin`
-or `none`, returning `403 server_origin_refused` on mismatch):
+or `none`, returning `403 server_origin_refused` on mismatch). After recording
+the ask, Web redirects to the run or to Machines with `303 See Other`. The
+provisioner settles the request on later passes.
 
 | UI Route | Page | Effect |
 | --- | --- | --- |
@@ -539,10 +541,12 @@ server returns `503` when all slots are occupied (`--request-limit`, default
 8). `--request-timeout` defaults to 10 seconds for socket idle I/O and caps
 the entire evidence body read, which returns `408` on expiry. Browser pages
 use the deployment's authentication proxy or private network. Responses carry
-`nosniff`, `no-referrer` and `SAMEORIGIN`, with HSTS for HTTPS. Report refresh
-and UI control POSTs (`Cancel`, `Terminate`) require the configured public
-origin (or, on an unpinned local server, the printed listener origin) and
-same-origin `Sec-Fetch-Site`. The server uses `Referer` when `Origin` is absent.
+`nosniff` and `SAMEORIGIN`, with HSTS for HTTPS. Control pages use the
+`same-origin` referrer policy so native form submissions carry an origin.
+Other responses use `no-referrer`. Report refresh and UI control POSTs
+require the configured public origin or the printed listener origin on an
+unpinned local server. The server uses `Referer` when `Origin` is absent.
+Cancel and Terminate also require `Sec-Fetch-Site: same-origin` or `none`.
 
 Pages refresh themselves from these addresses, which are not for reading
 directly:

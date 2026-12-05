@@ -21,6 +21,7 @@ from etude.train.read import RunData
 SILENT = timedelta(minutes=10)
 # Keep this predicate aligned with the partial index on runs.
 ACTIVE_RUN = "state IN ('running','setting_up') AND last_push_at > %s"
+_UNFINISHED_STATES = {"queued", "renting", "setting_up", "running", "stopping"}
 
 
 class RunPace(Record):
@@ -56,14 +57,29 @@ class _RunStatus(RunLink):
     run_clock: str | None
     latest: str | None
     revision: int
+    has_evidence: bool = True
+    launcher_state: str | None = None
+    launcher_attempt: int | None = None
+    launcher_cause: str | None = None
+    cancel_requested_at: datetime | None = None
+    attempt_number: int = 0
 
     def display_state(self, now: datetime) -> str:
-        if self.state in ("running", "setting_up") and now - self.received >= SILENT:
+        state = self.launcher_state or self.state
+        if self.launcher_state is not None and (
+            not self.has_evidence or self.launcher_attempt != self.attempt_number
+        ):
+            return state.replace("_", " ")
+        if state in ("running", "setting_up") and now - self.received >= SILENT:
             return "no end recorded"
         last = self.last_progress_at
-        if self.state == "running" and last is not None and now - last >= SILENT:
+        if state == "running" and last is not None and now - last >= SILENT:
             return "stalled"
-        return self.state.replace("_", " ")
+        return state.replace("_", " ")
+
+    @property
+    def unfinished(self) -> bool:
+        return self.launcher_state in _UNFINISHED_STATES
 
     @property
     def position(self) -> str:
@@ -95,7 +111,6 @@ class RunDetail(_RunStatus):
     evidence_revision: int
     error: str | None
     payload: str | None
-    attempt_number: int
     sequence: int | None
     summary: str | None
     pace: RunPace | None

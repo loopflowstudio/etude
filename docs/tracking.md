@@ -604,12 +604,14 @@ What appears in the browser:
 
 - **`/experiments/NAME` (Status tab)** shows the experiment's spending limit
   banner (`$3.00 of $5.00 committed ($3.00 in flight)`), lists queued runs
-  before any worker pushes evidence, and provides a **Cancel** button on each
-  managed run.
-- **`/runs/UID`** provides a **Cancel** button for a managed run.
+  before any worker pushes evidence, and provides **Cancel** while a managed
+  run is queued or active.
+- **`/runs/UID`** shows the scheduler's state for a managed run, including
+  dispatch failures before a worker starts. **Cancel** records a request for
+  the provisioner to handle.
 - **`/machines`** lists each machine's pool or on-demand assignment and active
-  cloud rentals alongside joined hosts, with a **Terminate** button on each
-  active rental.
+  cloud rentals alongside joined hosts. **Terminate** records a request and
+  the rental stays listed until termination is confirmed.
 - **Provisioner liveness.** When queued or active work is waiting and no
   provisioner pass has completed in 30 seconds, `/experiments/NAME` and
   `/machines` display a warning (`work is waiting and no pass has completed in

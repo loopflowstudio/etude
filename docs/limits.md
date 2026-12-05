@@ -139,6 +139,9 @@ failure recovery requires.
   scheduling loop (`etude run`, `etude wait`, `etude controller run`, or
   `etude server provisioner` for the Postgres control plane) to keep advancing;
   otherwise a rented machine runs to its deadline guardian.
+  On the hosted Status tab, `in flight` includes each unfinished rental run's
+  full cap from admission. `committed` adds the costs retained in the hourly
+  ledger. Cancel and Terminate record requests for the provisioner to settle.
 - Etude requires TLS 1.3 for all S3/R2 storage traffic (tracking, reports,
   `etude sync`, `etude push run`, the launcher, workers and guardians),
   Etude's STS calls, provider APIs, log publication and Colab WebSockets. The TLS

@@ -89,10 +89,28 @@ _WAITING = """r.cancel_requested_at IS NULL AND (
     LIMIT 1) IS NULL"""
 _TRIES = """(SELECT count(*) FROM launcher_attempts a WHERE a.run = r.id
     AND (a.cause IS NULL OR a.cause <> ALL(%s)))"""
-_UNFINISHED = (
-    f"({_OPEN_ATTEMPT} OR ({_WAITING} AND {_TRIES} < (r.spec ->> 'max_attempts')::bigint))"
-)
-_RETRY_CAUSES = (sorted(RETRYABLE), list(TRY_EXEMPT))
+_QUEUED = f"({_WAITING} AND {_TRIES} < (r.spec ->> 'max_attempts')::bigint)"
+_UNFINISHED = f"({_OPEN_ATTEMPT} OR {_QUEUED})"
+_ACTIVE_STATE = """CASE WHEN a.id IS NULL THEN 'queued'
+    WHEN r.cancel_requested_at IS NOT NULL THEN 'stopping'
+    WHEN s.provider_id IS NULL AND EXISTS (SELECT FROM rentals WHERE machine=a.machine)
+         THEN 'renting'
+    WHEN a.started_at IS NULL THEN 'setting_up' ELSE 'running' END"""
+# Read the last allocation by (run, number), independently of any pushed evidence.
+RUN_PLACEMENT_JOIN = """LEFT JOIN launcher_runs r ON r.run_uid=e.uid
+    LEFT JOIN LATERAL (
+        SELECT id,number,session,machine,started_at,outcome,cause FROM launcher_attempts
+        WHERE run=r.id ORDER BY number DESC LIMIT 1
+    ) a ON true
+    LEFT JOIN sessions s ON s.id=a.session"""
+RUN_PLACEMENT_COLUMNS = f"""CASE WHEN r.id IS NOT NULL THEN
+    CASE WHEN a.outcome IS NULL AND a.id IS NOT NULL THEN {_ACTIVE_STATE}
+         WHEN {_QUEUED} THEN 'queued'
+         WHEN r.cancel_requested_at IS NOT NULL AND a.id IS NULL THEN 'cancelled'
+         ELSE a.outcome END END AS launcher_state,
+    r.cancel_requested_at, a.number AS launcher_attempt, a.cause AS launcher_cause"""
+RETRY_CAUSES = (sorted(RETRYABLE), list(TRY_EXEMPT))
+_PASS_SETTING = "provisioner_last_pass_at"
 _PENDING = "l.body ->> 'state' IN ('preparing', 'admitting')"
 _EXPIRY = "(l.body ->> 'expires_at')::timestamptz"
 _ACQUIRED = """s.acquired AND m.kind = 'rented' AND w.ended_at IS NULL
@@ -193,6 +211,11 @@ class ControlStatus(Record):
     limits: tuple[ExperimentLimit, ...]
     runs: tuple[ControlRun, ...]
     rentals: tuple[ControlRental, ...]
+
+
+class ProvisionerStatus(Record):
+    last_pass_at: datetime | None
+    warning: str | None
 
 
 class SpendingRefused(EtudeError):
@@ -690,7 +713,7 @@ class PostgresLauncherStore(LauncherStore):
                     FROM billing_hours WHERE experiment=l.experiment
                 ) billed
                 WHERE (%s::text IS NULL OR l.experiment=%s) ORDER BY l.experiment""",
-            *_RETRY_CAUSES,
+            *RETRY_CAUSES,
             experiment,
             experiment,
         )
@@ -823,7 +846,7 @@ class PostgresLauncherStore(LauncherStore):
         self._db.execute(
             f"""UPDATE launcher_runs r SET cancel_requested_at=%s,version=version+1
                 WHERE r.id=%s AND r.cancel_requested_at IS NULL AND {_UNFINISHED}""",
-            (at, row[0], *_RETRY_CAUSES),
+            (at, row[0], *RETRY_CAUSES),
         )
 
     def control_status(self, at: datetime) -> ControlStatus:
@@ -831,14 +854,12 @@ class PostgresLauncherStore(LauncherStore):
             ControlRun,
             f"""SELECT e.uid,r.id AS address,e.experiment,r.pool,r.rent,r.cancel_requested_at,
                        a.id AS attempt,a.machine,
-                       CASE WHEN a.id IS NULL THEN 'queued' WHEN s.provider_id IS NULL THEN 'renting'
-                            WHEN r.cancel_requested_at IS NOT NULL THEN 'stopping'
-                            WHEN a.started_at IS NULL THEN 'setting_up' ELSE 'running' END AS state
+                       {_ACTIVE_STATE} AS state
                 FROM launcher_runs r JOIN runs e ON e.uid=r.run_uid
                 LEFT JOIN launcher_attempts a ON a.run=r.id AND a.outcome IS NULL
                 LEFT JOIN sessions s ON s.id=a.session
                 WHERE {_UNFINISHED} ORDER BY r.seq""",
-            *_RETRY_CAUSES,
+            *RETRY_CAUSES,
         )
         rentals = self._records(
             ControlRental,
@@ -860,17 +881,11 @@ class PostgresLauncherStore(LauncherStore):
                    ORDER BY created_at,name"""
             )
         )
-        row = self._db.execute(
-            "SELECT value::timestamptz FROM launcher_settings WHERE name='provisioner_last_pass_at'"
-        ).fetchone()
-        last_pass = None if row is None else row[0]
-        warning = None
-        if (runs or rentals) and (last_pass is None or at - last_pass > _PASS_STALE):
-            warning = "work is waiting and no pass has completed in 30 seconds"
+        provisioner = self.provisioner_status(at, work_waiting=bool(runs or rentals))
         return ControlStatus(
             observed_at=at,
-            provisioner_last_pass_at=last_pass,
-            warning=warning,
+            provisioner_last_pass_at=provisioner.last_pass_at,
+            warning=provisioner.warning,
             storages=self.storages(),
             providers=self.providers(),
             pools=self.pools(),
@@ -878,6 +893,27 @@ class PostgresLauncherStore(LauncherStore):
             limits=self.experiment_limits(),
             runs=runs,
             rentals=rentals,
+        )
+
+    def provisioner_status(self, at: datetime, *, work_waiting: bool | None) -> ProvisionerStatus:
+        # An unscoped page probes the queue only when the heartbeat is stale.
+        row = self._db.execute(
+            f"""SELECT value::timestamptz, CASE
+                   WHEN value::timestamptz >= %s THEN false
+                   ELSE coalesce(%s::boolean,
+                       EXISTS (SELECT FROM launcher_attempts WHERE outcome IS NULL)
+                       OR EXISTS (SELECT FROM launcher_runs r WHERE {_QUEUED}))
+                END AS stale_work
+                FROM (VALUES (%s::text)) heartbeat(name) LEFT JOIN launcher_settings USING (name)""",
+            (at - _PASS_STALE, work_waiting, *RETRY_CAUSES, _PASS_SETTING),
+        ).fetchone()
+        assert row is not None
+        last_pass, stale_work = row
+        return ProvisionerStatus(
+            last_pass_at=last_pass,
+            warning="work is waiting and no pass has completed in 30 seconds"
+            if stale_work
+            else None,
         )
 
     def _save_launch(self, launch: Launch) -> None:
@@ -1197,19 +1233,17 @@ class PostgresLauncherStore(LauncherStore):
             args.extend((job, job))
         if unfinished:
             filters.append(_UNFINISHED)
-            args.extend(_RETRY_CAUSES)
+            args.extend(RETRY_CAUSES)
         where = " WHERE " + " AND ".join(filters) if filters else ""
         return self._records(RunRecord, f"{_RUNS}{where} ORDER BY r.seq", *args)
 
     def waiting(self, supply: str) -> tuple[RunRecord, ...]:
         return self._records(
             RunRecord,
-            f"""{_RUNS} WHERE (r.pool=%s OR r.rent=%s) AND {_WAITING}
-                        AND {_TRIES} < (r.spec ->> 'max_attempts')::bigint ORDER BY r.seq""",
+            f"{_RUNS} WHERE (r.pool=%s OR r.rent=%s) AND {_QUEUED} ORDER BY r.seq",
             supply,
             supply,
-            sorted(RETRYABLE),
-            list(TRY_EXEMPT),
+            *RETRY_CAUSES,
         )
 
     def plan(
@@ -1823,8 +1857,8 @@ class PostgresLauncherStore(LauncherStore):
 
     def record_provisioner_heartbeat(self, at: datetime) -> None:
         self._db.execute(
-            """INSERT INTO launcher_settings(name,value) VALUES ('provisioner_last_pass_at',%s)
+            """INSERT INTO launcher_settings(name,value) VALUES (%s,%s)
                ON CONFLICT(name) DO UPDATE SET value=excluded.value
                WHERE launcher_settings.value::timestamptz<excluded.value::timestamptz""",
-            (at.astimezone(UTC).isoformat(),),
+            (_PASS_SETTING, at.astimezone(UTC).isoformat()),
         )
