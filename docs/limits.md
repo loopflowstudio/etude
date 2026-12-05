@@ -91,9 +91,9 @@ failure recovery requires.
   on disk and report the real job exit on the next heartbeat once the server
   returns; if a rented machine is deleted at its deadline during a Web outage,
   the provisioner recovers delivered exits from `<run>/attempts/<attempt>.json`
-  in the bucket (console written after the last accepted push is lost, while
-  `bootstrap.log` still uploads). Evidence pushes missed while Web was
-  unreachable are not replayed.
+  in the bucket. Console written after the last accepted push is lost, but
+  bootstrap can still send its log directly to the bucket. Evidence pushes
+  missed while Web was unreachable are not replayed.
   Files over 32 MiB stay in the retained records and are absent
   from hosted reports. Use `etude report`, `etude.statsdb` or `etude.train.read`
   to read directly from the retained records.

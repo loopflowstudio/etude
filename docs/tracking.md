@@ -553,8 +553,8 @@ same attempt can refine the process exit.
   at its deadline before the server recovers, `etude server provisioner`
   recovers each delivered exit from the bucket's attempt record
   (`<run>/attempts/<attempt>.json`), so finished work is not lost or rented
-  again (console written after the last accepted push is lost, while
-  `bootstrap.log` still reaches the bucket). Files over 32 MiB are skipped on
+  again. Console written after the last accepted push is lost, but bootstrap
+  can still send its log directly to the bucket. Files over 32 MiB are skipped on
   push and do not appear in hosted reports; read the complete retained record
   with `etude.statsdb` and `etude.train.read`.
   Projection errors keep the last complete chart visible beside the error.
