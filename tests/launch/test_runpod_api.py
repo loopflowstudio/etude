@@ -543,14 +543,14 @@ def test_one_cpu_rental_quotes_creates_and_deletes_with_pinned_provider_calls(
 def test_a_create_refusal_carries_bounded_sanitized_provider_words(
     status: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("RUNPOD_API_KEY", "private-provider-key")
+    monkeypatch.setenv("RUNPOD_API_KEY", "private-provider-token")
     api = RunPodAPI(
         "key",
         Provider(
             replies={
                 "POST pods": (
                     status,
-                    {"detail": "No stock private-provider-key\n\x1b " + "x" * 500},
+                    {"detail": "No stock private-provider-token\n\x1b " + "x" * 500},
                 )
             }
         ),
