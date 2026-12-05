@@ -79,13 +79,16 @@ _SESSIONS = """SELECT w.*, COALESCE(m.pool, m.ondemand) AS supply
     FROM sessions w JOIN machines m ON m.name = w.machine"""
 # A joined machine is online while its host heartbeats; `etude.join` sends one at
 # least every 30 seconds, so 120 seconds of silence means it is gone.
+# A joined machine keeps runs where its pool does.
 _MACHINES = """SELECT m.name, m.pool, m.ondemand, m.kind, m.cost_usd, m.expires_at,
-    m.provider, m.address, m.storage, m.image, w.claimed_at, w.provider_id,
+    m.provider, m.address, COALESCE(m.storage, p.storage) AS storage, m.image, w.claimed_at,
+    w.provider_id,
     w.started_at, w.hardware, w.refused_at, w.ended_at AS deleted_at, m.off,
     m.hardware ->> 'accelerator' AS accelerator,
     (m.kind <> 'joined' OR (m.ended_at IS NULL
         AND m.seen_at > statement_timestamp() - interval '120 seconds')) AS online
-    FROM machines m LEFT JOIN sessions w ON w.machine=m.name AND m.kind='rented'"""
+    FROM machines m LEFT JOIN sessions w ON w.machine=m.name AND m.kind='rented'
+    LEFT JOIN pools p ON p.name=m.pool AND m.kind='joined'"""
 _OPEN_SESSION_MACHINES = (
     "SELECT machine FROM sessions WHERE ended_at IS NULL AND refused_at IS NULL"
 )
@@ -285,6 +288,18 @@ class _Order:
     account: Provider | None
 
 
+def _pool_row(pool: Pool) -> tuple[object, ...]:
+    return (
+        pool.name,
+        pool.off,
+        pool.startup_seconds,
+        pool.delivery_seconds,
+        pool.log_seconds,
+        pool.slots,
+        pool.storage,
+    )
+
+
 def _json(record: BaseModel | None) -> Jsonb | None:
     return None if record is None else Jsonb(record.model_dump(mode="json"))
 
@@ -468,10 +483,11 @@ class PostgresLauncherStore(LauncherStore):
                 if (
                     self._db.execute(
                         """SELECT FROM sessions s JOIN machines m ON m.name=s.machine
-                       JOIN ondemands o ON o.name=m.ondemand
-                       JOIN providers p ON p.name=m.provider
+                       LEFT JOIN ondemands o ON o.name=m.ondemand
+                       LEFT JOIN providers p ON p.name=m.provider
+                       LEFT JOIN pools l ON l.name=m.pool
                        WHERE s.ended_at IS NULL AND s.refused_at IS NULL
-                         AND coalesce(m.storage,o.storage,p.storage)=%s LIMIT 1""",
+                         AND coalesce(m.storage,o.storage,p.storage,l.storage)=%s LIMIT 1""",
                         (storage.name,),
                     ).fetchone()
                     is not None
@@ -518,17 +534,12 @@ class PostgresLauncherStore(LauncherStore):
                 is not None
             ):
                 raise LauncherError(f"{pool.name!r} already names an on-demand")
+            self._require_storage(pool.storage)
             self._db.execute(
-                """INSERT INTO pools(name,off,startup_seconds,delivery_seconds,log_seconds,slots)
-                   VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT(name) DO NOTHING""",
-                (
-                    pool.name,
-                    pool.off,
-                    pool.startup_seconds,
-                    pool.delivery_seconds,
-                    pool.log_seconds,
-                    pool.slots,
-                ),
+                """INSERT INTO pools(name,off,startup_seconds,delivery_seconds,log_seconds,slots,
+                       storage)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(name) DO NOTHING""",
+                _pool_row(pool),
             )
             if self.pool(pool.name) != pool:
                 raise LauncherError(f"pool {pool.name!r} already exists with other settings")
@@ -643,22 +654,38 @@ class PostgresLauncherStore(LauncherStore):
             named = self._db.execute("SELECT FROM ondemands WHERE name=%s", (pool.name,))
             if named.fetchone() is not None:
                 raise EtudeError("ondemand_name_in_use", 409)
+            self._require_storage(pool.storage)
+            previous = self._db.execute(
+                "SELECT storage FROM pools WHERE name=%s FOR UPDATE", (pool.name,)
+            ).fetchone()
+            if (
+                previous is not None
+                and previous[0] != pool.storage
+                and self._db.execute(
+                    f"""SELECT FROM machines m WHERE m.pool=%s
+                        AND m.name IN ({_OPEN_SESSION_MACHINES}) LIMIT 1""",
+                    (pool.name,),
+                ).fetchone()
+                is not None
+            ):
+                # An open session speaks the journal it started with.
+                raise EtudeError("pool_in_use", 409, detail="its machines hold open sessions")
             self._db.execute(
-                """INSERT INTO pools(name,off,startup_seconds,delivery_seconds,log_seconds,slots)
-                   VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT(name) DO UPDATE SET
+                """INSERT INTO pools(name,off,startup_seconds,delivery_seconds,log_seconds,slots,
+                       storage)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(name) DO UPDATE SET
                    off=excluded.off,startup_seconds=excluded.startup_seconds,
                    delivery_seconds=excluded.delivery_seconds,log_seconds=excluded.log_seconds,
-                   slots=excluded.slots""",
-                (
-                    pool.name,
-                    pool.off,
-                    pool.startup_seconds,
-                    pool.delivery_seconds,
-                    pool.log_seconds,
-                    pool.slots,
-                ),
+                   slots=excluded.slots,storage=excluded.storage""",
+                _pool_row(pool),
             )
         return pool
+
+    def _require_storage(self, name: str | None) -> None:
+        if name is not None and (
+            self._db.execute("SELECT FROM storages WHERE name=%s", (name,)).fetchone() is None
+        ):
+            raise EtudeError("storage_not_found", 404)
 
     def turn_machine(self, name: str, *, off: bool) -> None:
         """Keep new work off a joined machine, or let it take work again."""

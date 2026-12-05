@@ -144,7 +144,9 @@ class DirectoryJournal:
 
     def end(self, session_id: str) -> datetime | None:
         ended = self._root / session_id / "ended"
-        if self._alive(session_id) and (pid := self._pid(session_id)) is not None:
+        # Stop the worker; a courier still fetching inputs has none yet and stops itself.
+        pid = self._pid(session_id) or self._pid(session_id, "courier-pid")
+        if self._alive(session_id) and pid is not None:
             try:
                 os.kill(pid, signal.SIGTERM)
             except (ProcessLookupError, PermissionError):
@@ -209,18 +211,20 @@ class DirectoryJournal:
             raise LauncherError(f"output {name!r} no longer matches its recorded digest")
         return copy
 
-    def _pid(self, session_id: str) -> int | None:
+    def _pid(self, session_id: str, name: str = "pid") -> int | None:
         try:
-            text = (self._root / session_id / "pid").read_text().strip()
+            text = (self._root / session_id / name).read_text().strip()
         except FileNotFoundError:
             return None
         pid = int(text) if text.isdigit() else None
         return pid if pid is not None and pid > 0 else None
 
     def _alive(self, session_id: str) -> bool:
-        if self.ended(session_id) is not None:
+        courier = self._pid(session_id, "courier-pid")
+        if courier is None and self.ended(session_id) is not None:
             return False
-        pid = self._pid(session_id)
+        # A courier owns its session through final delivery, after its worker ends.
+        pid = courier or self._pid(session_id)
         if pid is None:
             return False
         try:

@@ -1,9 +1,11 @@
 """A joined machine's sessions, journaled in Postgres and carried by its heartbeat.
 
 `PostgresJournal` is the `Journal` and `Starter` of a joined machine's
-`Executor`. The provisioner's scheduler writes each session's `Outbox` sealed
-in `sessions.outbox`; Web opens it for the machine's heartbeat reply
-(`open_outbox`) and stores the host's `SessionReport` in `sessions.report`.
+`Executor`, or its `Starter` and control where its pool has a storage and
+`BucketJournal` carries the work. The provisioner's scheduler writes each
+session's `Outbox` sealed in `sessions.outbox`; Web opens it for the machine's
+heartbeat reply (`open_outbox`) and stores the host's `SessionReport` in
+`sessions.report`.
 Nothing here reaches the host directly, so a host that cannot be reached is one
 whose report grows old.
 """
@@ -62,7 +64,7 @@ class PostgresJournal:
         bootstrap: BootstrapLinks | None,
         server_grants: dict[str, ServerGrantTarget] | None = None,
     ) -> None:
-        outbox = Outbox(packet=packet, grants=server_grants or {})
+        outbox = Outbox(packet=packet, grants=server_grants or {}, bootstrap=bootstrap)
         with self._db.transaction():
             name = self._machine(packet.session)
             self._db.execute(

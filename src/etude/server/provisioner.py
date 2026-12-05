@@ -10,11 +10,12 @@ import psycopg
 
 from etude.errors import LauncherError
 from etude.launch.client import rental_services
-from etude.launch.executor import Executor, ProviderService
+from etude.launch.executor import Execution, Executor, ProviderService
 from etude.launch.provisioner.machines import OwnedMachine
 from etude.launch.provisioner.providers.colab.machines import ColabKernels
-from etude.launch.records import OnDemand, Stale
+from etude.launch.records import Machine, OnDemand, Stale
 from etude.launch.scheduler.loop import Pacer, Scheduler
+from etude.launch.storage.bucket import BucketJournal
 from etude.push import ServerSigner, configured_origin
 from etude.records import RunRecord
 from etude.s3 import AlreadyThere, Bucket, open_bucket
@@ -28,7 +29,7 @@ from etude.transport import attribute, observe
 
 def _stage(
     store: PostgresLauncherStore,
-    supply: OnDemand,
+    storage_name: str,
     runs: Sequence[RunRecord],
 ) -> None:
     # Several runs can share the same immutable archive in this placement.
@@ -40,8 +41,7 @@ def _stage(
             sources.setdefault(run.launch.archive.sha256, run.id)
     if not sources:
         return
-    assert supply.storage is not None
-    storage = store.storage(supply.storage)
+    storage = store.storage(storage_name)
     bucket: Bucket | None = None
     for digest, run_id in sources.items():
         key = storage.source_key(digest)
@@ -91,17 +91,26 @@ def run_provisioner(
 
         # Every joined machine shares one journal: its sessions are rows here.
         joined = PostgresJournal(db, keyring)
+
+        def reach_joined(machine: Machine | OnDemand) -> Execution:
+            if machine.storage is None:
+                return Executor(OwnedMachine(), joined, joined)
+            # Its runs' folders live in its pool's storage: the host runs a courier.
+            storage = store.storage(machine.storage)
+            bucket = open_bucket(
+                storage.bucket, storage.provider, region=storage.region, read=read_secret
+            )
+            return Executor(OwnedMachine(), joined, BucketJournal(storage, bucket), control=joined)
+
         scheduler = Scheduler(
             store,
             {
                 **rental_services(store, read=read_secret, colab_kernels=kernels),
-                "joined": ProviderService(
-                    lambda machine: Executor(OwnedMachine(), joined, joined), startup_seconds=0
-                ),
+                "joined": ProviderService(reach_joined, startup_seconds=0),
             },
             clock=clock,
             sign_run=sign_run,
-            stage_sources=lambda supply, runs: _stage(store, supply, runs),
+            stage_sources=lambda storage, runs: _stage(store, storage, runs),
             retain_clients=False,
         )
         billed_at = None

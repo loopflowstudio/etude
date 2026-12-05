@@ -18,7 +18,7 @@ from pydantic import Field, field_validator
 from etude.cache import Content
 from etude.errors import LauncherError, sanitize
 from etude.launch.logging import LIMIT, TRUNCATED, Console
-from etude.launch.records import Limit, Output, Prepared, RunAttempt, Session
+from etude.launch.records import BootstrapLinks, Limit, Output, Prepared, RunAttempt, Session
 from etude.launch.storage.download import Download
 from etude.launch.storage.files import write
 from etude.launch.usage import Transfer
@@ -417,6 +417,9 @@ class Outbox(Record):
 
     packet: Packet
     grants: dict[str, ServerGrantTarget] = Field(default_factory=dict, repr=False)
+    # A storage-backed pool's session: the host runs a courier from these links,
+    # and its work, stops and finish travel through storage, not this outbox.
+    bootstrap: BootstrapLinks | None = Field(default=None, repr=False)
     work: tuple[Work, ...] = ()  # added after the packet
     stop: tuple[str, ...] = ()
     finish: bool = False  # no more work will come

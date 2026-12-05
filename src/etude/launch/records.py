@@ -338,6 +338,8 @@ class Pool(Record):
     log_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     off: bool = False  # takes no new runs; what it already holds finishes and stays readable
     slots: int = Field(default=1, ge=1)  # runs at once on each machine, sharing it whole
+    # Where its runs' folders live; without one a run stays on the machine that ran it.
+    storage: str | None = None
 
 
 class OnDemand(Record):

@@ -149,7 +149,8 @@ if TYPE_CHECKING:
 Clock = Callable[[], datetime]
 # How the scheduler reaches a machine you own, or the provider behind an on-demand.
 Reach = Callable[[Machine | OnDemand], Execution]
-StageSources = Callable[[OnDemand, Sequence[RunRecord]], None]
+# Upload runs' source archives to the named storage before a machine there needs them.
+StageSources = Callable[[str, Sequence[RunRecord]], None]
 # What a run folder's relay raises while its holder cannot give it; the work waits.
 # An input's file that is gone or does not match its record ends the attempt
 # instead, in `_relay`; a retry's restore set waits on either.
@@ -1085,7 +1086,9 @@ class Scheduler:
         A rental's window starts when it is made, so no paid machine waits on an upload.
         """
         if self._stage_sources is not None:
-            self._stage_sources(ondemand, runs)
+            if ondemand.storage is None:
+                raise LauncherError(f"on-demand {ondemand.name!r} has no storage")
+            self._stage_sources(ondemand.storage, runs)
             return
         service = self._reach(ondemand)
         for repo, commit in sorted(
@@ -2539,6 +2542,9 @@ class Scheduler:
         if not packet.work and not packet.kept:
             self._store.confirm_ended(session, now)  # every attempt ended undelivered
             return False
+        self._stage_owned(
+            session, [a.run for a in self._store.attempts(session=session.id) if a.outcome is None]
+        )
         service = self._service(session)
         try:
             self._store.claim(session, self._clock())
@@ -2866,12 +2872,21 @@ class Scheduler:
             return True
         if handoff is not None:
             work, grant = handoff
+            self._stage_owned(session, [attempt.run])
             finish = (
                 self._store.rental_for(session) is None
                 and self._store.supply(session.supply).slots == 1
             )
             self._service(session).add(session.id, work, grant, finish=finish)
         return True
+
+    def _stage_owned(self, session: Session, runs: Sequence[str]) -> None:
+        """Put source where an owned machine with storage fetches it, as a rental's is put."""
+        if self._stage_sources is None or self._store.rental_for(session) is not None:
+            return  # a rental's source was staged before it was rented
+        storage = self._store.session_storage(session)
+        if storage is not None:
+            self._stage_sources(storage, [self._store.run(run) for run in runs])
 
     def _await_relay(
         self, session: Session, error: Exception, *, attempt: str | None = None
@@ -3402,7 +3417,7 @@ class Scheduler:
     def _reach(self, held: Machine | OnDemand) -> Execution:
         key: tuple[str, str, str | None, MachineTemplate | None]
         if isinstance(held, Machine):
-            key = ("machine", held.name, None, None)
+            key = ("machine", held.name, held.storage, None)
         else:
             key = ("ondemand", held.name, held.storage, held.template)
         if key not in self._reached:

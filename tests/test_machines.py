@@ -11,16 +11,19 @@ import ssl
 import stat
 import subprocess
 import sys
+import tarfile
 import time
+from base64 import b64encode
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from hashlib import sha384
+from hashlib import sha256, sha384
 from html import escape
 from http.client import HTTPConnection
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote, urlsplit
@@ -33,16 +36,19 @@ from sqlalchemy import create_engine
 from sqlalchemy.engine import make_url
 
 from etude import hardware, join
+from etude.aws import Keys
 from etude.cli import main
 from etude.errors import EtudeError, LauncherError
 from etude.experiment_declaration import ExperimentDeclaration
 from etude.home import CONTROLLER_FILE, home
 from etude.launch import remote_controller
 from etude.launch.executor import Executor, ProviderService
+from etude.launch.logging import log_to
 from etude.launch.provisioner.machines import OwnedMachine, Safeguards
 from etude.launch.records import OnDemand, Pool, Provider, Storage
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import MachineHeartbeat, MachineReply
+from etude.launch.worker import courier
 from etude.push import (
     MACHINE_JOIN_ROUTE,
     MAX_MACHINE_REQUEST_BYTES,
@@ -62,6 +68,8 @@ from etude.push import (
     post_machine_join,
     put_heartbeat,
 )
+from etude.s3 import Bucket
+from etude.server import provisioner
 from etude.server.control import (
     ControlQuote,
     LaunchAdmission,
@@ -76,9 +84,11 @@ from etude.server.keys import (
     generate_encryption_key,
     run_issuer,
 )
+from etude.server.provisioner import run_provisioner
 from etude.server.schema import _migrations, head
 from etude.spec import Job, RunRequest, Runtime
 from tests.launch.fake import L4, Clock, FakeService
+from tests.launch.test_runpod_machines import Storage as BucketFixture
 from tests.test_control_plane import _browser_ask
 from tests.test_server import (
     _DECLARATION,
@@ -929,6 +939,7 @@ class _JoinedPool:
     db: psycopg.Connection
     heartbeat: Callable[[], None]
     url: str
+    member: ServerSigner  # the joined host's own credential
 
     def step(self) -> None:
         """One scheduler pass, as `etude server provisioner` runs it, and one heartbeat."""
@@ -973,7 +984,7 @@ def _joined_pool(
             host.apply(MachineReply.model_validate_json(reply))
 
         heartbeat()
-        yield _JoinedPool(scheduler, host, rentals, db, heartbeat, url)
+        yield _JoinedPool(scheduler, host, rentals, db, heartbeat, url, signer)
 
 
 def _until(step: Callable[[], None], done: Callable[[], bool]) -> None:
@@ -1144,7 +1155,90 @@ def test_operators_create_and_change_pools_over_http(
         }
         with pytest.raises(EtudeError) as unknown:
             operator_request(signer, "PUT", "/api/pools/mini", body={"storage": "nowhere"})
-        assert unknown.value.status == 422
+        assert (unknown.value.status, unknown.value.code) == (404, "storage_not_found")
+
+
+def test_a_pool_with_storage_runs_its_work_through_a_courier(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    storage = Storage(name="bucket", provider="s3", bucket="b", prefix="p", region="us-east-1")
+    objects = BucketFixture()
+    bucket = Bucket(storage.bucket, "us-east-1", Keys(access_key="a", secret_key="s"), objects)
+    monkeypatch.setattr(provisioner, "open_bucket", lambda *args, **kwargs: bucket)
+    archive = BytesIO()
+    with tarfile.open(fileobj=archive, mode="w") as tar:
+        member = tarfile.TarInfo("train.txt")
+        tar.addfile(member, BytesIO(b""))
+    digest = sha256(archive.getvalue()).hexdigest()
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        signer = ServerSigner.configured()
+        assert signer is not None
+        operator_request(signer, "PUT", "/api/storages/bucket", body=storage.model_dump())
+        set_pool = {"slots": 1, "storage": "bucket"}
+        assert operator_request(signer, "PUT", "/api/pools/mini", body=set_pool) == {
+            **Pool(name="mini", storage="bucket").model_dump(mode="json")
+        }
+        job = Job(
+            command='test -f "$ETUDE_SOURCE_DIR/train.txt"',
+            max_hours=1,
+            max_attempts=1,
+            experiment="demo",
+            repo="opaque repository",
+            revision="ab123",
+        )
+        order = LaunchOrder(
+            experiment="demo",
+            pool="mini",
+            runs=(RunRequest(job=job),),
+            source_archive=b64encode(archive.getvalue()).decode(),
+        )
+        (admitted,) = LaunchAdmission.model_validate(
+            operator_request(signer, "POST", "/api/launch", body=order)
+        ).runs
+        run_provisioner(postgres, once=True)
+        assert [k for k in objects.objects if "/sources/" in k] == [storage.source_key(digest)]
+
+        def reply() -> MachineReply:
+            beat = MachineHeartbeat(hardware=_HARDWARE).model_dump_json().encode()
+            return MachineReply.model_validate_json(
+                put_heartbeat(pool.member, "mini-host", beat, seconds=5)
+            )
+
+        # The host is handed links to storage; the work itself waits there.
+        (outbox,) = reply().sessions
+        assert outbox.bootstrap is not None and not outbox.grants and not outbox.work
+        with pytest.raises(EtudeError) as busy:
+            operator_request(signer, "PUT", "/api/pools/mini", body={"slots": 1})
+        assert (busy.value.status, busy.value.code) == (409, "pool_in_use")
+
+        # The courier `_start_courier` spawns runs here instead, against the fixture bucket.
+        root = tmp_path / "machine/sessions"
+        (root / outbox.packet.session).mkdir(parents=True)
+        (root / outbox.packet.session / "start-claim").touch()
+        with log_to(tmp_path / "courier.log"):
+            courier._serve(
+                outbox.bootstrap.url, root, objects, lambda _: None, 0.01, root / "log", ""
+            )
+        run, scheduler = admitted.address, pool.scheduler
+
+        def step() -> None:
+            run_provisioner(postgres, once=True)
+            pool.heartbeat()
+
+        for _ in range(4):
+            step()
+        print(
+            "DBG",
+            scheduler.read(run),
+            scheduler.attempts(run),
+            [n.message for n in PostgresLauncherStore(pool.db).diagnostics()],
+            pool.host.reports(),
+            pool.db.execute("select report, reported_at, ended_at from sessions").fetchall(),
+            file=sys.stderr,
+        )
+        _until(step, lambda: scheduler.read(run).done)
+        assert scheduler.read(run).outcome == "succeeded"
+        assert [a.machine for a in scheduler.attempts(run)] == ["mini-host"]
 
 
 def test_operators_quote_launch_and_resume_pool_runs_over_http(

@@ -10,6 +10,7 @@ host is down reports its real exit on the next heartbeat.
 
 from __future__ import annotations
 
+import os
 import platform
 import signal
 import socket
@@ -20,7 +21,7 @@ from contextlib import ExitStack, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from select import select
-from subprocess import SubprocessError
+from subprocess import DEVNULL, STDOUT, Popen, SubprocessError
 from tempfile import NamedTemporaryFile
 from types import FrameType
 from typing import Self
@@ -32,7 +33,15 @@ from etude.errors import EtudeError, LauncherError, sanitize
 from etude.hardware import Accelerator, Device, available_cpus, detect_accelerator, memory_bytes
 from etude.home import home
 from etude.identity import machine_name
-from etude.launch.schemas import MachineHeartbeat, MachineReply, Outbox, SessionReport, Work
+from etude.launch.records import BootstrapLinks
+from etude.launch.schemas import (
+    MachineHeartbeat,
+    MachineReply,
+    Outbox,
+    Packet,
+    SessionReport,
+    Work,
+)
 from etude.launch.startup import ProcessStart
 from etude.launch.storage.disk import DirectoryJournal
 from etude.launch.storage.files import write, write_bytes
@@ -184,11 +193,16 @@ class _Host:
         self._journal = DirectoryJournal(self._sessions)
         self._start = ProcessStart(self._sessions)
         self._open: set[str] = set()  # sessions the last reply still held open
+        self._couriers: list[Popen[bytes]] = []  # kept so none is left a zombie
 
     def reports(self) -> dict[str, SessionReport]:
         """Every session the server still holds open, and every local one not yet ended."""
         local = (
-            {p.name for p in self._sessions.iterdir() if (p / "packet.json").exists()}
+            {
+                p.name
+                for p in self._sessions.iterdir()
+                if (p / "packet.json").exists() or (p / "courier-pid").exists()
+            }
             if self._sessions.is_dir()
             else set()
         )
@@ -215,6 +229,13 @@ class _Host:
     def _apply(self, outbox: Outbox) -> None:
         packet = outbox.packet
         session = self._sessions / packet.session
+        if outbox.bootstrap is not None:
+            # Storage carries this session's work, stops and finish to its courier.
+            if not outbox.end:
+                self._start_courier(packet, outbox.bootstrap)
+            elif session.is_dir():
+                self._journal.end(packet.session)
+            return
         if not (session / "packet.json").exists():
             if outbox.end:
                 return  # ended before it reached this host
@@ -240,6 +261,45 @@ class _Host:
             self._journal.finish(packet.session)
         if outbox.end:
             self._journal.end(packet.session)
+
+    def _start_courier(self, packet: Packet, links: BootstrapLinks) -> None:
+        """Run the session's courier once: it reads the packet and runs the worker."""
+        session = self._sessions / packet.session
+        session.mkdir(parents=True, mode=0o700, exist_ok=True)
+        try:
+            claim = (session / "start-claim").open("x")
+        except FileExistsError:
+            return
+        with claim, (session / "courier.log").open("wb") as log:
+            environment = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("ETUDE_SERVER_") and k != "ETUDE_DEADLINE"
+            }
+            deadline = packet.startup_deadline
+            try:
+                process = Popen(
+                    # An empty cleanup leaves this host as it is: nothing here is rented.
+                    [sys.executable, "-m", "etude", "worker", "--bootstrap", links.url]
+                    + ["--root", str(self._sessions), "--cleanup", "[]"],
+                    env={
+                        **environment,
+                        "ETUDE_SESSION": packet.session,
+                        "ETUDE_WORKER_LOG_URL": links.worker_log_url,
+                        "ETUDE_STARTUP_DEADLINE": "" if deadline is None else deadline.isoformat(),
+                        "ETUDE_STARTUP_CANCEL": str(session / "cancel-start"),
+                        "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+                    },
+                    stdin=DEVNULL,
+                    stdout=log,
+                    stderr=STDOUT,
+                    start_new_session=True,
+                )
+            except OSError as error:
+                write(session / "ended", datetime.now(UTC).isoformat())
+                raise OSError(f"courier did not start: {error}") from error
+        self._couriers.append(process)
+        write(session / "courier-pid", str(process.pid))
 
     def _place_source(self, session: Path, work: Work) -> None:
         if work.archive is None:
