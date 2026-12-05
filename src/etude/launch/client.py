@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from functools import cache, partial
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import quote as quote_path
 
 from etude.aws import Credentials
 from etude.errors import LauncherError
@@ -69,7 +70,7 @@ from etude.launch.scheduler.loop import Scheduler
 from etude.launch.ssh import SSH, SSHJournal, SSHStart
 from etude.launch.storage.bucket import BucketJournal
 from etude.launch.usage import Usage
-from etude.push import ExperimentCapture
+from etude.push import ExperimentCapture, ServerSigner, operator_request
 from etude.s3 import Bucket, open_bucket
 from etude.spec import Job, RunRequest
 from etude.transport import HTTPReply, Send, observe, send_http
@@ -412,3 +413,19 @@ def limit(experiment: str) -> ExperimentLimit | None:
 def limits() -> tuple[ExperimentLimit, ...]:
     """Read all configured spending ceilings and commitments from the launcher database."""
     return LimitsRequest().read()
+
+
+def _server() -> ServerSigner:
+    signer = ServerSigner.configured()
+    if signer is None:
+        raise LauncherError(
+            "this command asks Etude Server; ETUDE_SERVER_URL is not set",
+            fix="set ETUDE_SERVER_URL and ETUDE_SERVER_KEY, or start one with etude server run",
+        )
+    return signer
+
+
+def turn_machine(name: str, *, off: bool) -> None:
+    """Keep new work off a joined machine, or let it take work again. What it holds finishes."""
+    path = f"/api/machines/{quote_path(name, safe='')}/{'off' if off else 'on'}"
+    operator_request(_server(), "POST", path)

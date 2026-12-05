@@ -433,6 +433,8 @@ def test_operator_grants_bind_each_request_and_require_an_active_operator(
         ("POST", "/api/launch"),
         ("POST", "/api/runs/id/cancel"),
         ("POST", "/api/machines/mini/terminate"),
+        ("POST", "/api/machines/mini/off"),
+        ("PUT", "/api/pools/mini"),
         ("PUT", "/api/storages/primary"),
         ("PUT", "/api/providers/cloud"),
         ("PUT", "/api/ondemands/gpu"),
@@ -568,8 +570,8 @@ def test_operator_quotes_and_admits_under_the_shared_ceiling(
         assert error.value.status == 422 and secret not in str(error.value)
         operator_request(signer, "PUT", "/api/ondemands/gpu", body=demand)
         with pytest.raises(EtudeError) as pool_route:
-            operator_request(signer, "PUT", "/api/pools/owned", body={"slots": 1})
-        assert pool_route.value.status == 404
+            operator_request(signer, "PUT", "/api/pools/gpu", body={"slots": 1})
+        assert (pool_route.value.status, pool_route.value.code) == (409, "ondemand_name_in_use")
         for invalid_storage in ({"region": ""}, {"prefix": "\x00"}):
             with pytest.raises(EtudeError, match="^invalid_request$") as db_error:
                 operator_request(

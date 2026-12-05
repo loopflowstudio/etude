@@ -25,7 +25,7 @@ from etude.call import validation_message
 from etude.deadline import limit_time, remaining
 from etude.errors import EtudeError, LauncherError, explain, sanitize
 from etude.identity import SAFE_NAME
-from etude.launch.records import ExperimentCeiling, OnDemand, Provider, Storage
+from etude.launch.records import ExperimentCeiling, OnDemand, Pool, Provider, Storage
 from etude.launch.schemas import MachineHeartbeat
 from etude.push import (
     MACHINE_JOIN_ROUTE,
@@ -63,7 +63,8 @@ _MACHINE_ROUTE = re.compile(r"/api/machines/([^/]+)")
 _MACHINE_SOURCE_ROUTE = re.compile(r"/api/machines/([^/]+)/sources/([0-9a-f]{64})")
 _CANCEL_ROUTE = re.compile(r"/runs/([^/]+)/cancel")
 _TERMINATE_ROUTE = re.compile(r"/machines/([^/]+)/terminate")
-_CONFIG_ROUTE = re.compile(r"/api/(storages|providers|ondemands|limits)/([^/]+)")
+_TURN_ROUTE = re.compile(r"/machines/([^/]+)/(off|on)")
+_CONFIG_ROUTE = re.compile(r"/api/(storages|providers|ondemands|limits|pools)/([^/]+)")
 _MACHINE_NAME = TypeAdapter(MachineName)
 type _GrantKind = type[AttemptGrant] | type[ExperimentGrant] | type[MachineGrant]
 _EVIDENCE_ROUTES: dict[str, tuple[str, int, _GrantKind]] = {
@@ -354,6 +355,11 @@ class _ServerHandler(BaseHTTPRequestHandler):
             if path != control_path:
                 return self._operator("POST", "terminate", name)
             return self._browser_control("terminate", name, "/machines")
+        if match := _TURN_ROUTE.fullmatch(control_path):
+            name = unquote(match[1])
+            if path != control_path:
+                return self._operator("POST", match[2], name)
+            return self._browser_control(match[2], name, "/machines")
         if self.path == MACHINE_JOIN_ROUTE:
             return self._join()
         if REPORT_ROUTE.fullmatch(unquote(urlsplit(self.path).path)):
@@ -511,6 +517,9 @@ class _ServerHandler(BaseHTTPRequestHandler):
                 return None
             case "terminate":
                 return control.request_terminate(_MACHINE_NAME.validate_python(name), now)
+            case "off" | "on":
+                control.turn_machine(_MACHINE_NAME.validate_python(name), off=action == "off")
+                return None
             case "quote":
                 return control.quote_request(QuoteRequest.model_validate_json(data), now)
             case "launch":
@@ -530,6 +539,8 @@ class _ServerHandler(BaseHTTPRequestHandler):
             case "ondemands":
                 demand = OnDemand.model_validate({**body, "name": name}, extra="forbid")
                 return control.set_ondemand(demand)
+            case "pools":
+                return control.set_pool(Pool.model_validate({**body, "name": name}, extra="forbid"))
             case "limits":
                 ceiling = ExperimentCeiling.model_validate(
                     {**body, "experiment": name, "set_at": now}, extra="forbid"

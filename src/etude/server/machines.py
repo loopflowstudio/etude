@@ -20,7 +20,7 @@ _STALE_HEARTBEAT = timedelta(seconds=120)
 _HEARTBEAT_VISIBILITY = timedelta(days=14)
 
 type _MachineState = Literal[
-    "online", "stale", "offline", "starting", "available", "busy", "terminating"
+    "online", "off", "stale", "offline", "starting", "available", "busy", "terminating"
 ]
 
 
@@ -29,11 +29,14 @@ class _JoinedMachine(Record):
     labels: tuple[str, ...]
     seen_at: datetime
     ended_at: datetime | None
+    off: bool  # takes no new work; what it holds finishes
 
     def idle_state(self, now: datetime) -> _MachineState:
         if self.ended_at is not None:
             return "offline"
-        return "stale" if now - self.seen_at >= _STALE_HEARTBEAT else "online"
+        if now - self.seen_at >= _STALE_HEARTBEAT:
+            return "stale"
+        return "off" if self.off else "online"
 
 
 class _MachineRun(RunLink):
@@ -82,7 +85,7 @@ def read_machines(db: Connection, now: datetime) -> list[MachineRow]:
                       AND NOT EXISTS (SELECT FROM launcher_runs r WHERE r.run_uid=e.uid)
                 )
                 SELECT coalesce(v.name,a.machine) AS name,m.labels,m.hardware,
-                       CASE WHEN v.deadline IS NULL THEN m.seen_at END AS seen_at,m.ended_at,
+                       CASE WHEN v.deadline IS NULL THEN m.seen_at END AS seen_at,m.ended_at,m.off,
                        coalesce(m.pool,m.ondemand) AS supply,
                        v.deadline,v.started_at,v.terminate_requested_at,v.rental_hardware,
                        a.uid,a.address,a.experiment,a.managed
@@ -140,6 +143,12 @@ def _render_row(row: MachineRow, now: datetime) -> str:
         heartbeat = (
             f'<time datetime="{machine.seen_at.isoformat()}">{age(machine.seen_at, now)}</time>'
         )
+        if row.supply is not None and row.rental is None:
+            # A pool member: Off keeps new work away; what it holds finishes.
+            turn = "on" if machine.off else "off"
+            actions = control_form(
+                f"/machines/{quote(row.name, safe='')}/{turn}", turn.title(), subject=row.name
+            )
     if rental := row.rental:
         hardware = escape(str(rental.rental_hardware)) if rental.rental_hardware else "—"
         heartbeat = "—"

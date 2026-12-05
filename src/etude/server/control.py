@@ -611,6 +611,40 @@ class PostgresLauncherStore(LauncherStore):
             "UPDATE pools SET startup_seconds=%s WHERE name=%s", (checked.startup_seconds, name)
         )
 
+    def set_pool(self, pool: Pool) -> Pool:
+        """Create a pool or change its settings; its machines and their sessions stay."""
+        with self._db.transaction():
+            self._supply_namespace(pool.name)
+            named = self._db.execute("SELECT FROM ondemands WHERE name=%s", (pool.name,))
+            if named.fetchone() is not None:
+                raise EtudeError("ondemand_name_in_use", 409)
+            self._db.execute(
+                """INSERT INTO pools(name,off,startup_seconds,delivery_seconds,log_seconds,slots)
+                   VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT(name) DO UPDATE SET
+                   off=excluded.off,startup_seconds=excluded.startup_seconds,
+                   delivery_seconds=excluded.delivery_seconds,log_seconds=excluded.log_seconds,
+                   slots=excluded.slots""",
+                (
+                    pool.name,
+                    pool.off,
+                    pool.startup_seconds,
+                    pool.delivery_seconds,
+                    pool.log_seconds,
+                    pool.slots,
+                ),
+            )
+        return pool
+
+    def turn_machine(self, name: str, *, off: bool) -> None:
+        """Keep new work off a joined machine, or let it take work again."""
+        if self._db.execute(
+            "UPDATE machines SET off=%s WHERE name=%s AND kind='joined'", (off, name)
+        ).rowcount:
+            return
+        if self._db.execute("SELECT FROM machines WHERE name=%s", (name,)).fetchone() is None:
+            raise EtudeError("machine_not_found", 404)
+        raise EtudeError("machine_not_joined", 409)
+
     def turn_pool(self, name: str, *, off: bool) -> None:
         if not self._db.execute("UPDATE pools SET off=%s WHERE name=%s", (off, name)).rowcount:
             raise LauncherError(f"no pool named {name!r}")

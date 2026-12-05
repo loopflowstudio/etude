@@ -34,7 +34,7 @@ from sqlalchemy.engine import make_url
 
 from etude import hardware, join
 from etude.cli import main
-from etude.errors import LauncherError
+from etude.errors import EtudeError, LauncherError
 from etude.experiment_declaration import ExperimentDeclaration
 from etude.home import CONTROLLER_FILE, home
 from etude.launch import remote_controller
@@ -57,6 +57,7 @@ from etude.push import (
     MachineJoinRequest,
     ServerSigner,
     decode_base64url,
+    operator_request,
     post_machine_join,
     put_heartbeat,
 )
@@ -71,6 +72,7 @@ from etude.server.keys import (
 from etude.server.schema import _migrations, head
 from etude.spec import Job
 from tests.launch.fake import L4, Clock, FakeService
+from tests.test_control_plane import _browser_ask
 from tests.test_server import (
     _DECLARATION,
     KEY,
@@ -919,6 +921,7 @@ class _JoinedPool:
     rentals: FakeService
     db: psycopg.Connection
     heartbeat: Callable[[], None]
+    url: str
 
     def step(self) -> None:
         """One scheduler pass, as `etude server provisioner` runs it, and one heartbeat."""
@@ -963,7 +966,7 @@ def _joined_pool(
             host.apply(MachineReply.model_validate_json(reply))
 
         heartbeat()
-        yield _JoinedPool(scheduler, host, rentals, db, heartbeat)
+        yield _JoinedPool(scheduler, host, rentals, db, heartbeat, url)
 
 
 def _until(step: Callable[[], None], done: Callable[[], bool]) -> None:
@@ -1071,6 +1074,49 @@ def test_a_job_that_ends_while_the_server_is_unreachable_reports_its_exit(
         _until(pool.step, lambda: scheduler.read(run).done)
         assert scheduler.read(run).outcome == "succeeded"
         assert len(scheduler.attempts(run)) == 1
+
+
+def test_machine_off_keeps_new_work_away_until_it_is_on(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        scheduler = pool.scheduler
+        assert main(["machine", "off", "mini-host"]) == 0
+        (run,) = scheduler.queue(Job(command="true", max_hours=1, experiment="demo"), "mini")
+        pool.step()
+        assert scheduler.read(run).phase == "queued"
+        page = _get(pool.url + "/machines")
+        assert ">off</span>" in page and 'action="/machines/mini-host/on"' in page
+
+        assert _browser_ask(pool.url, "/machines/mini-host/on") == (303, "/machines", "")
+        _until(pool.step, lambda: scheduler.read(run).done)
+        assert scheduler.read(run).outcome == "succeeded"
+        assert 'action="/machines/mini-host/off"' in _get(pool.url + "/machines")
+
+        signer = ServerSigner.configured()
+        assert signer is not None
+        with pytest.raises(EtudeError) as missing:
+            operator_request(signer, "POST", "/api/machines/nowhere/off")
+        assert (missing.value.status, missing.value.code) == (404, "machine_not_found")
+
+
+def test_operators_create_and_change_pools_over_http(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        signer = ServerSigner.configured()
+        assert signer is not None
+        assert operator_request(signer, "PUT", "/api/pools/mini", body={"slots": 2}) == {
+            **Pool(name="mini", slots=2).model_dump(mode="json")
+        }
+        operator_request(signer, "PUT", "/api/pools/spare", body={"off": True})
+        assert {p.name: (p.slots, p.off) for p in pool.scheduler.pools()} == {
+            "mini": (2, False),
+            "spare": (1, True),
+        }
+        with pytest.raises(EtudeError) as unknown:
+            operator_request(signer, "PUT", "/api/pools/mini", body={"storage": "nowhere"})
+        assert unknown.value.status == 422
 
 
 def test_join_token_binds_only_an_existing_pool(postgres: str) -> None:
