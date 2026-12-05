@@ -82,11 +82,6 @@ def resolve_template(template: MachineTemplate) -> ColabSpec | str:
     )
 
 
-def validate_template(template: MachineTemplate) -> str | None:
-    """Offline static template check invoked when adding a Colab on-demand."""
-    return template.refusal("colab")
-
-
 def notebook_hash(value: UUID) -> str:
     """Encode a UUID the way Colab's `/tun/m/assign` `nbh` parameter expects."""
     return str(value).replace("-", "_").ljust(44, ".")

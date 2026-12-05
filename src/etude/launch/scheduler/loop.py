@@ -38,7 +38,7 @@ from uuid import uuid4
 from etude.carriage import RecordMismatch
 from etude.deadline import limit_time, remaining
 from etude.errors import EtudeError, LauncherError, explain, sanitize
-from etude.identity import SAFE_NAME, resume_conflicts, run_address
+from etude.identity import SAFE_NAME, resume_conflicts
 from etude.launch import source
 from etude.launch.commands import ProviderKind
 from etude.launch.errors import (
@@ -123,7 +123,6 @@ from etude.launch.schemas import (
     Observation,
     Packet,
     Progress,
-    SourceArchive,
     Work,
     build_exit,
     describe_attempt,
@@ -312,7 +311,6 @@ class Scheduler:
         *,
         sign_run: Callable[[RunRecord], ServerSigner | None] | None = None,
         stage_sources: StageSources | None = None,
-        source_archive: Callable[[str], SourceArchive] | None = None,
         retain_clients: bool = True,
     ) -> None:
         self._store = store
@@ -340,7 +338,6 @@ class Scheduler:
         self._sleep = sleep
         self._sign_run = sign_run
         self._stage_sources = stage_sources
-        self._source_archive = source_archive
         self._retain_clients = retain_clients
 
     def _usd_per_hour(self, session: Session) -> Decimal:
@@ -382,12 +379,9 @@ class Scheduler:
         self._store.add_pool(pool)
 
     def _validate_template(self, supply: RentalSupply) -> None:
-        service = self._rental_service(supply)
-        template = supply.ondemand.template
-        if service.validate is not None:
-            problem = service.validate(template)
-            if problem is not None:
-                raise LauncherError(problem)
+        self._rental_service(supply)
+        if problem := supply.ondemand.template.refusal(supply.provider_kind):
+            raise LauncherError(problem)
 
     def add_ondemand(self, ondemand: OnDemand) -> None:
         """Make an on-demand available to rent from. Its provider's service must be held here."""
@@ -864,21 +858,17 @@ class Scheduler:
     def preview(
         self,
         records: Sequence[RunRecord],
-        target: Target,
         *,
-        offer: Offer | None,
-        terms: RentalTerms | None,
+        offer: Offer,
+        terms: RentalTerms,
+        limit_usd: Decimal,
     ) -> Quote:
-        """Quote prepared records using only the caller's database snapshot and cached offer."""
-        if target.rent is not None and (offer is None or terms is None):
-            raise ValueError("a rental preview requires a cached offer and terms")
+        """Price a rental using only the caller's database snapshot and cached offer."""
         return quote_placements(
             self._capacity(records, offer=offer, terms=terms),
             {run.id: run.id for run in records},
             self._store.supply,
-            None
-            if target.rent is None
-            else sum((target.ask_usd(run.launch.spec) for run in records), Decimal(0)),
+            limit_usd,
         )
 
     def _submit(
@@ -904,13 +894,7 @@ class Scheduler:
             self._validate_job(run.job, target)
             if run.resume and run.id is None:
                 raise LauncherError("resume needs the existing run id")
-        requested = tuple(
-            run.model_copy(update={"id": run_address(run.id or _id(), run.job.experiment)})
-            for run in runs
-        )
-        if len({run.id for run in requested}) != len(requested):
-            raise LauncherError("a launch cannot request the same run ID twice")
-        return requested
+        return source.address_runs(runs)
 
     def prepare_launch(
         self,
@@ -2289,9 +2273,6 @@ class Scheduler:
         )
         return None
 
-    def _background_offer(self, ondemand: OnDemand) -> Offer:
-        return self._observed_offer(ondemand)[1]
-
     def refresh_offers(
         self,
         due: Callable[[datetime], Sequence[OnDemand]],
@@ -2344,7 +2325,10 @@ class Scheduler:
 
     def _offer(self, ondemand: OnDemand, *, background: bool = False) -> Offer:
         """Value even a cached provider offer at the account's current conversion."""
-        offer = self._background_offer(ondemand) if background else self._reach(ondemand).offer()
+        if background:
+            _, offer = self._observed_offer(ondemand)
+        else:
+            offer = self._reach(ondemand).offer()
         return offer.priced(
             self._store.find_provider(ondemand.template.provider) if offer.unit != "usd" else None
         )
@@ -2794,9 +2778,7 @@ class Scheduler:
             config=spec.config,
             repo=spec.repo,
             commit=None if spec.repo is None else spec.revision,
-            archive=self._source_archive(run.id)
-            if self._source_archive is not None and spec.repo is not None
-            else None,
+            archive=run.launch.archive,
             run=run.id,
             run_uid=uid,
             resumes=holder is not None,

@@ -11,7 +11,7 @@ import os
 import re
 import subprocess
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -228,9 +228,21 @@ def _publish(
     return source
 
 
+def _address(run: RunRequest) -> str:
+    return run_address(run.id or uuid4().hex[:12], run.job.experiment)
+
+
+def address_runs(runs: Sequence[RunRequest]) -> tuple[RunRequest, ...]:
+    """Assign each request its full address before quoting or claiming the batch."""
+    addressed = tuple(run.model_copy(update={"id": _address(run)}) for run in runs)
+    if len({run.id for run in addressed}) != len(addressed):
+        raise LauncherError("a launch cannot request the same run ID twice")
+    return addressed
+
+
 def freeze(run: RunRequest) -> RunRequest:
     """Freeze at the submitting client; a server receives this same identity."""
-    id = run_address(run.id or uuid4().hex[:12], run.job.experiment)
+    id = _address(run)
     if run.id is not None and (run.job.repo is None or run.source is not None):
         if run.job.repo is not None and (
             run.job.revision is None

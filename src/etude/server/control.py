@@ -23,7 +23,7 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from etude.errors import EtudeError, LauncherError
-from etude.identity import SAFE_NAME, run_address
+from etude.identity import SAFE_NAME
 from etude.launch.logging import bounded
 from etude.launch.records import (
     RETRYABLE,
@@ -59,8 +59,7 @@ from etude.launch.records import (
 from etude.launch.scheduler.costs import Place
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.scheduler.placement import validate_rental_job
-from etude.launch.schemas import SourceArchive
-from etude.launch.source import submitted_run, validate_commit
+from etude.launch.source import address_runs, submitted_run, validate_commit
 from etude.launch.storage.bucket import longest_grant
 from etude.launch.store import LauncherStore
 from etude.launch.usage import Transfer
@@ -71,8 +70,10 @@ from etude.server.schema import check
 from etude.spec import Record, RunRequest
 
 _LEASE = timedelta(minutes=5)
-_RUNS = """SELECT r.*, e.uid, e.experiment
-    FROM launcher_runs r JOIN runs e ON e.uid = r.run_uid"""
+_RUNS = """SELECT r.*, e.uid, e.experiment, CASE WHEN a.sha256 IS NOT NULL
+        THEN jsonb_build_object('sha256',a.sha256,'size_bytes',a.size_bytes) END AS archive
+    FROM launcher_runs r JOIN runs e ON e.uid = r.run_uid
+    LEFT JOIN source_archives a ON a.sha256=r.source_archive_sha256"""
 _SESSIONS = """SELECT w.*, COALESCE(m.pool, m.ondemand) AS supply
     FROM sessions w JOIN machines m ON m.name = w.machine"""
 _MACHINES = """SELECT m.name, m.pool, m.ondemand, m.kind, m.cost_usd, m.expires_at,
@@ -751,7 +752,6 @@ class PostgresLauncherStore(LauncherStore):
             raise RuntimeError("on-demand has no provider")
         longest = longest_grant(self.storage(demand.storage or account.storage))
         startup = demand.startup_reserve(RentalTerms.for_provider(account.kind).startup_seconds)
-        runs = []
         for run in order.runs:
             if run.resume:
                 raise ValueError("hosted admission requires new runs")
@@ -760,11 +760,7 @@ class PostgresLauncherStore(LauncherStore):
             if run.job.max_attempts >= 2**63:
                 raise ValueError("max_attempts is outside the supported range")
             validate_rental_job(run.job, demand, longest, startup)
-            address = run_address(run.id or uuid4().hex[:12], order.experiment)
-            runs.append(run.model_copy(update={"id": address}))
-        if len({run.id for run in runs}) != len(runs):
-            raise ValueError("a launch cannot request the same run ID twice")
-        return tuple(runs), demand, account
+        return address_runs(order.runs), demand, account
 
     def quote_request(self, order: QuoteRequest, at: datetime) -> ControlQuote:
         runs, demand, account = self._prepare_order(order)
@@ -784,7 +780,7 @@ class PostgresLauncherStore(LauncherStore):
         try:
             quote = Scheduler(self, {}, clock=lambda: at).preview(
                 records,
-                target,
+                limit_usd=ask,
                 offer=Offer.model_validate(offer).priced(account),
                 terms=RentalTerms.for_provider(account.kind),
             )
@@ -801,12 +797,12 @@ class PostgresLauncherStore(LauncherStore):
             offer_observed_at=offer_at,
         )
 
-    def submit_request(self, order: LaunchOrder, clock: Callable[[], datetime]) -> LaunchAdmission:
+    def submit_request(self, order: LaunchOrder) -> LaunchAdmission:
         archive = order.archive()
         with self._db.transaction():
             runs, demand, _ = self._prepare_order(order)
             target = Target(rent=demand.name)
-            now = clock()
+            now = self._clock()
             launch = Launch(
                 id=uuid4().hex,
                 created_at=now,
@@ -815,11 +811,13 @@ class PostgresLauncherStore(LauncherStore):
             )
             ask = sum((request.ask_usd for request in launch.requests), Decimal(0))
             self.claim_launch(
-                launch, clock, lambda requests, at: self._check_spending(order.experiment, ask)
+                launch,
+                self._clock,
+                lambda requests, at: self._check_spending(order.experiment, ask),
             )
-            self.finish_preparation(launch.id, clock)
+            self.finish_preparation(launch.id, self._clock)
             records = tuple(submitted_run(run, target, now, queued=True) for run in runs)
-            self.launch(records, launch=launch.id, clock=clock, source_archive=archive)
+            self.launch(records, launch=launch.id, clock=self._clock, source_archive=archive)
         admitted = []
         for run in records:
             assert run.uid is not None
@@ -1144,10 +1142,11 @@ class PostgresLauncherStore(LauncherStore):
             resuming = {req.run for req in evidence.requests if req.resume_version is not None}
             archive = None if source_archive is None else self._stage_source_archive(source_archive)
             for run in runs:
+                source = archive if run.launch.spec.repo is not None else None
                 if run.id in resuming:
-                    self._resume_run(run, archive)
+                    self._resume_run(run, source)
                 else:
-                    self._insert_run(run, archive)
+                    self._insert_run(run, source)
             self._place(attempts)
             if declaration is not None:
                 self.retain_experiment(declaration)
@@ -1796,20 +1795,7 @@ class PostgresLauncherStore(LauncherStore):
         ).fetchone()
         return None if row is None else bytes(row[0])
 
-    def source_archive(self, run: str) -> SourceArchive:
-        return self._require(
-            self._record(
-                SourceArchive,
-                """SELECT a.sha256,octet_length(a.body) AS size_bytes
-                   FROM launcher_runs r JOIN source_archives a ON a.sha256=r.source_archive_sha256
-                   WHERE r.id=%s""",
-                run,
-            ),
-            "staged archive for run",
-            run,
-        )
-
-    def record_source_upload(self, digest: str, storage: Storage, key: str, at: datetime) -> bool:
+    def record_source_upload(self, digest: str, storage: Storage, key: str) -> bool:
         """Retain the receipt only if its destination still names the uploaded location."""
         with self._db.transaction():
             current = self._record(
@@ -1820,7 +1806,7 @@ class PostgresLauncherStore(LauncherStore):
             self._db.execute(
                 """INSERT INTO source_uploads(sha256,storage,key,uploaded_at) VALUES (%s,%s,%s,%s)
                    ON CONFLICT(sha256,storage,key) DO NOTHING""",
-                (digest, storage.name, key, at),
+                (digest, storage.name, key, self._clock()),
             )
             return True
 

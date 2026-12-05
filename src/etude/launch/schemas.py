@@ -15,6 +15,7 @@ from pathlib import Path
 
 from pydantic import Field, field_validator
 
+from etude.cache import Content
 from etude.errors import LauncherError, sanitize
 from etude.launch.logging import LIMIT, TRUNCATED, Console
 from etude.launch.records import Limit, Output, Prepared, RunAttempt, Session
@@ -24,7 +25,6 @@ from etude.launch.usage import Transfer
 from etude.push import AttemptContext, AttemptExit, ConsoleObservation, ServerGrantTarget
 from etude.records import (
     Cause,
-    Digest,
     Outcome,
     RunProgress,
     RunRecord,
@@ -35,13 +35,6 @@ from etude.records import (
 )
 from etude.s3 import Grant
 from etude.spec import Input, Preparation, Record, Runtime, Until, Variable
-
-
-class SourceArchive(Record):
-    """The fingerprint of a commit archive staged in a bucket."""
-
-    sha256: Digest
-    size_bytes: int = Field(ge=0)
 
 
 class Work(Record):
@@ -62,7 +55,7 @@ class Work(Record):
     config: str | None
     repo: str | None
     commit: str | None
-    archive: SourceArchive | None = Field(default=None, exclude_if=lambda archive: archive is None)
+    archive: Content | None = Field(default=None, exclude_if=lambda archive: archive is None)
     run: str  # names the run's folder in storage, shared by all its attempts
     run_uid: RunUid | None = Field(default=None, exclude_if=lambda uid: uid is None)
     # A retry: restore its run's records and out files before starting. When

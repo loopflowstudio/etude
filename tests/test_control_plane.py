@@ -18,6 +18,7 @@ from alembic import command
 from sqlalchemy import create_engine, make_url
 
 from etude.aws import Credentials
+from etude.cache import Content
 from etude.cli import main
 from etude.errors import EtudeError, LauncherError
 from etude.launch.database import launcher_file
@@ -25,8 +26,6 @@ from etude.launch.executor import ProviderService
 from etude.launch.provisioner.machines import Safeguards
 from etude.launch.records import (
     ExperimentCeiling,
-    Launch,
-    LaunchRequest,
     Machine,
     Offer,
     OnDemand,
@@ -48,9 +47,8 @@ from etude.push import (
     ServerSigner,
     operator_request,
 )
-from etude.records import RunRecord, RunSubmission
 from etude.server.billing import billing_hours
-from etude.server.control import PostgresLauncherStore
+from etude.server.control import LaunchOrder, PostgresLauncherStore
 from etude.server.keys import (
     Issuer,
     _insert_issuer,
@@ -216,39 +214,24 @@ def test_postgres_admission_stages_source_and_termination_retains_the_rental(
         assert not worker.record_ondemand_offer(
             demand, Offer.unavailable("stale settings"), now + timedelta(seconds=1)
         )
-        run = RunRecord(
-            id="demo/train@0",
-            uid="source-run",
-            experiment="demo",
-            submission=RunSubmission(
-                spec=Job(command="train", max_hours=3, max_usd=Decimal(3), experiment="demo"),
+        job = Job(command="train", max_hours=3, max_usd=Decimal(3), experiment="demo")
+        archived = job.model_copy(update={"repo": "fixture", "revision": "ab123"})
+        admission = web.submit_request(
+            LaunchOrder(
+                experiment="demo",
                 rent="l4",
-                created_at=now,
-                queued=True,
-                autorun=True,
-            ),
+                runs=(RunRequest(id="train@0", job=archived), RunRequest(id="plain", job=job)),
+                source_archive=b64encode(archive).decode(),
+            )
         )
-        launch = web.claim_launch(
-            Launch(
-                id="admission",
-                created_at=now,
-                requests=(
-                    LaunchRequest(
-                        run=run.id,
-                        fingerprint="fixture",
-                        requested_revision=None,
-                        experiment="demo",
-                    ),
-                ),
-            ),
-            clock,
-            lambda requests, at: None,
-        )
-        web.finish_preparation(launch.id, clock)
-        web.launch((run,), launch=launch.id, clock=clock, source_archive=archive)
-        assert worker.waiting("l4") == (run,)
+        run, plain = admission.runs
+        assert [(item.id, item.launch.archive) for item in worker.waiting("l4")] == [
+            (run.address, Content.of(archive)),
+            (plain.address, None),
+        ]
+        worker.request_cancel(plain.uid, now)
         assert worker.pending_source_archive(digest, storage.name, "source.tar") == archive
-        assert worker.record_source_upload(digest, storage, "source.tar", now)
+        assert worker.record_source_upload(digest, storage, "source.tar")
         assert worker.pending_source_archive(digest, storage.name, "source.tar") is None
         assert worker.pending_source_archive(digest, storage.name, "other.tar") == archive
 
@@ -325,7 +308,7 @@ def test_postgres_admission_stages_source_and_termination_retains_the_rental(
             assert web.rentals(held_only=True) == ()
 
             operator_request(signer, "PUT", storage_route, body=change)
-            assert not worker.record_source_upload(digest, storage, "source.tar", now)
+            assert not worker.record_source_upload(digest, storage, "source.tar")
             assert worker.pending_source_archive(digest, storage.name, "source.tar") == archive
             db.execute(
                 """INSERT INTO billing_hours(rental_machine,hour_start,run,experiment,usd,estimated)

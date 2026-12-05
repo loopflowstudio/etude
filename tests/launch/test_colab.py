@@ -31,7 +31,6 @@ from etude.launch.provisioner.machines import MachineRequest
 from etude.launch.provisioner.providers.colab.api import (
     ColabAPI,
     resolve_template,
-    validate_template,
 )
 from etude.launch.provisioner.providers.colab.http import (
     XSSI_PREFIX,
@@ -264,7 +263,6 @@ def _scheduler(
     service = ProviderService(
         compose,
         stock_image=False,
-        validate=validate_template,
         startup_seconds=ColabMachines.startup_seconds,
     )
     scheduler = Scheduler(store, {"colab": service}, clock=clock)

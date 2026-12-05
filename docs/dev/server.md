@@ -432,9 +432,9 @@ and stdlib deadline guardians. It uses supply placement `locks` and versioned
 `UPDATE ... WHERE id = %s AND version = %s` writes on `launcher_runs`,
 `sessions` and `launcher_attempts`:
 
-- **Source archive staging**: uploads staged archive bytes from
-  `source_archives` to the target bucket before creating rentals, keeping bucket
-  write keys off laptops and out of `etude server run`.
+- **Source archive staging** uploads the archive to the target bucket before
+  renting. Each run that uses the repository carries the archive's SHA256 and
+  byte length through dispatch. Runs sharing it reuse the same upload receipt.
 - **Claim before create**: uncertain create errors leave the session claimed
   and recover via `find(session.id)` on the next pass rather than creating a
   duplicate machine.

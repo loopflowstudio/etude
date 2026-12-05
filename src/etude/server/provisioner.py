@@ -7,6 +7,7 @@ from time import sleep
 
 import psycopg
 
+from etude.errors import LauncherError
 from etude.launch.client import rental_services
 from etude.launch.provisioner.providers.colab.machines import ColabKernels
 from etude.launch.records import OnDemand, Stale
@@ -25,31 +26,34 @@ def _stage(
     store: PostgresLauncherStore,
     supply: OnDemand,
     runs: Sequence[RunRecord],
-    clock: Callable[[], datetime],
 ) -> None:
-    if not any(run.launch.spec.repo is not None for run in runs):
+    # Several runs can share the same immutable archive in this placement.
+    sources: dict[str, str] = {}
+    for run in runs:
+        if run.launch.spec.repo is not None:
+            if run.launch.archive is None:
+                raise LauncherError(f"no staged archive for run named {run.id!r}")
+            sources.setdefault(run.launch.archive.sha256, run.id)
+    if not sources:
         return
     assert supply.storage is not None
     storage = store.storage(supply.storage)
     bucket: Bucket | None = None
-    for run in runs:
-        if run.launch.spec.repo is None:
-            continue
-        archive = store.source_archive(run.id)
-        key = storage.source_key(archive.sha256)
-        body = store.pending_source_archive(archive.sha256, storage.name, key)
+    for digest, run_id in sources.items():
+        key = storage.source_key(digest)
+        body = store.pending_source_archive(digest, storage.name, key)
         if body is None:
             continue
         if bucket is None:
             bucket = open_bucket(
                 storage.bucket, storage.provider, region=storage.region, read=read_secret
             )
-        with attribute(run=run.id, purpose="source"):
+        with attribute(run=run_id, purpose="source"):
             try:
                 bucket.put(key, body, once=True)
             except AlreadyThere:
                 pass  # The immutable object may have arrived before a lost reply.
-        if not store.record_source_upload(archive.sha256, storage, key, clock()):
+        if not store.record_source_upload(digest, storage, key):
             raise Stale(f"storage {storage.name!r} changed during source upload")
 
 
@@ -86,8 +90,7 @@ def run_provisioner(
             rental_services(store, read=read_secret, colab_kernels=kernels),
             clock=clock,
             sign_run=sign_run,
-            stage_sources=lambda supply, runs: _stage(store, supply, runs, clock),
-            source_archive=store.source_archive,
+            stage_sources=lambda supply, runs: _stage(store, supply, runs),
             retain_clients=False,
         )
         billed_at = None

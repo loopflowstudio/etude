@@ -487,9 +487,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
             case "quote":
                 return control.quote_request(QuoteRequest.model_validate_json(data), now)
             case "launch":
-                return control.submit_request(
-                    LaunchOrder.model_validate_json(data), lambda: datetime.now(UTC)
-                )
+                return control.submit_request(LaunchOrder.model_validate_json(data))
         body = json.loads(data)
         if not SAFE_NAME.fullmatch(name) or not isinstance(body, dict):
             raise ValueError("invalid named configuration")

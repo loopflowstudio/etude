@@ -199,7 +199,7 @@ class MachineTemplate(Record):
     _parse_image = field_validator("image", mode="before")(_image)
     data_center: str | None = None  # provider location: data center, country, region or zone
 
-    def refusal(self, provider: ProviderKind) -> str | None:
+    def refusal(self, provider: str) -> str | None:
         """Provider template restrictions that can be checked without credentials."""
         if provider != "colab":
             return None

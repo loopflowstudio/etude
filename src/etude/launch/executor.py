@@ -26,7 +26,6 @@ from etude.launch.records import (
     BootstrapLinks,
     LogStream,
     Machine,
-    MachineTemplate,
     Offer,
     OnDemand,
     Session,
@@ -298,12 +297,11 @@ def local(root: Path) -> Executor:
 
 @dataclass(frozen=True)
 class ProviderService:
-    """Connect to a provider and check its template before opening any connection."""
+    """Connect to machines with the provider's startup and rental rules."""
 
     connect: Callable[[Machine | OnDemand], Execution]
     safeguards: Safeguards = Safeguards()
     stock_image: bool = True
-    validate: Callable[[MachineTemplate], str | None] | None = None
     startup_seconds: int = field(kw_only=True)
 
     def __call__(self, held: Machine | OnDemand) -> Execution:

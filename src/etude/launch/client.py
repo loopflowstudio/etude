@@ -32,7 +32,7 @@ from etude.launch.commands import ProviderKind
 from etude.launch.database import launcher_file, open_home, upgrade
 from etude.launch.executor import Execution, Executor, ProviderService, local
 from etude.launch.provisioner.machines import Machines, OwnedMachine, Safeguards
-from etude.launch.provisioner.providers.colab.api import ColabAPI, validate_template
+from etude.launch.provisioner.providers.colab.api import ColabAPI
 from etude.launch.provisioner.providers.colab.http import load_credentials
 from etude.launch.provisioner.providers.colab.machines import ColabKernels, ColabMachines
 from etude.launch.provisioner.providers.ec2.api import EC2API, location
@@ -117,7 +117,6 @@ class RentalProvider:
     required: tuple[str, ...] = ()
     spot: bool = False
     stock_image: bool = True
-    validate: Callable[[MachineTemplate], str | None] | None = None
 
     def missing(self) -> str | None:
         """The first missing variable needed to choose and rent from this provider."""
@@ -207,7 +206,6 @@ RENTAL_PROVIDERS: dict[ProviderKind, RentalProvider] = {
         ColabMachines.safeguards,
         ColabMachines.startup_seconds,
         stock_image=False,
-        validate=validate_template,
     ),
 }
 
@@ -249,7 +247,6 @@ def rental_services(
             rented,
             service.safeguards,
             stock_image=service.stock_image,
-            validate=service.validate,
             startup_seconds=service.startup_seconds,
         )
 
