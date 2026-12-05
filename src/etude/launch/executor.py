@@ -9,7 +9,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
-from pathlib import Path
 from typing import Protocol
 
 from etude.launch.errors import Refused
@@ -102,10 +101,6 @@ class Execution(Protocol):
         self, session_id: str, attempt: str | None = None, *, producer: str = "job"
     ) -> LogStream: ...
 
-    def fetch(self, session_id: str, attempt: str, name: str, destination: Path) -> Path:
-        """Copy one output into the destination directory and return its path."""
-        ...
-
 
 class Journal(Protocol):
     def add(
@@ -122,7 +117,6 @@ class Journal(Protocol):
     def logs(
         self, session_id: str, attempt: str | None = None, *, producer: str = "job"
     ) -> LogStream: ...
-    def fetch(self, session_id: str, attempt: str, name: str, destination: Path) -> Path: ...
     def started(self, session_id: str) -> bool: ...
     def claimed(self, session_id: str) -> bool:
         """Whether a start reached the machine, even if its worker is not running yet."""
@@ -254,9 +248,6 @@ class Executor:
         self, session_id: str, attempt: str | None = None, *, producer: str = "job"
     ) -> LogStream:
         return self.journal.logs(session_id, attempt, producer=producer)
-
-    def fetch(self, session_id: str, attempt: str, name: str, destination: Path) -> Path:
-        return self.journal.fetch(session_id, attempt, name, destination)
 
 
 @dataclass(frozen=True)

@@ -659,7 +659,8 @@ def test_public_rental_budget_covers_fallback_timer(tmp_path: Path) -> None:
     name = scheduler.rent("5090", hours=0.1, max_usd=Decimal(2))
     rental = store.rental_for(store.rented_session(name))
     assert rental is not None and rental.cap_usd == Decimal("1.52")
-    scheduler.terminate(name)
+    store.request_terminate(name, scheduler.now())
+    scheduler.tick()
     assert market.pod is None
     assert market.counts[f"POST executors/{NODE}/rent"] == 1
 
@@ -795,8 +796,9 @@ def test_lium_executes_and_retains_outputs_before_server_deletion(
         assert released(scheduler, runs[0]).rental_ended
         assert market.pod is None and market.counts[f"POST executors/{NODE}/rent"] == 1
         assert market.counts[f"DELETE pods/{POD}"] == 1 and len(environments) == 1
-        destination = scheduler.fetch(runs[0], "result.txt", tmp_path / "output")
-        assert destination.read_text() == "retained\n"
+        (attempt,) = store.attempts(run=runs[0])
+        key = f"test/{runs[0]}/attempts/{attempt.id}/result.txt"
+        assert storage.objects[key] == b"retained\n"
     finally:
         for run in runs:
             scheduler.cancel(run)
@@ -996,7 +998,8 @@ def test_unreadable_created_pod_is_recorded_and_deleted_by_identity(
     show_machines(scheduler.machine_statuses(ended=False))
     assert "starting" in capsys.readouterr().out
     if terminate:
-        assert scheduler.terminate(name).deleted_at is not None
+        store.request_terminate(name, clock[0])
+        scheduler.tick()
     else:
         clock[0] += timedelta(seconds=11)
         scheduler.tick()
@@ -1102,17 +1105,14 @@ def test_lost_create_with_no_pod_settles_rental_after_provider_timer(
     scheduler.tick()
     assert store.rented_session(name).refused_at is None
     assert scheduler.rentals()[0].usd > 0
-    with pytest.raises(ProviderUnavailable, match="settles as nothing rented after"):
-        scheduler.terminate(name)
     assert any(
         "settles as nothing rented after" in d.message for d in scheduler.diagnostics(machine=name)
     )
     market.counts.clear()
     clock[0] = settles
     if terminate:
-        scheduler.terminate(name)
-    else:
-        scheduler.tick()
+        store.request_terminate(name, clock[0])
+    scheduler.tick()
     settled = store.rented_session(name)
     assert settled.refused_at == settles and settled.provider_id is None
     assert session.id not in {s.id for s in store.unsettled_sessions()}

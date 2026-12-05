@@ -3415,10 +3415,8 @@ def test_bucket_delivery_finishes_with_view_offline(
             grant.token not in path.read_text()
             for path in [session / "packet.json", *(session / "work").glob("*.json")]
         )
-        assert (
-            account.scheduler.fetch(run, "artifact", tmp_path / "download").read_text()
-            == "canonical\n"
-        )
+        key = f"etude/t/{run}/attempts/{attempt.id}/artifact"
+        assert account.storage.objects[key] == b"canonical\n"
         assert not account.provider.pods
 
     capsys.readouterr()

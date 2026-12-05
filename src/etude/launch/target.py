@@ -29,7 +29,6 @@ class LaunchTarget(Protocol):
 class ConfiguredTarget:
     pool: str | None = None
     rent: str | None = None
-    refresh_quote: bool = True
 
     def limit(self, experiment: str) -> ExperimentLimit | None:
         if self.rent is None and self.pool is not None:
@@ -42,7 +41,7 @@ class ConfiguredTarget:
         return limit
 
     def preview(self, runs: list[RunRequest]) -> Quote:
-        return client.quote(runs, self.pool, rent=self.rent, refresh=self.refresh_quote)
+        return client.quote(runs, self.pool, rent=self.rent)
 
     def delivery_storage(self, *, explicit: bool) -> BucketLocation | None:
         """The target's storage as Etude Server holds it; a pool keeps one for its machines.

@@ -14,7 +14,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import datetime
-from pathlib import Path
 
 from psycopg import Connection
 from psycopg.rows import TupleRow
@@ -180,9 +179,3 @@ class PostgresJournal:
     ) -> LogStream:
         # A joined machine's job streams its console to Etude Server as evidence.
         return snapshot_stream(session_id, attempt, producer, None, False)
-
-    def fetch(self, session_id: str, attempt: str, name: str, destination: Path) -> Path:
-        raise LauncherError(
-            f"output {name!r} is on the joined machine that ran it",
-            fix="read it there, or give the pool a storage",
-        )

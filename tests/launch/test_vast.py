@@ -387,11 +387,9 @@ def test_scheduler_retains_uncertain_acquisition_until_owned_deletion(
     scheduler = _scheduler(store, market, storage, clock)
     clock.advance(60 if action == "terminate" else 3601)
     if action == "terminate":
-        with pytest.raises(ProviderUnavailable, match="awaiting reconciliation"):
-            scheduler.terminate(name)
-    else:
-        scheduler.tick()
-        scheduler.tick()
+        store.request_terminate(name, clock())
+    scheduler.tick()
+    scheduler.tick()
     assert market.counts == {"POST": 1, "PUT": 1, "GET": 4}
     pending = store.rented_session(name)
     assert pending.provider_id is None and pending.refused_at is None and pending.ended_at is None
@@ -404,11 +402,8 @@ def test_scheduler_retains_uncertain_acquisition_until_owned_deletion(
     assert market.counts["PUT"] == 1 and market.counts["DELETE"] == 0
 
     market.inventory_visible = True
-    if action == "terminate":
-        scheduler.terminate(name)
-    else:
-        scheduler.tick()  # recover the receipt
-        scheduler.tick()  # enforce the elapsed deadline
+    scheduler.tick()  # recover the receipt
+    scheduler.tick()  # enforce termination or the elapsed deadline
     ended = store.rented_session(name)
     assert ended.id == held.id and ended.provider_id == "12"
     assert ended.ended_at is not None and ended.refused_at is None
@@ -452,7 +447,8 @@ def test_scheduler_releases_confirmed_vast_refusal(tmp_path: Path) -> None:
     market.offers = [OFFER.copy()]
     acquired = scheduler.rent("4090", hours=1)
     assert acquired != refused and store.rented_session(acquired).provider_id == "12"
-    scheduler.terminate(acquired)
+    store.request_terminate(acquired, clock())
+    scheduler.tick()
     assert market.instances == {} and market.counts["PUT"] == market.counts["DELETE"] == 1
 
 
@@ -578,8 +574,9 @@ def test_vast_cohort_uses_the_worker_and_retains_outputs_before_deletion(
         status = released(scheduler, runs[0])
         assert status.rental_ended
         assert market.instances == {} and market.counts["PUT"] == 1
-        destination = scheduler.fetch(runs[0], "result.txt", tmp_path / "outputs")
-        assert destination.read_text() == "retained\n"
+        (attempt,) = store.attempts(run=runs[0])
+        key = f"test/{runs[0]}/attempts/{attempt.id}/result.txt"
+        assert storage.objects[key] == b"retained\n"
         held = store.machine(scheduler.session(scheduler.attempts(runs[0])[0].session).machine)
         assert held.provider == "vast" and held.image == STOCK_IMAGE
     finally:

@@ -30,7 +30,7 @@ from etude.aws import Keys
 from etude.cache import Artifact, Cache, Content, Fetched
 from etude.cli import main
 from etude.deadline import limit_time, remaining
-from etude.errors import LauncherError
+from etude.errors import EtudeError, LauncherError
 from etude.launch import client
 from etude.launch.logging import log_to
 from etude.launch.provisioner.providers import bootstrap
@@ -742,6 +742,10 @@ def test_fetch_reads_the_bucket_on_the_client_and_verifies_outputs(
     b = bench()
     b.scheduler.rent("l4", 1)
     (run,) = submit(b.scheduler, Job(command="true", max_hours=0.25, max_usd=Decimal(1)), rent="l4")
+    for address, expected in ((run, "run_not_started"), ("absent", "run_not_found")):
+        with pytest.raises(EtudeError) as refused:
+            b.store.run_files(b.clock(), address)
+        assert refused.value.code == expected
     b.scheduler.tick()
     attempt = b.scheduler.attempts(run)[0]
     session = attempt.session
@@ -814,7 +818,7 @@ def test_fetch_reads_the_bucket_on_the_client_and_verifies_outputs(
         assert capsys.readouterr().out.strip() == str(target / "checkpoint.pt")
         bucket_requests = http.requests - before_requests
         assert bucket_requests == 6  # three bucket records, three parts
-        assert counting.snapshot().http - bucket_requests == 1
+        assert counting.snapshot() == Counts(http=1 + bucket_requests, database=4)
         parts = [e for e in events if e.purpose == "result"]
         assert sorted(e.range_start or 0 for e in parts) == [0, 16, 32]
         assert sum(e.received_bytes for e in parts) == len(payload)

@@ -308,7 +308,7 @@ def rent(
 def terminate(
     machine: Annotated[str, typer.Argument(help="rented machine to delete")],
 ) -> None:
-    """End a rented machine's window now. Refused while a run is on it."""
+    """Request termination of a rented machine and cancellation of its unfinished runs."""
     _server().terminate(machine)
     machines()
 

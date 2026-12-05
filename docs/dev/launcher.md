@@ -345,8 +345,7 @@ file; neither names a new job or seed. Use `--experiment` for a new variant.
 A launch whose run id is taken in its experiment is refused the same way,
 before renting: ids are never reused and a taken id is never resumed. The
 run's folder is the authority. Its `run.json` is written create-only, so a
-second claimant fails on any computer, including one whose launcher database
-has never seen the run.
+second claimant fails even when submitting from another computer.
 
 Delivery publishes changed `out.json` membership after its files succeed.
 Each entry names a key, SHA256 digest and byte length.
@@ -701,7 +700,7 @@ receipt (`started_at`) makes it `available`; a provider id alone leaves it
 fails, each pass retains a `machine readiness` diagnostic for the session, the
 machine stays `starting`, and it is deleted at its startup deadline or by
 `terminate`. A lost create reply is looked up, never repeated; if the provider
-still has no such machine at the rental's deadline, or when it is terminated, it
+confirms no such machine at or after the rental's deadline, it
 is recorded as never acquired: it costs nothing and no longer counts toward the
 on-demand's machine limit. Lium settles this an hour after the deadline, once
 [its own removal timer](providers.md#a-pod-etude-made-is-always-deletable) has
@@ -965,7 +964,7 @@ A run displayed by `etude status` includes a source line, for example:
 
 `status` defaults to unfinished launched runs. `runs` lists every launched run,
 finished ones included, and replaces `status --all`. Runs started with
-`etude train` are files outside the launcher database. Inspect them with
+`etude train` are stored in the local run directory. Inspect them with
 `etude checkpoints` or export their report with `etude report FILE`.
 Filters combine with AND; `--job` accepts a
 job digest or display name.
@@ -1424,52 +1423,10 @@ one budget across all ranges and the caller's deadline. Python callers can
 set an allowance with `download(Download(...), destination, timeout=..., retries=...)`
 from `etude.launch.storage.download`.
 
-A local HTTP fixture completes two synthetic runs on one kept machine. It
-installs a fixture runtime, retries a denied source download, shares a 2,097,150
-byte source and 1 MiB checkpoint input, publishes two identical 24 MiB
-checkpoints, collects worker journals through scheduler ticks, and fetches each
-result twice through `Scheduler.fetch`. Worker and launcher caches are separate.
-
-| Public result fetches (both runs) | First pair | Warm pair |
-| --- | ---: | ---: |
-| Payload response bytes | 25,165,824 | 0 |
-| Control response bytes | 3,300 | 3,300 |
-| Payload GET requests | 3 | 0 |
-| Control GET requests | 4 | 4 |
-| Verified reused bytes | 25,165,824 | 50,331,648 |
-
-The first pair downloads the shared result once in three ranges. A fresh rental
-still needs every cold input byte. A separate interrupted 12-byte fixture
-observes 6 bytes before failure, then 8 on recovery, reusing the completed
-first 4-byte range.
-
-For the combined workload, the fixture also measures full GETs for the same
-logical input/result reads without reuse. This counterfactual keeps the measured
-control/upload trace fixed; it does not execute an old SDK. Including the one
-failed request, runtime, source/checkpoint inputs, checkpoint uploads and 47
-control requests, the comparison has 59 requests before and 56 after, saves
-78,643,198 response bytes. Control bytes are measured from their
-actual bodies, including journal JSON and multipart framing; they are not assumed
-free. Upload body counts remain supplied bytes, separate from response bytes.
-
-Every fixture GET matches retained usage, replayed worker events count once,
-and run-owned bytes plus deduplicated shared bytes conserve the combined total.
-Reopening the database with no provider bindings returns the same evidence with
-zero provider, SSH, git or artifact calls.
-
-This is a scoped estimate through completed-result retrieval. Two final
-usage-journal uploads cannot include their own completion in the bodies being
-published; their unretained requests remain unknown. Dependency installation,
-tracking/report reads, other HTTP outside observed collection/fetch paths,
-SSH, machine cleanup, rental, persistent storage and private billing are outside
-the projection. Do not add it to a rental total and label it a full experiment
-cost. Tiny objects can cost more in request charges when chunked unusually small;
-include requests as well as bytes when choosing a route.
-
-Adoption requires the SDK revision containing these APIs on both launcher
-and worker; generated archives include the same revision automatically.
-Use a fresh `ETUDE_HOME` for offline integration proof and install the reviewed
-PR commit with `uv add 'etude-sdk @ git+https://github.com/loopflowstudio/etude@COMMIT'`.
+The client fetch fixture counts one HTTP request to Etude Server for the output
+location, three bucket record reads, and three range reads for a cold output.
+Fetching the same output again reads the records and reuses the verified bytes
+from the laptop cache. Laptop transfers leave the server's usage totals unchanged.
 
 Replaced remote training saves are removed by `etude server provisioner` when
 worker grants only permit uploads. Keep `etude server provisioner` running for

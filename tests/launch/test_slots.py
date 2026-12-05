@@ -13,7 +13,7 @@ from etude.launch import client
 from etude.launch.listing import show_quote
 from etude.spec import Job, RunRequest
 from tests.launch.counting import Counting, Counts
-from tests.launch.fake import bench, output_bytes, quote_runs, submit
+from tests.launch.fake import bench, quote_runs, submit
 from tests.served import served
 
 JOB = Job(command="train", max_hours=1, max_usd=Decimal(1))
@@ -293,18 +293,6 @@ def test_a_retry_on_the_same_machine_holds_one_share(tmp_path: Path) -> None:
     # The first run funds 300 seconds alone, then both fund the remaining 900.
     assert b.scheduler.read(first).usd == Decimal("0.125")
     assert b.scheduler.read(peer).usd == Decimal("0.075")
-
-
-def test_each_run_on_a_shared_machine_publishes_its_own_outputs(tmp_path: Path) -> None:
-    b = bench(max_machines=1, slots=2)
-    runs = [submit(b.scheduler, JOB, rent="l4")[0] for _ in range(2)]
-    b.scheduler.tick()
-    b.run(601)
-    for run in runs:
-        (attempt,) = b.scheduler.attempts(run)
-        assert [o.name for o in attempt.outputs] == ["weights.pt"]
-        fetched = b.scheduler.fetch(run, "weights.pt", tmp_path / run)
-        assert fetched.read_bytes() == output_bytes(attempt.id)
 
 
 def test_quote_shows_runs_sharing_one_rental(tmp_path: Path) -> None:

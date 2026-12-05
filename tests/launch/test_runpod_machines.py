@@ -649,8 +649,9 @@ def test_a_run_from_a_commit_runs_in_a_pod_and_continues_in_another(
     verified, said = job_text(c.scheduler.logs(refresh=True, run=second)).split("\n", 1)
     assert verified.startswith("inputs: verified parent-checkpoint.pt (13 bytes, ")
     assert said.splitlines()[-1] == "seed 7 from 3 to 7"
-    copy = c.scheduler.fetch(second, "weights.pt", tmp_path / "out")
-    assert copy.read_text() == "trained to 3\ntrained to 7\n"
+    (attempt,) = c.store.attempts(run=second)
+    key = f"etude/t/{second}/attempts/{attempt.id}/weights.pt"
+    assert c.storage.objects[key] == b"trained to 3\ntrained to 7\n"
     assert c.provider.creates == 2 and c.provider.pods == {}
 
     # The journal retains the rental deadline when a delivery allowance is set.
@@ -978,7 +979,9 @@ def test_a_kept_session_takes_work_through_its_inbox(tmp_path: Path) -> None:
         job_text(c.scheduler.logs(refresh=True, run=second)) == "two\n"
         and len(c.provider.pods) == 1
     )
-    assert c.scheduler.terminate(machine).deleted_at is not None and c.provider.pods == {}
+    c.store.request_terminate(machine, c.scheduler.now())
+    c.scheduler.tick()
+    assert c.store.machine(machine).deleted_at is not None and c.provider.pods == {}
 
 
 def test_the_guardian_deletes_the_pod_at_the_deadline_or_when_the_dollars_run_out() -> None:

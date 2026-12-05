@@ -1176,7 +1176,7 @@ class PostgresLauncherStore(LauncherStore):
         reader = Scheduler(
             self, {}, clock=lambda: at, placement_waits=placement.waits if placement else None
         )
-        observed = reader.observe_runs(request.experiment, request.positions, refresh=False)
+        observed = reader.observe_runs(request.experiment, request.positions)
         return observed.model_copy(
             update={"placement_observed_at": placement.observed_at if placement else None}
         )
@@ -1213,12 +1213,26 @@ class PostgresLauncherStore(LauncherStore):
 
     def run_files(self, at: datetime, run: str) -> RunFiles:
         """Where the run's files are; the reader fetches them with its own bucket keys."""
-        if self._record(RunRecord, f"{_RUNS} WHERE r.id=%s", run) is None:
+        row = self._query(
+            """SELECT r.id AS run, latest.session, latest.machine, latest.attempt,
+                      latest.finished, to_jsonb(st) AS storage
+               FROM launcher_runs r
+               LEFT JOIN LATERAL (
+                   SELECT s.id AS session, s.machine, s.storage, a.id AS attempt,
+                          a.outcome IS NOT NULL AS finished
+                   FROM launcher_attempts a JOIN sessions s ON s.id=a.session
+                   WHERE a.run=r.id AND s.provider_id IS NOT NULL
+                   ORDER BY a.number DESC LIMIT 1
+               ) latest ON true
+               LEFT JOIN storages st ON st.name=latest.storage
+               WHERE r.id=%s""",
+            run,
+        ).fetchone()
+        if row is None:
             raise _missing_managed_run(run)
-        try:
-            return Scheduler(self, {}, clock=lambda: at).files(run)
-        except LauncherError as error:
-            raise EtudeError("run_not_started", 409, detail=str(error)) from error
+        if row["attempt"] is None:
+            raise EtudeError("run_not_started", 409, detail=f"run {run} has not reached a session")
+        return RunFiles.model_validate({**row, "observed_at": at})
 
     def run_logs(
         self,

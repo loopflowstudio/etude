@@ -15,7 +15,6 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from pathlib import Path
 from unittest.mock import patch
 
 import psycopg
@@ -206,10 +205,6 @@ class FakeSession:
         return [(work, self.created_at) for work in self.packet.work] + self.added
 
 
-def output_bytes(attempt: str) -> bytes:
-    return f"weights after {attempt}".encode()
-
-
 class FakeService:
     def __init__(self, clock: Clock, usd_per_hour: str = "0.59", seconds: int = 600) -> None:
         self.calls: Counter[str] = Counter()
@@ -332,13 +327,6 @@ class FakeService:
         raw = f"log of {attempt}\n".encode() if attempt else b"startup\n"
         return snapshot_stream(session_id, attempt, producer, raw, closed)
 
-    def fetch(self, session_id: str, attempt: str, name: str, destination: Path) -> Path:
-        self._call("bucket")
-        destination.mkdir(parents=True, exist_ok=True)
-        copy = destination / name
-        copy.write_bytes(output_bytes(attempt))
-        return copy
-
     def _ended_at(self, session: FakeSession) -> datetime:
         """When the session stopped: killed, out of work, or at its deadline."""
         limit = self._limit(session)
@@ -416,7 +404,7 @@ class FakeService:
                 outputs=(),
                 exit_code=1,
             )
-        data = output_bytes(work.attempt)
+        data = f"weights after {work.attempt}".encode()
         clocks = {} if work.until is None else {work.until.clock: work.until.value}
         output = Output(
             name="weights.pt", sha256=hashlib.sha256(data).hexdigest(), size_bytes=len(data)

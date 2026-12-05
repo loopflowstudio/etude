@@ -152,7 +152,7 @@ def complete(
             scoped = source is None or gpu is not None
             launch_target: ConfiguredTarget | AutomaticRental
             if gpu is None:
-                launch_target = ConfiguredTarget(pool=pool, rent=rent, refresh_quote=False)
+                launch_target = ConfiguredTarget(pool=pool, rent=rent)
                 storage = open_source(source, target=launch_target)
             else:
                 launch_target = AutomaticRental(

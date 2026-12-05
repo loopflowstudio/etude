@@ -1,4 +1,4 @@
-"""Print runs the way every command and the controller lists them."""
+"""Format retained run standings for the CLI."""
 
 from collections.abc import Mapping, Sequence
 from datetime import UTC

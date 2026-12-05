@@ -49,7 +49,6 @@ def test_rented_machine_takes_queued_runs_and_never_replaces_it(tmp_path: Path) 
     assert {a.machine for id in ids for a in b.scheduler.attempts(id)} == {machine}
     assert b.service.creates == 1
     assert b.store.machine(machine).deleted_at is None
-    b.scheduler.terminate(machine)
 
 
 def test_queue_retry_replaces_lost_capacity(tmp_path: Path) -> None:

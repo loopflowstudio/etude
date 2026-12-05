@@ -1,7 +1,6 @@
 """Register Etude's command groups and route commands to their Python operations.
 
-The entry point forwards launcher commands to the selected controller and
-turns expected failures into one line on stderr.
+Remote commands use Etude Server. Expected failures print one line on stderr.
 """
 
 from __future__ import annotations

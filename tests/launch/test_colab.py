@@ -60,6 +60,7 @@ from etude.launch.worker.courier import Courier
 from etude.launch.worker.courier import run as run_courier
 from etude.records import Outcome
 from etude.s3 import GRANT_LIMIT, Bucket
+from etude.server.control import PostgresLauncherStore
 from etude.spec import Job
 from etude.transport import HTTPReply
 from tests.launch.fake import open_store, quote_runs, stage_archives, submit
@@ -779,8 +780,8 @@ def test_colab_scheduler_lifecycle_updates_cap_and_displays_cu_and_usd(
         assert scheduler.machines("colab-l4")[0].deleted_at is not None
         assert colab.counts["POST /tun/m/assign"] == 1
         assert colab.counts[f"POST /tun/m/unassign/{ENDPOINT}"] == 1
-        fetched = scheduler.fetch(run_id, "ok.txt", tmp_path / "fetched")
-        assert fetched.read_text() == "retained\n"
+        key = f"etude/launch/{run_id}/attempts/{attempt.id}/ok.txt"
+        assert storage.objects[key] == b"retained\n"
     finally:
         thread.join(timeout=10)
         assert not thread.is_alive()
@@ -1058,8 +1059,11 @@ def test_colab_manual_rent_respects_max_usd_and_terminate(
     assert machine_name in out and "L4" in out and "CU (" in out
     assert colab.counts["POST /tun/m/assign"] == 1
 
-    ended = scheduler.terminate(machine_name)
-    assert ended.deleted_at is not None
+    store = scheduler._store
+    assert isinstance(store, PostgresLauncherStore)
+    store.request_terminate(machine_name, scheduler.now())
+    scheduler.tick()
+    assert store.machine(machine_name).deleted_at is not None
     assert not colab.assigned
     assert colab.counts[f"POST /tun/m/unassign/{ENDPOINT}"] == 1
 

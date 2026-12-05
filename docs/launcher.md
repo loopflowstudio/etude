@@ -706,9 +706,8 @@ explicitly lists that whole prefix so experiment-folder sources
 Queued work—on both owned pools and cloud rentals—advances while
 `etude server provisioner` runs. `rent NAME --hours H --max-usd D` records a
 kept rental request for the provisioner to acquire. `etude terminate MACHINE`
-records a termination request for an active rental (cancelling its unfinished
-managed runs from `/machines` or requiring an idle rental from the CLI). Both
-affect billing. An idle rental can be terminated while it is still `starting`,
+and the Terminate button on `/machines` both request termination of the rental
+and cancellation of its unfinished managed runs. An idle rental can be terminated while it is still `starting`,
 even if Etude could not read its provider details.
 
 Use `etude wait --experiment NAME --timeout 120` to wait up to two minutes for

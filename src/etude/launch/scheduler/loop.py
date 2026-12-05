@@ -28,7 +28,6 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from pathlib import Path
 from typing import TYPE_CHECKING, get_args
 from uuid import uuid4
 
@@ -78,7 +77,6 @@ from etude.launch.records import (
     RentalTerms,
     RunAttempt,
     RunConsole,
-    RunFiles,
     RunObservation,
     Session,
     Spend,
@@ -414,36 +412,6 @@ class Scheduler:
             self._store.plan(session, (), rented, rental)
             self._tick_supply(supply, self._clock())
             return session.machine
-
-    def terminate(self, machine: str) -> Machine:
-        """Delete a rented machine now; refuse while an allocation is unfinished."""
-        named = self._store.machine(machine)
-        if named.kind != "rented":
-            raise LauncherError(f"machine {machine!r} was added; it cannot be terminated")
-        self.tick()
-        with self._store.lock(named.supply, self._clock) as acquired:
-            if not acquired:
-                raise LauncherError(f"on-demand {named.supply!r} is busy")
-            if self._store.machine_busy(machine):
-                raise LauncherError(f"machine {machine!r} still has a run on it")
-            held = self._store.rented_session(machine)
-            if held.ended_at is None and held.refused_at is None:
-                self._terminate(held)
-            return self._store.machine(machine)
-
-    def _terminate(self, held: Session) -> None:
-        if held.provider_id is None:
-            # Its create reply was lost: delete what the provider holds under its
-            # identity, or record that it holds nothing.
-            provider_id = self._service(held).find(held.id)
-            if provider_id is None:
-                self._store.record_refusal(held, self._clock(), None)
-                return
-            self._store.record_provider_id(held, provider_id)
-            held = self._store.session(held.id)
-        self._end_session(held)
-        if self._store.session(held.id).ended_at is None:
-            raise LauncherError(f"machine {held.machine!r} did not confirm it ended")
 
     def session(self, id: str) -> Session:
         """Internal journal session named in a run attempt."""
@@ -783,15 +751,13 @@ class Scheduler:
         )
 
     def observe_runs(
-        self, experiment: str, positions: Mapping[str, Mapping[str, int]] | None, *, refresh: bool
+        self, experiment: str, positions: Mapping[str, Mapping[str, int]] | None
     ) -> RunObservation:
-        """Tick if requested, then read standings and watched logs in one snapshot.
+        """Read standings and watched logs in one snapshot.
 
         On initial attachment, `None` watches each unfinished run from the start
         of its current submission.
         """
-        if refresh:
-            self.tick()
         with self._store.reading():
             now = self._clock()
             runs = self._standing(experiment, None, now)
@@ -1077,28 +1043,6 @@ class Scheduler:
             )
         return stream
 
-    def fetch(self, run: str, name: str, destination: Path) -> Path:
-        """Copy an attempt output or out member, verified against its recorded fingerprint."""
-        attempt, session = self._latest(run)
-        with (
-            observe(self._store.retain_transfer_json),
-            attribute(session=session.id, machine=session.machine, run=run, attempt=attempt.id),
-        ):
-            return self._service(session).fetch(session.id, attempt.id, name, destination)
-
-    def files(self, run: str) -> RunFiles:
-        """Where the run's latest attempt keeps its files, read from the records alone."""
-        attempt, session = self._latest(run)
-        return RunFiles(
-            observed_at=self._clock(),
-            run=run,
-            session=session.id,
-            attempt=attempt.id,
-            machine=session.machine,
-            finished=attempt.outcome is not None,
-            storage=None if session.storage is None else self._store.storage(session.storage),
-        )
-
     def attempts(self, run: str) -> tuple[RunAttempt, ...]:
         return self._store.attempts(run=run)
 
@@ -1319,16 +1263,14 @@ class Scheduler:
             self._store.check_lock(supply.name)
             self._plan(supply, now)
 
-    def _confirm_ends(self, supply: Supply) -> None:
+    def _confirm_ends(self, supply: OnDemand) -> None:
         """Settle only shutdowns already requested; never place work or decide to end a rental."""
         for session in self._store.finishing_sessions(supply=supply.name):
             if session.terminate_requested_at is not None:
                 continue
             self._store.check_lock(supply.name)
             try:
-                if isinstance(supply, Pool):
-                    self._end_session(session)
-                elif self._service(session).finish(session.id) is not None:
+                if self._service(session).finish(session.id) is not None:
                     self._end_session(session)
             except (OSError, EtudeError, LauncherError, StorageUnavailable):
                 continue  # the existing cleanup path retains uncertainty for a later pass
@@ -2727,13 +2669,6 @@ class Scheduler:
         return prior.model_copy(
             update={"submission": prior.launch.model_copy(update={"resume_after": len(attempts)})}
         )
-
-    def _latest(self, run: str) -> tuple[RunAttempt, Session]:
-        for attempt in reversed(self._store.attempts(run=run)):
-            session = self._store.session(attempt.session)
-            if session.provider_id is not None:
-                return attempt, session
-        raise LauncherError(f"run {run} has not reached a session")
 
     def _admission_budget(
         self, run: RunRecord, now: datetime, *, committed: bool = False

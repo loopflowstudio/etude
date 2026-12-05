@@ -139,7 +139,11 @@ def test_terminate_releases_a_rental_whose_lost_create_left_no_machine(tmp_path:
     machine = b.scheduler.rent("l4", hours=1)
     held = b.store.rented_session(machine).id
     del b.service.sessions[held]  # the provider has no such session
-    ended = b.scheduler.terminate(machine)
+    b.store.request_terminate(machine, b.clock())
+    b.run(1)
+    assert b.store.machine(machine).refused_at is None  # a lost create can still appear
+    b.run(3600)
+    ended = b.store.machine(machine)
     assert ended.refused_at is not None and ended.deleted_at is None
     assert b.scheduler.rentals()[0].usd == 0
     (one,) = submit(b.scheduler, job(), rent="l4")
@@ -721,13 +725,13 @@ def test_a_rental_made_by_hand_takes_several_launches_and_one_setup(tmp_path: Pa
     assert (
         still.rental.machine == machine and still.usd > USD_PER_RUN * 2
     )  # idle time is the rental's
-    ended = b.scheduler.terminate(machine)
-    assert ended.deleted_at is not None
-    b.run(1)
+    b.store.request_terminate(machine, b.clock())
+    b.scheduler.tick()
+    assert b.store.machine(machine).deleted_at is not None
     assert b.scheduler.read(too_long).phase == "setting_up" and b.service.creates == 2
 
 
-def test_a_rented_machine_cannot_be_terminated_under_a_run_and_ends_at_its_deadline(
+def test_a_kept_rental_holds_capacity_until_its_deadline(
     tmp_path: Path,
 ) -> None:
     b = bench(max_machines=1)
@@ -739,8 +743,6 @@ def test_a_rented_machine_cannot_be_terminated_under_a_run_and_ends_at_its_deadl
     (one,) = submit(b.scheduler, job(max_hours=0.2), rent="l4")
     b.scheduler.tick()
     b.run(1)
-    with pytest.raises(LauncherError, match="still has a run"):
-        b.scheduler.terminate(machine)
     with pytest.raises(LauncherError, match="no machine to rent"):
         b.scheduler.rent("l4", hours=1)  # the pool's one machine is held
     b.run(1800)

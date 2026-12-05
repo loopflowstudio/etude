@@ -33,21 +33,14 @@ from etude.launch.schemas import ControlStatus
 from etude.push import ExperimentCapture
 from etude.spec import RunRequest
 
-
-@dataclass(frozen=True)
-class _RentalSetup:
-    account: Provider
-    ondemand: OnDemand
-
-
 _KIND_WIDTH = max(len(kind) for kind in get_args(ProviderKind))
 
 
 @dataclass(frozen=True)
-class Candidate:
+class _Candidate:
     kind: ProviderKind
     gpu: str | None
-    rental: _RentalSetup | None = None
+    ondemand: str
     offer: Offer | None = None
     reason: str | None = None
 
@@ -80,7 +73,7 @@ class AutomaticRental:
         # One snapshot of Etude Server's configuration and cached offers serves the whole command.
         self._overview = client.server().overview()
         self.storage = _storage(source, self._overview.storages)
-        self._bound: _RentalSetup | None = None
+        self._bound: str | None = None
 
     def follow(self, seen: Sequence[Standing]) -> bool:
         """Bind to the latest matching live rental, returning whether one was found."""
@@ -100,7 +93,7 @@ class AutomaticRental:
             if account is None or (self.provider is not None and account.kind != self.provider):
                 continue
             if self._matches(ondemand, account, gpu_for(self.gpu, account.kind)):
-                self._bound = _RentalSetup(account, ondemand)
+                self._bound = name
                 return True
         return False
 
@@ -108,11 +101,7 @@ class AutomaticRental:
         return client.limit(experiment)
 
     def preview(self, runs: list[RunRequest]) -> Quote:
-        if self._bound is not None:
-            return client.quote(runs, rent=self._bound.ondemand.name, refresh=False)
-        chosen = self._choose()
-        assert chosen.rental is not None
-        return client.quote(runs, rent=chosen.rental.ondemand.name, refresh=False)
+        return client.quote(runs, rent=self._bound or self._choose())
 
     def submit(
         self,
@@ -122,10 +111,8 @@ class AutomaticRental:
     ) -> tuple[str, ...]:
         remaining()
         # Etude Server checks the spending limit and signs the grants as it admits them.
-        setup = self._bound or self._choose().rental
-        assert setup is not None
         return client.server().launch(
-            runs, rent=setup.ondemand.name, declaration=declaration, require_ceiling=True
+            runs, rent=self._bound or self._choose(), declaration=declaration, require_ceiling=True
         )
 
     def _matches(self, ondemand: OnDemand, account: Provider, gpu: str | None) -> bool:
@@ -147,7 +134,7 @@ class AutomaticRental:
     def _stem(self, kind: ProviderKind) -> str:
         return f"{kind}-{self.gpu.lower()}" + ("-spot" if self.spot else "")
 
-    def _choose(self) -> Candidate:
+    def _choose(self) -> str:
         candidates = self._stored(self._overview)
         print(f"gpu {self.gpu}", flush=True)
         gpu_width = max(
@@ -158,9 +145,9 @@ class AutomaticRental:
         priced = [(price, row) for row in candidates if (price := row.price) is not None]
         if not priced:
             raise LauncherError(f"no provider can rent {self.gpu} now")
-        return min(priced, key=lambda entry: entry[0])[1]
+        return min(priced, key=lambda entry: entry[0])[1].ondemand
 
-    def _stored(self, overview: ControlStatus) -> tuple[Candidate, ...]:
+    def _stored(self, overview: ControlStatus) -> tuple[_Candidate, ...]:
         """Etude Server's on-demands for this GPU, priced from its provisioner's cached offers."""
         accounts = {item.name: item for item in overview.providers}
         choices = []
@@ -180,8 +167,7 @@ class AutomaticRental:
                 reason = (
                     f"{ondemand.name} has no offer yet; etude server provisioner asks next pass"
                 )
-            setup = _RentalSetup(account, ondemand)
-            choices.append(Candidate(account.kind, gpu, setup, ondemand.offer, reason))
+            choices.append(_Candidate(account.kind, gpu, ondemand.name, ondemand.offer, reason))
         if not choices:
             raise LauncherError(
                 f"Etude Server has no on-demand renting {self.gpu} into {self.storage.uri}",

@@ -419,7 +419,7 @@ rental and settles its open allocations. It preserves final success and failure
 receipts and settles the remaining allocations as cancelled. The cancellation
 request prevents retries. The session's end time comes from dated provider
 confirmation.
-The CLI `etude terminate` requires an idle rental.
+The CLI `etude terminate MACHINE` records the same request.
 
 ## Provisioner and secrets
 
