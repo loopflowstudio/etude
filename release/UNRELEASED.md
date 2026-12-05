@@ -60,6 +60,9 @@ to `ETUDE_SERVER_URL`. Standalone local commands (`check`, `smoke`, `train`,
   --follow` streams the console Etude Server retained and exits after receiving
   the job's final output and settlement. Startup and worker logs stay on the
   host in pools without storage.
+- **Wait for rental cleanup over HTTP.** `etude wait --timeout SECONDS`
+  bounds the wait for runs and pending shutdowns without cancelling work.
+  Attached `etude run` reports why the provisioner left work queued.
 - **Removed dual-controller stack.** `launcher.sqlite`, `etude controller`
   (`show`, `set`, `unset`, `run`, `upgrade`), `etude machine add`,
   `etude push run` / `etude.push_run`, `etude.launch.database`, SSH host

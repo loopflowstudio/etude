@@ -28,7 +28,6 @@ import time
 from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
-from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -273,6 +272,7 @@ class Scheduler:
         sign_run: Callable[[RunRecord], ServerSigner | None] | None = None,
         stage_sources: StageSources | None = None,
         retain_clients: bool = True,
+        placement_waits: Mapping[str, PlacementWait] | None = None,
     ) -> None:
         self._store = store
         self._services = {
@@ -287,7 +287,7 @@ class Scheduler:
             for name, service in services.items()
         }
         self._reached: dict[tuple[str, str, str | None, MachineTemplate | None], Execution] = {}
-        self._trouble: dict[str, PlacementWait] = {}
+        self._trouble = dict(placement_waits or {})
         self._billed_at: datetime | None = None
         self._offers: dict[MachineTemplate, tuple[datetime, Offer]] = {}
         self._provider_quiet: dict[str, tuple[datetime, timedelta]] = {}
@@ -1306,17 +1306,27 @@ class Scheduler:
         return self.read(run)
 
     def standing(
-        self, experiment: str | None = None, *, job: str | None = None
+        self,
+        experiment: str | None = None,
+        *,
+        job: str | None = None,
+        unfinished: bool = False,
     ) -> tuple[Standing, ...]:
         """Read all runs labelled with this experiment."""
-        return self._standing(experiment, job, self._clock())
+        return self._standing(experiment, job, self._clock(), unfinished=unfinished)
 
     def _standing(
-        self, experiment: str | None, job: str | None, now: datetime
+        self,
+        experiment: str | None,
+        job: str | None,
+        now: datetime,
+        *,
+        unfinished: bool = False,
     ) -> tuple[Standing, ...]:
         return tuple(
-            Standing(record=r, status=self._read(r, now))
-            for r in self._store.runs(experiment=experiment, job=job)
+            Standing(record=r, status=status)
+            for r in self._store.runs(experiment=experiment, job=job, unfinished=unfinished)
+            if not (status := self._read(r, now)).done or not unfinished
         )
 
     def observe_runs(
@@ -1394,7 +1404,7 @@ class Scheduler:
                         "machines still finishing: " + ", ".join(s.machine for s in ending)
                     )
                 raise TimeoutError("runs still running: " + ", ".join(runs))
-            delay = pacer.delay(pace_state(active, ending) if every is None else None)
+            delay = pacer.delay(pace_state(active, [s.id for s in ending]))
             if give_up is not None:
                 delay = min(delay, max(0.0, (give_up - self._clock()).total_seconds()))
             self._sleep(remaining(delay) or 0.0)
@@ -1674,9 +1684,9 @@ class Scheduler:
     def attempts(self, run: str) -> tuple[RunAttempt, ...]:
         return self._store.attempts(run=run)
 
-    def read(self, run: str) -> Status:
+    def read(self, run: str | RunRecord) -> Status:
         """A run's state from the records as they are, without looking at any pool."""
-        return self._read(self._store.run(run), self._clock())
+        return self._read(self._store.run(run) if isinstance(run, str) else run, self._clock())
 
     def _read(self, record: RunRecord, now: datetime) -> Status:
         run = record.id
@@ -1993,7 +2003,7 @@ class Scheduler:
         A new machine is given up to its slots of waiting runs at once.
         """
         if isinstance(supply, Pool) and supply.off:
-            self._trouble[supply.name] = PlacementWait("pool is off", blocked=True)
+            self._trouble[supply.name] = PlacementWait(message="pool is off", blocked=True)
             return
         waiting = [r for r in self._store.waiting(supply.name) if not self.read(r.id).done]
         for held, free in self._open_sessions(supply, now):
@@ -2063,7 +2073,7 @@ class Scheduler:
             owned = self._free_owned(supply, now, excluded=tried)
             if owned is None:
                 if tried:
-                    self._trouble[supply.name] = PlacementWait(_NO_CUDA)
+                    self._trouble[supply.name] = PlacementWait(message=_NO_CUDA)
                 return
             fit = _accepted(owned, waiting)
             if not fit:
@@ -2100,7 +2110,7 @@ class Scheduler:
                 else timedelta(seconds=60)
             )
             if now - refused.refused_at < pause:
-                self._trouble[supply.name] = PlacementWait(_refused(refused))
+                self._trouble[supply.name] = PlacementWait(message=_refused(refused))
                 return
         offer = self._rentable(supply, background=True)
         if offer is None:
@@ -2156,7 +2166,7 @@ class Scheduler:
             self._diagnose(
                 "source upload", f"{supply.name}: upload pending", error, supply=supply.name
             )
-            self._trouble[supply.name] = PlacementWait("source upload failed")
+            self._trouble[supply.name] = PlacementWait(message="source upload failed")
             return False
         return True
 
@@ -2203,7 +2213,7 @@ class Scheduler:
             self._trouble.pop(pool.name, None)
             return fallback
         self._trouble[pool.name] = PlacementWait(
-            _refused(blocked, owned=True) if blocked is not None else "no free machine"
+            message=_refused(blocked, owned=True) if blocked is not None else "no free machine"
         )
         return None
 
@@ -2240,7 +2250,7 @@ class Scheduler:
     def _offer_wait(error: Exception) -> PlacementWait:
         name = type(error).__name__
         detail = explain(error).partition("\n")[0].removeprefix(f"{name}: ")
-        return PlacementWait(detail or name)
+        return PlacementWait(message=detail or name)
 
     def _observed_offer(self, ondemand: OnDemand) -> tuple[datetime, Offer]:
         provider = ondemand.template.provider
@@ -2299,8 +2309,8 @@ class Scheduler:
         if problem is not None and problem.message == "at its machine limit":
             ending = [s.machine for s in self._store.finishing_sessions(supply=ondemand.name)]
             if ending:
-                problem = replace(
-                    problem, message=f"{problem.message} (finishing: {', '.join(ending)})"
+                problem = problem.model_copy(
+                    update={"message": f"{problem.message} (finishing: {', '.join(ending)})"}
                 )
         if problem is not None:
             self._trouble[ondemand.name] = problem
@@ -2801,7 +2811,7 @@ class Scheduler:
             attempt=attempt,
         )
         self._trouble[session.supply] = PlacementWait(
-            "waiting for the machine or storage holding a run's folder"
+            message="waiting for the machine or storage holding a run's folder"
         )
 
     def _packet(self, session: Session) -> tuple[Packet, dict[str, ServerGrantTarget]]:

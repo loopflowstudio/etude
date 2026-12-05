@@ -35,7 +35,8 @@ from etude.jobs import (
 )
 from etude.launch import client
 from etude.launch.listing import show_quote
-from etude.launch.records import Standing
+from etude.launch.records import Standing, require_spending_limit
+from etude.launch.rental import AutomaticRental
 from etude.launch.target import LaunchTarget
 from etude.push import ServerSigner, configured_origin, print_server
 from etude.reconciler.declarations import (
@@ -381,6 +382,8 @@ def advance(
                 if decision.launched:
                     decision.state = "would launch" if decision.launched in wave else "would queue"
         else:
+            if isinstance(target, AutomaticRental):
+                require_spending_limit(experiment.name, limit)
             origin = configured_origin()
             captured = (
                 capture_for_submission(

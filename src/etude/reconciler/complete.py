@@ -348,19 +348,23 @@ def _follow(
         if not unfinished and not finishing:
             assert result is not None
             return _finish(definition, result, observed.runs, stream, reattach, report_source)
+        placement_at = observed.placement_observed_at
         observed = _refresh(definition.name, pacer, active, stream.positions())
         next_active = observed.active
         active_ids = {item.record.id for item in active}
         next_ids = {item.record.id for item in next_active}
-        # A tick plans before it confirms deletions. Give queued work a tick
-        # with the slot already free before deciding it cannot move.
+        # A pass plans before it confirms deletions. Require two passes to
+        # see the same blocked work, not two reads of the same pass.
         if (
             next_active
             and not finishing
             and not observed.finishing
+            and placement_at is not None
+            and observed.placement_observed_at is not None
+            and observed.placement_observed_at > placement_at
             and active_ids == next_ids
             and all(item.status.phase == "queued" for item in (*active, *next_active))
-            and all(item.status.blocked for item in next_active)
+            and all(item.status.blocked for item in (*active, *next_active))
         ):
             for item in next_active:
                 run = item.record.id
@@ -435,7 +439,7 @@ def _show_training_retries(
 ) -> None:
     for failure in failures:
         if failure.prior.standing is None:
-            print(f"Resume {failure.prior.address} on the launcher that holds its run record.")
+            print(f"Resume {failure.prior.address} on the Etude Server that holds its run record.")
     if len(failures) == 1:
         (failure,) = failures
         show_resume(reattach, job=failure.job, seed=failure.seed)

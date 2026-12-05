@@ -126,8 +126,9 @@ class AutomaticRental:
         # Etude Server checks the spending limit and signs the grants as it admits them.
         setup = self._bound or self._choose().rental
         assert setup is not None
-        submit = client.queue if queued else client.launch
-        return submit(runs, rent=setup.ondemand.name, declaration=declaration)
+        return client.server().launch(
+            runs, rent=setup.ondemand.name, declaration=declaration, require_ceiling=True
+        )
 
     def _matches(self, ondemand: OnDemand, account: Provider, gpu: str | None) -> bool:
         """Whether the on-demand rents one of this GPU, spot as asked, into this storage.

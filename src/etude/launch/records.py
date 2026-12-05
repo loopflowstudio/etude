@@ -391,8 +391,7 @@ class RentalSupply:
 Supply = Pool | OnDemand
 
 
-@dataclass(frozen=True)
-class PlacementWait:
+class PlacementWait(Record):
     """Why placement did not proceed and whether it needs a change to proceed."""
 
     message: str
@@ -409,16 +408,16 @@ def refusal(
     A machine rented by hand (`manual`) is allowed under a zero machine limit.
     """
     if in_use >= ondemand.max_machines and not (manual and ondemand.max_machines == 0):
-        return PlacementWait("at its machine limit", blocked=ondemand.max_machines == 0)
+        return PlacementWait(message="at its machine limit", blocked=ondemand.max_machines == 0)
     if ondemand.storage is None:
-        return PlacementWait("a rented machine needs a storage", blocked=True)
+        return PlacementWait(message="a rented machine needs a storage", blocked=True)
     if offer is None:
         return None
     if not offer.available:
-        return PlacementWait(offer.reason or "provider reports no available machines")
+        return PlacementWait(message=offer.reason or "provider reports no available machines")
     ceiling = ondemand.max_usd_per_hour
     if ceiling is not None and offer.usd_per_hour is not None and offer.usd_per_hour > ceiling:
-        return PlacementWait("price is above its ceiling", blocked=True)
+        return PlacementWait(message="price is above its ceiling", blocked=True)
     return None
 
 
@@ -1015,6 +1014,7 @@ class RunStandings(Record):
 
     observed_at: datetime
     runs: tuple[Standing, ...]
+    finishing_machines: tuple[str, ...] = ()
 
 
 class RunFiles(Record):
@@ -1038,6 +1038,7 @@ class RunObservation(Record):
 
     runs: tuple[Standing, ...] = ()
     consoles: dict[str, RunConsole] = Field(default_factory=dict)
+    placement_observed_at: datetime | None = None
 
     @property
     def active(self) -> tuple[Standing, ...]:

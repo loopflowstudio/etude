@@ -155,14 +155,20 @@ def wait(
     ] = None,
     experiment: Annotated[str | None, typer.Option(help="select an experiment")] = None,
     job: Annotated[str | None, typer.Option(help="select a job")] = None,
+    timeout: Annotated[float | None, typer.Option(help="total seconds to wait")] = None,
 ) -> None:
-    """Wait until these runs finish."""
+    """Wait for runs to finish and requested machine shutdowns to settle."""
+    from etude.deadline import limit_time
     from etude.launch.client import wait as wait_for
 
-    ids = _selected(runs or [], experiment, job)
-    wait_for(*ids)
-    if ids:
-        _show(ids)
+    with limit_time(timeout):
+        if not runs and experiment is None and job is None:
+            wait_for()
+            return
+        ids = _selected(runs or [], experiment, job)
+        if ids:
+            wait_for(*ids)
+            _show(ids)
 
 
 @app.command()

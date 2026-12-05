@@ -57,6 +57,7 @@ from etude.records import BUILT_IN_NAMES, RunOutcome, RunRecord, RunWriter
 from etude.report import Report
 from etude.run import DeclarationCache, LocatedRun, RunListing
 from etude.server.control import (
+    PLACEMENT_WAITS_SQL,
     RETRY_CAUSES,
     RUN_PLACEMENT_COLUMNS,
     RUN_PLACEMENT_JOIN,
@@ -1299,7 +1300,9 @@ class Snapshot:
                            {facts},{parent} AS parent,
                            {attempt} AS attempt,{marks} AS checkpoints,e.experiment,e.kind,{files} AS files,
                            (e.accepted_rev>0 OR e.latest_attempt_number>0) AS has_evidence,
-                           {RUN_PLACEMENT_COLUMNS}, demand.wait AS placement_wait,
+                           {RUN_PLACEMENT_COLUMNS},
+                           nullif(concat_ws('; ', waits.snapshot -> 'waits' -> r.pool ->> 'message',
+                                                  waits.snapshot -> 'waits' -> r.rent ->> 'message'), '') AS placement_wait,
                            CASE WHEN a.outcome='failed' THEN (
                                SELECT body ->> 'message' FROM diagnostics
                                WHERE body ->> 'attempt'=a.id AND body ->> 'operation'='dispatch'
@@ -1307,7 +1310,7 @@ class Snapshot:
                            ) END AS dispatch_failure
                     FROM runs e {join} LEFT JOIN attempts ON attempts.run_uid=e.uid
                         AND attempts.number=e.latest_attempt_number {RUN_PLACEMENT_JOIN}
-                        LEFT JOIN ondemands demand ON demand.name=r.rent WHERE e.uid=%s""",
-                (*payload_args, *RETRY_CAUSES, uid),
+                        LEFT JOIN ({PLACEMENT_WAITS_SQL}) waits ON true WHERE e.uid=%s""",
+                (*payload_args, *RETRY_CAUSES, None, uid),
             ).fetchone()
         return RunDetail.model_validate(row) if row is not None else None

@@ -757,12 +757,12 @@ the field name says what it refers to.
 A session on a joined machine has no deadline; every run still enforces its hour
 limit.
 
-`etude wait` polls Etude Server until its runs are done and no rented session
-that ran them has been told to finish without its end confirmed; without names,
-until queued work is finished and no such session remains. Confirming an end
-records the session's `ended_at` and the machine's deletion together and
-collects its final logs, so `etude machines` and `etude logs` are settled when
-`wait` returns. A kept rental (`etude rent`) is never told to finish and does
+`etude wait` polls Etude Server for selected runs and pending shutdowns in one
+snapshot. An idle automatic rental counts as pending even before its finish
+request is recorded. Without names, wait covers all unfinished runs and
+pending shutdowns. `--timeout` bounds polling without asking for cancellation.
+The provisioner confirms session end and machine deletion together and
+collects final logs. A kept rental (`etude rent`) is never told to finish and does
 not hold `wait`. A `wait` that times out names the machines still finishing.
 Started workers execute their delivered work independently; a rented machine
 with an inbox is cleaned up on the next provisioner pass or at its own deadline.

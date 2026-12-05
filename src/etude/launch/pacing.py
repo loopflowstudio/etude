@@ -6,7 +6,7 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from etude.launch.records import Phase, Session, Status
+from etude.launch.records import Phase, Status
 from etude.records import Outcome
 
 _PACE_MIN = 1.0
@@ -42,12 +42,12 @@ class Pacer:
         return self._interval
 
 
-def pace_state(statuses: Sequence[Status], ending: Sequence[Session]) -> _PaceState:
+def pace_state(statuses: Sequence[Status], ending: Sequence[str]) -> _PaceState:
     """Summarize placement and cleanup changes that affect the next poll."""
     return _PaceState(
         runs=tuple(
             (status.run, status.phase, status.outcome, status.attempt, status.machine)
             for status in statuses
         ),
-        finishing=tuple(session.id for session in ending),
+        finishing=tuple(ending),
     )

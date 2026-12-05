@@ -25,6 +25,7 @@ from pathlib import Path
 from urllib.parse import quote as quote_path
 from urllib.parse import urlencode
 
+from etude.deadline import limit_time, remaining
 from etude.errors import LauncherError
 from etude.launch.pacing import Pacer, pace_state
 from etude.launch.records import (
@@ -184,6 +185,7 @@ class ServerClient:
         *,
         rent: str | None = None,
         declaration: ExperimentCapture | None = None,
+        require_ceiling: bool = False,
     ) -> tuple[str, ...]:
         """Freeze the runs' source here and queue them for the provisioner's next pass."""
         frozen = tuple(freeze(run) for run in expand_runs(runs))
@@ -201,6 +203,7 @@ class ServerClient:
             runs=frozen,
             source_archive=archive,
             declaration=declaration,
+            require_ceiling=require_ceiling,
         )
         reply = operator_request(self.signer, "POST", "/api/launch", body=order)
         return tuple(run.address for run in LaunchAdmission.model_validate(reply).runs)
@@ -213,19 +216,25 @@ class ServerClient:
     def wait(
         self, *runs: str, every: float | None = None, timeout: float | None = None
     ) -> list[Status]:
-        """Poll until the named runs, or every unfinished run, are done."""
+        """Poll until the selected runs and their requested machine shutdowns settle."""
         pacer = Pacer(every)
-        give_up = None if timeout is None else time.monotonic() + timeout
-        while True:
-            found = RunStandings.model_validate(self._read("runs", run=runs or None)).runs
-            statuses = [standing.status for standing in found]
-            active = [status for status in statuses if not status.done]
-            if not active:
-                return statuses
-            if give_up is not None and time.monotonic() >= give_up:
-                raise TimeoutError("runs still running: " + ", ".join(s.run for s in active))
-            delay = pacer.delay(pace_state(active, ()))
-            time.sleep(delay if give_up is None else min(delay, give_up - time.monotonic()))
+        # A zero-time check reads once and never waits between snapshots.
+        with limit_time(None if timeout == 0 else timeout):
+            while True:
+                found = RunStandings.model_validate(
+                    self._read("runs", run=runs or None, finishing="1")
+                )
+                statuses = [standing.status for standing in found.runs]
+                active = [status for status in statuses if not status.done]
+                ending = found.finishing_machines
+                if not active and not ending:
+                    return statuses
+                if timeout == 0:
+                    if ending:
+                        raise TimeoutError("machines still finishing: " + ", ".join(ending))
+                    raise TimeoutError("runs still running: " + ", ".join(s.run for s in active))
+                delay = pacer.delay(pace_state(active, ending))
+                time.sleep(remaining(delay) or 0.0)
 
     def limits(self, experiment: str | None = None) -> Limits:
         return Limits.model_validate(self._read("limits", experiment=experiment))

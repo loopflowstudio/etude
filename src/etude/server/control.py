@@ -158,6 +158,7 @@ RUN_PLACEMENT_COLUMNS = f"""CASE WHEN r.id IS NOT NULL THEN
 _DIAGNOSTIC_BODY = "body || jsonb_build_object('last_seen_at',last_seen_at)"
 RETRY_CAUSES = (sorted(RETRYABLE), list(TRY_EXEMPT))
 _PASS_SETTING = "provisioner_last_pass_at"
+_WAITS_SETTING = "provisioner_placement_waits"
 _PENDING = "l.body ->> 'state' IN ('preparing', 'admitting')"
 _EXPIRY = "(l.body ->> 'expires_at')::timestamptz"
 _ACQUIRED = """s.acquired AND m.kind = 'rented' AND w.ended_at IS NULL
@@ -204,6 +205,15 @@ _SPEND = f"""CROSS JOIN LATERAL (
 
 _Name = Annotated[str, Field(pattern=SAFE_NAME.pattern)]
 _PASS_STALE = timedelta(seconds=30)
+PLACEMENT_WAITS_SQL = f"""SELECT value::jsonb AS snapshot FROM launcher_settings
+    WHERE name='{_WAITS_SETTING}'
+    AND (value::jsonb ->> 'observed_at')::timestamptz >= coalesce(%s, statement_timestamp())
+        - interval '{_PASS_STALE.total_seconds()} seconds'"""
+
+
+class _PlacementPass(Record):
+    observed_at: datetime
+    waits: dict[str, PlacementWait]
 
 
 class ProvisionerStatus(Record):
@@ -927,8 +937,11 @@ class PostgresLauncherStore(LauncherStore):
         offer = terms = offer_at = None
         if (demand := prepared.demand) is not None and (account := prepared.account) is not None:
             row = self._db.execute(
-                "SELECT offer,offer_observed_at,wait FROM ondemands WHERE name=%s",
-                (demand.name,),
+                f"""SELECT offer,offer_observed_at,
+                           waits.snapshot -> 'waits' -> ondemands.name ->> 'message'
+                    FROM ondemands LEFT JOIN ({PLACEMENT_WAITS_SQL}) waits ON true
+                    WHERE ondemands.name=%s""",
+                (at, demand.name),
             ).fetchone()
             if row is None:
                 raise RuntimeError("on-demand disappeared while quoting")
@@ -976,7 +989,12 @@ class PostgresLauncherStore(LauncherStore):
                 id=uuid4().hex, created_at=now, target=target, requests=prepared.requests
             )
             try:
-                self.claim_launch(launch, self._clock, check)
+                self.claim_launch(
+                    launch,
+                    self._clock,
+                    check,
+                    require_ceiling=order.experiment if order.require_ceiling else None,
+                )
             except SpendingRefused as error:
                 # Commit the failed admission, so logs can explain a run that never started.
                 return error
@@ -1054,8 +1072,11 @@ class PostgresLauncherStore(LauncherStore):
                 }
             )
             for body, offer, observed, wait in self._db.execute(
-                """SELECT body,offer,offer_observed_at,wait FROM ondemands
-                   ORDER BY created_at,name"""
+                f"""SELECT ondemands.body,offer,offer_observed_at,
+                           waits.snapshot -> 'waits' -> ondemands.name ->> 'message'
+                    FROM ondemands LEFT JOIN ({PLACEMENT_WAITS_SQL}) waits ON true
+                    ORDER BY created_at,ondemands.name""",
+                (at,),
             )
         )
         asked = self.rental_requests(at)
@@ -1085,8 +1106,14 @@ class PostgresLauncherStore(LauncherStore):
 
     def observe(self, at: datetime, request: ObservationRequest) -> RunObservation:
         """Standings and watched consoles as retained; the provisioner advances them."""
-        reader = Scheduler(self, {}, clock=lambda: at)
-        return reader.observe_runs(request.experiment, request.positions, refresh=False)
+        placement = self._placement_pass(at)
+        reader = Scheduler(
+            self, {}, clock=lambda: at, placement_waits=placement.waits if placement else None
+        )
+        observed = reader.observe_runs(request.experiment, request.positions, refresh=False)
+        return observed.model_copy(
+            update={"placement_observed_at": placement.observed_at if placement else None}
+        )
 
     def standings(
         self,
@@ -1096,21 +1123,27 @@ class PostgresLauncherStore(LauncherStore):
         job: str | None = None,
         runs: Sequence[str] = (),
         done: bool = False,
+        finishing: bool = False,
     ) -> RunStandings:
         """Named runs, or an experiment's; finished ones only when named or with `done`."""
-        reader = Scheduler(self, {}, clock=lambda: at)
+        placement = self._placement_pass(at)
+        reader = Scheduler(
+            self, {}, clock=lambda: at, placement_waits=placement.waits if placement else None
+        )
         if runs:
+            named: list[Standing] = []
             for id in runs:
-                if self._record(RunRecord, f"{_RUNS} WHERE r.id=%s", id) is None:
+                record = self._record(RunRecord, f"{_RUNS} WHERE r.id=%s", id)
+                if record is None:
                     raise _missing_managed_run(id)
-            found = tuple(Standing(record=self.run(id), status=reader.read(id)) for id in runs)
+                named.append(Standing(record=record, status=reader.read(record)))
+            found = tuple(named)
         else:
-            found = tuple(
-                standing
-                for standing in reader.standing(experiment, job=job)
-                if done or not standing.status.done
-            )
-        return RunStandings(observed_at=at, runs=found)
+            found = reader.standing(experiment, job=job, unfinished=not done)
+        ending = self.finishing_sessions(runs, include_idle_rentals=True) if finishing else ()
+        return RunStandings(
+            observed_at=at, runs=found, finishing_machines=tuple(s.machine for s in ending)
+        )
 
     def run_files(self, at: datetime, run: str) -> RunFiles:
         """Where the run's files are; the reader fetches them with its own bucket keys."""
@@ -1798,9 +1831,23 @@ class PostgresLauncherStore(LauncherStore):
         return self._records(Session, f"{_SESSIONS} ORDER BY w.seq")
 
     def finishing_sessions(
-        self, runs: Sequence[str] = (), *, supply: str | None = None
+        self,
+        runs: Sequence[str] = (),
+        *,
+        supply: str | None = None,
+        include_idle_rentals: bool = False,
     ) -> tuple[Session, ...]:
-        selection = ["w.finish_requested_at IS NOT NULL", "w.ended_at IS NULL"]
+        finishing = "w.finish_requested_at IS NOT NULL"
+        if include_idle_rentals:
+            # A read can land after the last attempt settles but before the
+            # scheduler records its finish request. Kept rentals stay hired.
+            finishing += """ OR (
+                EXISTS (SELECT FROM rentals WHERE machine=w.machine AND NOT kept)
+                AND NOT EXISTS (
+                    SELECT FROM launcher_attempts a WHERE a.session=w.id AND a.outcome IS NULL
+                )
+            )"""
+        selection = [f"({finishing})", "w.ended_at IS NULL", "w.refused_at IS NULL"]
         args: list[object] = []
         if runs:
             selection.append(
@@ -2188,7 +2235,13 @@ class PostgresLauncherStore(LauncherStore):
 
     def record_provisioner_pass(self, at: datetime, waits: Mapping[str, PlacementWait]) -> None:
         """Publish the heartbeat and replace the waits for the completed pass together."""
-        messages = Jsonb({name: bounded(wait.message) for name, wait in waits.items()})
+        retained = _PlacementPass(
+            observed_at=at,
+            waits={
+                name: wait.model_copy(update={"message": bounded(wait.message)})
+                for name, wait in waits.items()
+            },
+        )
         with self._db.transaction():
             saved = self._db.execute(
                 """INSERT INTO launcher_settings(name,value) VALUES (%s,%s)
@@ -2198,8 +2251,10 @@ class PostgresLauncherStore(LauncherStore):
             )
             if saved.rowcount:
                 self._db.execute(
-                    """UPDATE ondemands SET wait=pass.waits ->> name
-                       FROM (SELECT %s::jsonb AS waits) pass
-                       WHERE wait IS DISTINCT FROM (pass.waits ->> name)""",
-                    (messages,),
+                    """INSERT INTO launcher_settings(name,value) VALUES (%s,%s)
+                       ON CONFLICT(name) DO UPDATE SET value=excluded.value""",
+                    (_WAITS_SETTING, retained.model_dump_json()),
                 )
+
+    def _placement_pass(self, at: datetime) -> _PlacementPass | None:
+        return self._body(_PlacementPass, PLACEMENT_WAITS_SQL, at)

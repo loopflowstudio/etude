@@ -75,7 +75,7 @@ file's own training flags.
   If a seed may still be active, wait for the previous training process to
   exit before running the command.
 - **Stream and advance.** While attached to a launched target, `etude run`
-  polls Etude Server (`GET /api/runs` and `GET /api/logs`), printing status
+  polls Etude Server's run and console snapshot, printing status
   changes (phase, steps or match tally, dollars, machine) and retained job
   output as `ADDRESS | line`. When an attempt ends before its job starts, it
   prints the tail of the bootstrap and worker logs.
@@ -85,8 +85,8 @@ file's own training flags.
   and whenever a run finishes), sends experiment declarations to
   [Etude Server](tracking.md#etude-server), and waits until every
   machine rented for its runs reads `deleted`.
-  After training ends, it waits for deletion before trying to launch a new eval pass. If the
-  pass cannot start, the command exits with the admission error. Queued work
+  After training ends, it waits for deletion before submitting a new eval pass. If the
+  server refuses admission, the command prints the reason and exits. Queued work
   waits for busy targets, rental cleanup and capacity retries while
   `etude server provisioner` runs. If every
   remaining run is blocked by funding or target settings, the command prints
@@ -705,12 +705,12 @@ managed runs from `/machines` or requiring an idle rental from the CLI). Both
 affect billing. An idle rental can be terminated while it is still `starting`,
 even if Etude could not read its provider details.
 
-When `wait` returns, each machine rented for its runs reads `deleted` in
-`etude machines`, its final logs are collected, and the on-demand's `--max` is
-free for the next launch, so `launch; wait; launch; wait` needs nothing in
-between. A machine rented by hand with `etude rent` is kept and does not hold
-`wait`. A launch issued while a machine is still finishing says which one:
-`at its machine limit (finishing: gpu-41840a01c3b1)`; `etude wait` clears it.
+Use `etude wait --experiment NAME --timeout 120` to wait up to two minutes for
+the experiment's runs and machine cleanup. Omit `--timeout` to keep waiting.
+Expiry leaves the runs and rentals untouched. A machine rented by hand with
+`etude rent` is kept and does not hold `wait`. When a rental is still being
+deleted, queued runs can report
+`at its machine limit (finishing: gpu-41840a01c3b1)`.
 `etude server provisioner` polls Postgres every 5 seconds by default
 (`--poll-seconds`), and joined machines poll every 5 seconds while in a pool or
 running attempts, so cancellation and placement settle within roughly 10
@@ -819,5 +819,5 @@ For module ownership and dependencies, use the
 
 For a bounded wait from Python, call `etude.launch.client.wait(timeout=120)`;
 it uses the same 1–10 second backoff by default (`every=None`), or pass a
-positive `every=` in seconds for a fixed polling interval. The CLI `etude wait`
-waits until its selected runs finish and their rented machines are deleted.
+positive `every=` in seconds for a fixed polling interval. The CLI accepts
+`etude wait --timeout SECONDS`.

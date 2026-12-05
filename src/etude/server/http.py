@@ -77,7 +77,7 @@ _MACHINE_NAME = TypeAdapter(MachineName)
 # Each read answers one request from one snapshot; its query names its filters.
 _READS = {
     "/api/status": ("status", frozenset()),
-    "/api/runs": ("runs", frozenset({"experiment", "job", "run", "done"})),
+    "/api/runs": ("runs", frozenset({"experiment", "job", "run", "done", "finishing"})),
     "/api/logs": ("logs", frozenset({"run", "machine"})),
     "/api/outputs": ("outputs", frozenset({"run"})),
     "/api/usage": ("usage", frozenset({"run", "machine"})),
@@ -574,6 +574,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
                     job=_one(query, "job"),
                     runs=tuple(query.get("run", ())),
                     done=_one(query, "done") == "1",
+                    finishing=_one(query, "finishing") == "1",
                 )
             case "logs":
                 return control.run_logs(now, run=_one(query, "run"), machine=_one(query, "machine"))

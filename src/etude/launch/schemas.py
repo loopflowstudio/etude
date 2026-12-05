@@ -517,6 +517,7 @@ class QuoteRequest(Record):
 class LaunchOrder(QuoteRequest):
     source_archive: str | None = Field(default=None, min_length=1, repr=False)
     declaration: ExperimentCapture | None = None
+    require_ceiling: bool = False
 
     @model_validator(mode="after")
     def _declares_the_experiment(self) -> LaunchOrder:
