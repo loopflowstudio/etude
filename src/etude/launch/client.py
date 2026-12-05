@@ -1,11 +1,11 @@
-"""The launcher's calls as plain functions: queue, launch, status, wait and the rest.
+"""The launcher's calls as plain functions: launch, status, wait and the rest.
 
     from decimal import Decimal
 
     from etude.launch.client import launch, wait
     from etude.spec import Job
 
-    job = Job(command="python train.py", max_hours=6, max_usd=Decimal(5))
+    job = Job(command="python train.py", experiment="demo", max_hours=6, max_usd=Decimal(5))
     runs = launch(job.runs(1, 2, 3))
     print(wait(*runs))
 

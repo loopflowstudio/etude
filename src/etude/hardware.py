@@ -57,10 +57,11 @@ def memory_bytes(*, timeout: float | None = None) -> int:
         os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") if sys.platform != "darwin" else 0
     )
     if not physical:
-        # macOS exposes physical memory through sysctl, not SC_PHYS_PAGES.
+        # On macOS, launchd's PATH need not include the system administration tools.
+        sysctl = "/usr/sbin/sysctl" if sys.platform == "darwin" else "sysctl"
         physical = int(
             subprocess.check_output(
-                ["sysctl", "-n", "hw.memsize"],
+                [sysctl, "-n", "hw.memsize"],
                 text=True,
                 stderr=subprocess.DEVNULL,
                 timeout=timeout,
@@ -99,7 +100,7 @@ def detect_accelerator(*, timeout: float | None = None) -> Accelerator | _Unavai
     if sys.platform == "darwin" and platform.machine() == "arm64":
         try:
             chip = subprocess.check_output(
-                ["sysctl", "-n", "machdep.cpu.brand_string"],
+                ["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"],
                 text=True,
                 stderr=subprocess.DEVNULL,
                 timeout=timeout,

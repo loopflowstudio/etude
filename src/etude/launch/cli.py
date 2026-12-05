@@ -78,12 +78,11 @@ def worker(
 def _selected(runs: Sequence[str], experiment: str | None, job: str | None) -> list[str]:
     """Addresses of the named runs, or of the selected ones (finished too with a label)."""
     from etude.identity import run_address
-    from etude.launch.client import standing
 
     if runs:
         return [run_address(name, experiment) for name in runs]
     done = experiment is not None or job is not None
-    return [item.record.id for item in standing(experiment, job=job, done=done)]
+    return [item.record.id for item in _server().standing(experiment, job=job, done=done)]
 
 
 def _show(
@@ -143,10 +142,9 @@ def source(
     ] = None,
 ) -> None:
     """Fetch the exact source a run used from git and check it out."""
-    from etude.launch.client import standing
     from etude.launch.source import checkout
 
-    (found,) = standing(runs=_selected([run], None, None))
+    (found,) = _server().standing(runs=(run,))
     print(checkout(found.record, directory or Path(f"etude-source-{found.record.id}")))
 
 

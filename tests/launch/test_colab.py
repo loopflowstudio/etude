@@ -10,7 +10,6 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Literal
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -788,20 +787,18 @@ def test_colab_scheduler_lifecycle_updates_cap_and_displays_cu_and_usd(
 
 
 @pytest.mark.parametrize(
-    ("submission", "hours", "outcome"),
+    ("lost_reply", "hours", "outcome"),
     [
-        ("launch", 5.0, "over_budget"),
-        ("queue", 5.0, "over_budget"),
-        ("recovered queue", 5.0, "over_budget"),
-        ("queue", 1.0, "out_of_time"),
-        ("launch", None, "over_budget"),
-        ("queue", None, "over_budget"),
+        (False, 5.0, "over_budget"),
+        (True, 5.0, "over_budget"),
+        (False, 1.0, "out_of_time"),
+        (False, None, "over_budget"),
     ],
 )
 def test_colab_records_the_limit_that_ended_the_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    submission: Literal["launch", "queue", "recovered queue"],
+    lost_reply: bool,
     hours: float | None,
     outcome: Outcome,
 ) -> None:
@@ -823,17 +820,14 @@ def test_colab_records_the_limit_that_ended_the_run(
         max_usd=Decimal("0.50"),
         max_attempts=2,
     )
-    if submission == "launch":
-        (run,) = submit(scheduler, job, rent="colab-l4", place=True)
-    else:
-        colab.lost_create_reply = submission == "recovered queue"
-        (run,) = submit(scheduler, job, rent="colab-l4")
-        scheduler.tick()
-        if colab.lost_create_reply:
-            assert not colab.executed
-            colab.lost_create_reply = False
-            scheduler.tick()  # find the assignment whose create reply was lost
-        scheduler.tick()  # deliver the priced work through the inbox
+    colab.lost_create_reply = lost_reply
+    (run,) = submit(scheduler, job, rent="colab-l4")
+    scheduler.tick()
+    if lost_reply:
+        assert not colab.executed
+        colab.lost_create_reply = False
+        scheduler.tick()  # find the assignment whose create reply was lost
+    scheduler.tick()  # deliver the priced work through the inbox
 
     (attempt,) = scheduler.attempts(run)
     (cost,) = scheduler.rentals()

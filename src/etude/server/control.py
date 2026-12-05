@@ -1867,6 +1867,10 @@ class PostgresLauncherStore(LauncherStore):
         if attempt.number > latest:
             # Setup can fail or Web can be down before the worker's first push.
             begin_attempt(self._db, uid, attempt.number, attempt.id)
+        context = describe_attempt(session, Job.model_validate(spec))
+        if session.provider_id is None:
+            # A refused dispatch settles a run without acquiring the planned machine.
+            context = context.model_copy(update={"machine": ""})
         exited = AttemptExit(
             started_at=attempt.started_at,
             finished_at=finished.finished_at,
@@ -1875,7 +1879,7 @@ class PostgresLauncherStore(LauncherStore):
             exit_code=finished.exit_code,
             clocks=finished.clocks,
             tally=finished.tally,
-            context=describe_attempt(session, Job.model_validate(spec)),
+            context=context,
             console=None,
         )
         # Keep the producer's sequence and console cursor for late terminal evidence.
@@ -1896,7 +1900,7 @@ class PostgresLauncherStore(LauncherStore):
                    accepted_rev=accepted_rev+1 WHERE uid=%s""",
                 (
                     "finished" if exited.outcome == "succeeded" else exited.outcome,
-                    session.machine,
+                    exited.context.machine or None,
                     AttemptProgress.of(exited).model_dump_json(),
                     uid,
                 ),

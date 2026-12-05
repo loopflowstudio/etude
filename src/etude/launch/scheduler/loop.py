@@ -1058,6 +1058,7 @@ class Scheduler:
         refused = last is not None and last.cause == CAPACITY_REFUSED
         session = None if last is None else self._store.session(last.session)
         rental = None if session is None else self._store.rental_for(session)
+        not_acquired = session is not None and session.provider_id is None
         delivery_age: float | None = None
         if (
             last is not None
@@ -1083,7 +1084,9 @@ class Scheduler:
             tally=None if last is None else last.tally,
             usd=spend.usd,
             attempts=_tries(attempts),
-            machine=None if last is None or refused else last.machine,
+            machine=None
+            if last is None or refused or (last.outcome is not None and not_acquired)
+            else last.machine,
             hardware=None if session is None or refused else session.hardware,
             rental_ended=None
             if rental is None

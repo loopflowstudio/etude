@@ -322,9 +322,8 @@ etude machine join --token "$(cat srv/jointoken)" --label m4 &   # its own ETUDE
 ```
 
 Put the client's `ETUDE_HOME`, `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` in a
-`cli.sh` ending `exec .venv/bin/etude "$@"`. The join wrapper's PATH must include
-`/usr/sbin`: eval sizing calls `sysctl`, and without it the eval job fails with
-`No such file or directory: 'sysctl'`. Append the getting-started
+`cli.sh` ending `exec .venv/bin/etude "$@"`. Put `uv` on the join wrapper's
+PATH. Append the getting-started
 `training_jobs()` to the prototype and commit; give each scenario its own
 `--experiment NAME`. `etude run experiment.py --pool mini` trains in about 15 s.
 Have `train` print `sorted(k for k in os.environ if k.startswith('ETUDE_SERVER'))`
@@ -575,20 +574,19 @@ after settlement. The machine total includes idle time.
 
 ## Etude: Colab without spending
 
-Quotes, availability and `queue` cost nothing; only a server loop or `wait` assigns a VM.
+Quotes and availability do not assign a VM. A plain `launch` queues work the
+provisioner may place immediately, so use only `--quote` in this check.
 Use the RunPod Doppler wrapper and lab `ETUDE_HOME`, install `etude-sdk[server]`,
 and copy `~/.etude/colab-token.json` into the lab home with `umask 077`. Delete the copy afterwards.
 
 ```sh
 etude provider set colab --kind colab --storage r2          # $0/CU; add --usd-per-unit 0.10 for a priced account
 etude ondemand add colab-l4 --provider colab --gpu L4 --max 1 --max-usd-per-hour 0.30
-etude availability colab-l4 --timeout 30                    # CU balance and other sessions' active assignments
+etude availability colab-l4                                 # latest cached offer
 etude launch experiment.py --rent colab-l4 --quote
-etude queue experiment.py --rent colab-l4 && etude cancel experiment/coin@0
 ```
 
 The account carries other sessions' assignments: never unassign what you did not create.
-After a cancel, the next launch with that experiment label reads `failed`. Use `--experiment NAME` to get a fresh one.
 
 ## Etude: a live Lium check, when a Task authorizes spend
 

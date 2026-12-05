@@ -268,7 +268,8 @@ The host needs Python 3.12, `uv`, and the base `etude-sdk` install.
   run. The scheduler
   skips machines that are `off`, stale (more than 120 seconds without a
   heartbeat), or lack required hardware (for example, `runtime.cuda` requires a
-  CUDA GPU).
+  CUDA GPU). `--label` adds an inventory label. To target a group of machines,
+  put them in their own pool.
 - **Turning a pool or machine off and on.** Use `etude machine off NAME` and
   `etude machine on NAME` (or **Off**/**On** on `/machines`) to stop a joined
   machine from taking new work while active attempts finish. Use
@@ -667,7 +668,7 @@ submitted.
 and submit eval matches as checkpoints arrive.
 
 On commands that can read a bucket, `--source` takes a bucket URI, a stored
-storage name or a path to a runs directory. Names use the selected launcher's
+storage name or a path to a runs directory. Names use Etude Server's
 storage records and keep their configured region. Paths are read where the
 command runs. If the same argument names a stored bucket and an existing
 path, give the bucket URI or an explicit path such as `./results`.
@@ -779,11 +780,10 @@ All remote, pool and rental commands are stateless HTTP calls authenticated with
 (`etude check`, `etude smoke`, `etude train`, `etude eval`, `etude report`,
 `etude guide`) need no server and no database.
 
-When `ETUDE_SERVER_URL` is unset, remote commands fail immediately with a `fix:`
-message giving the exact local embedded-Postgres setup or start commands
-(`etude server upgrade`, `etude server run`, `etude server provisioner`),
-tailored to whether `$ETUDE_HOME/postgres` already exists, or pointing to a
-hosted server URL.
+When `ETUDE_SERVER_URL` is unset, remote commands fail immediately and name the
+URL and key variables to set. To run the server on your laptop, follow the
+[Etude Server setup](tracking.md#etude-server) for embedded Postgres, Web and
+the provisioner.
 
 The server splits its responsibilities across two processes: `etude server run`
 serves HTTP, UI and Postgres reads/writes with zero cloud or bucket credentials;
@@ -808,7 +808,7 @@ upgrade. See [Etude Server](dev/server.md) for deployment and migration details.
 ## Launching from Python
 
 Import `launch`, `status`, `wait`, `logs`, `cancel`, `quote`, `fetch`,
-`usage`, `standing`, `limit`, `limits` and `default` from `etude.launch.client`.
+`usage`, `standing`, `limit` and `limits` from `etude.launch.client`.
 They make the same `OperatorGrant`-signed HTTP calls to `ETUDE_SERVER_URL` as
 the CLI; `limit` and `limits` are read-only, while setting or unsetting limits
 uses `etude limit set`/`unset` or `PUT`/`DELETE /api/limits/{experiment}`.

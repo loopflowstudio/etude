@@ -5,7 +5,7 @@ These notes help existing Etude users upgrade their experiments to the next rele
 ## Thin HTTP client CLI, joined owned-machine dispatch, and Postgres-only control plane
 
 ```sh
-# 1. Start local (or hosted) Etude Server and its headless provisioner
+# 1. Start Etude Server and its provisioner on this machine
 export ETUDE_SERVER_ENCRYPTION_KEY="$(uv run --extra server etude server encryption-key generate)"
 uv run --extra server etude server upgrade
 export ETUDE_SERVER_KEY="$(uv run --extra server etude server key create --owner alice)"
@@ -13,17 +13,21 @@ export ETUDE_SERVER_URL="http://127.0.0.1:8765"
 uv run --extra server etude server run &
 uv run --extra server etude server provisioner &
 
-# 2. Create a pool and enroll an owned machine behind NAT (zero SSH)
+# 2. Create a pool and enroll this machine (zero SSH)
 uv run etude pool add mini --slots 1
 join_token="$(uv run --extra server etude server token create --owner alice --machine mac-mini --pool mini)"
 ETUDE_SERVER_URL="$ETUDE_SERVER_URL" uv run etude machine join --token "$join_token" --label m4 &
 
-# 3. Launch via stateless HTTP CLI and inspect status/logs
+# 3. Launch a committed file that declares training_jobs()
 uv run etude limit set demo --max-usd 1.00
-uv run etude launch examples/prototype.py --experiment demo --pool mini
+uv run etude launch experiment.py --experiment demo --pool mini
 uv run etude wait --experiment demo
 uv run etude machine off mac-mini
 ```
+
+To use a separate owned host, point it at the server's HTTPS address instead
+of localhost. See [Getting started](../docs/getting-started.md#run-on-an-owned-machine-or-rented-gpu)
+for an example declaration.
 
 Remote and pool CLI commands (`launch`, `run --pool/--rent/--gpu`,
 `status`, `runs`, `wait`, `cancel`, `logs`, `machines`, `machine off|on`,
@@ -84,8 +88,8 @@ to `ETUDE_SERVER_URL`. Standalone local commands (`check`, `smoke`, `train`,
   launching, `DirectoryJournal`, and the `etude-sdk[controller]` extra are
   removed. Only base `etude-sdk` and `etude-sdk[server]` (which now includes
   Google Colab's `websockets` dependency) remain. When `ETUDE_SERVER_URL` is
-  unset, remote commands print the exact local embedded-Postgres setup or start
-  commands.
+  unset, remote commands point to `etude server run` and name the URL and key
+  variables to set.
 
 ### Upgrade
 

@@ -18,7 +18,7 @@ from etude.launch.records import Storage as Place
 from etude.launch.schemas import Work
 from etude.launch.storage.bucket import BucketJournal
 from etude.launch.worker.courier import _Folder
-from etude.s3 import AlreadyThere, Bucket, Denied, Grant, open_bucket, post
+from etude.s3 import AlreadyThere, Bucket, BucketProvider, Denied, Grant, open_bucket, post
 from etude.spec import Input
 from etude.storage import S3Storage, store_identity
 from etude.storage_timeout import StorageUnavailable
@@ -488,17 +488,26 @@ def test_a_run_grant_cannot_write_to_another_experiments_same_named_run() -> Non
 
 
 @pytest.mark.parametrize("scheme", ["s3", "r2"])
-def test_input_links_keep_literal_keys_in_unsigned_source_locators(scheme: str) -> None:
+def test_input_links_keep_literal_keys_in_unsigned_source_locators(scheme: BucketProvider) -> None:
     transport = Storage([])
+    region = "us-east-1" if scheme == "s3" else None
     journal = BucketJournal(
         Place(
             name="fixture",
             bucket="examplebucket",
             prefix="etude",
-            provider="s3",
-            region="us-east-1",
+            provider=scheme,
+            region=region,
         ),
-        bucket(transport),
+        Bucket(
+            "examplebucket",
+            region or "auto",
+            KEYS,
+            transport,
+            clock=lambda: WHEN,
+            account="fixture",
+            provider=scheme,
+        ),
     )
     key = "out/model%20weights?#.bin"
     given = Input(

@@ -24,7 +24,9 @@ from etude.storage import DirectoryStorage, S3Storage
 from tests.eval.games import play, play_cards, play_with_evidence
 from tests.eval.per_file import write_per_file
 from tests.eval.playing import play_matches
+from tests.postgres import fresh_database
 from tests.run.storage import MeasuredStorage, MemoryBucket
+from tests.served import operating
 
 DUEL = environment("duel")
 
@@ -210,34 +212,35 @@ def test_a_per_file_run_converts_to_blocks_with_the_same_rows_and_blobs(
     assert old.keys("a/") == old_keys
     # A stored bucket name opens the same region for conversion and deletion.
     monkeypatch.chdir(tmp_path)
-    assert (
-        main(
-            [
-                "storage",
-                "add",
-                "legacy",
-                "--provider",
-                "s3",
-                "--bucket",
-                "fixtures",
-                "--prefix",
-                "legacy",
-                "--region",
-                "us-west-2",
-            ]
+    with operating(fresh_database(), monkeypatch):
+        assert (
+            main(
+                [
+                    "storage",
+                    "add",
+                    "legacy",
+                    "--provider",
+                    "s3",
+                    "--bucket",
+                    "fixtures",
+                    "--prefix",
+                    "legacy",
+                    "--region",
+                    "us-west-2",
+                ]
+            )
+            == 0
         )
-        == 0
-    )
-    monkeypatch.setenv("AWS_REGION", "us-east-1")
-    stores = {("s3://fixtures/legacy", "us-west-2"): old}
-    monkeypatch.setattr(
-        "etude.storage.storage_from_uri", lambda uri, *, region=None: stores[uri, region]
-    )
-    assert main(["convert-eval", "a", "--source", "legacy"]) == 0
-    output = capsys.readouterr().out
-    assert "a: 1 blocks, 6 matches, 12 blobs" in output
-    assert set(old_keys) <= set(old.keys("a/"))
-    assert main(["delete-eval-files", "a", "--source", "legacy"]) == 0
+        monkeypatch.setenv("AWS_REGION", "us-east-1")
+        stores = {("s3://fixtures/legacy", "us-west-2"): old}
+        monkeypatch.setattr(
+            "etude.storage.storage_from_uri", lambda uri, *, region=None: stores[uri, region]
+        )
+        assert main(["convert-eval", "a", "--source", "legacy"]) == 0
+        output = capsys.readouterr().out
+        assert "a: 1 blocks, 6 matches, 12 blobs" in output
+        assert set(old_keys) <= set(old.keys("a/"))
+        assert main(["delete-eval-files", "a", "--source", "legacy"]) == 0
     assert f"a: deleted {len(old_keys) - 3} files" in capsys.readouterr().out
     assert {key.split("/")[1] for key in old.keys("a/")} == {
         "run.json",

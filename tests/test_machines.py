@@ -918,6 +918,13 @@ def test_machine_join_without_a_server_says_how_to_configure_one(
     assert "set ETUDE_SERVER_URL and ETUDE_SERVER_KEY" in capsys.readouterr().err
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="uses the macOS hardware probe")
+def test_join_reports_memory_with_a_minimal_service_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    memory_gb = join._probe_hardware().memory_gb
+    assert memory_gb is not None and memory_gb > 0
+
+
 def test_shared_hardware_probe_reports_cuda_inventory(monkeypatch: pytest.MonkeyPatch) -> None:
     def gpu_output(args: list[str], *, text: bool, stderr: int, timeout: float | None) -> str:
         return "Example GPU, 24576\nExample GPU, 24576\nOther GPU, [N/A]\n"

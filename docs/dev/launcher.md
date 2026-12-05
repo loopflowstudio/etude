@@ -12,7 +12,7 @@ etude server provisioner (sole Scheduler) ───────────┘  
   │                                                     │
   ├──▶ owned pool (OwnedMachine + PostgresJournal)      │
   │      sessions.outbox ──▶ Web ──▶ etude machine join ──▶ etude worker (isolated child)
-  │      sessions.observation ◀── Web ◀── heartbeat ─────────┘
+  │      sessions.report ◀─────── Web ◀── heartbeat ─────────┘
   │
   └──▶ cloud rental (6 providers + BucketJournal)
          bootstrap URL ──▶ guardian + etude worker + courier ──▶ S3/R2 + Web (/api/attempts, /api/files)
@@ -36,7 +36,7 @@ database. A bootstrap worker carries records to the bucket; on RunPod it deletes
 its own pod when delivery finishes, with an independent guardian bounding its
 lifetime. Supplying links for machines Etude did not make is outside this build.
 
-The bucket (or `sessions.outbox`/`sessions.observation` in Postgres for joined
+The bucket (or `sessions.outbox`/`sessions.report` in Postgres for joined
 hosts) carries control messages, and buckets retain results after a rented
 machine is deleted. The scheduler writes work and stop requests to the inbox.
 The worker reads it and uploads logs, progress and outputs, and pushes live

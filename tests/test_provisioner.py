@@ -590,6 +590,8 @@ def test_provisioner_settles_refused_dispatch_without_renting(
         (attempt,) = store.attempts(run="demo/train@0")
         assert attempt.outcome == ("failed" if revoke else "cancelled") and cloud.creates == 0
         assert store.rentals(held_only=True) == ()
+        (standing,) = store.standings(datetime.now(UTC), runs=(attempt.run,)).runs
+        assert standing.status.machine is None
         for path in (run_path, "/experiments/demo"):
             page = _get(origin + path)
             assert f">{attempt.outcome}</span>" in page

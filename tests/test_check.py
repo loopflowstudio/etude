@@ -70,7 +70,10 @@ def test_guide_lists_registered_commands(capsys: pytest.CaptureFixture[str]) -> 
         guide,
     )
     assert set(references) <= set(expected)
-    assert "`etude wait` (wait) Wait until these runs finish." in commands
+    assert any(
+        line.startswith("- `etude wait` (wait)") and "machine shutdowns" in line
+        for line in commands.splitlines()
+    )
 
 
 def test_guide_example_checks_at_first_launch(

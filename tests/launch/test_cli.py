@@ -96,6 +96,21 @@ def run(capsys: pytest.CaptureFixture[str], *argv: str) -> list[str]:
 
 
 @pytest.mark.parametrize(
+    "argv",
+    [
+        ("source", "coin/coin@0"),
+        ("cancel", "--job", "coin"),
+        ("wait", "--experiment", "coin"),
+    ],
+)
+def test_remote_selection_requires_a_server(
+    argv: tuple[str, ...], capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(argv) == 1
+    assert "ETUDE_SERVER_URL is not set" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
     ("reference", "identity"),
     [
         (("coin-seed-0",), "coin-seed-0"),
@@ -137,7 +152,12 @@ def test_a_job_file_launches_runs_and_continues_one_seed_on_its_host(
 
     with served(tmp_path, monkeypatch) as live:
         launched = run(capsys, "launch", str(tmp_path / "job.py"), "--experiment", "capacity")
-        ids = [line.split()[0] for line in launched if "new, queued" in line]
+        # The provisioner can place a run between admission and the CLI's status read.
+        ids = [
+            line.split()[0]
+            for line in launched
+            if line.endswith(("  new, queued", "  new, running"))
+        ]
         assert ids == [f"capacity/{arm}@{seed}" for arm in ("small", "large") for seed in (1, 2)]
 
         # History includes runs even if a quick one finished before the read.
@@ -204,7 +224,7 @@ def eval_jobs(state):
     )
     with served(tmp_path, monkeypatch):
         launched = run(capsys, "launch", str(tmp_path / "ppo.py"))
-        assert "ppo/base@0  new, queued" in launched
+        assert launched[0] in ("ppo/base@0  new, queued", "ppo/base@0  new, running")
         (result,) = wait("ppo/base@0", every=0.05, timeout=30)
         assert result.outcome == "succeeded"
         # What `etude eval ppo.py` reads from a source containing its tracked runs.
@@ -281,7 +301,8 @@ def training_jobs(): return TrainingJob(train=train_command, runtime=RUNTIME, co
         assert main(["default"]) == 1
         assert "needs a pool, an on-demand or both" in capsys.readouterr().err
         identity = "free/base@0"
-        assert f"{identity}  new, queued" in run(capsys, "launch", str(path))
+        launched = run(capsys, "launch", str(path))
+        assert launched[0] in (f"{identity}  new, queued", f"{identity}  new, running")
         (result,) = wait(identity, every=0.05, timeout=30)
         assert result.outcome == "succeeded"
         line = run(capsys, "status", identity)[0]
