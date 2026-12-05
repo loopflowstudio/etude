@@ -15,32 +15,32 @@ import sys
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
-from urllib.parse import parse_qs, quote, unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
 from pydantic import ValidationError
 
+from etude import join as machine_join
 from etude.aws import Keys
-from etude.carriage import restore_set
 from etude.errors import LauncherError
 from etude.jobs import continue_from
-from etude.launch.executor import Execution, Executor, ProviderService, local
+from etude.launch.executor import Executor, ProviderService
 from etude.launch.listing import show_machines, show_runs
 from etude.launch.logging import CLOSED, log_to, write_log
+from etude.launch.provisioner.machines import OwnedMachine
 from etude.launch.provisioner.providers.bootstrap import guard
 from etude.launch.provisioner.providers.runpod.api import RunPodAPI
 from etude.launch.provisioner.providers.runpod.machines import RunPodMachines
 from etude.launch.provisioner.providers.runpod.pod import GuardianAPI
 from etude.launch.records import (
+    BootstrapLinks,
     Image,
-    Machine,
     MachineTemplate,
     OnDemand,
     Pool,
@@ -67,7 +67,10 @@ from etude.launch.worker.courier import Courier
 from etude.launch.worker.courier import run as run_in_pod
 from etude.records import ArtifactRef, Clock
 from etude.s3 import Bucket
+from etude.server import provisioner
 from etude.server.control import PostgresLauncherStore
+from etude.server.journal import PostgresJournal
+from etude.server.keys import configured_encryption_keyring
 from etude.spec import Input, Job, RunRequest, Until
 from etude.storage_timeout import StorageUnavailable
 from etude.train.tracking import TrainingRun as TrackedRun
@@ -75,7 +78,9 @@ from etude.transport import HTTPReply, emit
 from tests.experiments import authored
 from tests.launch.counting import Counting, Counts, job_text
 from tests.launch.fake import Clock as TestClock
-from tests.launch.fake import join, open_store
+from tests.launch.fake import open_store
+from tests.postgres import fresh_database
+from tests.served import join_host, operating
 from tests.train.tracking import open_run
 
 TRAIN = """
@@ -342,11 +347,6 @@ class Cloud:
     store: PostgresLauncherStore
     service: Executor
 
-    def join(self, name: str, *, storage: str | None = None) -> None:
-        """Join an owned machine in a pool of its name, keeping its runs' folders in `storage`."""
-        self.scheduler.add_pool(Pool(name=name, storage=storage))
-        join(self.store, name, name)
-
 
 def cloud(
     tmp_path: Path,
@@ -355,15 +355,12 @@ def cloud(
     gpu: str | None = "NVIDIA L4",
     spot: bool = False,
     r2: bool = False,
-    owned: Executor | None = None,
+    postgres: str | None = None,
 ) -> Cloud:
-    """A RunPod account and its storage: S3, or with `r2` an R2 bucket that has no API token.
-
-    `owned` serves the machines joined to it.
-    """
+    """A RunPod account and its storage: S3, or R2 without an API token."""
     storage = Storage()
     provider = RunPod(storage, tmp_path / "pod")
-    store = open_store()
+    store = open_store(postgres)
     account = Provider(name="runpod", kind="runpod", registry="reg1", storage="west")
     place = (
         Place(name="west", bucket="journals", prefix="etude/t", provider="r2")
@@ -393,12 +390,9 @@ def cloud(
         None,
         BucketJournal(place, bucket),
     )
-    services: dict[str, Callable[[Machine | OnDemand], Execution] | ProviderService] = {
-        "runpod": ProviderService(lambda held: service, startup_seconds=60)
-    }
-    if owned is not None:
-        services["joined"] = lambda held: owned
-    scheduler = Scheduler(store, services)
+    scheduler = Scheduler(
+        store, {"runpod": ProviderService(lambda held: service, startup_seconds=60)}
+    )
     scheduler.add_storage(place)
     scheduler.set_provider(account)
     scheduler.add_ondemand(
@@ -410,6 +404,66 @@ def cloud(
         )
     )
     return Cloud(scheduler, storage, provider, store, service)
+
+
+def joined_bucket(
+    cloud: Cloud,
+    postgres: str,
+    origin: str,
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Scheduler, Storage]:
+    """A joined pool consuming signed dispatch, with the courier's HTTP replaced by two buckets."""
+    east = Storage()
+
+    def send(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
+        storage = east if urlsplit(url).netloc.startswith("other.") else cloud.storage
+        return storage(method, url, body, headers)
+
+    control = PostgresJournal(cloud.store._db, lambda: configured_encryption_keyring(postgres))
+    keys = {"AWS_ACCESS_KEY_ID": "access", "AWS_SECRET_ACCESS_KEY": "secret"}
+
+    def pulse(seconds: float) -> None:
+        time.sleep(seconds)
+        host.heartbeat()
+
+    scheduler = Scheduler(
+        cloud.store,
+        {
+            "runpod": ProviderService(lambda _: cloud.service, startup_seconds=60),
+            "joined": ProviderService(
+                lambda _: Executor(
+                    OwnedMachine(),
+                    control,
+                    provisioner._bucket_journal(cloud.store, "east", read=keys.get, send=send),
+                    control=control,
+                ),
+                startup_seconds=0,
+            ),
+        },
+        sleep=pulse,
+    )
+    scheduler.add_storage(
+        Place(name="east", bucket="other", prefix="etude/e", provider="s3", region="us-east-1")
+    )
+    scheduler.add_pool(Pool(name="mini", storage="east"))
+
+    def start_courier(
+        joined: machine_join._Host, session: Path, packet: Packet, links: BootstrapLinks
+    ) -> None:
+        session.mkdir(parents=True, exist_ok=True)
+        try:
+            (session / "start-claim").touch(exist_ok=False)
+        except FileExistsError:
+            return
+        with log_to(session / "courier.log"):
+            courier_module._serve(
+                links.url, session.parent, send, time.sleep, 0.02, session / "log", ""
+            )
+
+    monkeypatch.setattr(machine_join._Host, "_start_courier", start_courier)
+    host = join_host(postgres, origin, "mini", root)
+    return scheduler, east
 
 
 def until(scheduler: Scheduler, run: str, phase: str) -> Status:
@@ -617,17 +671,12 @@ def test_a_run_from_a_commit_runs_in_a_pod_and_continues_in_another(
     assert {"run.json", "checkpoints/steps-7.json", "checkpoints/steps-7.pt"} <= set(keys)
 
 
-@pytest.mark.parametrize("storage", [None, "east"])
-def test_a_pods_checkpoint_reaches_an_owned_host_without_its_storage_from_the_bucket(
-    tmp_path: Path, storage: str | None
+def test_a_pods_checkpoint_reaches_a_joined_worker_in_another_bucket(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The host keeps records on its own disk, or in a storage other than the pod's.
-    mini = local(tmp_path / "mini" / "sessions")
-    c = cloud(tmp_path, owned=mini)
-    c.scheduler.add_storage(
-        Place(name="east", bucket="other", prefix="etude/e", provider="s3", region="us-east-1")
-    )
-    c.join("mini", storage=storage)
+    postgres = fresh_database()
+    c = cloud(tmp_path, postgres=postgres)
     job = Job(
         experiment="capacity",
         command=f"{sys.executable} train.py",
@@ -639,47 +688,48 @@ def test_a_pods_checkpoint_reaches_an_owned_host_without_its_storage_from_the_bu
     (first,) = c.scheduler.launch(RunRequest(job=job, seed=7), rent="l4")
     assert released(c.scheduler, first).outcome == "succeeded"
     assert c.provider.pods == {}  # nothing holds the parent's folder but the bucket
-
-    # A retry there would be given what a host holding the folder gives.
     folder = f"etude/t/{first}/"
-    copy = tmp_path / "copy"
-    for key, body in c.storage.objects.items():
-        if key.startswith((folder + "checkpoints/", folder + "out/")) or key == folder + "run.json":
-            (copy / key.removeprefix(folder)).parent.mkdir(parents=True, exist_ok=True)
-            (copy / key.removeprefix(folder)).write_bytes(body)
-    # Every launched run has out, carried with its membership even when empty.
     assert folder + "out.json" in c.storage.objects
-    (copy / "out").mkdir(exist_ok=True)
-    assert c.service.held(first) == restore_set(copy)
-
     parent = c.scheduler.record(first)
     source = BucketObjects(c.storage, "journals")
-    for until in ("steps=7", "steps=5"):
-        (run,) = c.scheduler.launch(continue_from(parent, until, source=source), "mini")
-        (status,) = c.scheduler.wait(run, every=0.05, timeout=30)
-        assert (status.outcome, authored(status.clocks)) == ("succeeded", {"steps": int(until[6:])})
-        verified, said = job_text(c.scheduler.logs(refresh=True, run=run)).split("\n", 1)
-        assert verified.startswith("inputs: verified parent-checkpoint.pt (13 bytes, ")
-        assert said.splitlines()[-1] == f"seed 7 from 3 to {until[6:]}"
-    relayed = tmp_path / "mini" / "track" / first / "checkpoints"
-    assert (relayed / "steps-3.pt").read_text() == "trained to 3\n"
-    # The server read the parent's file from storage once, through its cache.
-    reads = [
-        k
-        for m, k in c.storage.asked
-        if m == "GET" and k.startswith(folder + "checkpoints/steps-3.pt")
-    ]
-    assert len(reads) == 1
+    with operating(postgres, monkeypatch) as origin:
+        scheduler, east = joined_bucket(c, postgres, origin, tmp_path / "mini", monkeypatch)
+        for until in ("steps=7", "steps=5"):
+            (run,) = scheduler.launch(continue_from(parent, until, source=source), "mini")
+            (status,) = scheduler.wait(run, every=0.05, timeout=30)
+            assert (status.outcome, authored(status.clocks)) == (
+                "succeeded",
+                {"steps": int(until[6:])},
+            )
+            assert all(a.machine == "mini-host" for a in scheduler.attempts(run))
+            shown = job_text(scheduler.logs(refresh=True, run=run))
+            assert "inputs: verified parent-checkpoint.pt (13 bytes, " in shown
+            assert shown.splitlines()[-1] == f"seed 7 from 3 to {until[6:]}"
+            assert east.objects[f"etude/e/{run}/checkpoints/steps-{until[6:]}.pt"] == (
+                f"trained to 3\ntrained to {until[6:]}\n".encode()
+            )
+
+    # The second courier reused the first verified download. The producer's
+    # folder was never copied wholesale to the destination bucket or host.
+    assert (
+        sum(
+            m == "GET" and key.startswith(folder + "checkpoints/steps-3.pt?")
+            for m, key in c.storage.asked
+        )
+        == 1
+    )
+    assert not any(key.startswith(f"etude/e/{first}/") for key in east.objects)
+    assert not (tmp_path / "mini/track" / first).exists()
 
 
-# Replaced by other bytes of another length, or of the same length.
 @pytest.mark.parametrize("change", [None, b"other bytes\n", b"trained to 9\n"])
 def test_a_checkpoint_gone_or_changed_in_the_bucket_ends_the_attempt_undelivered_without_retrying(
-    tmp_path: Path, change: bytes | None
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: bytes | None,
 ) -> None:
-    mini = local(tmp_path / "mini" / "sessions")  # its own disk, and no storage
-    c = cloud(tmp_path, owned=mini)
-    c.join("mini")
+    postgres = fresh_database()
+    c = cloud(tmp_path, postgres=postgres)
     job = Job(
         experiment="capacity",
         command=f"{sys.executable} train.py",
@@ -691,26 +741,24 @@ def test_a_checkpoint_gone_or_changed_in_the_bucket_ends_the_attempt_undelivered
     )
     (first,) = c.scheduler.launch(RunRequest(job=job, seed=7), rent="l4")
     assert released(c.scheduler, first).outcome == "succeeded"
-    folder = f"etude/t/{first}/"
+    key = f"etude/t/{first}/checkpoints/steps-3.pt"
     child = continue_from(
         c.scheduler.record(first), "steps=5", source=BucketObjects(c.storage, "journals")
     )
     if change is None:
-        del c.storage.objects[folder + "checkpoints/steps-3.pt"]
+        del c.storage.objects[key]
     else:
-        c.storage.objects[folder + "checkpoints/steps-3.pt"] = change
+        c.storage.objects[key] = change
 
-    (run,) = c.scheduler.queue(child, "mini")
-    (status,) = c.scheduler.wait(run, every=0.05, timeout=30)
-    assert (status.outcome, status.cause, status.attempts) == ("lost", "input_undelivered", 1)
-
-    def relayed() -> list[tuple[str, str]]:
-        return [(m, k) for m, k in c.storage.asked if quote(folder, safe="") in k or folder in k]
-
-    asked = relayed()
-    for _ in range(3):
-        c.scheduler.tick()
-    assert relayed() == asked  # nothing waits on the missing file
+    with operating(postgres, monkeypatch) as origin:
+        scheduler, east = joined_bucket(c, postgres, origin, tmp_path / "mini", monkeypatch)
+        (run,) = scheduler.queue(child, "mini")
+        (status,) = scheduler.wait(run, every=0.05, timeout=30)
+        assert (status.outcome, status.cause, status.attempts) == ("lost", "input_undelivered", 1)
+        assert not any(name.startswith(f"etude/e/{run}/checkpoints/") for name in east.objects)
+        for _ in range(3):
+            scheduler.tick()
+    assert sum(m == "GET" and target.startswith(key + "?") for m, target in c.storage.asked) == 1
 
 
 def test_a_lost_create_reply_finds_the_pod_by_name_and_never_asks_twice(tmp_path: Path) -> None:

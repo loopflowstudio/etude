@@ -149,6 +149,22 @@ RENTAL_PROVIDERS: dict[ProviderKind, RentalProvider] = {
 }
 
 
+def _bucket_journal(
+    store: PostgresLauncherStore,
+    name: str,
+    *,
+    read: Callable[[str], str | None],
+    send: Send = send_http,
+) -> BucketJournal:
+    storage = store.storage(name)
+    bucket = open_bucket(
+        storage.bucket, storage.provider, region=storage.region, send=send, read=read
+    )
+    return BucketJournal(
+        storage, bucket, source_journal=partial(_bucket_journal, store, read=read, send=send)
+    )
+
+
 def rental_services(
     store: PostgresLauncherStore,
     *,
@@ -179,7 +195,11 @@ def rental_services(
             return Executor(
                 machines(account, held.template, bucket, storage, send, read),
                 None,
-                BucketJournal(storage, bucket),
+                BucketJournal(
+                    storage,
+                    bucket,
+                    source_journal=partial(_bucket_journal, store, read=read, send=send),
+                ),
             )
 
         return ProviderService(
@@ -274,11 +294,8 @@ def run_provisioner(
             if machine.storage is None:
                 return Executor(OwnedMachine(), joined, joined)
             # Its runs' folders live in its pool's storage: the host runs a courier.
-            storage = store.storage(machine.storage)
-            bucket = open_bucket(
-                storage.bucket, storage.provider, region=storage.region, read=read_secret
-            )
-            return Executor(OwnedMachine(), joined, BucketJournal(storage, bucket), control=joined)
+            journal = _bucket_journal(store, machine.storage, read=read_secret)
+            return Executor(OwnedMachine(), joined, journal, control=joined)
 
         scheduler = Scheduler(
             store,

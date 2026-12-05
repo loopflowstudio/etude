@@ -93,6 +93,8 @@ class Work(Record):
     # another machine behind the same address.
     resumes: bool = False
     here: bool = False
+    # Producer run -> source storage when its files are in another bucket.
+    read_from: dict[str, str] = Field(default_factory=dict, exclude_if=lambda sources: not sources)
     job: str | None = None
     job_name: str | None = None
     experiment: str | None = None

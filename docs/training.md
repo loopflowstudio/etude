@@ -166,7 +166,7 @@ A declaration can use `TrainingJob(start=checkpoint, ...)` or
 under its role name and records lineage on the run. Read staged checkpoints
 with `run.input("start")` or `run.input("teacher")`.
 Declare other files through `Input` on the job, including their SHA256 and byte
-length; an `Input.run` names the producer for relay, while `uri` locates bytes.
+length. `Input.run` names the producer for placement and `uri` locates bytes.
 Do not hardcode another machine's local path.
 
 For a new continuation from an existing launched run:

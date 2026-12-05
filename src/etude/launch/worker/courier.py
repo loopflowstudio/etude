@@ -28,6 +28,7 @@ from typing import IO
 from etude.cache import Cache, Fetched
 from etude.carriage import (
     OUT_PRESENT,
+    STORED,
     Publication,
     RecordedFile,
     checkpoint_file,
@@ -63,9 +64,10 @@ from etude.launch.schemas import (
     attempt_log,
     log_piece,
 )
-from etude.launch.storage.download import Download, StoredContentMismatch, download
+from etude.launch.storage.download import Download, MissingDownload, StoredContentMismatch, download
 from etude.launch.storage.files import append_usage, write
 from etude.launch.worker.attempts import (
+    Undelivered,
     input_path,
     remove_tree,
     reset_outcomes,
@@ -271,14 +273,17 @@ class Courier:
                             )
                     for given in fetch.inputs:
                         with attribute(purpose="input"):
-                            download(
-                                given,
-                                self._home / "inputs" / given.sha256,
-                                send=self._send,
-                                cache=self._cache,
-                                # Inputs stay in the cache for this session's attempts to link.
-                                holder=self._home.name,
-                            )
+                            try:
+                                download(
+                                    given,
+                                    self._home / "inputs" / given.sha256,
+                                    send=self._send,
+                                    cache=self._cache,
+                                    holder=self._home.name,
+                                )
+                            except (MissingDownload, StoredContentMismatch) as error:
+                                # The worker checks every input before running the job.
+                                _diagnose("input verification", error)
             finally:
                 # Recovery evidence is outside the discretionary input allowance.
                 self._carry_usage()
@@ -318,14 +323,15 @@ class Courier:
         records, replace out files, and verify the latest copied checkpoint.
         A run whose latest attempt ran here keeps its folder, which is newer
         than storage, unless the folder is gone. What is restored counts as
-        sent, so it is not uploaded back. Checkpoint names left in storage stay
-        taken (`etude.carriage.taken`).
+        sent when it came from this run's destination bucket. Checkpoint names
+        left in storage stay taken (`etude.carriage.taken`).
         """
         held = {w.run for w in works if w.here and (self._track_root / w.run).is_dir()}
         by_run: dict[str, dict[str, str]] = {}
         # Run addresses may themselves contain slashes; the assigned work owns
         # the boundary, including when compact and nested runs share a prefix.
         runs = sorted({work.run for work in works}, key=len, reverse=True)
+        foreign = {work.run for work in works if work.run in work.read_from}
         for name, url in links.items():
             run = next((run for run in runs if name.startswith(run + "/")), None)
             if run is None:
@@ -337,14 +343,19 @@ class Courier:
             try:
                 with limit_time(_until_deadline()):
                     for run, keys in sorted(by_run.items()):
-                        self._restore(run, keys)
+                        self._restore(run, keys, already_sent=run not in foreign)
             finally:
                 self._carry_usage()
 
-    def _restore(self, run: str, listed: dict[str, str]) -> None:
+    def _restore(self, run: str, listed: dict[str, str], *, already_sent: bool) -> None:
         folder = self._track_root / run
         # Every checkpoint name storage holds stays taken, restored or not.
         note_stored(folder, [checkpoint_file_name(key) for key in listed if checkpoint_file(key)])
+        if STORED in listed:
+            prior = read(listed[STORED], self._send)
+            if prior is None:
+                raise StorageUnavailable("restored checkpoint names are missing")
+            note_stored(folder, prior.decode().splitlines())
         found = recovery(listed, lambda key: read(listed[key], self._send))
         membership, pointers = found.membership, found.pointers
         keys = {key: listed[key] for key in found.keys}
@@ -356,6 +367,7 @@ class Courier:
             target = folder / key
             if (
                 key == MEMBERSHIP
+                or key == STORED
                 or checkpoint_file(key)
                 or target.exists()
                 and not replace_on_restore(key)
@@ -381,14 +393,15 @@ class Courier:
             partial = target.with_name(target.name + ".partial")
             partial.write_bytes(body)
             partial.replace(target)
-            if digest is not None:
+            if already_sent and digest is not None:
                 self._sent[run, key] = pointers[key].decode() if key in pointers else digest
-            else:
+            elif already_sent:
                 self._restored(run, key, target)
         if membership is not None:
             (folder / "out").mkdir(parents=True, exist_ok=True)
             (folder / OUT_PRESENT).touch()
-            self._sent[run, MEMBERSHIP] = membership.model_dump_json()
+            if already_sent:
+                self._sent[run, MEMBERSHIP] = membership.model_dump_json()
         wanted = resume_file(folder)
         if wanted is None or (folder / wanted.key).exists() or wanted.key not in keys:
             return
@@ -398,7 +411,29 @@ class Courier:
                 folder / wanted.key,
                 send=self._send,
             )
-        self._restored(run, wanted.key, folder / wanted.key)
+        if already_sent:
+            self._restored(run, wanted.key, folder / wanted.key)
+
+    def prepare_work(self, work: Work) -> None:
+        """Make initial and moved state durable in this bucket before the attempt claims it."""
+        folder = self._track_root.resolve() / work.run
+        reset_outcomes(folder, work)
+        if work.run in work.read_from:
+            with (
+                observe(self._retain_transfer),
+                attribute(session=self._home.name, run=work.run, attempt=work.attempt),
+            ):
+                try:
+                    self._track(work.run, done=False)
+                    if (folder / STORED).is_file():
+                        with attribute(purpose="checkpoint"):
+                            self._put(folder / STORED, work.run, STORED)
+                finally:
+                    self._carry_usage()
+        try:
+            self.initialize_out(work)
+        except Undelivered:
+            pass  # The worker records the permanent failure without running the job.
 
     def _restored(self, run: str, key: str, path: Path) -> None:
         stat = path.stat()
@@ -446,19 +481,10 @@ class Courier:
             if not target.exists():
                 self._runs.setdefault(entry.work.run, _Folder(entry.access, self._send))
                 try:
-                    restored = False
-                    try:
-                        # One work's files, so its run's usage counts them.
-                        with attribute(run=entry.work.run, attempt=attempt):
-                            self.fetch(entry.fetch)
-                        self.restore(entry.restore, [entry.work])
-                        restored = True
-                    except StoredContentMismatch as error:
-                        # Hand over permanent input failures for the worker to report.
-                        _diagnose("input verification", error, attempt)
-                    reset_outcomes(self._track_root.resolve() / entry.work.run, entry.work)
-                    if restored:
-                        self.initialize_out(entry.work)
+                    with attribute(run=entry.work.run, attempt=attempt):
+                        self.fetch(entry.fetch)
+                    self.restore(entry.restore, [entry.work])
+                    self.prepare_work(entry.work)
                 except (StorageUnavailable, OSError, ValueError) as error:
                     self._inbox = before  # the same inbox still contains un-applied work
                     _diagnose("source fetch", error, attempt)
@@ -863,8 +889,7 @@ def _serve(
                 courier.fetch(bootstrap.fetch)
             courier.restore(bootstrap.restore, packet.work)
             for work in packet.work:
-                reset_outcomes(courier._track_root.resolve() / work.run, work)
-                courier.initialize_out(work)
+                courier.prepare_work(work)
         write_log("source fetch", "completed")
         packet.place(home, bootstrap.server_grants)
         # Persist start intent before user code can run. A lost write reply must not

@@ -56,6 +56,9 @@ to `ETUDE_SERVER_URL`. Standalone local commands (`check`, `smoke`, `train`,
   `etude fetch` asks the server where the latest attempt delivered its files
   and reads and verifies the named file using your laptop's own S3/R2
   credentials (pools without storage report the machine instead).
+- **Restore across buckets.** A joined worker with storage can resume state or
+  fetch verified inputs from a run in another provisioner-managed bucket.
+  Runs with files only on a joined host wait for that host.
 - **Joined job logs without a bucket.** `etude logs --run ADDRESS --job-only
   --follow` streams the console Etude Server retained and exits after receiving
   the job's final output and settlement. Startup and worker logs stay on the

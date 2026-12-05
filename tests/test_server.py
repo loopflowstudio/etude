@@ -60,10 +60,7 @@ from etude.eval.records import (
 from etude.eval.result import Result, Row
 from etude.eval.tournament import StoredRuns, _open_evaluation
 from etude.experiment_declaration import ExperimentDeclaration
-from etude.launch.executor import local as local_executor
 from etude.launch.records import OnDemand
-from etude.launch.records import Storage as Place
-from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import Bootstrap, Delivery, Finished, Inbox, Packet, Work
 from etude.launch.worker.attempts import _attempt, publish_attempt
 from etude.launch.worker.courier import Courier
@@ -125,7 +122,7 @@ from tests.experiments import authored
 from tests.launch.counting import job_text
 from tests.launch.fake import L4, bench
 from tests.launch.test_runpod_machines import Storage as BucketTransport
-from tests.launch.test_runpod_machines import cloud, released, tracked_repository
+from tests.launch.test_runpod_machines import cloud, joined_bucket, released, tracked_repository
 from tests.run.storage import MemoryBucket
 from tests.served import KEY, joined_scheduler, live_server, served
 from tests.test_eval_groups import tournament
@@ -4433,13 +4430,8 @@ def test_a_scheduler_resume_keeps_its_server_address_across_buckets(
     postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     host = tmp_path / "mini"
-    host.mkdir()
-    owned = local_executor(host / "sessions")
-    c = cloud(tmp_path, owned=owned)
-    c.scheduler.add_storage(
-        Place(name="east", bucket="other", prefix="etude/e", provider="s3", region="us-east-1")
-    )
-    c.join("mini", storage="east")
+    monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "client"))
+    c = cloud(tmp_path, postgres=postgres)
     job = Job(
         experiment="capacity",
         command=shlex.join([sys.executable, "train.py"]),
@@ -4452,6 +4444,9 @@ def test_a_scheduler_resume_keeps_its_server_address_across_buckets(
     delayed: list[AttemptGrant] = []
 
     def receive(handler: _ServerHandler) -> None:
+        if handler.path not in {"/api/attempts", "/api/attempts/exit", "/api/files"}:
+            post(handler)
+            return
         token = handler.headers["Authorization"].removeprefix("Bearer ")
         grant = AttemptGrant.verify(token, {KEY.kid: KEY}.get, None)
         if grant.attempt_number == 1 and not replaying:
@@ -4473,12 +4468,15 @@ def test_a_scheduler_resume_keeps_its_server_address_across_buckets(
         prior = RunRecord.model_validate_json(c.storage.objects[key])
         assert prior.uid and prior.uid == c.scheduler.record(address).uid
         with psycopg.connect(postgres) as db:
-            assert db.execute("SELECT uid FROM runs").fetchall() == []
+            assert db.execute("SELECT uid,latest_attempt_number FROM runs").fetchall() == [
+                (prior.uid, 0)
+            ]
+            assert db.execute("SELECT number FROM attempts").fetchall() == []
         (old,) = delayed
         assert (old.attempt_number, old.run_uid) == (1, prior.uid)
 
         extended = job.model_copy(update={"until": Until.parse("steps=7")})
-        scheduler = Scheduler(c.store, {"runpod": lambda _: c.service, "joined": lambda _: owned})
+        scheduler, east = joined_bucket(c, postgres, origin, host, monkeypatch)
         scheduler.launch(RunRequest(id=address, job=extended, seed=7, resume=True), "mini")
         (status,) = scheduler.wait(address, every=0.05, timeout=30)
         assert (status.outcome, authored(status.clocks)) == ("succeeded", {"steps": 7})
@@ -4489,6 +4487,11 @@ def test_a_scheduler_resume_keeps_its_server_address_across_buckets(
         resumed = RunRecord.model_validate_json((root / "run.json").read_bytes())
         assert resumed.uid == prior.uid
         assert (root / "checkpoints/steps-7.pt").read_text() == "trained to 3\ntrained to 7\n"
+        moved = f"etude/e/{address}/"
+        assert east.objects[moved + "checkpoints/steps-3.pt"] == b"trained to 3\n"
+        assert east.objects[moved + "checkpoints/steps-7.pt"] == b"trained to 3\ntrained to 7\n"
+        assert RunRecord.model_validate_json(east.objects[moved + "run.json"]).uid == prior.uid
+        assert sum(m == "GET" and k.startswith(key + "?") for m, k in c.storage.asked) == 1
         replaying = True
         old_token = old.sign(KEY)
         assert _post(origin, old_token, "run.json", c.storage.objects[key]) == 409

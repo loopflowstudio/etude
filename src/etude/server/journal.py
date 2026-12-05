@@ -180,15 +180,6 @@ class PostgresJournal:
     def stage(self, repo: str, commit: str) -> None:
         """Nothing to do ahead: the host fetches each archive by its digest."""
 
-    def held(self, run: str, key: str | None = None) -> dict[str, bytes]:
-        raise LauncherError(
-            f"run {run!r} is kept on a joined machine without storage; it cannot move",
-            fix="give the pool a storage to retry runs on another machine",
-        )
-
-    def hold(self, run: str, files: dict[str, bytes]) -> None:
-        self.held(run)
-
     def logs(
         self, session_id: str, attempt: str | None = None, *, producer: str = "job"
     ) -> LogStream:

@@ -108,10 +108,8 @@ class Input(Record):
     Either an object in the bucket of the machine's storage, or, with `run`, a
     file of that run's folder (`key` relative to it, such as
     `checkpoints/steps-100.pt`). The worker fetches a bucket object through its
-    storage access. A run's file comes from the bucket where the run's folder
-    was carried, else from this machine's folder for that run, relayed by the
-    scheduler from the machine that last ran it. Bytes that do not match are
-    refused before the job starts.
+    storage access. A run's file comes from the producer's bucket or from its
+    folder on the worker. Bytes that do not match are refused before the job starts.
     """
 
     name: str  # where the job finds it: ETUDE_INPUTS_DIR/NAME
@@ -119,8 +117,8 @@ class Input(Record):
     key: str = Field(min_length=1)
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     size_bytes: int = Field(ge=0)
-    run: str | None = None  # the launcher run whose machine can relay the file
-    uri: str | None = None  # unsigned source locator; delivery may relay it elsewhere
+    run: str | None = None  # producer, for finding its bucket or placing on its host
+    uri: str | None = None  # unsigned source locator
 
     @field_validator("name")
     @classmethod

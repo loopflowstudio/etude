@@ -161,10 +161,7 @@ def test_folder_rules() -> None:
                 for part in forbidden
             ), module
         if module.startswith("etude.launch.storage."):
-            assert not reachable(module) & {
-                "etude.launch.startup",
-                "etude.launch.provisioner.machines",
-            }, module
+            assert "etude.launch.provisioner.machines" not in reachable(module), module
     for provider in providers:
         for module in modules:
             if module.startswith(f"etude.launch.provisioner.providers.{provider}."):

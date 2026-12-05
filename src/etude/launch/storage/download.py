@@ -87,6 +87,10 @@ class StoredContentMismatch(StorageUnavailable):
     """Storage holds other bytes than the ones named, by length or SHA256; asking again cannot help."""
 
 
+class MissingDownload(StorageUnavailable):
+    """Storage confirmed the object addressed by a download no longer exists."""
+
+
 class _Link:
     """One presigned link; `retries` is shared by every request through it."""
 
@@ -132,7 +136,7 @@ class _Link:
         reply = self._get(headers)
         found = reply.headers.get("etag")
         stored = (reply.headers.get("content-range") or "").rpartition("/")[2]
-        if reply.status == 206 and stored.isdigit() and int(stored) != size:
+        if reply.status in (206, 416) and stored.isdigit() and int(stored) != size:
             raise StoredContentMismatch(f"storage holds {stored} bytes, not the {size} named")
         if (
             reply.status != 206
@@ -175,6 +179,8 @@ class _Link:
                     self.retries -= 1
         if reply.status == 403:
             raise Denied("download refused (status 403)")
+        if reply.status == 404:
+            raise MissingDownload("download object is missing (status 404)")
         return reply
 
     def reused(self, size_bytes: int, start: int | None, end: int | None) -> None:

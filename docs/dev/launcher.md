@@ -307,9 +307,12 @@ before the job starts, the run's records and its whole `out/` as last
 carried: the save `out/state/current.json` names and every checkpoint
 published under `out/checkpoints/`. A historical run's latest checkpoint stored under
 `checkpoints/` is restored too. A checkpoint recorded
-inside `out/` is restored only while it belongs to that directory. On a
-storage-less owned pool, nothing can carry a run's folder between two joined
-machines, so a retry (or work whose `Input.run` folder lives on a machine) is
+inside `out/` is restored only while it belongs to that directory. When a later
+attempt is placed on a target with a different bucket, the provisioner signs
+exact reads in the source bucket. The courier stores the restored state in the
+destination bucket before claiming the attempt. In a storage-less pool, nothing
+carries a folder between two joined machines, so a retry (or work whose
+`Input.run` folder lives on a machine) is
 placed only on that machine; the placement wait names it. A retry waits until
 its complete restoration is available. Automatic recovery retains the run ID,
 seed and checkpoint ordinals. `etude continue` instead goes further than the
@@ -627,11 +630,11 @@ are verified when delivered. Sources without membership, such as a local
 run, are hashed while creating the continuation. The source is where the
 parent's tracked folder is (its bucket, or a runs directory). Without
 `--source`, it reads this computer's runs directory, else the records on the
-owned host that last ran the parent. The copy comes from the bucket where the
-parent's folder was carried, or, without one, from that host's folder for the
-parent. To an owned host without a bucket the scheduler relays it before the
-run starts, from the parent's bucket or host, and the run waits while neither
-can be read. Tracking is told the parent and where it stood in
+owned host that last ran the parent. A courier can read a declared input from
+the producer's bucket even when the new run uses another bucket. The
+provisioner signs only the object reads needed for the handoff. If the
+producer's files are on a storage-less host, placement waits for that host.
+Tracking is told the parent and where it stood in
 `ETUDE_CONTINUES`, and the child declares that lineage itself. The `continue`
 command retains the parent's pool and on-demand. With a bucket, the courier
 stores the child's initial directory before allowing the job to start, so an

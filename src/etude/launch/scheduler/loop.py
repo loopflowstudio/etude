@@ -34,7 +34,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, get_args
 from uuid import uuid4
 
-from etude.carriage import RecordMismatch
 from etude.deadline import limit_time, remaining
 from etude.errors import EtudeError, LauncherError, explain, sanitize
 from etude.identity import SAFE_NAME, resume_conflicts
@@ -128,7 +127,6 @@ from etude.launch.schemas import (
     describe_attempt,
 )
 from etude.launch.storage.bucket import longest_grant
-from etude.launch.storage.download import StoredContentMismatch
 from etude.launch.usage import Usage
 from etude.push import (
     ExperimentCapture,
@@ -150,10 +148,6 @@ Clock = Callable[[], datetime]
 Reach = Callable[[Machine | OnDemand], Execution]
 # Upload runs' source archives to the named storage before a machine there needs them.
 StageSources = Callable[[str, Sequence[RunRecord]], None]
-# What a run folder's relay raises while its holder cannot give it; the work waits.
-# An input's file that is gone or does not match its record ends the attempt
-# instead, in `_relay`; a retry's restore set waits on either.
-_RELAY_WAITS = (OSError, RecordMismatch, LauncherError, StorageUnavailable)
 # How often a pass may fetch a running job's log.
 _JOB_LOG_SECONDS = 30.0
 # A log read without a supply's `log_seconds`: one stalled bucket must not hold
@@ -227,9 +221,17 @@ def _tries(attempts: Sequence[RunAttempt]) -> int:
 _NO_CUDA = "no free machine with CUDA"
 
 
-def _accepted(machine: Machine, runs: Sequence[RunRecord]) -> list[RunRecord]:
-    """The runs whose jobs this machine can run, in their order."""
-    return [run for run in runs if machine.accepts(run.launch.spec)]
+def _folder_wait(
+    folders: Mapping[str, Machine], machine: str | None, storage: str | None
+) -> str | None:
+    for run, holder in folders.items():
+        if holder.name == machine:
+            continue
+        if holder.storage is None:
+            return f"run {run!r} keeps its files on machine {holder.name!r}"
+        if storage is None:
+            return f"run {run!r} keeps its files in storage {holder.storage!r}; choose a pool with storage"
+    return None
 
 
 def _new_session(id: str, supply: Supply, machine: Machine, now: datetime) -> Session:
@@ -294,7 +296,6 @@ class Scheduler:
         # By attempt: how much of a running job's log was stored when last fetched, and when.
         self._job_logs: dict[str, tuple[int, datetime]] = {}
         self._grants: dict[str, float] = {}  # by storage: a storage never changes once added
-        self._relayed: set[str] = set()  # attempts handed their run's folder by this process
         self._clock = clock
         self._sleep = sleep
         self._sign_run = sign_run
@@ -1183,7 +1184,14 @@ class Scheduler:
             r.id: WaitingRun(run=r, budget=self._admission_budget(r, now, committed=True))
             for r in records
         }
+        folders = {
+            run.id: self._folders(
+                run, self._store.holding_machine(run.id) if run.launch.resume_after else None
+            )
+            for run in records
+        }
         reason = "no free machine"
+        folder_reason: str | None = None
         funding_reason: str | None = None
         if pool is not None and pool.off:
             raise LauncherError(f"pool {pool.name!r} is turned off")
@@ -1194,9 +1202,18 @@ class Scheduler:
             machine: Machine,
             session: Session | None = None,
         ) -> None:
-            nonlocal reason, funding_reason
-            if not (fit := _accepted(machine, [w.run for w in pending.values()])):
+            nonlocal reason, folder_reason, funding_reason
+            hardware = [w.run for w in pending.values() if machine.accepts(w.run.launch.spec)]
+            if not hardware:
                 reason = _NO_CUDA
+                return
+            fit = []
+            for run in hardware:
+                if wait := _folder_wait(folders[run.id], machine.name, machine.storage):
+                    folder_reason = wait
+                else:
+                    fit.append(run)
+            if not fit:
                 return
             rental = self._store.rental_for(session) if session is not None else None
             peers = (
@@ -1268,7 +1285,14 @@ class Scheduler:
 
         if pool is not None:
             place_owned(pool, allow_refused=False)
+        rentable = {}
         if ondemand is not None and pending:
+            for name, candidate in pending.items():
+                if missing := _folder_wait(folders[name], None, ondemand.storage):
+                    folder_reason = missing
+                else:
+                    rentable[name] = candidate
+        if ondemand is not None and rentable:
             if terms is None:
                 provider = self._ondemand_service(ondemand.name)
                 terms = RentalTerms(
@@ -1277,7 +1301,7 @@ class Scheduler:
                 )
             wave = rental_wave(
                 ondemand,
-                pending,
+                rentable,
                 now,
                 startup_reserve=ondemand.startup_reserve(terms.startup_seconds),
                 offer=lambda additional: self._rentable(
@@ -1296,7 +1320,7 @@ class Scheduler:
             place_owned(pool, allow_refused=True)
         if not placements:
             raise LauncherError(
-                f"cannot launch on {label}: {funding_reason or reason}; etude queue would wait"
+                f"cannot launch on {label}: {funding_reason or folder_reason or reason}; etude queue would wait"
             )
         return placements
 
@@ -1784,7 +1808,7 @@ class Scheduler:
                 reason = _refused(session, owned=rental is None)
             else:
                 reason = f"retrying after {last.cause or last.outcome}"
-            if blocked:
+            if any(name in self._trouble for name in targets):
                 reason += f"; {waiting}"
         return seen.model_copy(update={"reason": reason, "blocked": blocked})
 
@@ -2005,13 +2029,40 @@ class Scheduler:
         if isinstance(supply, Pool) and supply.off:
             self._trouble[supply.name] = PlacementWait(message="pool is off", blocked=True)
             return
-        waiting = [r for r in self._store.waiting(supply.name) if not self.read(r.id).done]
+        waiting = []
+        folders = {}
+        for run in self._store.waiting(supply.name):
+            status = self.read(run.id)
+            if not status.done:
+                waiting.append(run)
+                folders[run.id] = self._folders(
+                    run, self._store.holding_machine(run.id) if status.attempts else None
+                )
+
+        def accepted(machine: Machine) -> list[RunRecord]:
+            return [
+                run
+                for run in waiting
+                if (isinstance(supply, OnDemand) or machine.accepts(run.launch.spec))
+                and not _folder_wait(folders[run.id], machine.name, machine.storage)
+            ]
+
+        def folder_wait() -> str | None:
+            return next(
+                (
+                    reason
+                    for run in waiting
+                    if (reason := _folder_wait(folders[run.id], None, supply.storage))
+                ),
+                None,
+            )
+
         for held, free in self._open_sessions(supply, now):
             if not waiting:
                 return
             fit = (
-                _accepted(self._store.machine(held.machine), waiting)
-                if isinstance(supply, Pool)
+                accepted(self._store.machine(held.machine))
+                if isinstance(supply, Pool) or any(folders[run.id] for run in waiting)
                 else waiting
             )
             if not fit:
@@ -2065,17 +2116,24 @@ class Scheduler:
                         attempt=attempt.id,
                     )
         if isinstance(supply, OnDemand):
-            if waiting:
-                self._plan_rentals(supply, waiting, now)
+            rentable = [
+                run for run in waiting if not _folder_wait(folders[run.id], None, supply.storage)
+            ]
+            if rentable:
+                self._plan_rentals(supply, rentable, now)
+            elif reason := folder_wait():
+                self._trouble[supply.name] = PlacementWait(message=reason)
             return
         tried: set[str] = set()
         while waiting:
             owned = self._free_owned(supply, now, excluded=tried)
             if owned is None:
-                if tried:
+                if reason := folder_wait():
+                    self._trouble[supply.name] = PlacementWait(message=reason)
+                elif tried:
                     self._trouble[supply.name] = PlacementWait(message=_NO_CUDA)
                 return
-            fit = _accepted(owned, waiting)
+            fit = accepted(owned)
             if not fit:
                 tried.add(owned.name)
                 continue
@@ -2444,11 +2502,7 @@ class Scheduler:
     ) -> bool:
         """Create a planned session; return whether the host or provider refused it."""
         self._store.check_lock(session.supply)
-        try:
-            packet, grants = self._packet(session)
-        except _RELAY_WAITS as error:
-            self._await_relay(session, error)
-            return False
+        packet, grants = self._packet(session)
         if idle:
             packet = packet.model_copy(update={"kept": True})
         if not packet.work and not packet.kept:
@@ -2605,78 +2659,26 @@ class Scheduler:
             self._diagnose("machine readiness", allocation.readiness, session=session.id)
         return session, rental
 
-    def _relay(self, attempt: RunAttempt, work: Work) -> bool:
-        """Hand an attempt what it needs of runs' folders from the machines that last ran them.
-
-        A later attempt gets its run's records, out and latest
-        checkpoint. Initial directory inputs share one relay of the parent;
-        other run inputs get just their named file. A machine that reads the holder's
-        storage reads them from there; any other is given them from the
-        holder's storage, or else its disk (`Execution.held`). Raises while
-        those cannot be reached, and the attempt waits: nothing is silently
-        left behind. An input whose record or file is gone, or whose bytes do
-        not match its record, ends the attempt `input_undelivered` and returns
-        False: asking again would find the same.
-        """
-        if attempt.id in self._relayed:
-            return True
-        if not work.resumes and all(given.run is None for given in work.inputs):
-            self._relayed.add(attempt.id)
-            return True
-        session = self._store.session(attempt.session)
-        if work.resumes:
-            self._carry(attempt.run, session, before=attempt.number)
-        copied: set[str] = set()
-        for given in work.inputs:
-            if given.run is None:
-                continue
-            try:
-                if given.out is not None:
-                    if given.run not in copied:
-                        self._carry(given.run, session)
-                        copied.add(given.run)
-                else:
-                    self._carry(given.run, session, key=given.key)
-            except (FileNotFoundError, StoredContentMismatch, RecordMismatch) as error:
-                # The error says whether the file is gone or differs from its record.
-                self._diagnose(
-                    "run folder relay",
-                    f"run {given.run} cannot give its recorded {given.key}",
-                    error,
-                    attempt=attempt.id,
-                )
-                self._fail_before_start(session, attempt, "input_undelivered", self._clock())
-                return False
-        self._relayed.add(attempt.id)
-        return True
-
-    def _carry(
-        self, run: str, session: Session, *, before: int | None = None, key: str | None = None
-    ) -> None:
-        """Copy a run's folder, or one `key` of it, from its latest started attempt's machine."""
-        holder = self._holder(run, before)
-        if holder is None or holder.machine == session.machine:
-            return
-        storage = self._store.session_storage(session)
-        if storage is not None and storage == self._store.session_storage(holder):
-            return  # the session's machine reads the run from the holder's storage
-        self._service(session).hold(run, self._service(holder).held(run, key))
-
-    def _holder(self, run: str, before: int | None = None) -> Session | None:
-        """The session of the run's latest started attempt (numbered below `before`)."""
-        prior = [
-            a
-            for a in self._store.attempts(run=run)
-            if a.started_at is not None and (before is None or a.number < before)
-        ]
-        if not prior:
-            return None
-        return self._store.session(max(prior, key=lambda a: a.number).session)
+    def _folders(self, run: RunRecord, holder: Machine | None) -> dict[str, Machine]:
+        """Where a retry or its inputs can find the tracked files they need."""
+        folders = {run.id: holder} if holder is not None else {}
+        producers = dict.fromkeys(
+            given.run
+            for given in run.launch.spec.inputs
+            if given.run is not None and (holder is None or given.out is None)
+        )
+        for producer in producers:
+            if (
+                producer not in folders
+                and (source := self._store.holding_machine(producer)) is not None
+            ):
+                folders[producer] = source
+        return folders
 
     def _work(
         self, run: RunRecord, attempt: RunAttempt, session: Session
-    ) -> tuple[Work, ServerGrantTarget | None] | None:
-        """What the attempt's machine is sent; None when the attempt ended undelivered."""
+    ) -> tuple[Work, ServerGrantTarget | None]:
+        """The work and scoped evidence grant sent to the attempt's machine."""
         if self._sign_run is None:
             try:
                 signer = ServerSigner.configured()
@@ -2694,8 +2696,16 @@ class Scheduler:
         if signer is not None and uid is None:
             uid = self._store.identify_run(run.id)
         spec = run.launch.spec
-        holder = self._holder(run.id, before=attempt.number) if attempt.number > 1 else None
-        # Relay and delivery use the same selection: a claimed child resumes
+        holder = (
+            self._store.holding_machine(run.id, before=attempt.number)
+            if attempt.number > 1
+            else None
+        )
+        folders = self._folders(run, holder)
+        storage = self._store.session_storage(session) if folders else None
+        if wait := _folder_wait(folders, session.machine, storage):
+            raise LauncherError(wait)
+        # Placement and delivery use the same selection: a claimed child resumes
         # its own state; an unclaimed child still needs the parent's initial out.
         work = Work(
             attempt=attempt.id,
@@ -2717,15 +2727,18 @@ class Scheduler:
             run=run.id,
             run_uid=uid,
             resumes=holder is not None,
-            here=holder is not None and holder.machine == attempt.machine,
+            here=holder is not None and holder.name == attempt.machine,
+            read_from={
+                producer: source.storage
+                for producer, source in folders.items()
+                if storage is not None and source.storage is not None and source.storage != storage
+            },
             job=run.job,
             job_name=spec.name or None,
             experiment=spec.experiment,
             inputs=tuple(i for i in spec.inputs if holder is None or i.out is None),
             environment=spec.environment,
         )
-        if not self._relay(attempt, work):
-            return None
         if signer is None:
             return work, None
         assert uid is not None
@@ -2752,13 +2765,10 @@ class Scheduler:
         )
 
     def _hand(self, session: Session, attempt: RunAttempt) -> bool:
-        """Add placed work to a kept session; while its run's folder cannot be relayed, it waits.
+        """Add placed work to a kept session until its journal acknowledges it.
 
-        A placed attempt not yet in the session's journal is handed again on
-        each pass, so the wait ends when the holding machine answers. A 1-slot
-        owned session receives `finish=True` with its work so it exits and
-        cleans up on its own without a later scheduler pass. Return false
-        only if the attempt failed permanently during dispatch.
+        A one-slot owned session exits after that work without another scheduler
+        pass. Return false if dispatch is permanently refused.
         """
         try:
             handoff = self._work(self._store.run(attempt.run), attempt, session)
@@ -2767,17 +2777,13 @@ class Scheduler:
             self._service(session).stop(session.id, attempt.id)
             self._reject_dispatch(session, attempt, error)
             return False
-        except _RELAY_WAITS as error:
-            self._await_relay(session, error, attempt=attempt.id)
-            return True
-        if handoff is not None:
-            work, grant = handoff
-            self._stage_owned(session, [attempt.run])
-            finish = (
-                self._store.rental_for(session) is None
-                and self._store.supply(session.supply).slots == 1
-            )
-            self._service(session).add(session.id, work, grant, finish=finish)
+        work, grant = handoff
+        self._stage_owned(session, [attempt.run])
+        finish = (
+            self._store.rental_for(session) is None
+            and self._store.supply(session.supply).slots == 1
+        )
+        self._service(session).add(session.id, work, grant, finish=finish)
         return True
 
     def _stage_owned(self, session: Session, runs: Sequence[str]) -> None:
@@ -2787,21 +2793,6 @@ class Scheduler:
         storage = self._store.session_storage(session)
         if storage is not None:
             self._stage_sources(storage, [self._store.run(run) for run in runs])
-
-    def _await_relay(
-        self, session: Session, error: Exception, *, attempt: str | None = None
-    ) -> None:
-        """Note why work for `session` waits: what holds a run's folder did not give it."""
-        self._diagnose(
-            "run folder relay",
-            "waiting for its host",
-            error,
-            session=None if attempt else session.id,
-            attempt=attempt,
-        )
-        self._trouble[session.supply] = PlacementWait(
-            message="waiting for the machine or storage holding a run's folder"
-        )
 
     def _packet(self, session: Session) -> tuple[Packet, dict[str, ServerGrantTarget]]:
         """What one session is sent: its deadline, its work and where its records go."""
@@ -2818,8 +2809,7 @@ class Scheduler:
                 continue  # Nothing can have been delivered before this session is claimed.
             try:
                 if not attempt.added:
-                    if (handoff := self._work(run, attempt, session)) is not None:
-                        handoffs.append(handoff)
+                    handoffs.append(self._work(run, attempt, session))
                 elif self._sign_run is not None:
                     # An unquoted rental receives work after pricing, but must
                     # confirm the owner can sign before acquiring the machine.

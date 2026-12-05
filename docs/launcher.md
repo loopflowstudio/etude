@@ -282,8 +282,10 @@ The host needs Python 3.12, `uv`, and the base `etude-sdk` install.
   console, run `etude logs --run ADDRESS --job-only --follow`. Startup and
   worker logs stay on the host unless the pool has storage. Retries or
   continuations that need a run folder stored only on one machine wait for that
-  machine. Pass `--storage NAME` on `pool add` to give joined workers scoped bucket grants so
-  checkpoints and outputs are delivered to S3 or R2 just like cloud rentals.
+  machine. Pass `--storage NAME` on `pool add` to deliver checkpoints and outputs
+  to S3 or R2, just like cloud rentals. Workers with a bucket can also restore
+  saved state or fetch declared inputs from a run in another provisioner-managed
+  bucket.
 - **Disk cleanup and outages.** After an attempt finishes, Etude deletes its
   working trees (`src/`, `prepared-source/`, `prepared-inputs/` and `inputs/`)
   while keeping its outputs, logs and session journal. With `--storage`, Etude
@@ -748,7 +750,8 @@ the names that exist. A storage failure is one line and exit status 1.
 ## Inputs and continuation
 
 Declare inputs on the job rather than fetching arbitrary paths from another
-host. Fingerprints verify bytes; the producer run enables host relay.
+host. Fingerprints verify bytes. Naming the producer run lets the provisioner
+find its bucket or keep the job on the host that owns those files.
 `TrainingJob(start=checkpoint)` transfers its model; `continue --run RUN --until
 updates=4000` creates a new run carrying the parent's retained state and absolute
 coordinates. Use `--source NAME` for a storage-backed run. If the parent ran

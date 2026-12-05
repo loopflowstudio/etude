@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import json
-import os
 from datetime import timedelta
 from decimal import Decimal
 from importlib import import_module
@@ -36,15 +34,11 @@ from etude.launch.records import (
 )
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import Observation
-from etude.launch.storage.disk import DirectoryJournal
-from etude.records import Clock as RunClock
 from etude.records import RunRecord
 from etude.spec import Job, RunRequest
 from etude.storage_timeout import StorageUnavailable
-from etude.train.tracking import TrainingRun as TrackedRun
-from tests.launch.counting import Counting, job_text
+from tests.launch.counting import Counting, job_text, query_plan
 from tests.launch.fake import L4, Bench, Clock, FakeService, bench, join, open_store
-from tests.train.tracking import open_run
 
 USD_PER_RUN = Decimal("0.59") * 600 / 3600  # every fake run takes 600 seconds
 
@@ -549,11 +543,11 @@ def test_a_pool_alone_never_rents_and_rent_alone_never_takes_owned_machines(
     assert b.service.creates == 1
 
 
-def test_an_owned_machine_leaves_its_pool_at_expiry_and_its_run_retries_elsewhere(
+def test_an_owned_machine_with_storage_leaves_its_pool_at_expiry_and_retries_elsewhere(
     tmp_path: Path,
 ) -> None:
     b = bench()
-    b.scheduler.add_pool(Pool(name="lab"))
+    b.scheduler.add_pool(Pool(name="lab", storage="test"))
     expiry = b.clock.now + timedelta(seconds=100)
     b.join("window", pool="lab", cost_usd=Decimal(3), expires_at=expiry)
     (run,) = b.scheduler.queue(job(), "lab", rent="l4")
@@ -1063,108 +1057,37 @@ def test_dollar_only_queue_reuses_a_live_rental_for_its_remaining_window(tmp_pat
     assert b.service.creates == 1
 
 
-class Host(FakeService):
-    """An owned machine with its own disk and no bucket: a run's folder lives only there."""
-
-    def __init__(self, clock: Clock, root: Path) -> None:
-        super().__init__(clock, "0")
-        self.disk = DirectoryJournal(root / "sessions")
-        self.track = root / "track"
-        self.reachable = True
-
-    def held(self, run: str, key: str | None = None) -> dict[str, bytes]:
-        self._call("host")
-        if not self.reachable:
-            raise ConnectionError("holding machine is unavailable")
-        return self.disk.held(run, key)
-
-    def hold(self, run: str, files: dict[str, bytes]) -> None:
-        self._call("host")
-        self.disk.hold(run, files)
-
-
-def _tracked(directory: Path, run: str, *, resume: bool = False) -> TrackedRun:
-    with patch.dict(
-        os.environ,
-        {
-            "ETUDE_RUN": run,
-            "ETUDE_ATTEMPT": "fixture",
-            "ETUDE_OUT": str(directory / run / "out"),
-        },
-    ):
-        return open_run(
-            experiment="lab",
-            clocks=[RunClock(name="steps", kind="step", meaning="training steps")],
-            run=run,
-            directory=directory,
-            resume=resume,
-        )
-
-
-def test_a_retry_on_another_owned_host_waits_for_and_continues_the_runs_folder(
-    tmp_path: Path,
-) -> None:
-    clock = Clock()
-    hosts = {name: Host(clock, tmp_path / name) for name in ("first", "second")}
-    store = open_store()
-    scheduler = Scheduler(store, {"joined": lambda held: hosts[held.name]}, clock=clock)
-    scheduler.add_pool(Pool(name="lab"))
-    join(store, "first", pool="lab", expires_at=clock() + timedelta(seconds=150))
-    join(store, "second", pool="lab")
-    (run,) = scheduler.queue(job(until="steps=100", max_usd=None), "lab")
-    scheduler.tick()
-    first = scheduler.attempts(run)[0]
-    assert store.session(first.session).machine == "first"
-
-    tracked = _tracked(hosts["first"].track, run)
-    weights = tmp_path / "weights.pt"
-    for step in (1, 2):
-        weights.write_bytes(f"weights at {step}".encode())
-        tracked.checkpoint(weights, steps=step)
-    tracked.finish()
-    for host, content in (("first", b"latest state"), ("second", b"stale state")):
-        out = hosts[host].track / run / "out"
-        out.mkdir(parents=True, exist_ok=True)
-        (out / "state.pt").write_bytes(content)
-
-    hosts["first"].reachable = False
-    clock.advance(200)  # the first host's window has ended: the retry goes elsewhere
-    hosts["first"].kill(first.session)
-    scheduler.tick()
-    scheduler.tick()
-    second = scheduler.attempts(run)[1]
-    assert store.session(second.session).machine == "second"
-    assert not hosts["second"].sessions  # it waits for the folder, and starts nothing
-    assert scheduler.read(run).phase == "renting"
-
-    hosts["first"].reachable = True
-    scheduler.tick()
-    scheduler.tick()
-    assert hosts["second"].sessions
-    # Asked on each pass until the holder answered, then never again.
-    assert hosts["first"].calls["host"] == 3 and hosts["second"].calls["host"] == 1
-    assert (hosts["second"].track / run / "out/state.pt").read_bytes() == b"latest state"
-    relayed = hosts["second"].track / run / "checkpoints"
-    assert sorted(p.name for p in relayed.iterdir()) == [
-        ".stored",
-        "steps-1.json",
-        "steps-2.json",
-        "steps-2.pt",
-    ]
-
-    resumed = _tracked(hosts["second"].track, run, resume=True)
-    latest = (
-        resumed._checkpoint_here(_saved_checkpoint)
-        if (_saved_checkpoint := resumed._latest_record()) is not None
-        else None
+def test_a_retry_without_storage_waits_for_the_host_that_holds_its_folder() -> None:
+    b = bench()
+    b.scheduler.add_pool(Pool(name="lab"))
+    b.join("first", pool="lab")
+    b.join("second", pool="lab")
+    (run,) = b.scheduler.queue(job(until="steps=100"), "lab", rent="l4")
+    for _ in range(3):
+        b.run(1)
+    (first,) = b.scheduler.attempts(run)
+    assert first.machine == "first" and first.started_at is not None
+    plan = query_plan(b.store, lambda: b.store.holding_machine(run, before=2))
+    assert any(
+        "Index Scan Backward using launcher_attempts_run_number_key" in step for step in plan
     )
-    assert latest is not None and latest.ordinal == 2
-    weights.write_bytes(b"weights at 3")
-    checkpoint = resumed.checkpoint(weights, steps=3)
-    assert checkpoint is not None and checkpoint.artifact.sha256 is not None
-    resumed.finish()
-    record = json.loads((relayed / "steps-3.json").read_text())
-    assert record["ordinal"] == 3
+
+    b.store.turn_machine("first", off=True)
+    b.scheduler._service(b.store.session(first.session)).end(first.session)
+    for _ in range(3):
+        b.run(1)
+    assert len(b.scheduler.attempts(run)) == 1
+    status = b.scheduler.read(run)
+    assert status.phase == "queued"
+    assert "keeps its files on machine 'first'" in (status.reason or "")
+    assert b.service.creates == 0
+
+    b.store.turn_machine("first", off=False)
+    b.run(1)
+    _, retry = b.scheduler.attempts(run)
+    assert retry.machine == "first"
+    b.run(601)
+    assert b.scheduler.read(run).outcome == "succeeded"
 
 
 def _reporting(b: Bench, **changes: object) -> None:

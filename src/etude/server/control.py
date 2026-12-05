@@ -1952,6 +1952,19 @@ class PostgresLauncherStore(LauncherStore):
     def session_storage(self, session: Session) -> str | None:
         return self.machine(session.machine).storage
 
+    def holding_machine(self, run: str, before: int | None = None) -> Machine | None:
+        """The latest started attempt's machine, optionally below an attempt number."""
+        where = "" if before is None else " AND number<%s"
+        args = (run,) if before is None else (run, before)
+        return self._record(
+            Machine,
+            f"""{_MACHINES} WHERE m.name=(
+                SELECT machine FROM launcher_attempts WHERE run=%s AND started_at IS NOT NULL
+                {where} ORDER BY number DESC LIMIT 1
+            )""",
+            *args,
+        )
+
     def attempts(
         self, *, run: str | None = None, session: str | None = None
     ) -> tuple[RunAttempt, ...]:
