@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
+from etude.launch import client
 from etude.launch.environment import install
 from etude.launch.logging import log_to
 from etude.launch.provisioner.providers import bootstrap, package
@@ -30,7 +31,7 @@ from etude.records import read_result
 from etude.spec import Job
 from etude.transport import HTTPReply
 from tests.launch.counting import job_text
-from tests.launch.test_worker_attempts import local
+from tests.served import Served
 
 
 def test_old_packet_loads_and_frozen_models_validate() -> None:
@@ -61,7 +62,9 @@ def test_missing_uv_names_the_requirement(tmp_path: Path, monkeypatch: pytest.Mo
         install(program_archive())
 
 
-def test_job_uses_its_own_python_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_job_uses_its_own_python_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, joined_pool: Served
+) -> None:
     bin = tmp_path / "job-bin"
     bin.mkdir()
     executable = bin / "python"
@@ -71,10 +74,9 @@ def test_job_uses_its_own_python_path(tmp_path: Path, monkeypatch: pytest.Monkey
         "PATH", os.pathsep.join([str(Path(sys.executable).parent), str(bin), os.environ["PATH"]])
     )
     monkeypatch.setenv("VIRTUAL_ENV", str(Path(sys.executable).parent.parent))
-    scheduler = local(tmp_path)
-    (id,) = scheduler.launch(Job(command="python", max_hours=0.01))
-    assert scheduler.wait(id, every=0.05, timeout=10)[0].outcome == "succeeded"
-    assert job_text(scheduler.logs(refresh=True, run=id)) == "job-python\n"
+    (id,) = joined_pool.scheduler.queue(Job(command="python", max_hours=0.01))
+    assert client.wait(id, every=0.05, timeout=10)[0].outcome == "succeeded"
+    assert job_text(client.logs(run=id)) == "job-python\n"
 
 
 @pytest.mark.parametrize("module", ["watchdog", "runpod.pod", "vast.instance"])

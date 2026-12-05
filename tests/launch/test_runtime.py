@@ -6,13 +6,14 @@ from pathlib import Path
 
 import pytest
 
+from etude.launch import client
 from etude.launch.runtime import RuntimeInfo, select_runtime
 from etude.launch.schemas import Packet, Work
 from etude.launch.worker import attempts
 from etude.records import Cause, Outcome
 from etude.spec import Job, Runtime, job_id
 from tests.launch.counting import job_text
-from tests.launch.test_worker_attempts import local
+from tests.served import Served
 
 
 @pytest.fixture
@@ -26,14 +27,15 @@ def python(tmp_path: Path) -> str:
     return str(directory / "bin/python")
 
 
-def test_selected_runtime_runs_without_dependency_installation(tmp_path: Path, python: str) -> None:
-    scheduler = local(tmp_path)
+def test_selected_runtime_runs_without_dependency_installation(
+    tmp_path: Path, python: str, joined_pool: Served
+) -> None:
     command = """"$ETUDE_PYTHON" -c 'import json,os,sys; print("selected="+sys.executable); print("environment="+os.environ["VIRTUAL_ENV"])' """
-    (run,) = scheduler.launch(
+    (run,) = joined_pool.scheduler.queue(
         Job(command=command, max_hours=0.01, runtime=Runtime(python=python, python_version="3.12"))
     )
-    status = scheduler.wait(run, every=0.05, timeout=10)[0]
-    text = job_text(scheduler.logs(refresh=True, run=run))
+    status = client.wait(run, every=0.05, timeout=10)[0]
+    text = job_text(client.logs(run=run))
     assert status.outcome == "succeeded"
     assert "selected=" + python in text
     assert "environment=" + str(Path(python).parent.parent) in text
@@ -42,21 +44,22 @@ def test_selected_runtime_runs_without_dependency_installation(tmp_path: Path, p
 
 @pytest.mark.parametrize("mismatch", ["python", "package", "client"])
 def test_runtime_failure_does_not_start_or_retry_training(
-    tmp_path: Path, python: str, mismatch: str
+    tmp_path: Path, python: str, mismatch: str, joined_pool: Served
 ) -> None:
     runtime = Runtime(
         python=sys.executable if mismatch == "client" else python,
         python_version="0.0" if mismatch == "python" else None,
         packages={"missing-etude-fixture": "1"} if mismatch == "package" else {},
     )
-    scheduler = local(tmp_path)
     marker = tmp_path / "training-started"
-    (run,) = scheduler.launch(Job(command=f'touch "{marker}"', max_hours=0.01, runtime=runtime))
-    status = scheduler.wait(run, every=0.05, timeout=10)[0]
+    (run,) = joined_pool.scheduler.queue(
+        Job(command=f'touch "{marker}"', max_hours=0.01, runtime=runtime)
+    )
+    status = client.wait(run, every=0.05, timeout=10)[0]
     assert status.outcome == "failed" and not marker.exists()
-    attempts = scheduler.attempts(run)
+    attempts = joined_pool.scheduler.attempts(run)
     assert len(attempts) == 1 and attempts[0].started_at is None
-    assert "runtime" in job_text(scheduler.logs(refresh=True, run=run))
+    assert "runtime" in job_text(client.logs(run=run))
 
 
 def test_runtime_is_part_of_job_identity_and_package_order_is_not() -> None:
@@ -85,23 +88,22 @@ def test_cuda_constraint_is_the_build_not_driver_version() -> None:
         select_runtime(runtime, info.model_dump_json().encode(), {})
 
 
-def test_runtime_probe_shares_attempt_deadline(tmp_path: Path) -> None:
+def test_runtime_probe_shares_attempt_deadline(tmp_path: Path, joined_pool: Served) -> None:
     interpreter = tmp_path / "slow-python"
     interpreter.write_text("#!/bin/sh\nexec sleep 30\n")
     interpreter.chmod(0o755)
-    scheduler = local(tmp_path)
     marker = tmp_path / "training"
-    (run,) = scheduler.launch(
+    (run,) = joined_pool.scheduler.queue(
         Job(
             command=f'touch "{marker}"',
             max_hours=1 / 3600,
             runtime=Runtime(python=str(interpreter)),
         )
     )
-    status = scheduler.wait(run, every=0.05, timeout=10)[0]
+    status = client.wait(run, every=0.05, timeout=10)[0]
     assert status.outcome == "out_of_time" and not marker.exists()
-    assert len(scheduler.attempts(run)) == 1
-    assert scheduler.attempts(run)[0].started_at is None
+    assert len(joined_pool.scheduler.attempts(run)) == 1
+    assert joined_pool.scheduler.attempts(run)[0].started_at is None
 
 
 def test_failure_diagnostic_precedes_completion_record(

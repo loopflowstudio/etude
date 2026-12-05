@@ -3,7 +3,6 @@
 import json
 import sys
 from hashlib import sha256
-from importlib import import_module
 from pathlib import Path
 
 import pytest
@@ -12,9 +11,11 @@ from etude.cli import main
 from etude.errors import EtudeError, LauncherError
 from etude.experiment_state import stored_state
 from etude.jobs import continue_from, continued_config
+from etude.launch import client
+from etude.launch.records import Pool
 from etude.out import MEMBERSHIP, OutFiles
 from etude.reconciler.declarations import read_training_jobs
-from etude.records import Clock, RunRecord, RunWriter
+from etude.records import Clock, RunRecord, RunSubmission, RunWriter
 from etude.run import RunListing, sync
 from etude.spec import Input, Job
 from etude.storage import DirectoryStorage
@@ -23,8 +24,9 @@ from etude.train.records import ParentRun, Time
 from etude.train.report import training
 from tests.experiments import authored
 from tests.launch.counting import job_text
-from tests.launch.test_worker_attempts import local
+from tests.launch.fake import bench
 from tests.run.storage import MeasuredStorage
+from tests.served import Served, operating
 from tests.test_jobs import checkout, job_python
 from tests.train.tracking import open_run
 
@@ -58,6 +60,15 @@ def train(config: Config) -> None:
 """
 
 
+PARENT = RunRecord(
+    id="recipe/parent@0",
+    uid="parent",
+    experiment="recipe",
+    seed=0,
+    submission=RunSubmission(spec=Job(command="train", max_hours=1, experiment="recipe")),
+)
+
+
 def _assign_parent(env: pytest.MonkeyPatch, parent: RunRecord, source: Path) -> None:
     assert parent.uid is not None
     env.setenv("ETUDE_RUN_UID", parent.uid)
@@ -67,10 +78,9 @@ def _assign_parent(env: pytest.MonkeyPatch, parent: RunRecord, source: Path) -> 
 def test_implicit_continuation_keeps_clock_kinds_and_can_add_clocks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    scheduler = local(tmp_path)
-    (parent,) = scheduler.queue(Job(command="train", max_hours=1, experiment="recipe"), "local")
+    parent = PARENT.id
     source = tmp_path / "track"
-    _assign_parent(monkeypatch, scheduler.record(parent), source)
+    _assign_parent(monkeypatch, PARENT, source)
     with open_run(
         experiment="recipe",
         run=parent,
@@ -79,7 +89,7 @@ def test_implicit_continuation_keeps_clock_kinds_and_can_add_clocks(
     ) as run:
         (run.out / "payload").write_bytes(b"state")
         run.log({"loss": 1}, updates=1, simulation_seconds=3)
-    child = continue_from(scheduler.record(parent), "updates=2", source=source)
+    child = continue_from(PARENT, "updates=2", source=source)
     monkeypatch.delenv("ETUDE_RUN_UID")
     monkeypatch.delenv("ETUDE_OUT")
     for variable in child.job.environment:
@@ -102,10 +112,9 @@ def test_implicit_continuation_keeps_clock_kinds_and_can_add_clocks(
 def test_continuation_and_report_use_the_same_position_after_an_empty_attempt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, historical: bool, carried: bool
 ) -> None:
-    scheduler = local(tmp_path)
-    (parent,) = scheduler.queue(Job(command="train", max_hours=1, experiment="recipe"), "local")
+    parent = PARENT.id
     source = tmp_path / "track"
-    _assign_parent(monkeypatch, scheduler.record(parent), source)
+    _assign_parent(monkeypatch, PARENT, source)
     with open_run(
         experiment="recipe",
         run=parent,
@@ -131,7 +140,7 @@ def test_continuation_and_report_use_the_same_position_after_an_empty_attempt(
     if carried:
         assert sync(source, storages=[destination]) == {}
     storage = MeasuredStorage(destination)
-    child = continue_from(scheduler.record(parent), f"updates={position + 1}", source=storage)
+    child = continue_from(PARENT, f"updates={position + 1}", source=storage)
     (lineage,) = child.job.environment
     handed = ParentRun.model_validate_json(lineage.value)
     assert authored(handed.at) == {"updates": position}
@@ -175,11 +184,6 @@ def test_repeated_seed_reads_and_checkpoint_selection_use_the_producer_uid(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     address = "recipe/fit@0"
-    scheduler = local(tmp_path)
-    (parent,) = scheduler.queue(
-        Job(command="train", name="fit", max_hours=1, experiment="recipe").runs()[0], "local"
-    )
-    assert parent == address
     for directory, score in (("one", 1), ("two", 2)):
         with open_run(
             experiment="recipe",
@@ -221,7 +225,14 @@ def test_repeated_seed_reads_and_checkpoint_selection_use_the_producer_uid(
     assert main(["checkpoints", "--source", str(tmp_path), "--experiment", "recipe"]) == 0
     displayed = [line for line in capsys.readouterr().out.splitlines() if line.startswith(address)]
     assert len(displayed) == 2
-    submission = scheduler.record(parent).model_copy(update={"uid": None})
+    submission = RunRecord(
+        id=address,
+        experiment="recipe",
+        seed=0,
+        submission=RunSubmission(
+            spec=Job(command="train", name="fit", max_hours=1, experiment="recipe")
+        ),
+    )
     with pytest.raises(LauncherError, match="choose a source"):
         continue_from(submission, "updates=2", ordinal=1, source=tmp_path)
     request = continue_from(
@@ -243,10 +254,9 @@ def test_out_carries_copied_latest_checkpoint(
     later_metrics: bool,
     carried: bool,
 ) -> None:
-    scheduler = local(tmp_path)
-    (parent,) = scheduler.queue(Job(command="train", max_hours=1, experiment="recipe"), "local")
+    parent = PARENT.id
     source = tmp_path / "track"
-    _assign_parent(monkeypatch, scheduler.record(parent), source)
+    _assign_parent(monkeypatch, PARENT, source)
     weights = tmp_path / "weights.pt"
     weights.write_bytes(b"saved at 2")
     with open_run(
@@ -267,7 +277,7 @@ def test_out_carries_copied_latest_checkpoint(
         # An earlier machine may have delivered only the declaration.
         destination.put(f"first/{parent}/run.json", destination.get(f"{parent}/run.json"))
     storage = MeasuredStorage(destination)
-    child = continue_from(scheduler.record(parent), f"updates={position + 1}", source=storage)
+    child = continue_from(PARENT, f"updates={position + 1}", source=storage)
     (lineage,) = child.job.environment
     handed = ParentRun.model_validate_json(lineage.value)
     assert authored(handed.at) == {"updates": position}
@@ -299,11 +309,11 @@ def test_out_carries_copied_latest_checkpoint(
     assert not any(key.endswith(".pt") for key in storage.got)
     origin = "parent" if populated else "checkpoint"
     with pytest.raises(LauncherError, match=f"not beyond the {origin}'s"):
-        continue_from(scheduler.record(parent), f"updates={position}", source=destination)
+        continue_from(PARENT, f"updates={position}", source=destination)
 
     # An ordinal selects only the checkpoint, without reading out membership or bytes.
     selected = MeasuredStorage(destination)
-    explicit = continue_from(scheduler.record(parent), "updates=3", source=selected, ordinal=1)
+    explicit = continue_from(PARENT, "updates=3", source=selected, ordinal=1)
     assert explicit.job.inputs == (checkpoint_input,)
     assert authored(ParentRun.model_validate_json(explicit.job.environment[0].value).at) == {
         "updates": 2
@@ -353,7 +363,9 @@ def test_continuation_requires_saved_out_or_its_latest_checkpoint(
     populated: bool,
     carried: bool,
 ) -> None:
-    scheduler = local(tmp_path)
+    b = bench()
+    scheduler = b.scheduler
+    scheduler.add_pool(Pool(name="local"))
     (parent,) = scheduler.queue(Job(command="train", max_hours=1, experiment="recipe"), "local")
     source = tmp_path / "track"
     _assign_parent(monkeypatch, scheduler.record(parent), source)
@@ -404,24 +416,22 @@ def test_continuation_requires_saved_out_or_its_latest_checkpoint(
     )
     assert not any(key.endswith(".pt") for key in storage.got)
     if not populated:
-        monkeypatch.setattr(import_module("etude.launch.cli"), "default", lambda: scheduler)
-        monkeypatch.setattr(import_module("etude.launch.client"), "default", lambda: scheduler)
-        monkeypatch.setattr(import_module("etude.launch.client"), "_client", lambda: scheduler)
         capsys.readouterr()
-        assert (
-            main(
-                [
-                    "continue",
-                    "--run",
-                    parent,
-                    "--until",
-                    "updates=9",
-                    "--source",
-                    str(destination.root),
-                ]
+        with operating(b.url, monkeypatch):
+            assert (
+                main(
+                    [
+                        "continue",
+                        "--run",
+                        parent,
+                        "--until",
+                        "updates=9",
+                        "--source",
+                        str(destination.root),
+                    ]
+                )
+                == 1
             )
-            == 1
-        )
         assert error in capsys.readouterr().err
         assert [record.id for record in scheduler.runs()] == [parent]
 
@@ -445,6 +455,7 @@ def test_typed_stop_and_continuation_restore_full_state_and_only_change_target(
     job_python: str,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    joined_pool: Served,
 ) -> None:
     repo = checkout(
         tmp_path / "repo",
@@ -467,12 +478,12 @@ def training_jobs(python: str) -> Job:
     spec = given.job.model_copy(
         update={"repo": str(repo), "experiment": "recipe", "until": "updates=3"}
     )
-    scheduler = local(tmp_path)
-    (parent,) = scheduler.launch(spec)
-    status = scheduler.wait(parent, every=0.05, timeout=30)[0]
-    assert status.outcome == "succeeded", job_text(scheduler.logs(refresh=True, run=parent))
+    scheduler = joined_pool.scheduler
+    (parent,) = client.launch(spec)
+    status = client.wait(parent, every=0.05, timeout=30)[0]
+    assert status.outcome == "succeeded", job_text(client.logs(run=parent))
     assert [a.outcome for a in scheduler.attempts(parent)] == ["stopped", "succeeded"]
-    tracked = tmp_path / "track"
+    tracked = tmp_path / "machine" / "track"
     source = MeasuredStorage(DirectoryStorage(tracked))
     record = scheduler.record(parent)
     config = continued_config(record, '{"rate":0.25}')
@@ -492,9 +503,9 @@ def training_jobs(python: str) -> Job:
     assert source.got.count(f"{parent}/out/state.json") == 1
     assert source.got.count(f"{parent}/out/model-3.pt") == 1
     assert len([i for i in next_run.job.inputs if i.out is not None]) == 2
-    (child,) = scheduler.launch(next_run)
-    status = scheduler.wait(child, every=0.05, timeout=30)[0]
-    assert status.outcome == "succeeded", job_text(scheduler.logs(refresh=True, run=child))
+    (child,) = client.launch(next_run)
+    status = client.wait(child, every=0.05, timeout=30)[0]
+    assert status.outcome == "succeeded", job_text(client.logs(run=child))
     assert (tracked / parent / "out/state.json").read_text() == "3"
     assert (tracked / child / "out/state.json").read_text() == "4"
     data = read(tracked, "recipe", child)
@@ -523,9 +534,6 @@ def training_jobs(python: str) -> Job:
         again = continue_from(named, "updates=6", source=tracked, ordinal=ordinal)
         assert again.job.inputs[:2] == original
         assert len({i.name for i in again.job.inputs}) == len(again.job.inputs)
-    monkeypatch.setattr(import_module("etude.launch.cli"), "default", lambda: scheduler)
-    monkeypatch.setattr(import_module("etude.launch.client"), "default", lambda: scheduler)
-    monkeypatch.setattr(import_module("etude.launch.client"), "_client", lambda: scheduler)
     capsys.readouterr()
     assert (
         main(
@@ -543,9 +551,8 @@ def training_jobs(python: str) -> Job:
     )
     queued = capsys.readouterr().out.split()[0]
     assert scheduler.record(queued).launch.spec.config == record.launch.spec.config
-    assert scheduler.read(queued).phase == "queued"
-    status = scheduler.wait(queued, every=0.05, timeout=30)[0]
-    assert status.outcome == "succeeded", job_text(scheduler.logs(refresh=True, run=queued))
+    status = client.wait(queued, every=0.05, timeout=30)[0]
+    assert status.outcome == "succeeded", job_text(client.logs(run=queued))
     assert authored(read(tracked, "recipe", queued).reached) == {"updates": 6}
     assert (tracked / queued / "out/state.json").read_text() == "6"
     assert (tracked / parent / "out/state.json").read_text() == "3"
@@ -554,10 +561,9 @@ def training_jobs(python: str) -> Job:
 def test_an_explicit_folder_checkpoint_continuation_names_every_member(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    scheduler = local(tmp_path)
-    (parent,) = scheduler.queue(Job(command="train", max_hours=1, experiment="recipe"), "local")
+    parent = PARENT.id
     source = tmp_path / "track"
-    _assign_parent(monkeypatch, scheduler.record(parent), source)
+    _assign_parent(monkeypatch, PARENT, source)
     with open_run(
         experiment="recipe",
         run=parent,
@@ -578,7 +584,7 @@ def test_an_explicit_folder_checkpoint_continuation_names_every_member(
     imported = original.model_copy(update={"namespace": "archive", "source_kind": "learner"})
     stored.put(key, imported.model_dump_json().encode())
     counted = MeasuredStorage(stored)
-    child = continue_from(scheduler.record(parent), "updates=3", source=counted, ordinal=1)
+    child = continue_from(PARENT, "updates=3", source=counted, ordinal=1)
     handed = ParentRun.model_validate_json(child.job.environment[-1].value)
     assert handed.checkpoint is not None and handed.input is not None
     assert handed.parent == imported.source_key

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -10,13 +9,12 @@ from pathlib import Path
 import pytest
 
 from etude.errors import LauncherError
-from etude.launch.executor import local as local_service
+from etude.launch import client
 from etude.launch.listing import show_quote
-from etude.launch.records import Pool
-from etude.launch.scheduler.loop import Scheduler
 from etude.spec import Job, RunRequest
 from tests.launch.counting import Counting, Counts
-from tests.launch.fake import bench, join, open_store, output_bytes
+from tests.launch.fake import bench, output_bytes
+from tests.served import served
 
 JOB = Job(command="train", max_hours=1, max_usd=Decimal(1))
 UNFUNDED = r"max_usd .* does not cover the requested rental at \$"
@@ -353,26 +351,23 @@ echo "seed $ETUDE_SEED" > "$ETUDE_OUTPUT_DIR/seed.txt"
 """
 
 
-def test_a_real_worker_runs_two_slots_at_once_with_their_own_outputs(tmp_path: Path) -> None:
+def test_a_real_worker_runs_two_slots_at_once_with_their_own_outputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # Each job waits until the other has started, so both pass only when they overlap.
     meet = tmp_path / "meet"
     meet.mkdir()
-    service = local_service(tmp_path / "sessions")
-    store = open_store()
-    scheduler = Scheduler(store, {"joined": lambda held: service})
-    scheduler.add_pool(Pool(name="local", slots=2))
-    join(store, "local", "local")
-    job = Job(command=RENDEZVOUS.format(meet=meet), max_hours=0.1)
-    runs = scheduler.queue(job.runs(1, 2), "local")
-    for _ in range(400):
-        statuses = [scheduler.status(run) for run in runs]
-        if all(status.done for status in statuses):
-            break
-        time.sleep(0.05)
-    assert [s.outcome for s in statuses] == ["succeeded"] * 2
-    for seed, run in enumerate(runs, start=1):
-        fetched = scheduler.fetch(run, "seed.txt", tmp_path / run)
-        assert fetched.read_text() == f"seed {seed}\n"
+    job = Job(experiment="capacity", command=RENDEZVOUS.format(meet=meet), max_hours=0.1)
+    with served(tmp_path, monkeypatch, slots=2) as running:
+        runs = client.queue(job.runs(1, 2), "local")
+        statuses = client.wait(*runs, every=0.05, timeout=20)
+        assert [s.outcome for s in statuses] == ["succeeded"] * 2
+        first, second = (running.scheduler.attempts(run)[0] for run in runs)
+        assert first.session == second.session
+        sessions = tmp_path / "machine" / "sessions"
+        for seed, attempt in enumerate((first, second), start=1):
+            outputs = sessions / attempt.session / "attempts" / attempt.id / "outputs"
+            assert (outputs / "seed.txt").read_text() == f"seed {seed}\n"
 
 
 @pytest.mark.parametrize("seeds", [1, 3, 4])

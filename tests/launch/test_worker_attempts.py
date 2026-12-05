@@ -9,15 +9,18 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from decimal import Decimal
 from pathlib import Path
 
+import psycopg
 import pytest
 
 from etude.cache import Artifact, Cache, Fetched
 from etude.carriage import put_back, restore_set
 from etude.errors import LauncherError
 from etude.jobs import checkpoint_inputs_for, continue_from
+from etude.launch import client
 from etude.launch.executor import local as local_service
 from etude.launch.records import Pool, Status
 from etude.launch.scheduler.loop import Scheduler
@@ -35,6 +38,7 @@ from tests.launch.test_source import git
 from tests.launch.test_source import repository as repository
 from tests.postgres import fresh_database
 from tests.run.storage import MeasuredStorage
+from tests.served import Served, join_host, operating, pool_scheduler
 from tests.train.tracking import open_run
 
 TRAIN = """
@@ -58,9 +62,9 @@ def local(tmp_path: Path, url: str | None = None) -> Scheduler:
     return scheduler
 
 
-def until(scheduler: Scheduler, job: str, phase: str) -> Status:
+def until(job: str, phase: str) -> Status:
     for _ in range(300):
-        status = scheduler.status(job)
+        status = client.status(job)
         if status.phase == phase:
             return status
         time.sleep(0.05)
@@ -69,7 +73,7 @@ def until(scheduler: Scheduler, job: str, phase: str) -> Status:
 
 @pytest.mark.parametrize("revision", ["HEAD", None])
 def test_a_run_from_a_commit_reports_progress_and_keeps_its_outputs(
-    tmp_path: Path, revision: str | None
+    tmp_path: Path, revision: str | None, joined_pool: Served
 ) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -83,7 +87,6 @@ def test_a_run_from_a_commit_reports_progress_and_keeps_its_outputs(
     # Explicit HEAD ignores edits; the default executes the working-tree snapshot.
     (repo / "train.sh").write_text("exit 1\n" if revision else TRAIN + "echo snapshot\n")
 
-    scheduler = local(tmp_path)
     spec = Job(
         experiment="capacity",
         command="sh train.sh",
@@ -94,17 +97,19 @@ def test_a_run_from_a_commit_reports_progress_and_keeps_its_outputs(
         max_hours=0.1,
         max_usd=Decimal(1),
     )
-    (first,) = scheduler.launch(RunRequest(job=spec, seed=3))
-    (status,) = scheduler.wait(first, every=0.05, timeout=30)
+    (first,) = client.queue(RunRequest(job=spec, seed=3))
+    (status,) = client.wait(first, every=0.05, timeout=30)
     assert (status.outcome, status.rental_ended) == ("succeeded", None)
     assert status.clocks == {"agent_steps": 26_000, "wall_time_ms": 1500}
     suffix = "" if revision else "snapshot\n"
-    assert (
-        job_text(scheduler.logs(refresh=True, run=first))
-        == "seed 3 to 26000 with arm = large\n" + suffix
+    assert job_text(client.logs(run=first)) == "seed 3 to 26000 with arm = large\n" + suffix
+    (attempt,) = joined_pool.scheduler.attempts(first)
+    outputs = (
+        tmp_path / "machine" / "sessions" / attempt.session / "attempts" / attempt.id / "outputs"
     )
-    copy = scheduler.fetch(first, "weights.pt", tmp_path / "out")
-    assert copy.read_text() == "trained to 26000\n"
+    assert (outputs / "weights.pt").read_text() == "trained to 26000\n"
+    with pytest.raises(LauncherError, match="local-host"):
+        client.fetch(first, "weights.pt", tmp_path / "out")
 
 
 CONTINUED = """
@@ -126,8 +131,9 @@ run.finish()
 """
 
 
-def test_a_continuation_starts_from_its_parents_recorded_checkpoint(tmp_path: Path) -> None:
-    scheduler = local(tmp_path)
+def test_a_continuation_starts_from_its_parents_recorded_checkpoint(
+    tmp_path: Path, joined_pool: Served
+) -> None:
     (tmp_path / "train.py").write_text(CONTINUED)
     spec = Job(
         experiment="capacity",
@@ -136,19 +142,21 @@ def test_a_continuation_starts_from_its_parents_recorded_checkpoint(tmp_path: Pa
         max_hours=0.1,
         max_usd=Decimal(1),
     )
-    (first,) = scheduler.launch(RunRequest(job=spec, seed=3))
-    assert scheduler.wait(first, every=0.05, timeout=30)[0].outcome == "succeeded"
-    tracked = tmp_path / "track"
+    (first,) = client.queue(RunRequest(job=spec, seed=3))
+    assert client.wait(first, every=0.05, timeout=30)[0].outcome == "succeeded"
+    tracked = tmp_path / "machine" / "track"
     with pytest.raises(LauncherError, match="not beyond the checkpoint's steps=2"):
-        continue_from(scheduler.record(first), "steps=2", source=tracked)
+        continue_from(joined_pool.scheduler.record(first), "steps=2", source=tracked)
     with pytest.raises(
         LauncherError,
         match="a clock its checkpoint recorded: hours_since_start, running_hours, steps",
     ):
-        continue_from(scheduler.record(first), "updates=9", source=tracked)
+        continue_from(joined_pool.scheduler.record(first), "updates=9", source=tracked)
 
     # Tagging the parent's checkpoint later does not make the continuation another job.
-    identity = job_id(continue_from(scheduler.record(first), "steps=5", source=tracked).job)
+    identity = job_id(
+        continue_from(joined_pool.scheduler.record(first), "steps=5", source=tracked).job
+    )
     parent = open_run(
         resume=True,
         seed=3,
@@ -165,12 +173,12 @@ def test_a_continuation_starts_from_its_parents_recorded_checkpoint(tmp_path: Pa
     (tracked / "-aside" / first).mkdir(parents=True)
     (tracked / "-aside" / first / "environment.json").write_text("{}")
     measured = MeasuredStorage(DirectoryStorage(tracked))
-    continued = continue_from(scheduler.record(first), "steps=5", source=measured)
+    continued = continue_from(joined_pool.scheduler.record(first), "steps=5", source=measured)
     assert job_id(continued.job) == identity
     assert {key for key in measured.got if key.endswith("run.json")} == {f"{first}/run.json"}
 
-    (second,) = scheduler.launch(continued)
-    (status,) = scheduler.wait(second, every=0.05, timeout=30)
+    (second,) = client.queue(continued)
+    (status,) = client.wait(second, every=0.05, timeout=30)
     assert (status.outcome, authored(status.clocks)) == ("succeeded", {"steps": 5})
     data = read(tracked, "capacity", second)
     (checkpoint,) = data.checkpoints
@@ -182,70 +190,110 @@ def test_a_continuation_starts_from_its_parents_recorded_checkpoint(tmp_path: Pa
         "steps",
         2,
     )
-    assert scheduler.record(second).seed == 3
+    assert joined_pool.scheduler.record(second).seed == 3
 
 
-def test_runs_queue_through_one_machine_and_cancel_stops_the_running_one(tmp_path: Path) -> None:
-    scheduler = local(tmp_path)
-    (running,) = scheduler.launch(
+def test_runs_queue_through_one_machine_and_cancel_stops_the_running_one(
+    joined_pool: Served,
+) -> None:
+    (running,) = client.queue(
         Job(experiment="capacity", command="sleep 30", max_hours=0.1, max_usd=Decimal(1))
     )
-    (queued,) = scheduler.queue(
+    (queued,) = client.queue(
         Job(experiment="capacity", command="echo next", max_hours=0.1, max_usd=Decimal(1))
     )
-    scheduler.tick()
-    until(scheduler, running, "running")
-    assert scheduler.read(queued).reason == "waiting for local: no free machine"
-    scheduler.cancel(running)
-    done = scheduler.wait(running, queued, every=0.05, timeout=30)
+    until(running, "running")
+    waiting = client.status(queued)
+    assert waiting.phase == "queued" and not joined_pool.scheduler.attempts(queued)
+    client.cancel(running)
+    done = client.wait(running, queued, every=0.05, timeout=30)
     assert [s.outcome for s in done] == ["cancelled", "succeeded"]
-    assert job_text(scheduler.logs(refresh=True, run=queued)) == "next\n"
+    assert job_text(client.logs(run=queued)) == "next\n"
 
 
-def test_a_run_past_its_hours_is_ended_on_the_machine_with_nobody_watching(tmp_path: Path) -> None:
-    url = fresh_database()
-    scheduler = local(tmp_path, url)
-    (one,) = scheduler.launch(
-        Job(experiment="capacity", command="sleep 30", max_hours=1.5 / 3600, max_usd=Decimal(1))
-    )
-    del scheduler  # nobody is watching while the limit passes
-    time.sleep(3)
-    (status,) = local(tmp_path, url).wait(one, every=0.05, timeout=30)
-    assert (status.outcome, status.rental_ended) == ("out_of_time", None)
+def test_a_run_past_its_hours_is_ended_on_the_machine_with_nobody_watching(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    postgres = fresh_database()
+    with (
+        operating(postgres, monkeypatch) as url,
+        psycopg.connect(postgres, autocommit=True) as db,
+        ExitStack() as cleanup,
+    ):
+        scheduler = pool_scheduler(db, url)
+        scheduler.add_pool(Pool(name="lab"))
+        host = join_host(postgres, url, "lab", tmp_path / "machine")
+        cleanup.callback(host.close)
+        (one,) = client.launch(
+            Job(experiment="capacity", command="sleep 30", max_hours=1.5 / 3600),
+            "lab",
+        )
+        scheduler.tick()
+        host.heartbeat()
+        (attempt,) = scheduler.attempts(one)
+        finished = (
+            tmp_path
+            / "machine"
+            / "sessions"
+            / attempt.session
+            / "attempts"
+            / attempt.id
+            / "finished.json"
+        )
+        for _ in range(200):
+            if finished.exists():
+                break
+            time.sleep(0.05)
+        assert finished.exists()  # No more heartbeats or scheduler passes were needed.
+        host.heartbeat()
+        scheduler.tick()
+        status = client.status(one)
+        assert (status.outcome, status.rental_ended) == ("out_of_time", None)
 
 
-def test_a_killed_session_retries_its_run(tmp_path: Path) -> None:
-    scheduler = local(tmp_path)
-    (one,) = scheduler.launch(
+def test_a_killed_session_retries_its_run(tmp_path: Path, joined_pool: Served) -> None:
+    (one,) = client.queue(
         Job(experiment="capacity", command="sleep 5", max_hours=0.1, max_usd=Decimal(1))
     )
-    status = until(scheduler, one, "running")
-    session = scheduler.attempts(one)[0].session
+    until(one, "running")
+    session = joined_pool.scheduler.attempts(one)[0].session
     os.kill(
-        int((tmp_path / "sessions" / session / "pid").read_text()),
+        int((tmp_path / "machine" / "sessions" / session / "pid").read_text()),
         signal.SIGKILL,
     )
-    status = until(scheduler, one, "done")
+    status = until(one, "done")
     assert (status.outcome, status.cause, status.attempts) == ("succeeded", None, 2)
     assert status.rental_ended is None
-    assert scheduler._store.session(scheduler.attempts(one)[-1].session).ended_at is not None
+    client.wait(one, every=0.05, timeout=30)
+    assert (
+        joined_pool.scheduler._store.session(
+            joined_pool.scheduler.attempts(one)[-1].session
+        ).ended_at
+        is not None
+    )
 
 
-def test_added_work_has_a_session_but_no_rental_or_session_deadline(tmp_path: Path) -> None:
-    scheduler = local(tmp_path)
-    (first,) = scheduler.launch(
+def test_added_work_has_a_session_but_no_rental_or_session_deadline(
+    tmp_path: Path, joined_pool: Served
+) -> None:
+    (first,) = client.queue(
         Job(experiment="capacity", command="sleep 2; echo one", max_hours=0.01, max_usd=Decimal(1))
     )
-    attempt = scheduler.attempts(first)[0]
-    session = scheduler._store.session(attempt.session)
-    assert attempt.machine == "local" and scheduler._store.rental_for(session) is None
-    packet = json.loads((tmp_path / "sessions" / session.id / "packet.json").read_text())
+    until(first, "running")
+    attempt = joined_pool.scheduler.attempts(first)[0]
+    session = joined_pool.scheduler._store.session(attempt.session)
+    assert (
+        attempt.machine == "local-host" and joined_pool.scheduler._store.rental_for(session) is None
+    )
+    packet = json.loads(
+        (tmp_path / "machine" / "sessions" / session.id / "packet.json").read_text()
+    )
     assert packet["deadline"] is None
-    assert scheduler.rentals() == ()
-    assert scheduler.wait(first, every=0.05, timeout=10)[0].outcome == "succeeded"
-    assert job_text(scheduler.logs(refresh=True, run=first)) == "one\n"
+    assert joined_pool.scheduler.rentals() == ()
+    assert client.wait(first, every=0.05, timeout=10)[0].outcome == "succeeded"
+    assert job_text(client.logs(run=first)) == "one\n"
     with pytest.raises(LauncherError, match="no on-demand named 'local'"):
-        scheduler.rent("local", hours=1)
+        joined_pool.scheduler.rent("local", hours=1)
 
 
 TRACKED = """
@@ -263,8 +311,9 @@ run.finish()
 """
 
 
-def test_a_launched_job_tracks_as_its_run_without_naming_itself(tmp_path: Path) -> None:
-    scheduler = local(tmp_path)
+def test_a_launched_job_tracks_as_its_run_without_naming_itself(
+    tmp_path: Path, joined_pool: Served
+) -> None:
     (tmp_path / "train.py").write_text(TRACKED)
     job = Job(
         experiment="capacity",
@@ -273,16 +322,16 @@ def test_a_launched_job_tracks_as_its_run_without_naming_itself(tmp_path: Path) 
         max_hours=0.1,
         max_usd=Decimal(1),
     )
-    ids = scheduler.queue(job.runs(0, 1), "local")
-    assert [status.outcome for status in scheduler.wait(*ids, every=0.05, timeout=30)] == [
+    ids = client.queue(job.runs(0, 1), "local")
+    assert [status.outcome for status in client.wait(*ids, every=0.05, timeout=30)] == [
         "succeeded"
     ] * 2
 
     found = []
-    for record in [scheduler.record(run) for run in ids]:
-        (launched,) = scheduler._store.attempts(run=record.id)
+    for record in [joined_pool.scheduler.record(run) for run in ids]:
+        (launched,) = joined_pool.scheduler._store.attempts(run=record.id)
         # One place on the machine for every run; the script named no directory.
-        tracked = tmp_path / "track"
+        tracked = tmp_path / "machine" / "track"
         name = record.id.rsplit("/", 1)[-1]
         assert ("capacity", name) in runs(tracked)
         data = read(tracked, "capacity", name)
@@ -332,11 +381,12 @@ class _Weights:
         pass
 
 
-def test_an_attempt_links_its_held_inputs_read_only_without_copying(tmp_path: Path) -> None:
+def test_an_attempt_links_its_held_inputs_read_only_without_copying(
+    tmp_path: Path, joined_pool: Served
+) -> None:
     weights = _Weights(b"weights " * 1000)
     held = Cache().hold(weights.artifact, weights, holder="session", staging=tmp_path / "x")
-    scheduler = local(tmp_path)
-    (one,) = scheduler.launch(
+    (one,) = client.queue(
         Job(
             experiment="capacity",
             command=(
@@ -349,25 +399,26 @@ def test_an_attempt_links_its_held_inputs_read_only_without_copying(tmp_path: Pa
             max_usd=Decimal(1),
         )
     )
-    (status,) = scheduler.wait(one, every=0.05, timeout=30)
+    (status,) = client.wait(one, every=0.05, timeout=30)
     assert status.outcome == "succeeded"
-    size, inode, mode = job_text(scheduler.logs(refresh=True, run=one)).splitlines()[-1].split()
+    size, inode, mode = job_text(client.logs(run=one)).splitlines()[-1].split()
     assert size == "8000"
     assert int(inode) == held.stat().st_ino  # one copy on this machine
     assert mode == oct(0o444)
-    attempt = scheduler.attempts(one)[0]
+    attempt = joined_pool.scheduler.attempts(one)[0]
     assert not (
-        tmp_path / "sessions" / attempt.session / "attempts" / attempt.id / "inputs"
+        tmp_path / "machine" / "sessions" / attempt.session / "attempts" / attempt.id / "inputs"
     ).exists()
 
 
-def test_a_corrupted_held_input_is_refused_before_the_job_starts(tmp_path: Path) -> None:
+def test_a_corrupted_held_input_is_refused_before_the_job_starts(
+    tmp_path: Path, joined_pool: Served
+) -> None:
     weights = _Weights(b"weights " * 1000)
     held = Cache().hold(weights.artifact, weights, holder="session", staging=tmp_path / "x")
     held.chmod(0o644)
     held.write_bytes(b"W" + weights.body[1:])
-    scheduler = local(tmp_path)
-    (one,) = scheduler.launch(
+    (one,) = client.queue(
         Job(
             experiment="capacity",
             command="touch started",
@@ -377,13 +428,15 @@ def test_a_corrupted_held_input_is_refused_before_the_job_starts(tmp_path: Path)
             max_attempts=1,
         )
     )
-    (status,) = scheduler.wait(one, every=0.05, timeout=30)
+    (status,) = client.wait(one, every=0.05, timeout=30)
     assert (status.outcome, status.cause) == ("lost", "input_undelivered")
-    assert scheduler.attempts(one)[0].started_at is None
+    assert joined_pool.scheduler.attempts(one)[0].started_at is None
     assert not held.exists()  # the corrupt copy is discarded, not trusted again
 
 
-def test_a_folder_checkpoint_reaches_a_job_as_verified_nested_inputs(tmp_path: Path) -> None:
+def test_a_folder_checkpoint_reaches_a_job_as_verified_nested_inputs(
+    tmp_path: Path, joined_pool: Served
+) -> None:
     with open_run(
         experiment="tiny",
         run="r",
@@ -399,11 +452,10 @@ def test_a_folder_checkpoint_reaches_a_job_as_verified_nested_inputs(tmp_path: P
 
         run.checkpoint(export, updates=1)
         (checkpoint,) = run.checkpoints()
-    scheduler = local(tmp_path)
     inputs = checkpoint_inputs_for(checkpoint, "start")
     # Put the parent where a machine holds tracked folders; no provider or bucket needed.
-    put_back(tmp_path / "track/tiny/r", restore_set(run.files.root))
-    (one,) = scheduler.launch(
+    put_back(tmp_path / "machine/track/tiny/r", restore_set(run.files.root))
+    (one,) = client.queue(
         Job(
             experiment="capacity",
             command='cat "$ETUDE_INPUTS_DIR/start/nested/policy" "$ETUDE_INPUTS_DIR/start/value"',
@@ -411,13 +463,16 @@ def test_a_folder_checkpoint_reaches_a_job_as_verified_nested_inputs(tmp_path: P
             max_hours=0.1,
         )
     )
-    (status,) = scheduler.wait(one, every=0.05, timeout=30)
+    (status,) = client.wait(one, every=0.05, timeout=30)
     assert status.outcome == "succeeded"
-    assert "policy weightsvalue weights" in job_text(scheduler.logs(refresh=True, run=one))
+    assert "policy weightsvalue weights" in job_text(client.logs(run=one))
 
 
 def test_finished_attempt_deletes_working_trees_and_keeps_outputs_and_logs(
-    tmp_path: Path, repository: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    repository: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    joined_pool: Served,
 ) -> None:
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
     repo, _ = repository
@@ -433,8 +488,7 @@ def test_finished_attempt_deletes_working_trees_and_keeps_outputs_and_logs(
         size_bytes=7,
         uri=data.as_uri(),
     )
-    scheduler = local(tmp_path)
-    (one,) = scheduler.launch(
+    (one,) = client.queue(
         Job(
             experiment="clean",
             repo=str(repo),
@@ -448,18 +502,17 @@ def test_finished_attempt_deletes_working_trees_and_keeps_outputs_and_logs(
             max_hours=0.1,
         )
     )
-    (status,) = scheduler.wait(one, every=0.05, timeout=30)
+    (status,) = client.wait(one, every=0.05, timeout=30)
     assert status.outcome == "succeeded"
-    (attempt,) = scheduler.attempts(one)
-    attempt_dir = tmp_path / "sessions" / attempt.session / "attempts" / attempt.id
+    (attempt,) = joined_pool.scheduler.attempts(one)
+    attempt_dir = tmp_path / "machine" / "sessions" / attempt.session / "attempts" / attempt.id
     for scratch in ("src", "prepared-source", "prepared-inputs", "inputs"):
         assert not (attempt_dir / scratch).exists()
-    assert not (tmp_path / "sessions" / attempt.session / "sources").exists()
+    assert not (tmp_path / "machine" / "sessions" / attempt.session / "sources").exists()
     assert (attempt_dir / "finished.json").is_file()
     assert (attempt_dir / "log").is_file()
     assert (attempt_dir / "outputs" / "out.bin").read_bytes() == b"payload"
-    assert scheduler.fetch(one, "out.bin", tmp_path / "fetched").read_bytes() == b"payload"
-    assert "done" in job_text(scheduler.logs(refresh=True, run=one))
+    assert "done" in job_text(client.logs(run=one))
 
 
 def test_remove_tree_preserves_symlink_target_and_shared_cache_hardlink_modes(

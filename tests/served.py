@@ -15,6 +15,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from subprocess import TimeoutExpired
 
 import psycopg
 import pytest
@@ -122,6 +123,18 @@ class JoinedHost:
         reply = put_heartbeat(self.signer, self.name, sent.model_dump_json().encode(), seconds=5)
         self.host.apply(MachineReply.model_validate_json(reply))
 
+    def close(self) -> None:
+        """Test workers must stop even when an assertion fails or a session stays open."""
+        children = [*self.host._start._children, *self.host._couriers]
+        for child in children:
+            child.terminate()
+        for child in children:
+            try:
+                child.wait(timeout=5)
+            except TimeoutExpired:
+                child.kill()
+                child.wait()
+
 
 def join_host(postgres: str, url: str, pool: str, root: Path) -> JoinedHost:
     token = create_join_token(
@@ -203,5 +216,6 @@ def _moving(scheduler: Scheduler, host: JoinedHost) -> Iterator[None]:
     finally:
         stop.set()
         thread.join()
+        host.close()
     if failures:
         raise failures[0]

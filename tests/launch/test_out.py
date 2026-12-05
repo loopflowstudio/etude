@@ -19,7 +19,7 @@ from etude.launch.schemas import Delivery, Inbox, Work
 from etude.launch.storage.bucket import BucketJournal
 from etude.launch.worker.courier import Courier
 from etude.out import MEMBERSHIP, OutFile, OutFiles
-from etude.records import Clock
+from etude.records import Clock, RunRecord, RunSubmission
 from etude.s3 import Bucket
 from etude.spec import Input, Job
 from etude.storage import DirectoryStorage
@@ -27,7 +27,6 @@ from etude.storage_timeout import StorageUnavailable
 from etude.train.read import read
 from etude.transport import HTTPReply
 from tests.launch.test_runpod_machines import BucketObjects, Observed, Storage, machine
-from tests.launch.test_worker_attempts import local
 from tests.run.storage import MeasuredStorage
 from tests.train.tracking import open_run
 
@@ -222,10 +221,7 @@ def test_deleted_files_stay_absent_after_restart_recovery_and_continuation(
     storage = Writes()
     storage.grants = grants
     courier, _, root = machine(tmp_path / "first", storage)
-    scheduler = local(tmp_path / "client")
-    (parent,) = scheduler.queue(Job(command="train", max_hours=1), "local")
-    # The fixture's courier grant names run1; use its tracked run with this job.
-    record = scheduler.record(parent).model_copy(update={"id": "run1"})
+    record = RunRecord(id="run1", submission=RunSubmission(spec=Job(command="train", max_hours=1)))
     monkeypatch.setenv("ETUDE_OUT", str(root / "out"))
     monkeypatch.setenv("ETUDE_RUN", "run1")
     monkeypatch.setenv("ETUDE_ATTEMPT", "a1")
