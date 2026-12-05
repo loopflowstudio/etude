@@ -48,3 +48,6 @@ The server's scheduler shares Etude Server's database, so `PostgresLauncherStore
 
 ## 33. Count bounded real paths instead of carrying the SQLite scale suite (3e)
 Assumed: one and ten active simulated rentals are enough to pin fixed and per-run SQL costs; compare one and 128 historical rows to check indexed probes. Removed the opt-in 1,000-worker baseline and the unused marker. Count explicit SQL in the request handler (including authorization), not the background projector or psycopg transaction plumbing. Keep the exact observed import baseline (36 for pools, 41 for worker) and the forbidden dependency checks. Reversible: add a larger counting fixture if it would check a distinct boundary.
+
+## 34. Keep laptop fetches outside retained usage (3f)
+Assumed: keep the existing one-request location lookup (#25) and measure the laptop's verified fetches separately. `etude usage` reports only the provisioner's retained evidence. Replaced the old large-payload baseline with small byte fixtures and explicit request counts. Revisit scope or pagination if scoped usage needs to work against long transfer histories.
