@@ -10,6 +10,7 @@ from decimal import Decimal
 from hashlib import sha256
 from http.client import HTTPConnection
 from pathlib import Path
+from urllib.parse import quote as quote_path
 from urllib.parse import urlsplit
 
 import psycopg
@@ -32,12 +33,14 @@ from etude.launch.records import (
     OnDemand,
     Provider,
     Rental,
+    RunStandings,
     Session,
     Stale,
     Storage,
 )
 from etude.launch.scheduler.costs import Place
 from etude.launch.scheduler.loop import Scheduler
+from etude.launch.schemas import LaunchOrder
 from etude.launch.store import LauncherStore
 from etude.launch.usage import Transfer
 from etude.push import (
@@ -49,7 +52,7 @@ from etude.push import (
     operator_request,
 )
 from etude.server.billing import billing_hours
-from etude.server.control import LaunchOrder, PostgresLauncherStore
+from etude.server.control import PostgresLauncherStore
 from etude.server.keys import (
     Issuer,
     _insert_issuer,
@@ -341,7 +344,7 @@ def test_postgres_admission_stages_source_and_termination_retains_the_rental(
                         ],
                     },
                 )
-            operator_request(signer, "POST", f"/api/runs/{run.uid}/cancel")
+            operator_request(signer, "POST", f"/api/runs/{quote_path(run.address, safe='')}/cancel")
             (settled,) = web.experiment_spending("demo")
             assert settled.committed_usd == 2 and settled.reserved_usd == 0 and settled.estimated
             db.execute("DELETE FROM runs WHERE uid=%s", (run.uid,))
@@ -432,11 +435,12 @@ def test_operator_grants_bind_each_request_and_require_an_active_operator(
         ("GET", "/api/runs?experiment=demo"),
         ("GET", "/api/logs?run=demo"),
         ("GET", "/api/usage"),
+        ("GET", "/api/limits"),
         ("PUT", "/api/default"),
         ("DELETE", "/api/limits/demo"),
         ("POST", "/api/quote"),
         ("POST", "/api/launch"),
-        ("POST", "/api/runs/id/cancel"),
+        ("POST", "/api/runs/demo%2Ftrain%400/cancel"),
         ("POST", "/api/machines/mini/terminate"),
         ("POST", "/api/machines/mini/off"),
         ("PUT", "/api/pools/mini"),
@@ -780,8 +784,8 @@ def test_operator_quotes_and_admits_under_the_shared_ceiling(
         db.execute(
             "INSERT INTO runs(uid,address,experiment,owner) VALUES ('evidence','demo/other','demo','alice')"
         )
-        with pytest.raises(EtudeError, match="run_not_managed"):
-            operator_request(signer, "POST", "/api/runs/evidence/cancel")
+        with pytest.raises(EtudeError, match="run_not_found"):
+            operator_request(signer, "POST", "/api/runs/demo%2Fother/cancel")
         for headers in (
             {"Origin": "https://elsewhere.example", "Sec-Fetch-Site": "same-origin"},
             {"Origin": origin, "Sec-Fetch-Site": "same-site"},
@@ -804,7 +808,11 @@ def test_operator_quotes_and_admits_under_the_shared_ceiling(
         ) == (303, run_path, "")
         requested = launcher.run(run.id).launch.cancel_requested_at
         assert requested is not None
-        assert operator_request(signer, "POST", f"/api/runs/{run.uid}/cancel") == {}
+        cancelled = operator_request(
+            signer, "POST", f"/api/runs/{quote_path(run.id, safe='')}/cancel"
+        )
+        (standing,) = RunStandings.model_validate(cancelled).runs
+        assert standing.status.outcome == "cancelled"
         assert launcher.run(run.id).launch.cancel_requested_at == requested
         assert launcher.waiting("gpu") == ()
         page = _get(origin + "/experiments/demo")

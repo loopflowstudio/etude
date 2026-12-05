@@ -10,6 +10,7 @@ from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from typing import Literal
+from urllib.parse import quote as quote_path
 from urllib.parse import urlsplit
 
 import psycopg
@@ -32,14 +33,14 @@ from etude.launch.records import (
     Session,
     Storage,
 )
-from etude.launch.schemas import Bootstrap, Packet
+from etude.launch.schemas import Bootstrap, LaunchAdmission, Packet
 from etude.launch.storage.bucket import BucketJournal
 from etude.launch.store import LauncherStore
 from etude.launch.worker.attempts import _lay_out
 from etude.push import AttemptGrant, IssuerKey, ServerGrantTarget, ServerSigner, operator_request
 from etude.s3 import Bucket
 from etude.server import provisioner
-from etude.server.control import ControlStatus, LaunchAdmission, PostgresLauncherStore
+from etude.server.control import ControlStatus, PostgresLauncherStore
 from etude.server.keys import create_key, revoke_key
 from etude.server.provisioner import run_provisioner
 from etude.server.secrets import read_secret
@@ -122,7 +123,7 @@ def test_queued_run_explains_a_missing_secret_and_quotes_only_read_cached_offers
         assert "[redacted URL]" in repeated.message and signed_url not in status.model_dump_json()
         assert missing in repeated.message and cloud.offers == cloud.creates == 0
 
-        operator_request(signer, "POST", f"/api/runs/{run.uid}/cancel")
+        operator_request(signer, "POST", f"/api/runs/{quote_path(run.address, safe='')}/cancel")
         assert missing not in _get(origin + path)
 
         secret.write_text("fixture-key")
@@ -584,7 +585,7 @@ def test_provisioner_settles_refused_dispatch_without_renting(
             revoke_key(postgres_database, key.kid)
         else:
             run = store.run(planned.run)
-            operator_request(signer, "POST", f"/api/runs/{run.uid}/cancel")
+            operator_request(signer, "POST", f"/api/runs/{quote_path(run.id, safe='')}/cancel")
 
         assert main(["server", "provisioner", "--once"]) == 0
         (attempt,) = store.attempts(run="demo/train@0")

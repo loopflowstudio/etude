@@ -48,7 +48,14 @@ from etude.launch.logging import log_to
 from etude.launch.provisioner.machines import OwnedMachine, Safeguards
 from etude.launch.records import OnDemand, Pool, Provider, Storage, Target
 from etude.launch.scheduler.loop import Scheduler
-from etude.launch.schemas import MachineHeartbeat, MachineReply
+from etude.launch.schemas import (
+    ControlQuote,
+    LaunchAdmission,
+    LaunchOrder,
+    MachineHeartbeat,
+    MachineReply,
+    QuoteRequest,
+)
 from etude.launch.worker import courier
 from etude.push import (
     MACHINE_JOIN_ROUTE,
@@ -72,13 +79,7 @@ from etude.push import (
 )
 from etude.s3 import Bucket
 from etude.server import provisioner
-from etude.server.control import (
-    ControlQuote,
-    LaunchAdmission,
-    LaunchOrder,
-    PostgresLauncherStore,
-    QuoteRequest,
-)
+from etude.server.control import PostgresLauncherStore
 from etude.server.journal import PostgresJournal
 from etude.server.keys import (
     configured_encryption_keyring,
@@ -1305,7 +1306,8 @@ def test_thin_client_reads_each_answer_with_one_request(
             operator_request(signer, "POST", "/api/launch", body=order)
         ).runs
         run = admitted.address
-        _until(pool.step, lambda: pool.scheduler.read(run).done)
+        # The run finishes before its session ends and the logs settle.
+        _until(pool.step, lambda: client.logs(run=run).settled)
 
         requests: list[str] = []
         exchange = push._response
@@ -1351,3 +1353,58 @@ def test_thin_client_reads_each_answer_with_one_request(
         with pytest.raises(EtudeError) as missing:
             server.unset_limit("demo")
         assert (missing.value.status, missing.value.code) == (404, "limit_not_found")
+
+
+def test_thin_client_launches_cancels_waits_and_reads_limits(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        signer = ServerSigner.configured()
+        assert signer is not None
+        operator_request(signer, "PUT", "/api/limits/demo", body={"max_usd": "2"})
+        greet = Job(command="echo hello", max_hours=1, experiment="demo", name="greet")
+        idle = Job(command="sleep 60", max_hours=1, experiment="demo", name="idle")
+
+        requests: list[str] = []
+        exchange = push._response
+
+        def counted(
+            method: OperatorMethod, origin: str, token: str, route: str, *rest: Any
+        ) -> AbstractContextManager[HTTPResponse]:
+            requests.append(f"{method} {route.partition('?')[0]}")
+            return exchange(method, origin, token, route, *rest)
+
+        monkeypatch.setattr(push, "_response", counted)
+        priced = client.server().quote([RunRequest(job=greet)], "mini")
+        assert priced.experiment == "demo" and priced.offer_observed_at is None
+        (placed,) = client.quote([RunRequest(job=greet)], "mini").machines
+        assert placed.machine == "mini-host"
+        (run,) = client.launch(greet, "mini")
+        (waiting,) = client.queue(idle, "mini")
+        assert client.cancel(waiting).outcome == "cancelled"
+        (limit,) = client.limits()
+        assert limit.experiment == "demo" and limit.max_usd == 2
+        assert client.limit("other") is None
+        cancelled = quote(waiting, safe="")
+        assert requests == [
+            "POST /api/quote",
+            "POST /api/quote",
+            "POST /api/launch",
+            "POST /api/launch",
+            f"POST /api/runs/{cancelled}/cancel",
+            "GET /api/limits",
+            "GET /api/limits",
+        ]
+
+        _until(pool.step, lambda: pool.scheduler.read(run).done)
+        requests.clear()
+        assert [status.outcome for status in client.wait(run, waiting)] == [
+            "succeeded",
+            "cancelled",
+        ]
+        assert client.wait() == [] and requests == ["GET /api/runs", "GET /api/runs"]
+        with pytest.raises(TimeoutError, match="runs still running"):
+            (later,) = client.launch(greet.model_copy(update={"name": "again"}), "mini")
+            client.wait(later, every=0.01, timeout=0.05)
+        with pytest.raises(LauncherError, match="one experiment"):
+            client.launch([greet, greet.model_copy(update={"experiment": "other"})], "mini")

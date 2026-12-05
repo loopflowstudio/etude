@@ -12,13 +12,24 @@ from collections import deque
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
+from typing import Annotated, Literal
 
-from pydantic import Field, field_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
 
 from etude.cache import Content
 from etude.errors import LauncherError, sanitize
+from etude.identity import SAFE_NAME
 from etude.launch.logging import LIMIT, TRUNCATED, Console
-from etude.launch.records import BootstrapLinks, Limit, Output, Prepared, RunAttempt, Session
+from etude.launch.records import (
+    BootstrapLinks,
+    ExperimentLimit,
+    Limit,
+    Output,
+    Prepared,
+    Quote,
+    RunAttempt,
+    Session,
+)
 from etude.launch.storage.download import Download
 from etude.launch.storage.files import write
 from etude.launch.usage import Transfer
@@ -26,6 +37,7 @@ from etude.push import (
     AttemptContext,
     AttemptExit,
     ConsoleObservation,
+    ExperimentCapture,
     MachineHardware,
     MachineText,
     ServerGrantTarget,
@@ -41,7 +53,7 @@ from etude.records import (
     read_result,
 )
 from etude.s3 import Grant
-from etude.spec import Input, Preparation, Record, Runtime, Until, Variable
+from etude.spec import Input, Preparation, Record, RunRequest, Runtime, Until, Variable
 
 
 class Work(Record):
@@ -450,3 +462,67 @@ class MachineReply(Record):
     """The heartbeat's answer: the outbox of each session the machine still holds."""
 
     sessions: tuple[Outbox, ...] = ()
+
+
+# Operator requests and replies of Etude Server's launch, quote, cancel and limit routes.
+
+_Name = Annotated[str, Field(pattern=SAFE_NAME.pattern)]
+
+
+class QuoteRequest(Record):
+    """Runs for one experiment on a pool, an on-demand, both, or the default target."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    experiment: _Name
+    pool: _Name | None = None
+    rent: _Name | None = None
+    runs: tuple[RunRequest, ...] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _one_experiment(self) -> QuoteRequest:
+        if any(run.job.experiment != self.experiment for run in self.runs):
+            raise ValueError("every job must name the request's experiment")
+        return self
+
+
+class LaunchOrder(QuoteRequest):
+    source_archive: str | None = Field(default=None, min_length=1, repr=False)
+    declaration: ExperimentCapture | None = None
+
+    @model_validator(mode="after")
+    def _declares_the_experiment(self) -> LaunchOrder:
+        if self.declaration is not None and self.declaration.experiment != self.experiment:
+            raise ValueError("the declaration must name the request's experiment")
+        return self
+
+
+class ControlQuote(Quote):
+    experiment: str
+    ask_usd: Decimal
+    observed_at: datetime
+    offer_observed_at: datetime | None  # None when the quote rents nothing
+
+
+class ControlRun(Record):
+    uid: str
+    address: str
+    experiment: str
+    pool: str | None = None
+    rent: str | None
+    state: Literal["queued", "renting", "setting_up", "running", "stopping"]
+    attempt: str | None = None
+    machine: str | None = None
+    cancel_requested_at: datetime | None = None
+
+
+class Limits(Record):
+    """Spending ceilings and their commitments, read once and stamped with when."""
+
+    observed_at: datetime
+    limits: tuple[ExperimentLimit, ...]
+
+
+class LaunchAdmission(Record):
+    id: str
+    runs: tuple[ControlRun, ...]

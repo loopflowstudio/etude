@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import os
 import threading
+import time
+from base64 import b64encode
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import cache, partial
@@ -69,13 +71,21 @@ from etude.launch.remote_controller import (
     retained_scheduler,
     selected,
 )
-from etude.launch.scheduler.loop import Scheduler
+from etude.launch.scheduler.loop import Pacer, Scheduler, pace_state
+from etude.launch.schemas import (
+    ControlQuote,
+    LaunchAdmission,
+    LaunchOrder,
+    Limits,
+    QuoteRequest,
+)
+from etude.launch.source import freeze, source_archive
 from etude.launch.ssh import SSH, SSHJournal, SSHStart
 from etude.launch.storage.bucket import BucketJournal
 from etude.launch.usage import Usage
 from etude.push import ExperimentCapture, ServerSigner, operator_request
 from etude.s3 import Bucket, open_bucket
-from etude.spec import Job, RunRequest
+from etude.spec import Job, RunRequest, expand_runs
 from etude.transport import HTTPReply, Send, observe, send_http
 
 if TYPE_CHECKING:
@@ -350,6 +360,68 @@ class ServerClient:
     def usage(self, *, run: str | None = None, machine: str | None = None) -> Usage:
         return Usage.model_validate(self._read("usage", run=run, machine=machine))
 
+    def quote(
+        self, runs: Sequence[RunRequest], pool: str | None = None, *, rent: str | None = None
+    ) -> ControlQuote:
+        """Price the runs from the provisioner's cached offer; nothing is frozen or rented."""
+        order = QuoteRequest(experiment=_experiment(runs), pool=pool, rent=rent, runs=tuple(runs))
+        return ControlQuote.model_validate(
+            operator_request(self.signer, "POST", "/api/quote", body=order)
+        )
+
+    def launch(
+        self,
+        runs: RunRequest | Job | Sequence[RunRequest | Job],
+        pool: str | None = None,
+        *,
+        rent: str | None = None,
+        declaration: ExperimentCapture | None = None,
+    ) -> tuple[str, ...]:
+        """Freeze the runs' source here and queue them for the provisioner's next pass."""
+        frozen = tuple(freeze(run) for run in expand_runs(runs))
+        sources = {(run.job.repo, run.job.revision) for run in frozen if run.job.repo is not None}
+        if len(sources) > 1:
+            raise LauncherError("one launch runs one repository revision")
+        archive = None
+        for repo, revision in sources:
+            assert revision is not None  # freeze resolves it
+            archive = b64encode(source_archive(repo, revision)).decode()
+        order = LaunchOrder(
+            experiment=_experiment(frozen),
+            pool=pool,
+            rent=rent,
+            runs=frozen,
+            source_archive=archive,
+            declaration=declaration,
+        )
+        reply = operator_request(self.signer, "POST", "/api/launch", body=order)
+        return tuple(run.address for run in LaunchAdmission.model_validate(reply).runs)
+
+    def cancel(self, run: str) -> Status:
+        path = f"/api/runs/{quote_path(run, safe='')}/cancel"
+        (standing,) = RunStandings.model_validate(operator_request(self.signer, "POST", path)).runs
+        return standing.status
+
+    def wait(
+        self, *runs: str, every: float | None = None, timeout: float | None = None
+    ) -> list[Status]:
+        """Poll until the named runs, or every unfinished run, are done."""
+        pacer = Pacer(every)
+        give_up = None if timeout is None else time.monotonic() + timeout
+        while True:
+            found = RunStandings.model_validate(self._read("runs", run=runs or None)).runs
+            statuses = [standing.status for standing in found]
+            active = [status for status in statuses if not status.done]
+            if not active:
+                return statuses
+            if give_up is not None and time.monotonic() >= give_up:
+                raise TimeoutError("runs still running: " + ", ".join(s.run for s in active))
+            delay = pacer.delay(pace_state(active, ()))
+            time.sleep(delay if give_up is None else min(delay, give_up - time.monotonic()))
+
+    def limits(self, experiment: str | None = None) -> tuple[ExperimentLimit, ...]:
+        return Limits.model_validate(self._read("limits", experiment=experiment)).limits
+
     def set_default(self, target: Target) -> None:
         operator_request(self.signer, "PUT", "/api/default", body=target)
 
@@ -359,6 +431,15 @@ class ServerClient:
     def turn_machine(self, name: str, *, off: bool) -> None:
         path = f"/api/machines/{quote_path(name, safe='')}/{'off' if off else 'on'}"
         operator_request(self.signer, "POST", path)
+
+
+def _experiment(runs: Sequence[RunRequest]) -> str:
+    experiments = {run.job.experiment for run in runs}
+    if len(experiments) != 1 or None in experiments:
+        raise LauncherError("an Etude Server launch names one experiment")
+    (experiment,) = experiments
+    assert experiment is not None
+    return experiment
 
 
 def _client() -> Scheduler | PythonClient:
@@ -373,6 +454,9 @@ def queue(
     rent: str | None = None,
     declaration: ExperimentCapture | None = None,
 ) -> tuple[str, ...]:
+    """Record runs to start when their target has room; Etude Server always queues."""
+    if server := ServerClient.configured():
+        return server.launch(runs, pool, rent=rent, declaration=declaration)
     return _client().queue(runs, pool, rent=rent, declaration=declaration)
 
 
@@ -383,6 +467,8 @@ def launch(
     rent: str | None = None,
     declaration: ExperimentCapture | None = None,
 ) -> tuple[str, ...]:
+    if server := ServerClient.configured():
+        return server.launch(runs, pool, rent=rent, declaration=declaration)
     return _client().launch(runs, pool, rent=rent, declaration=declaration)
 
 
@@ -393,7 +479,12 @@ def quote(
     rent: str | None = None,
     refresh: bool = True,
 ) -> Quote:
-    """Quote first-wave placements and rental costs without renting."""
+    """Quote first-wave placements and rental costs without renting.
+
+    Etude Server quotes from its provisioner's cached offer whatever `refresh` says.
+    """
+    if server := ServerClient.configured():
+        return server.quote(runs, pool, rent=rent)
     return _client().quote(runs, pool, rent=rent, refresh=refresh)
 
 
@@ -404,10 +495,14 @@ def status(run: str) -> Status:
 
 
 def wait(*runs: str, every: float | None = None, timeout: float | None = None) -> list[Status]:
+    if server := ServerClient.configured():
+        return server.wait(*runs, every=every, timeout=timeout)
     return _client().wait(*runs, every=every, timeout=timeout)
 
 
 def cancel(run: str) -> Status:
+    if server := ServerClient.configured():
+        return server.cancel(run)
     return _client().cancel(run)
 
 
@@ -469,12 +564,17 @@ def observe_runs(
 
 
 def limit(experiment: str) -> ExperimentLimit | None:
-    """Read a label's spending ceiling and commitments from the launcher database."""
+    """Read an experiment's spending ceiling and commitments."""
+    if server := ServerClient.configured():
+        found = server.limits(experiment)
+        return found[0] if found else None
     return read_limit(experiment)
 
 
 def limits() -> tuple[ExperimentLimit, ...]:
-    """Read all configured spending ceilings and commitments from the launcher database."""
+    """Read all configured spending ceilings and commitments."""
+    if server := ServerClient.configured():
+        return server.limits()
     return LimitsRequest().read()
 
 

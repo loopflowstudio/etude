@@ -21,7 +21,7 @@ from psycopg.errors import UniqueViolation
 from psycopg.pq import TransactionStatus
 from psycopg.rows import DictRow, TupleRow, dict_row
 from psycopg.types.json import Jsonb
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, Field
 
 from etude.errors import EtudeError, LauncherError
 from etude.identity import SAFE_NAME
@@ -46,7 +46,6 @@ from etude.launch.records import (
     Pool,
     Prepared,
     Provider,
-    Quote,
     Rental,
     RentalSupply,
     RentalTerms,
@@ -63,6 +62,14 @@ from etude.launch.records import (
 from etude.launch.scheduler.costs import Place
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.scheduler.placement import validate_rental_job
+from etude.launch.schemas import (
+    ControlQuote,
+    ControlRun,
+    LaunchAdmission,
+    LaunchOrder,
+    Limits,
+    QuoteRequest,
+)
 from etude.launch.source import address_runs, resubmitted_run, submitted_run, validate_commit
 from etude.launch.storage.bucket import longest_grant
 from etude.launch.store import LauncherStore
@@ -155,79 +162,6 @@ _Name = Annotated[str, Field(pattern=SAFE_NAME.pattern)]
 _PASS_STALE = timedelta(seconds=30)
 
 
-class QuoteRequest(Record):
-    """Runs for one experiment on a pool, an on-demand, both, or the default target."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    experiment: _Name
-    pool: _Name | None = None
-    rent: _Name | None = None
-    runs: tuple[RunRequest, ...] = Field(min_length=1)
-
-    @model_validator(mode="after")
-    def _one_experiment(self) -> "QuoteRequest":
-        if any(run.job.experiment != self.experiment for run in self.runs):
-            raise ValueError("every job must name the request's experiment")
-        return self
-
-
-class LaunchOrder(QuoteRequest):
-    source_archive: str | None = Field(default=None, min_length=1, repr=False)
-    declaration: ExperimentCapture | None = None
-
-    @model_validator(mode="after")
-    def _declares_the_experiment(self) -> "LaunchOrder":
-        if self.declaration is not None and self.declaration.experiment != self.experiment:
-            raise ValueError("the declaration must name the request's experiment")
-        return self
-
-    def archive(self) -> bytes | None:
-        sources = {
-            (run.job.repo, run.job.revision) for run in self.runs if run.job.repo is not None
-        }
-        if not sources and self.source_archive is None:
-            return None
-        if len(sources) != 1 or self.source_archive is None:
-            raise ValueError("one source archive must match the launch's repository and revision")
-        ((_, revision),) = sources
-        if revision is None:
-            raise ValueError("archived source must name its revision")
-        validate_commit(revision)
-        if any(
-            run.source is not None and run.source.commit != run.job.revision for run in self.runs
-        ):
-            raise ValueError("source metadata must match the job revision")
-        try:
-            return b64decode(self.source_archive, validate=True)
-        except Base64Error:
-            raise ValueError("source_archive must be base64") from None
-
-
-class ControlQuote(Quote):
-    experiment: str
-    ask_usd: Decimal
-    observed_at: datetime
-    offer_observed_at: datetime | None  # None when the quote rents nothing
-
-
-class ControlRun(Record):
-    uid: str
-    address: str
-    experiment: str
-    pool: str | None = None
-    rent: str | None
-    state: Literal["queued", "renting", "setting_up", "running", "stopping"]
-    attempt: str | None = None
-    machine: str | None = None
-    cancel_requested_at: datetime | None = None
-
-
-class LaunchAdmission(Record):
-    id: str
-    runs: tuple[ControlRun, ...]
-
-
 class ControlRental(Rental):
     ondemand: str
     session: str
@@ -289,6 +223,25 @@ class _Order:
     requests: tuple[LaunchRequest, ...]
     demand: OnDemand | None
     account: Provider | None
+
+
+def order_archive(order: LaunchOrder) -> bytes | None:
+    """The launch's source archive, checked against its runs' one repository and revision."""
+    sources = {(run.job.repo, run.job.revision) for run in order.runs if run.job.repo is not None}
+    if not sources and order.source_archive is None:
+        return None
+    if len(sources) != 1 or order.source_archive is None:
+        raise ValueError("one source archive must match the launch's repository and revision")
+    ((_, revision),) = sources
+    if revision is None:
+        raise ValueError("archived source must name its revision")
+    validate_commit(revision)
+    if any(run.source is not None and run.source.commit != run.job.revision for run in order.runs):
+        raise ValueError("source metadata must match the job revision")
+    try:
+        return b64decode(order.source_archive, validate=True)
+    except Base64Error:
+        raise ValueError("source_archive must be base64") from None
 
 
 def _pool_row(pool: Pool) -> tuple[object, ...]:
@@ -830,14 +783,22 @@ class PostgresLauncherStore(LauncherStore):
             *RETRY_CAUSES,
         )
 
-    def _check_spending(self, experiment: str, ask: Decimal) -> None:
-        limit = self._record(
+    def measured_limits(self, at: datetime, experiment: str | None = None) -> Limits:
+        """Spending ceilings with their commitments, one experiment's or all of them."""
+        limits = self._records(
             ExperimentLimit,
             f"""SELECT scope.experiment,scope.max_usd,scope.set_at,spend.*
-                FROM limits scope {_SPEND} WHERE scope.experiment=%s""",
+                FROM limits scope {_SPEND}
+                WHERE %s::text IS NULL OR scope.experiment=%s ORDER BY scope.experiment""",
             *RETRY_CAUSES,
             experiment,
+            experiment,
         )
+        return Limits(observed_at=at, limits=limits)
+
+    def _check_spending(self, experiment: str, ask: Decimal) -> None:
+        found = self.measured_limits(self._clock(), experiment).limits
+        limit = found[0] if found else None
         if limit is not None and not limit.allows(limit.committed_usd, ask):
             raise SpendingRefused(limit, ask)
 
@@ -926,7 +887,7 @@ class PostgresLauncherStore(LauncherStore):
         )
 
     def submit_request(self, order: LaunchOrder) -> LaunchAdmission:
-        archive = order.archive()
+        archive = order_archive(order)
         with self._db.transaction():
             now = self._clock()
             prepared = self._prepare_order(order, now)
@@ -962,6 +923,14 @@ class PostgresLauncherStore(LauncherStore):
                 )
             )
         return LaunchAdmission(id=launch.id, runs=tuple(admitted))
+
+    def run_uid(self, address: str) -> str:
+        row = self._db.execute(
+            "SELECT run_uid FROM launcher_runs WHERE id=%s", (address,)
+        ).fetchone()
+        if row is None:
+            raise EtudeError("run_not_found", 404, detail=f"no run named {address!r}")
+        return str(row[0])
 
     def request_cancel(self, uid: str, at: datetime) -> None:
         row = self._db.execute(

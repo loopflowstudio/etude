@@ -26,7 +26,7 @@ from etude.deadline import limit_time, remaining
 from etude.errors import EtudeError, LauncherError, explain, sanitize
 from etude.identity import SAFE_NAME
 from etude.launch.records import ExperimentCeiling, OnDemand, Pool, Provider, Storage, Target
-from etude.launch.schemas import MachineHeartbeat
+from etude.launch.schemas import LaunchOrder, MachineHeartbeat, QuoteRequest
 from etude.push import (
     MACHINE_JOIN_ROUTE,
     MAX_FILE_BYTES,
@@ -46,7 +46,7 @@ from etude.push import (
     run_path,
     split_run_key,
 )
-from etude.server.control import LaunchOrder, PostgresLauncherStore, QuoteRequest, SpendingRefused
+from etude.server.control import PostgresLauncherStore, SpendingRefused
 from etude.server.pages import (
     REPORT_ROUTE,
     Pages,
@@ -68,10 +68,11 @@ _CONFIG_ROUTE = re.compile(r"/api/(storages|providers|ondemands|limits|pools)/([
 _MACHINE_NAME = TypeAdapter(MachineName)
 # Each read answers one request from one snapshot; its query names its filters.
 _READS = {
-    "/api/status": frozenset(),
-    "/api/runs": frozenset({"experiment", "job", "run", "done"}),
-    "/api/logs": frozenset({"run", "machine"}),
-    "/api/usage": frozenset({"run", "machine"}),
+    "/api/status": ("status", frozenset()),
+    "/api/runs": ("runs", frozenset({"experiment", "job", "run", "done"})),
+    "/api/logs": ("logs", frozenset({"run", "machine"})),
+    "/api/usage": ("usage", frozenset({"run", "machine"})),
+    "/api/limits": ("measured_limits", frozenset({"experiment"})),
 }
 type _GrantKind = type[AttemptGrant] | type[ExperimentGrant] | type[MachineGrant]
 _EVIDENCE_ROUTES: dict[str, tuple[str, int, _GrantKind]] = {
@@ -98,7 +99,7 @@ def _security_headers(
 def _query(target: str) -> dict[str, list[str]]:
     url = urlsplit(target)
     query = parse_qs(url.query, keep_blank_values=True, strict_parsing=bool(url.query))
-    unknown = set(query) - _READS.get(url.path, frozenset())
+    unknown = set(query) - _READS.get(url.path, ("", frozenset()))[1]
     if unknown:
         raise ValueError(f"unknown query fields: {', '.join(sorted(unknown))}")
     return query
@@ -217,8 +218,8 @@ class _ServerHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         path = urlsplit(self.path).path
-        if path in _READS:
-            return self._operator("GET", path.removeprefix("/api/"))
+        if read := _READS.get(path):
+            return self._operator("GET", read[0])
         if path == "/favicon.ico":
             self.send_response(204)
             self.end_headers()
@@ -373,7 +374,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
         if match := _CANCEL_ROUTE.fullmatch(control_path):
             uid = unquote(match[1])
             if path != control_path:
-                return self._operator("POST", "cancel", uid)
+                return self._operator("POST", "cancel_run", uid)
             return self._browser_control("cancel", uid, run_path(uid))
         if match := _TERMINATE_ROUTE.fullmatch(control_path):
             name = unquote(match[1])
@@ -493,8 +494,8 @@ class _ServerHandler(BaseHTTPRequestHandler):
                     raise EtudeError("incomplete_server_request", 422)
                 if sha256(data).hexdigest() != grant.sha256:
                     raise EtudeError("server_grant_refused", 403)
-                reads = ("status", "runs", "logs", "usage", "quote")
-                with store.control(grant=grant, read=action in reads) as control:
+                read = method == "GET" or action == "quote"
+                with store.control(grant=grant, read=read) as control:
                     if limit and self.headers.get_content_type() != "application/json":
                         raise EtudeError("expected_json", 415)
                     result = self._control(control, action, name, data)
@@ -557,6 +558,8 @@ class _ServerHandler(BaseHTTPRequestHandler):
                 return control.run_logs(now, run=_one(query, "run"), machine=_one(query, "machine"))
             case "usage":
                 return control.usage(run=_one(query, "run"), machine=_one(query, "machine"))
+            case "measured_limits":
+                return control.measured_limits(now, _one(query, "experiment"))
             case "unset_limit":
                 control.unset_limit(name)
                 return None
@@ -569,6 +572,9 @@ class _ServerHandler(BaseHTTPRequestHandler):
                     raise ValueError("invalid run UID")
                 control.request_cancel(name, now)
                 return None
+            case "cancel_run":
+                control.request_cancel(control.run_uid(name), now)
+                return control.standings(now, runs=(name,))
             case "terminate":
                 return control.request_terminate(_MACHINE_NAME.validate_python(name), now)
             case "off" | "on":
