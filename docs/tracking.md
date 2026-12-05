@@ -568,9 +568,10 @@ reads those secrets from files and talks to cloud providers and Postgres.
 # Process 1 — Web/API/UI (etude-sdk[server]; zero cloud or bucket keys)
 $ export ETUDE_SERVER_DATABASE_URL="postgresql://etude@db.example/etude?sslmode=verify-full"
 $ export ETUDE_SERVER_ENCRYPTION_KEY="etudeenc_..."
+$ export ETUDE_SERVER_URL="https://etude.example.com"
 $ uv run --extra server etude server upgrade
 $ uv run --extra server etude server run
-http://127.0.0.1:8765/  (Postgres: db.example/etude)
+http://127.0.0.1:8765/  (external Postgres)
 
 # Process 2 — Provisioner (separate container or shell; no HTTP port; add --extra controller for Colab)
 $ export ETUDE_SERVER_DATABASE_URL="postgresql://etude@db.example/etude?sslmode=verify-full"
@@ -581,7 +582,9 @@ $ uv run --extra server etude server provisioner
 ```
 
 `etude server provisioner` binds no HTTP listener and polls Postgres
-(`--poll-seconds` sets the interval; `--once` runs a single pass). It reads
+(`--poll-seconds` sets the interval; `--once` runs a single pass). Set
+`ETUDE_SERVER_URL` to the same worker-reachable origin in both processes.
+The provisioner reads
 cloud provider and bucket keys fresh on each client build from `<NAME>_FILE`,
 `$ETUDE_SECRETS_DIR/<NAME>`, environment variables, or the
 [AWS credential sources](#storage) Etude uses for S3 and EC2, and never stores

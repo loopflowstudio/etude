@@ -634,6 +634,12 @@ def operator_request(
         data = b""
     if method == "GET" and data:
         raise ValueError("GET takes no request body")
+    limit = {
+        "/api/launch": MAX_LAUNCH_REQUEST_BYTES,
+        "/api/quote": MAX_QUOTE_REQUEST_BYTES,
+    }.get(path)
+    if limit is not None and len(data) > limit:
+        raise EtudeError("payload_too_large", 413)
     token = signer.operator_grant(method, path, data)
 
     def exchange() -> dict[str, object]:
@@ -748,11 +754,7 @@ def _response(
     else:
         client = HTTPConnection(url.hostname, url.port, timeout=remaining())
     try:
-        try:
-            client.request(method, route, body, {**headers, "Authorization": "Bearer " + token})
-        except (BrokenPipeError, ConnectionResetError):
-            # The server refuses an oversized body before reading it; read its reply.
-            pass
+        client.request(method, route, body, {**headers, "Authorization": "Bearer " + token})
         with client.getresponse() as response:
             yield response
     except HTTPException as error:

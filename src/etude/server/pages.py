@@ -74,13 +74,15 @@ class Pages:
             if chart.has_evidence
             else "No evidence received yet."
         )
-        if chart.error:
-            message += f" · {chart.error}"
+        for error in (chart.error, chart.dispatch_failure):
+            if error:
+                message += f" · {error}"
         waiting = chart.placement_wait if chart.launcher_state == "queued" else None
         if waiting is not None:
             message += f" · Waiting · {waiting}"
         details = (
             chart.error,
+            chart.dispatch_failure,
             chart.parent.uid if chart.parent else None,
             chart.launcher_attempt,
             chart.launcher_cause,
@@ -250,8 +252,9 @@ class Pages:
                     )
                 else:
                     section = _attempt_panel(found, tab)
-                if found.error:
-                    section += f'<p role="status">{escape(found.error)}</p>'
+                for error in (found.error, found.dispatch_failure):
+                    if error:
+                        section += f'<p role="status">{escape(error)}</p>'
                 detail = _run_detail(found, pick, tab, section, _run_summary(found, state))
         if run and not detail:
             detail = "<p>The selected run is unavailable in this experiment.</p>"
@@ -645,9 +648,13 @@ def _attempt_panel(chart: RunDetail, tab: str) -> str:
     if tab == "checkpoints":
         return checkpoints
     if tab == "console":
-        return _attempt_console(attempt)
+        return _attempt_console(attempt, dispatch_failed=chart.dispatch_failure is not None)
     if attempt is None:
-        waiting = "<p>Waiting for an attempt observation.</p>"
+        waiting = (
+            "<p>No attempt observation received.</p>"
+            if chart.dispatch_failure
+            else "<p>Waiting for an attempt observation.</p>"
+        )
         return waiting + checkpoints if tab == "overview" else waiting
     context = attempt.context
     config = ""
@@ -662,9 +669,11 @@ def _attempt_panel(chart: RunDetail, tab: str) -> str:
     return config + checkpoints + _attempt_console(attempt)
 
 
-def _attempt_console(attempt: AttemptStatus | None) -> str:
+def _attempt_console(attempt: AttemptStatus | None, *, dispatch_failed: bool = False) -> str:
     console = attempt.console if attempt else None
     label = "Waiting for retained console."
+    if dispatch_failed and attempt is None:
+        label = "No console retained for this attempt."
     if attempt and attempt.phase == "done" and console is None:
         # A local CLI run prints to its own terminal; only launched workers retain console.
         label = "No console retained for this attempt."

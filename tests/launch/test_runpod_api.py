@@ -18,7 +18,7 @@ import pytest
 from etude.aws import Keys
 from etude.errors import LauncherError
 from etude.launch.database import launcher_file
-from etude.launch.errors import ProviderUnavailable, Refused
+from etude.launch.errors import ProviderRejected, ProviderUnavailable, Refused
 from etude.launch.listing import show_machines
 from etude.launch.provisioner.machines import MachineRequest
 from etude.launch.provisioner.providers.http import MAX_ERROR_BYTES, send_to_provider
@@ -198,6 +198,16 @@ def test_a_failed_or_mismatched_create_is_unknown_not_refused() -> None:
     ):
         with pytest.raises(ProviderUnavailable):
             RunPodAPI("key", Provider(replies=replies)).create(**wanted)
+
+
+def test_provider_error_redacts_a_key_supplied_outside_the_environment() -> None:
+    key = "fixture-mounted-runpod-key"
+
+    def refuse(_method: str, _url: str, _body: bytes | None, _headers: dict[str, str]) -> HTTPReply:
+        return HTTPReply(401, json.dumps({"detail": f"Refused {key}"}).encode())
+
+    with pytest.raises(ProviderRejected, match=r"Refused \[redacted\]"):
+        RunPodAPI(key, refuse).quote(gpu="NVIDIA L4", vcpus=4, memory_gb=16)
 
 
 def test_a_pod_is_found_by_name_across_pages_and_absence_needs_the_last_page() -> None:

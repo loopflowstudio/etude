@@ -17,6 +17,7 @@ import pytest
 from alembic import command
 from sqlalchemy import create_engine, make_url
 
+from etude import push
 from etude.aws import Credentials
 from etude.cache import Content
 from etude.cli import main
@@ -414,7 +415,7 @@ def _browser_ask(
 
 
 def test_operator_grants_bind_each_request_and_require_an_active_operator(
-    postgres_database: str,
+    postgres_database: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert main(["server", "upgrade"]) == 0
     operator, machine, attempt, revoked = (IssuerKey.generate() for _ in range(4))
@@ -497,14 +498,10 @@ def test_operator_grants_bind_each_request_and_require_an_active_operator(
         assert _operator_http(
             origin, "POST", "/api/launch", token, content_length=MAX_LAUNCH_REQUEST_BYTES + 1
         ) == (413, {"code": "payload_too_large"})
-        # The server answers before reading the body; the sender still reads why.
+        # The client rejects an oversized request before attempting a send.
+        monkeypatch.setattr(push, "MAX_LAUNCH_REQUEST_BYTES", 8)
         with pytest.raises(EtudeError, match="payload_too_large"):
-            operator_request(
-                signer,
-                "POST",
-                "/api/launch",
-                body={"source_archive": "A" * MAX_LAUNCH_REQUEST_BYTES},
-            )
+            operator_request(signer, "POST", "/api/launch", body={"source_archive": "AAAA"})
         for key in (revoked, operator):
             if key is operator:
                 revoke_key(postgres_database, operator.kid)

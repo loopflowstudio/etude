@@ -121,6 +121,7 @@ class RunDetail(_RunStatus):
     kind: str | None
     files: tuple[str, ...]
     placement_wait: str | None = None
+    dispatch_failure: str | None = None
 
 
 def _format_position(clocks: dict[str, float], preferred: str | None, target: Until | None) -> str:

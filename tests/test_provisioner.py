@@ -105,7 +105,7 @@ def test_queued_run_explains_a_missing_secret_and_quotes_only_read_cached_offers
             page = _get(origin + path + suffix)
             assert missing in page and signed_url not in page
             queries = log.read_bytes()[mark:]
-            assert queries.count(b": SELECT") == 3 and b"FROM diagnostics" not in queries
+            assert queries.count(b": SELECT") == 3
 
         clock.advance(1)
         secret.touch()
@@ -595,7 +595,13 @@ def test_provisioner_settles_refused_dispatch_without_renting(
             assert f">{attempt.outcome}</span>" in page
             assert f'action="{run_path}/cancel"' not in page
         if revoke:
-            assert any("owner has no active operator key" in d.message for d in store.diagnostics())
+            reason = "run owner has no active operator key"
+            assert any(reason in d.message for d in store.diagnostics())
+            page = _get(origin + run_path + "?tab=console")
+            assert reason in page
+            assert "Waiting for retained console." not in page
+            page = _get(origin + f"/experiments/demo?run={store.run(planned.run).uid}")
+            assert reason in page and planned.machine not in page
 
 
 def test_all_cloud_drivers_can_construct_from_mounted_secrets(

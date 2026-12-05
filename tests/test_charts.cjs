@@ -1087,10 +1087,12 @@ test("a visible run updates dates in place and reloads only when its content cha
     replaceWith: next => { visibleNav = next; }, scrollTo() {},
   };
   let visibleNav = nav;
+  let submit, show;
   const document = {
     hidden: false,
     querySelector: () => observation,
     getElementById: id => ({"experiment-rail": visibleNav, "run-observation": observation, "status-error": error})[id],
+    addEventListener: (name, handler) => { if (name === "submit") submit = handler; },
     // Supply the fragment the browser would parse from the successful response.
     createElement: () => ({content: {firstElementChild: next}}),
   };
@@ -1103,6 +1105,7 @@ test("a visible run updates dates in place and reloads only when its content cha
   let tick, requests = [], navigations = 0, status = 503;
   const browser = vm.createContext({
     document,
+    window: {addEventListener: (name, handler) => { if (name === "pageshow") show = handler; }},
     URLSearchParams, location: {pathname: url, search: "?tab=charts", reload: () => navigations++},
     fetch: async path => {
       requests.push(path);
@@ -1134,6 +1137,17 @@ test("a visible run updates dates in place and reloads only when its content cha
     assert.deepEqual(Object.fromEntries(poll.searchParams), {tab: "charts", observe: "1"});
   }
   document.hidden = false;
+  const button = {disabled: false};
+  const control = {target: {matches: selector => selector === "form.control"}, submitter: button};
+  submit(control);
+  assert.equal(button.disabled, true);
+  let prevented = false;
+  submit({...control, preventDefault: () => { prevented = true; }});
+  assert.equal(prevented, true);
+  await tick();
+  assert.equal(requests.length, 2);
+  show();
+  assert.equal(button.disabled, false);
   await tick();
   assert.equal(navigations, 1);
   assert.equal(tick, undefined); // A slow navigation must finish before another check.
@@ -1167,6 +1181,7 @@ test("card observations update freshness and replace only the chart whose versio
   let visible = initial, tick, redraws = 0, reloads = 0, served = next;
   const error = {}, requests = [];
   const document = {
+    addEventListener() {},
     querySelector: () => visible,
     getElementById: id => id === initial.id ? visible : id === "status-error" ? error : null,
     createElement: () => ({content: {firstElementChild: served}}),

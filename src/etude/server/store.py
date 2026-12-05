@@ -1155,7 +1155,12 @@ class Snapshot:
         placement = (
             "e.job,e.machine"
             if experiment is None
-            else f"coalesce(e.job,r.job) AS job,coalesce(a.machine,e.machine) AS machine,{RUN_PLACEMENT_COLUMNS}"
+            else f"""coalesce(e.job,r.job) AS job,
+                CASE WHEN a.id IS NULL THEN e.machine
+                     WHEN a.outcome IS NULL OR a.started_at IS NOT NULL OR s.provider_id IS NOT NULL
+                         THEN a.machine
+                     WHEN a.number=e.latest_attempt_number THEN e.machine
+                END AS machine,{RUN_PLACEMENT_COLUMNS}"""
         )
         with self.db.cursor(row_factory=dict_row) as cursor:
             rows = cursor.execute(
@@ -1257,6 +1262,8 @@ class Snapshot:
             if tab == "overview"
             else "NULL"
         )
+        # Failed allocations may have a dispatch diagnostic even without worker evidence.
+        # Queued and running allocations skip this indexed lookup.
         with self.db.cursor(row_factory=dict_row) as cursor:
             row = cursor.execute(
                 f"""SELECT e.uid,e.address,e.owner,published_rev AS revision,accepted_rev AS evidence_revision,
@@ -1266,7 +1273,12 @@ class Snapshot:
                            {facts},{parent} AS parent,
                            {attempt} AS attempt,{marks} AS checkpoints,e.experiment,e.kind,{files} AS files,
                            (e.accepted_rev>0 OR e.latest_attempt_number>0) AS has_evidence,
-                           {RUN_PLACEMENT_COLUMNS}, demand.wait AS placement_wait
+                           {RUN_PLACEMENT_COLUMNS}, demand.wait AS placement_wait,
+                           CASE WHEN a.outcome='failed' THEN (
+                               SELECT body ->> 'message' FROM diagnostics
+                               WHERE body ->> 'attempt'=a.id AND body ->> 'operation'='dispatch'
+                               ORDER BY last_seen_at DESC,id DESC LIMIT 1
+                           ) END AS dispatch_failure
                     FROM runs e {join} LEFT JOIN attempts ON attempts.run_uid=e.uid
                         AND attempts.number=e.latest_attempt_number {RUN_PLACEMENT_JOIN}
                         LEFT JOIN ondemands demand ON demand.name=r.rent WHERE e.uid=%s""",

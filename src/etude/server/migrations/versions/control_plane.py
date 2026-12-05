@@ -217,6 +217,9 @@ def upgrade() -> None:
             body jsonb NOT NULL
         );
         CREATE INDEX diagnostics_recent ON diagnostics(last_seen_at DESC, id DESC);
+        CREATE INDEX dispatch_diagnostics_by_attempt
+            ON diagnostics ((body ->> 'attempt'), last_seen_at DESC, id DESC)
+            WHERE body ->> 'operation' = 'dispatch';
         CREATE TABLE log_streams (id text PRIMARY KEY, body jsonb NOT NULL);
         CREATE TABLE transfers (
             id text PRIMARY KEY,
