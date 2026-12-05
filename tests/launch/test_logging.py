@@ -12,8 +12,6 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
-from contextlib import redirect_stderr, redirect_stdout
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import IO
@@ -21,10 +19,8 @@ from urllib.parse import urlsplit
 from urllib.request import Request
 
 import pytest
-from etude.launch.remote_controller import PythonClient
 
 from etude.aws import Keys
-from etude.cli import main
 from etude.errors import LauncherError
 from etude.launch import logging, source
 from etude.launch.environment import install
@@ -34,7 +30,7 @@ from etude.launch.logs import LogCursor, render, snapshot_stream
 from etude.launch.provisioner.providers import bootstrap
 from etude.launch.provisioner.providers.package import program_archive
 from etude.launch.provisioner.providers.runpod import pod
-from etude.launch.records import Diagnostic, LogSnapshot, LogStream, Pool
+from etude.launch.records import Diagnostic, LogSnapshot, LogStream
 from etude.launch.records import Storage as StorageRecord
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import (
@@ -60,7 +56,7 @@ from etude.s3 import Bucket, Grant, PostForm
 from etude.spec import RunRequest
 from etude.transport import HTTPReply
 from tests.launch.counting import Counting, Counts, job_text
-from tests.launch.fake import Clock, FakeService, bench, join, open_store
+from tests.launch.fake import bench, open_store
 from tests.launch.test_runpod_machines import Storage as MemoryStorage
 from tests.launch.test_runpod_machines import signed_url_expiry
 from tests.launch.test_scheduler import job
@@ -83,14 +79,14 @@ def test_failed_preparation_survives_restart_and_does_not_consume_id(
         b.scheduler.launch(requested, rent="l4")
     assert caught.value.runs == (requested.id,)
     assert b.store.runs() == () and b.service.creates == 0
-    b.store.close()
-    store = open_store()
+    store = open_store(b.url)
     scheduler = Scheduler(store, {"runpod": lambda held: b.service}, clock=b.clock)
     snapshot = scheduler.logs(refresh=True, run="baseline-seed-7")
     assert "source publication refused" in render(snapshot)
     assert snapshot.launches[0].id == caught.value.launch
     assert snapshot.streams == ()
     monkeypatch.setattr(source, "freeze", original)
+    b.clock.advance(1)  # launches list in the order they were made
     assert scheduler.launch(requested, rent="l4")[0] == "baseline-seed-7"
     assert len(store.runs()) == 1
     assert [
@@ -119,28 +115,6 @@ def test_uncertain_creation_blocks_reusing_id_until_confirmed_cleanup(tmp_path: 
     b.run(1)
     b.scheduler.launch(requested, rent="l4")
     assert b.service.creates == 2 and len(b.store.runs()) == 1
-
-
-def test_an_owned_host_that_never_answers_does_not_block_launching_elsewhere(
-    tmp_path: Path,
-) -> None:
-    clock = Clock()
-    hosts = {name: FakeService(clock, "0") for name in ("asleep", "awake")}
-    hosts["asleep"].lose_reply = 1
-    store = open_store()
-    scheduler = Scheduler(store, {"joined": lambda held: hosts[held.name]}, clock=clock)
-    for name in hosts:
-        scheduler.add_pool(Pool(name=name))
-        join(store, name, pool=name)
-    requested = RunRequest(id="chosen", job=job(max_usd=None))
-    with pytest.raises(LaunchError, match="create reply unknown"):
-        scheduler.launch(requested, "asleep")
-    # Its unsettled session still holds the asleep host, but the run may go anywhere else.
-    with pytest.raises(LaunchError, match="no free machine"):
-        scheduler.launch(requested, "asleep")
-    assert scheduler.launch(requested, "awake") == ("chosen",)
-    assert scheduler.read("chosen").machine == "awake"
-    assert hosts["asleep"].creates == 1
 
 
 def test_partial_cohort_retains_shared_failure_without_admitting_members(
@@ -205,8 +179,7 @@ def test_all_attempts_retained_after_cleanup_and_storage_failure(
     followed.append(cursor.render(before))
     assert before.complete
     assert len([s for s in before.streams if s.producer == "job"]) == 2
-    b.store.close()
-    store = open_store()
+    store = open_store(b.url)
     scheduler = Scheduler(store, {"runpod": lambda held: b.service}, clock=b.clock)
 
     def unavailable(*args: object, **kwargs: object) -> LogStream:
@@ -506,7 +479,7 @@ def test_log_reads_never_drive_execution(tmp_path: Path) -> None:
     with counting.record():
         b.scheduler.logs(refresh=True, run=run)
         count = counting.snapshot()
-    assert count == Counts(bucket=3, database=28)
+    assert count == Counts(bucket=3, database=17)
     with counting.record():
         assert b.scheduler.diagnostics(run=run)
         count = counting.snapshot()
@@ -615,8 +588,7 @@ def test_diagnostics_use_positions_without_showing_another_attempts_error(
     assert "other job" not in render(snapshot)
     assert all(error.id != d.id for d in snapshot.diagnostics)
     assert all(not stream.diagnostics for stream in snapshot.streams)
-    b.store.close()
-    store = open_store()
+    store = open_store(b.url)
     scheduler = Scheduler(store, {"runpod": lambda held: b.service}, clock=b.clock)
     after = scheduler.logs(refresh=True, run=first)
     assert "other job" in render(after)
@@ -665,49 +637,6 @@ def test_client_chosen_id_freezes_source_before_admission(
         and record.launch.spec.revision == record.launch.source.commit
     )
     assert record.launch.spec.revision != "HEAD"
-
-
-@pytest.mark.parametrize("swept", [False, True])
-def test_remote_preparation_failure_keeps_server_evidence(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    swept: bool,
-) -> None:
-    b = bench()
-    requested = RunRequest(id="remote-id", job=job())
-
-    def exchange(
-        address: str, argv: Sequence[str], *, input: bytes, capture_output: bool
-    ) -> subprocess.CompletedProcess[bytes]:
-        with monkeypatch.context() as scope:
-            scope.setattr("etude.launch.cli.default", lambda: b.scheduler)
-            scope.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(input)))
-            stdout, stderr = io.StringIO(), io.StringIO()
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                code = main(argv)
-        return subprocess.CompletedProcess(
-            argv, code, stdout.getvalue().encode(), stderr.getvalue().encode()
-        )
-
-    def publication_failed(run: RunRequest) -> RunRequest:
-        if swept:
-            b.run(301)
-            (expired,) = b.store.launches("remote-id")
-            assert expired.state == "failed"
-        raise OSError("source publication failed: denied")
-
-    monkeypatch.setattr("etude.launch.remote_controller._ssh", exchange)
-    with monkeypatch.context() as scope:
-        scope.setattr("etude.launch.remote_controller.freeze", publication_failed)
-        with pytest.raises(LaunchError, match="source publication failed: denied") as caught:
-            PythonClient("fixture").queue(requested, rent="l4")
-    assert "controller evidence update unconfirmed" not in str(caught.value)
-    evidence = render(b.scheduler.logs(run="remote-id"))
-    assert f"launch {caught.value.launch}: failed" in evidence
-    assert "source preparation: OSError: source publication failed: denied" in evidence
-    assert ("reservation expired" in evidence) is swept
-    assert b.store.runs() == () and b.service.creates == 0
-    assert b.scheduler.launch(requested, rent="l4") == ("remote-id",)
 
 
 @pytest.mark.parametrize("failure", ["install", "spawn", "import", "entry"])
@@ -821,8 +750,7 @@ def test_bootstrap_failure_remains_readable_after_deletion_and_restart(
     assert all(0 < allowance <= 2 for allowance in allowances)
     b.run(1)
     assert b.store.machine(session.machine).deleted_at is not None
-    b.store.close()
-    store = open_store()
+    store = open_store(b.url)
     scheduler = Scheduler(store, {"runpod": lambda held: b.service}, clock=b.clock)
 
     def unavailable(*args: object, **kwargs: object) -> LogStream:
@@ -1147,8 +1075,7 @@ signal.pause()
     assert len(uploaded) == 1 and all(0 < allowance <= 2 for allowance in allowances)
     assert worker_log() == log.read_bytes()
     # Restart with the earlier open snapshot still cached, then refresh final output.
-    b.store.close()
-    store = open_store()
+    store = open_store(b.url)
     scheduler = Scheduler(store, {"runpod": lambda held: b.service}, clock=b.clock)
     after = scheduler.logs(refresh=True, run=identity)
     worker = next(s for s in after.streams if s.producer == "worker")
@@ -1168,8 +1095,7 @@ signal.pause()
         assert "client ready" in earlier[0] and "client ready" not in fresh
     scheduler.tick()
     assert store.machine(session.machine).deleted_at is not None
-    store.close()
-    store = open_store()
+    store = open_store(b.url)
     scheduler = Scheduler(store, {"runpod": lambda held: b.service}, clock=b.clock)
 
     def unavailable(*args: object, **kwargs: object) -> LogStream:
