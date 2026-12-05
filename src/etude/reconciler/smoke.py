@@ -238,10 +238,14 @@ def _report(definition: ExperimentFile, source: Storage | None) -> SmokeStep:
         return SmokeStep(
             step="report", name="report", outcome="skipped", detail="not an experiment file"
         )
-    if source is None:
-        return SmokeStep(step="report", name="report", outcome="not_smoked", detail="no runs")
     started = time.monotonic()
-    _try_step("report", "report", lambda: render(build_report_page(source, definition)))
+    listing = None if source is None else RunListing.read(source)
+    # A plain train() file reads the default store, which may not hold its runs yet.
+    if listing is None or not any(
+        run.file.experiment == definition.name for run in listing.declarations
+    ):
+        return SmokeStep(step="report", name="report", outcome="not_smoked", detail="no runs")
+    _try_step("report", "report", lambda: render(build_report_page(listing, definition)))
     return SmokeStep(
         step="report", name="report", outcome="passed", seconds=time.monotonic() - started
     )

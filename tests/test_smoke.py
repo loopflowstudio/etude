@@ -405,3 +405,27 @@ def eval_jobs(state):
     error = capsys.readouterr().err
     assert "not smoked" in error and "cross-experiment seats: tla-frontier" in error
     assert "no checkpoints" not in error
+
+
+def test_a_plain_file_smoked_before_training_leaves_eval_and_report_not_smoked(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    file = tmp_path / "lab.py"
+    file.write_text("""
+from etude.eval.match import environment
+from etude.eval.records import Benchmark, CheckpointSlot, Code, Seating
+from etude.jobs import EvalJob
+from tests.eval.games import play
+
+def train(config: object) -> None: ...
+
+def eval_jobs(state):
+    return EvalJob(tournament=Benchmark(name="lab", environment=environment("duel"),
+        seatings=(Seating(name="vs fair", players=(CheckpointSlot(), Code(name="fair")),
+            games=2),)), checkpoints=state.checkpoints, play=play, repo=None, max_hours=1)
+""")
+    assert main(["smoke", str(file)]) == 0
+    error = capsys.readouterr().err
+    assert "smoke eval: not smoked (no checkpoints)" in error
+    assert "smoke report: not smoked (no runs)" in error

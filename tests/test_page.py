@@ -109,7 +109,7 @@ def test_checkpoints_with_no_etude_clock_are_named_with_the_reason(tmp_path: Pat
     assert "attempt records (metrics/WRITER.json) of a are not in this source" in note
 
 
-def test_without_a_report_the_page_draws_the_default(tmp_path: Path) -> None:
+def test_without_a_report_the_page_is_the_default_and_says_so(tmp_path: Path) -> None:
     runs = tmp_path / "runs"
     run = open_run(
         experiment="lab",
@@ -126,6 +126,7 @@ def test_without_a_report_the_page_draws_the_default(tmp_path: Path) -> None:
         ),
     )
     assert page.report == Report(other_metrics=True, ml=()) and page.origin is None
+    assert page.notes == ("lab.py defines no report(), so this is the default report.",)
     assert page.report.evals == (Curve(), Anchors())
     assert "custom/score" in page.training.metrics  # nothing declared, so everything is drawn
 

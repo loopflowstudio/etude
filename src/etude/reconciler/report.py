@@ -8,9 +8,14 @@ from etude.run import RunListing
 from etude.storage import Storage
 
 
-def build_report_page(source: Storage, definition: ExperimentFile) -> Page:
+def build_report_page(source: RunListing | Storage, definition: ExperimentFile) -> Page:
     """Share one listing between declaration capture and report projection."""
-    listing = RunListing.read(source)
+    listing = source if isinstance(source, RunListing) else RunListing.read(source)
     state = stored_state(listing, definition.name) if definition.eval is not None else None
     declaration = declare_experiment(definition, state)
-    return build_page(definition.name, declaration, listing)
+    page = build_page(definition.name, declaration, listing)
+    if definition.file is None or declaration.report is not None:
+        return page
+    # Only the author's file can say where a missing report() belongs.
+    note = f"{definition.file.name} defines no report(), so this is the default report."
+    return page.model_copy(update={"notes": (note, *page.notes)})
