@@ -3,12 +3,15 @@
 from collections.abc import Callable, Sequence
 from contextlib import closing
 from datetime import UTC, datetime
+from functools import cache
 from time import sleep
 
 import psycopg
 
 from etude.errors import LauncherError
 from etude.launch.client import rental_services
+from etude.launch.executor import Executor, ProviderService
+from etude.launch.provisioner.machines import OwnedMachine
 from etude.launch.provisioner.providers.colab.machines import ColabKernels
 from etude.launch.records import OnDemand, Stale
 from etude.launch.scheduler.loop import Pacer, Scheduler
@@ -16,6 +19,7 @@ from etude.push import ServerSigner, configured_origin
 from etude.records import RunRecord
 from etude.s3 import AlreadyThere, Bucket, open_bucket
 from etude.server.control import PostgresLauncherStore
+from etude.server.journal import PostgresJournal
 from etude.server.keys import configured_encryption_keyring, run_issuer
 from etude.server.postgres import connection_string, server_database
 from etude.server.secrets import read_secret
@@ -71,7 +75,7 @@ def run_provisioner(
     """Advance rentals and retain each completed pass, without binding a socket."""
     pacer = Pacer(poll_seconds)
     origin = configured_origin()
-    keyring = configured_encryption_keyring(database_url) if origin is not None else None
+    keyring = cache(lambda: configured_encryption_keyring(database_url))
     with (
         server_database(database_url) as database,
         psycopg.connect(connection_string(database.url), autocommit=True) as db,
@@ -82,12 +86,19 @@ def run_provisioner(
         def sign_run(run: RunRecord) -> ServerSigner | None:
             if origin is None:
                 return None
-            assert keyring is not None and run.uid is not None
-            return ServerSigner(origin, run_issuer(db, keyring, run.uid))
+            assert run.uid is not None
+            return ServerSigner(origin, run_issuer(db, keyring(), run.uid))
 
+        # Every joined machine shares one journal: its sessions are rows here.
+        joined = PostgresJournal(db, keyring)
         scheduler = Scheduler(
             store,
-            rental_services(store, read=read_secret, colab_kernels=kernels),
+            {
+                **rental_services(store, read=read_secret, colab_kernels=kernels),
+                "joined": ProviderService(
+                    lambda machine: Executor(OwnedMachine(), joined, joined), startup_seconds=0
+                ),
+            },
             clock=clock,
             sign_run=sign_run,
             stage_sources=lambda supply, runs: _stage(store, supply, runs),

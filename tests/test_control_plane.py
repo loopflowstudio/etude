@@ -57,7 +57,7 @@ from etude.server.keys import (
     create_key,
     revoke_key,
 )
-from etude.server.schema import _migrations
+from etude.server.schema import _migrations, head
 from etude.server.secrets import read_secret
 from etude.spec import Job, RunRequest
 from tests.launch.fake import L4, Clock, FakeService, open_database
@@ -149,9 +149,7 @@ def test_control_plane_upgrade_preserves_slice_two_rows(postgres_database: str) 
 
     assert main(["server", "upgrade"]) == 0
     with psycopg.connect(postgres_database) as db:
-        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (
-            "control_plane",
-        )
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (head(),)
         assert db.execute("SELECT uid,address,owner FROM runs").fetchall() == [
             ("run", "lab/a", "alice")
         ]
@@ -162,8 +160,8 @@ def test_control_plane_upgrade_preserves_slice_two_rows(postgres_database: str) 
             ("issuer", "alice", b"key")
         ]
         assert db.execute("SELECT owner,pool FROM join_tokens").fetchall() == [("alice", "lab")]
-        assert db.execute("SELECT name,labels,kind FROM machines").fetchall() == [
-            ("mini", ["lab"], "joined")
+        assert db.execute("SELECT name,labels,kind,off FROM machines").fetchall() == [
+            ("mini", ["lab"], "joined", False)
         ]
 
 

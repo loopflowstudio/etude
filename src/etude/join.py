@@ -1,4 +1,12 @@
-"""Enroll an owned host, retain its membership and send machine heartbeats."""
+"""Enroll an owned host, send its heartbeats and run the sessions they bring back.
+
+Each heartbeat carries a `SessionReport` of every session this host holds; the
+reply carries each open session's `Outbox`. `_Host` lays an outbox out as a
+session folder (`$ETUDE_HOME/machine/sessions/SESSION`), spawns `etude worker`
+on it without `ETUDE_SERVER_*`, and reads the folder back for the next report.
+Workers outlive this process, so a job that ends while Etude Server or this
+host is down reports its real exit on the next heartbeat.
+"""
 
 from __future__ import annotations
 
@@ -9,6 +17,7 @@ import sys
 import time
 from collections import Counter
 from contextlib import ExitStack, suppress
+from datetime import UTC, datetime
 from pathlib import Path
 from select import select
 from subprocess import SubprocessError
@@ -23,24 +32,31 @@ from etude.errors import EtudeError, LauncherError, sanitize
 from etude.hardware import Accelerator, Device, available_cpus, detect_accelerator, memory_bytes
 from etude.home import home
 from etude.identity import machine_name
+from etude.launch.schemas import MachineHeartbeat, MachineReply, Outbox, SessionReport, Work
+from etude.launch.startup import ProcessStart
+from etude.launch.storage.disk import DirectoryJournal
+from etude.launch.storage.files import write, write_bytes
 from etude.push import (
     IssuerKey,
     KeyRefused,
     MachineCredential,
     MachineGPU,
     MachineHardware,
-    MachineHeartbeat,
     MachineJoinRequest,
     ServerOrigin,
     ServerSigner,
     configured_origin,
+    get_machine_source,
     post_machine_join,
     put_heartbeat,
 )
 
 _EXCHANGE_SECONDS = 5
+_SOURCE_SECONDS = 60
 _SHUTDOWN_SECONDS = 5
 _PROBE_SECONDS = 5
+# A joined host may be handed work at any time; any other only reports inventory.
+_JOINED_HEARTBEAT_SECONDS = 5
 _HEARTBEAT_SECONDS = 30
 
 
@@ -158,16 +174,103 @@ def _probe_hardware() -> MachineHardware:
     )
 
 
+class _Host:
+    """This host's session folders, as `etude worker` reads and writes them."""
+
+    def __init__(self, signer: ServerSigner, name: str, root: Path) -> None:
+        self._signer, self._name = signer, name
+        self._sessions = root / "sessions"
+        self._sources = root / "sources"  # archives by SHA256, shared by sessions
+        self._journal = DirectoryJournal(self._sessions)
+        self._start = ProcessStart(self._sessions)
+        self._open: set[str] = set()  # sessions the last reply still held open
+
+    def reports(self) -> dict[str, SessionReport]:
+        """Every session the server still holds open, and every local one not yet ended."""
+        local = (
+            {p.name for p in self._sessions.iterdir() if (p / "packet.json").exists()}
+            if self._sessions.is_dir()
+            else set()
+        )
+        held = self._open | {s for s in local if self._journal.ended(s) is None}
+        return {
+            session: SessionReport(
+                observation=self._journal.observe(session),
+                started=self._journal.started(session),
+                ended_at=self._journal.ended(session),
+            )
+            for session in sorted(held & local)
+        }
+
+    def apply(self, reply: MachineReply) -> None:
+        self._open = {outbox.packet.session for outbox in reply.sessions}
+        for outbox in reply.sessions:
+            try:
+                self._apply(outbox)
+            except (OSError, EtudeError) as error:
+                # The next heartbeat brings the same outbox again.
+                detail = sanitize(" ".join(str(error).splitlines()))
+                print(f"session {outbox.packet.session}: {detail}", file=sys.stderr, flush=True)
+
+    def _apply(self, outbox: Outbox) -> None:
+        packet = outbox.packet
+        session = self._sessions / packet.session
+        if not (session / "packet.json").exists():
+            if outbox.end:
+                return  # ended before it reached this host
+            session.mkdir(parents=True, mode=0o700, exist_ok=True)
+            for work in packet.work:
+                self._place_source(session, work)
+            attempts = {work.attempt for work in packet.work}
+            packet.place(session, {a: g for a, g in outbox.grants.items() if a in attempts})
+            try:
+                self._start.spawn(packet)
+            except (OSError, RuntimeError, TimeoutError) as error:
+                # No worker will write its end: record it so the report is final.
+                write(session / "ended", datetime.now(UTC).isoformat())
+                raise OSError(f"worker did not start: {error}") from error
+        for work in outbox.work:
+            if not (session / "work" / f"{work.attempt}.json").exists():
+                self._place_source(session, work)
+                (session / "work").mkdir(exist_ok=True)
+                work.place(session, outbox.grants.get(work.attempt))
+        for attempt in outbox.stop:
+            self._journal.stop(packet.session, attempt)
+        if outbox.finish:
+            self._journal.finish(packet.session)
+        if outbox.end:
+            self._journal.end(packet.session)
+
+    def _place_source(self, session: Path, work: Work) -> None:
+        if work.archive is None:
+            return
+        digest = work.archive.sha256
+        placed = session / "sources" / f"{digest}.tar"
+        if placed.exists():
+            return
+        cached = self._sources / f"{digest}.tar"
+        if not cached.exists():
+            body = get_machine_source(self._signer, self._name, digest, seconds=_SOURCE_SECONDS)
+            self._sources.mkdir(parents=True, exist_ok=True)
+            write_bytes(cached, body)
+        placed.parent.mkdir(exist_ok=True)
+        write_bytes(placed, cached.read_bytes())
+
+
 def join_machine(
     *, name: str | None = None, labels: tuple[str, ...] = (), token: str | None = None
 ) -> None:
     """Send heartbeats on the main thread and bound the final write on a clean stop."""
     signer, local_name, joined = _join_credentials(name, token)
     heartbeat = MachineHeartbeat(labels=labels, hardware=_probe_hardware())
+    host = _Host(signer, local_name, home() / "machine")
 
     def send(update: MachineHeartbeat, *, report_failure: bool) -> bool:
+        update = update.model_copy(update={"sessions": host.reports()})
         try:
-            put_heartbeat(signer, local_name, update, seconds=_EXCHANGE_SECONDS)
+            reply = put_heartbeat(
+                signer, local_name, update.model_dump_json().encode(), seconds=_EXCHANGE_SECONDS
+            )
         except OSError as error:
             if report_failure:
                 if joined and isinstance(error, KeyRefused):
@@ -180,6 +283,10 @@ def join_machine(
                     detail = sanitize(" ".join(str(error).splitlines()))
                 print("Etude Server: " + detail, file=sys.stderr, flush=True)
             return False
+        try:
+            host.apply(MachineReply.model_validate_json(reply))
+        except ValidationError:
+            print("Etude Server: invalid heartbeat reply", file=sys.stderr, flush=True)
         return True
 
     with ExitStack() as scope:
@@ -205,7 +312,7 @@ def join_machine(
                 if not printed_link:
                     print(f"server: {signer.origin}/machines", flush=True)
                     printed_link = True
-                delay = _HEARTBEAT_SECONDS
+                delay = _JOINED_HEARTBEAT_SECONDS if joined else _HEARTBEAT_SECONDS
                 backoff = 1
             else:
                 delay = backoff

@@ -12,8 +12,9 @@ import stat
 import subprocess
 import sys
 import time
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime, timedelta
 from hashlib import sha384
 from html import escape
@@ -31,9 +32,15 @@ from sqlalchemy.engine import make_url
 
 from etude import hardware, join
 from etude.cli import main
+from etude.errors import LauncherError
 from etude.experiment_declaration import ExperimentDeclaration
 from etude.home import CONTROLLER_FILE, home
 from etude.launch import remote_controller
+from etude.launch.executor import Executor, ProviderService
+from etude.launch.provisioner.machines import OwnedMachine
+from etude.launch.records import Pool
+from etude.launch.scheduler.loop import Scheduler
+from etude.launch.schemas import MachineHeartbeat, MachineReply
 from etude.push import (
     MACHINE_JOIN_ROUTE,
     MAX_MACHINE_REQUEST_BYTES,
@@ -45,14 +52,22 @@ from etude.push import (
     MachineGPU,
     MachineGrant,
     MachineHardware,
-    MachineHeartbeat,
     MachineJoinRequest,
     ServerSigner,
     decode_base64url,
+    post_machine_join,
     put_heartbeat,
 )
-from etude.server.keys import generate_encryption_key
+from etude.server.control import PostgresLauncherStore
+from etude.server.journal import PostgresJournal
+from etude.server.keys import (
+    configured_encryption_keyring,
+    create_join_token,
+    generate_encryption_key,
+    run_issuer,
+)
 from etude.server.schema import _migrations, head
+from etude.spec import Job
 from tests.test_server import (
     _DECLARATION,
     KEY,
@@ -68,6 +83,7 @@ from tests.test_server import postgres as postgres
 from tests.test_server import postgres_database as postgres_database
 
 _ORIGIN = "https://etude.example"
+_IDLE = MachineReply().model_dump_json()  # the reply to a machine holding no session
 _HARDWARE = MachineHardware(
     cpus=16, memory_gb=128, accelerator="metal", gpus=(MachineGPU(name="Apple M4 Max"),)
 )
@@ -105,7 +121,7 @@ def _put(
 
 
 def _send_heartbeat(url: str, name: str, heartbeat: MachineHeartbeat) -> None:
-    put_heartbeat(ServerSigner(url, KEY), name, heartbeat, seconds=5)
+    put_heartbeat(ServerSigner(url, KEY), name, heartbeat.model_dump_json().encode(), seconds=5)
 
 
 def _machine_row(html: str, name: str) -> str:
@@ -453,7 +469,7 @@ def test_machine_key_only_accepts_heartbeats_for_its_pin(
     pinned = _grant("mini", key=key).sign(key)
     other = _grant("other", key=key).sign(key)
     with _live_server(postgres, audience=_ORIGIN) as url:
-        assert _put(url, "mini", pinned, heartbeat, length=str(len(heartbeat))) == (200, "")
+        assert _put(url, "mini", pinned, heartbeat, length=str(len(heartbeat))) == (200, _IDLE)
         assert _put(url, "other", other, heartbeat, length=str(len(heartbeat))) == (
             403,
             "server_machine_scope_refused",
@@ -483,7 +499,7 @@ def test_machine_key_only_accepts_heartbeats_for_its_pin(
     assert main(["server", "encryption-key", "rewrap"]) == 0
     monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", new)
     with _live_server(postgres, audience=_ORIGIN) as url:
-        assert _put(url, "mini", pinned, heartbeat, length=str(len(heartbeat))) == (200, "")
+        assert _put(url, "mini", pinned, heartbeat, length=str(len(heartbeat))) == (200, _IDLE)
         assert main(["server", "key", "revoke", key.kid]) == 0
         assert _put(url, "other", other, heartbeat, length=str(len(heartbeat))) == (
             401,
@@ -537,6 +553,8 @@ def test_join_token_states_and_atomic_exchange(
     before = datetime.now(UTC)
     expired = _create_join_token(capsys, "--hours", "2")
     after = datetime.now(UTC)
+    with psycopg.connect(postgres, autocommit=True) as db:
+        PostgresLauncherStore(db, owner="alice").add_pool(Pool(name="owned"))
     token = _create_join_token(capsys, "--machine", "mini", "--pool", "owned")
     digest = "sha384:" + sha384(token.encode()).hexdigest()
     expired_digest = "sha384:" + sha384(expired.encode()).hexdigest()
@@ -586,7 +604,7 @@ def test_join_token_states_and_atomic_exchange(
         key = IssuerKey.parse(membership.key)
         heartbeat = MachineHeartbeat(hardware=_HARDWARE).model_dump_json().encode()
         grant = _grant("mini", key=key).sign(key)
-        assert _put(url, "mini", grant, heartbeat, length=str(len(heartbeat))) == (200, "")
+        assert _put(url, "mini", grant, heartbeat, length=str(len(heartbeat))) == (200, _IDLE)
         grant = _grant("other", key=key).sign(key)
         assert _put(url, "other", grant, heartbeat, length=str(len(heartbeat))) == (
             403,
@@ -605,6 +623,10 @@ def test_join_token_states_and_atomic_exchange(
         assert db.execute(
             "SELECT key_id,owner,machine_name FROM issuer_keys WHERE role='machine'"
         ).fetchall() == [(key.kid, "alice", "mini")]
+        # The token, not the host, put the machine in its pool.
+        assert db.execute("SELECT name,kind,pool FROM machines").fetchall() == [
+            ("mini", "joined", "owned")
+        ]
     dumped = _dump_postgres(postgres).decode()
     assert "sha384:" in dumped
     if token in dumped or expired in dumped or membership.key in dumped:
@@ -883,3 +905,106 @@ def test_shared_hardware_probe_reports_cuda_inventory(monkeypatch: pytest.Monkey
     )
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "-1")
     assert hardware.detect_accelerator() == "CUDA_VISIBLE_DEVICES hides GPUs"
+
+
+@contextmanager
+def _joined_pool(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[tuple[Scheduler, Callable[[], None], psycopg.Connection]]:
+    """A one-machine pool whose host joined with a token, and a step of the whole system.
+
+    The step is one scheduler pass, as `etude server provisioner` runs it, and
+    one heartbeat, as `etude machine join` sends it.
+    """
+    with _live_server(postgres) as url, psycopg.connect(postgres, autocommit=True) as db:
+        # The joined host strips this before running work.
+        monkeypatch.setenv("ETUDE_SERVER_URL", url)
+        monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
+        keyring = configured_encryption_keyring(postgres)
+        journal = PostgresJournal(db, lambda: keyring)
+        scheduler = Scheduler(
+            PostgresLauncherStore(db, owner="fixture"),
+            {
+                "joined": ProviderService(
+                    lambda machine: Executor(OwnedMachine(), journal, journal),
+                    startup_seconds=0,
+                )
+            },
+            sign_run=lambda run: ServerSigner(url, run_issuer(db, keyring, str(run.uid))),
+        )
+        scheduler.add_pool(Pool(name="mini", slots=1))
+        token = create_join_token(
+            postgres, owner="fixture", machine_name="mini-host", pool="mini", hours=1
+        )
+        member = post_machine_join(url, token, MachineJoinRequest(name="ignored"), seconds=5)
+        signer = ServerSigner(url, IssuerKey.parse(member.key))
+        host = join._Host(signer, member.name, tmp_path / "machine")
+
+        def step() -> None:
+            scheduler.tick()
+            heartbeat = MachineHeartbeat(hardware=_HARDWARE, sessions=host.reports())
+            body = heartbeat.model_dump_json().encode()
+            host.apply(
+                MachineReply.model_validate_json(
+                    put_heartbeat(signer, member.name, body, seconds=5)
+                )
+            )
+
+        step()  # the host is seen before anything is queued
+        yield scheduler, step, db
+
+
+def _until(step: Callable[[], None], done: Callable[[], bool]) -> None:
+    deadline = time.monotonic() + 60
+    while not done():
+        assert time.monotonic() < deadline
+        step()
+        time.sleep(0.1)
+
+
+def test_joined_machine_runs_pool_work_without_server_credentials(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as (scheduler, step, db):
+        command = 'test -z "$ETUDE_SERVER_URL" && echo clean'
+        (run,) = scheduler.queue(Job(command=command, max_hours=1, experiment="demo"), "mini")
+        _until(step, lambda: scheduler.read(run).done)
+        assert scheduler.read(run).outcome == "succeeded"
+        (attempt,) = scheduler.attempts(run)
+        assert attempt.machine == "mini-host"
+        log = tmp_path / "machine/sessions" / attempt.session / "attempts" / attempt.id / "log"
+        assert "clean" in log.read_text()
+        # The provisioner wrote the outbox sealed; Web is the only reader that opens it.
+        (sealed,) = db.execute("SELECT outbox FROM sessions").fetchone() or ()
+        assert b"mini-host" not in bytes(sealed) and command.encode() not in bytes(sealed)
+
+
+def test_cancelling_a_joined_run_stops_its_worker(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as (scheduler, step, _):
+        (run,) = scheduler.queue(Job(command="sleep 60", max_hours=1, experiment="demo"), "mini")
+        _until(step, lambda: scheduler.read(run).phase == "running")
+        scheduler.cancel(run)
+        _until(step, lambda: scheduler.read(run).done)
+        assert scheduler.read(run).outcome == "cancelled"
+
+
+def test_a_machine_turned_off_or_gone_quiet_takes_no_work(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _joined_pool(postgres, tmp_path, monkeypatch) as (scheduler, step, db):
+        db.execute("UPDATE machines SET off=true")
+        (run,) = scheduler.queue(Job(command="true", max_hours=1, experiment="demo"), "mini")
+        step()
+        assert scheduler.read(run).phase == "queued"
+        db.execute("UPDATE machines SET off=false, seen_at=now() - interval '3 minutes'")
+        scheduler.tick()
+        assert scheduler.read(run).phase == "queued"
+        _until(step, lambda: scheduler.read(run).done)
+        assert scheduler.read(run).outcome == "succeeded"
+
+
+def test_join_token_binds_only_an_existing_pool(postgres: str) -> None:
+    with pytest.raises(LauncherError, match="no pool named 'missing'"):
+        create_join_token(postgres, owner="fixture", machine_name=None, pool="missing", hours=1)

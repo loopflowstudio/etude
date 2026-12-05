@@ -76,9 +76,13 @@ _RUNS = """SELECT r.*, e.uid, e.experiment, CASE WHEN a.sha256 IS NOT NULL
     LEFT JOIN source_archives a ON a.sha256=r.source_archive_sha256"""
 _SESSIONS = """SELECT w.*, COALESCE(m.pool, m.ondemand) AS supply
     FROM sessions w JOIN machines m ON m.name = w.machine"""
+# A joined machine is online while its host heartbeats; `etude.join` sends one at
+# least every 30 seconds, so 120 seconds of silence means it is gone.
 _MACHINES = """SELECT m.name, m.pool, m.ondemand, m.kind, m.cost_usd, m.expires_at,
     m.provider, m.address, m.storage, m.image, w.claimed_at, w.provider_id,
-    w.started_at, w.hardware, w.refused_at, w.ended_at AS deleted_at
+    w.started_at, w.hardware, w.refused_at, w.ended_at AS deleted_at, m.off,
+    (m.kind <> 'joined' OR (m.ended_at IS NULL
+        AND m.seen_at > statement_timestamp() - interval '120 seconds')) AS online
     FROM machines m LEFT JOIN sessions w ON w.machine=m.name AND m.kind='rented'"""
 _OPEN_SESSION_MACHINES = (
     "SELECT machine FROM sessions WHERE ended_at IS NULL AND refused_at IS NULL"
@@ -657,7 +661,7 @@ class PostgresLauncherStore(LauncherStore):
 
     def machine(self, name: str) -> Machine:
         return self._require(
-            self._record(Machine, f"{_MACHINES} WHERE m.name=%s AND m.kind<>'joined'", name),
+            self._record(Machine, f"{_MACHINES} WHERE m.name=%s", name),
             "machine",
             name,
         )
@@ -665,7 +669,8 @@ class PostgresLauncherStore(LauncherStore):
     def machines(
         self, supply: str | None = None, *, held_only: bool = False
     ) -> tuple[Machine, ...]:
-        where = ["m.kind <> 'joined'"]
+        # A joined machine belongs to the scheduler only once a join token put it in a pool.
+        where = ["(m.kind <> 'joined' OR m.pool IS NOT NULL)"]
         args: tuple[str, ...] = ()
         if supply is not None:
             where.append("(m.pool=%s OR m.ondemand=%s)")

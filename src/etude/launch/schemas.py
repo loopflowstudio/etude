@@ -22,7 +22,14 @@ from etude.launch.records import Limit, Output, Prepared, RunAttempt, Session
 from etude.launch.storage.download import Download
 from etude.launch.storage.files import write
 from etude.launch.usage import Transfer
-from etude.push import AttemptContext, AttemptExit, ConsoleObservation, ServerGrantTarget
+from etude.push import (
+    AttemptContext,
+    AttemptExit,
+    ConsoleObservation,
+    MachineHardware,
+    MachineText,
+    ServerGrantTarget,
+)
 from etude.records import (
     Cause,
     Outcome,
@@ -393,3 +400,50 @@ class Inbox(Record):
     # No more work will come: the session ends once its work is done, after
     # delivering its final files and its end receipt.
     finish: bool = False
+
+
+# A joined machine's sessions travel over its heartbeat: the scheduler writes
+# each session's `Outbox` through the provisioner, Web relays it in the reply,
+# and the host lays it out as a session folder for `etude worker` and reports
+# that folder back as a `SessionReport`.
+
+
+class Outbox(Record):
+    """Everything a joined machine's session should hold so far.
+
+    Cumulative, so the host applies the whole of it on every heartbeat and a
+    lost reply costs nothing.
+    """
+
+    packet: Packet
+    grants: dict[str, ServerGrantTarget] = Field(default_factory=dict, repr=False)
+    work: tuple[Work, ...] = ()  # added after the packet
+    stop: tuple[str, ...] = ()
+    finish: bool = False  # no more work will come
+    end: bool = False  # stop the worker now
+
+
+class SessionReport(Record):
+    """A joined session's folder as its host last read it."""
+
+    observation: Observation
+    started: bool  # the worker process was spawned
+    ended_at: datetime | None = None
+
+
+class MachineHeartbeat(Record):
+    """Current hardware, labels and sessions from a joined machine.
+
+    A final heartbeat marks a clean stop.
+    """
+
+    labels: tuple[MachineText, ...] = ()
+    hardware: MachineHardware
+    ended: bool = False
+    sessions: dict[str, SessionReport] = Field(default_factory=dict)
+
+
+class MachineReply(Record):
+    """The heartbeat's answer: the outbox of each session the machine still holds."""
+
+    sessions: tuple[Outbox, ...] = ()

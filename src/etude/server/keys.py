@@ -89,6 +89,7 @@ class _JoinToken(Record):
     token_hash: str
     owner: str
     machine_name: MachineName | None
+    pool: str | None
     used_at: datetime | None
 
 
@@ -105,35 +106,47 @@ class IssuerKeys:
 
 
 class EncryptionKeyring:
-    """Wrap under the first key and try each key in order when unwrapping."""
+    """Seal under the first key and try each key in order when opening.
+
+    The context is authenticated, not encrypted: a sealed value opens only for
+    the record it was sealed for.
+    """
 
     def __init__(self, setting: str) -> None:
         self._keys = tuple(_parse_encryption_key(value) for value in setting.split(","))
 
-    def wrap(self, issuer: Issuer) -> bytes:
+    def seal(self, data: bytes, context: bytes) -> bytes:
         nonce = os.urandom(_NONCE_BYTES)
-        key = issuer.key
-        return nonce + self._keys[0].encrypt(nonce, key.secret, issuer._context(key.kid))
+        return nonce + self._keys[0].encrypt(nonce, data, context)
 
-    def unwrap(self, row: _WrappedKey) -> Issuer:
-        nonce, ciphertext = row.wrapped_key[:_NONCE_BYTES], row.wrapped_key[_NONCE_BYTES:]
-        context = row._context(row.kid)
+    def open(self, sealed: bytes, context: bytes) -> bytes | None:
+        """The plaintext, or None when no configured key opens it."""
+        nonce, ciphertext = sealed[:_NONCE_BYTES], sealed[_NONCE_BYTES:]
         for key in self._keys:
             try:
-                secret = key.decrypt(nonce, ciphertext, context)
-                return Issuer(
-                    key=IssuerKey(row.kid, secret),
-                    owner=row.owner,
-                    role=row.role,
-                    machine_name=row.machine_name,
-                )
+                return key.decrypt(nonce, ciphertext, context)
             except InvalidTag:
                 continue
             except ValueError:
                 break
-        raise LauncherError(
-            f"could not unwrap issuer key. Check ETUDE_SERVER_ENCRYPTION_KEY "
-            f"and the issuer key record ({row.kid})."
+        return None
+
+    def wrap(self, issuer: Issuer) -> bytes:
+        key = issuer.key
+        return self.seal(key.secret, issuer._context(key.kid))
+
+    def unwrap(self, row: _WrappedKey) -> Issuer:
+        secret = self.open(row.wrapped_key, row._context(row.kid))
+        if secret is None:
+            raise LauncherError(
+                f"could not unwrap issuer key. Check ETUDE_SERVER_ENCRYPTION_KEY "
+                f"and the issuer key record ({row.kid})."
+            )
+        return Issuer(
+            key=IssuerKey(row.kid, secret),
+            owner=row.owner,
+            role=row.role,
+            machine_name=row.machine_name,
         )
 
 
@@ -250,6 +263,11 @@ def create_join_token(
             raise LauncherError("use a valid machine name for --machine") from None
     token = _JOIN_TOKEN_PREFIX + encode_base64url(os.urandom(48))
     with _connect(url) as db:
+        if (
+            pool is not None
+            and db.execute("SELECT FROM pools WHERE name=%s", (pool,)).fetchone() is None
+        ):
+            raise LauncherError(f"no pool named {pool!r}", fix=f"etude pool add {pool} --slots 1")
         db.execute(
             """INSERT INTO join_tokens(token_hash,owner,machine_name,pool,expires_at)
                VALUES (%s,%s,%s,%s,%s)""",
@@ -275,7 +293,7 @@ def redeem_join_token(
     digest = _join_token_hash(token)
     with db.cursor(row_factory=class_row(_JoinToken)) as cursor:
         row = cursor.execute(
-            """SELECT token_hash,owner,machine_name,used_at FROM join_tokens
+            """SELECT token_hash,owner,machine_name,pool,used_at FROM join_tokens
                WHERE token_hash=%s FOR UPDATE""",
             (digest,),
         ).fetchone()
@@ -299,6 +317,19 @@ def redeem_join_token(
         machine_name=row.machine_name or request.name,
     )
     _insert_issuer(db, issuer, keyring)
+    # The token alone decides the pool: joining again moves the machine.
+    try:
+        with db.transaction():
+            bound = db.execute(
+                """INSERT INTO machines(name,kind,pool) VALUES (%s,'joined',%s)
+                   ON CONFLICT(name) DO UPDATE SET pool=excluded.pool
+                   WHERE machines.kind='joined'""",
+                (issuer.machine_name, row.pool),
+            )
+    except psycopg.errors.ForeignKeyViolation:
+        raise EtudeError("pool_not_found", 409) from None
+    if bound.rowcount != 1:
+        raise EtudeError("machine_name_in_use", 409)
     return issuer
 
 

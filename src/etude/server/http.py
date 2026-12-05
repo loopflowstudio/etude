@@ -26,6 +26,7 @@ from etude.deadline import limit_time, remaining
 from etude.errors import EtudeError, LauncherError, explain, sanitize
 from etude.identity import SAFE_NAME
 from etude.launch.records import ExperimentCeiling, OnDemand, Provider, Storage
+from etude.launch.schemas import MachineHeartbeat
 from etude.push import (
     MACHINE_JOIN_ROUTE,
     MAX_FILE_BYTES,
@@ -38,7 +39,6 @@ from etude.push import (
     AttemptObservation,
     ExperimentGrant,
     MachineGrant,
-    MachineHeartbeat,
     MachineJoinRequest,
     MachineName,
     OperatorGrant,
@@ -60,6 +60,7 @@ from etude.storage_timeout import StorageUnavailable
 
 _DISCONNECTED = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 _MACHINE_ROUTE = re.compile(r"/api/machines/([^/]+)")
+_MACHINE_SOURCE_ROUTE = re.compile(r"/api/machines/([^/]+)/sources/([0-9a-f]{64})")
 _CANCEL_ROUTE = re.compile(r"/runs/([^/]+)/cancel")
 _TERMINATE_ROUTE = re.compile(r"/machines/([^/]+)/terminate")
 _CONFIG_ROUTE = re.compile(r"/api/(storages|providers|ondemands|limits)/([^/]+)")
@@ -196,7 +197,26 @@ class _ServerHandler(BaseHTTPRequestHandler):
             self.send_response(204)
             self.end_headers()
             return
+        if match := _MACHINE_SOURCE_ROUTE.fullmatch(path):
+            return self._machine_source(unquote(match[1]), match[2])
         self._respond(refresh=False)
+
+    def _machine_source(self, machine: str, digest: str) -> None:
+        """Send a joined machine the source archive one of its open attempts runs."""
+        try:
+            token = self._bearer("missing_server_grant")
+            grant = MachineGrant.verify(token, self.server.store.issuer_key, self.server.origin)
+            if grant.name != machine:
+                raise EtudeError("server_grant_refused", 403)
+            body = self.server.store.machine_source(grant, digest)
+        except EtudeError as error:
+            return self._reply(error.status, error.code)
+        except _DISCONNECTED:
+            raise
+        except Exception as error:
+            print(explain(error), file=sys.stderr, flush=True)
+            return self._reply(503, "Etude Server unavailable.")
+        self._reply(200, body, "application/octet-stream")
 
     def _reply(
         self,
@@ -549,9 +569,10 @@ class _ServerHandler(BaseHTTPRequestHandler):
                 if isinstance(grant, ExperimentGrant):
                     self.server.store.accept_experiment(grant, data)
                 elif isinstance(grant, MachineGrant):
-                    self.server.store.record_heartbeat(
+                    reply = self.server.store.record_heartbeat(
                         grant, MachineHeartbeat.model_validate_json(data)
                     )
+                    return self._reply(200, reply.model_dump_json(), "application/json")
                 elif evidence == "exit":
                     if not grant.repair or grant.attempt_number is None:
                         raise EtudeError("server_repair_grant_required", 403)

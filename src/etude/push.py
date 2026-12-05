@@ -38,6 +38,8 @@ from etude.spec import Record, Until
 MAX_OBSERVATION_BYTES = 8 * 1024 * 1024
 MAX_FILE_BYTES = 32 * 1024 * 1024
 MAX_MACHINE_REQUEST_BYTES = 64 * 1024
+# A heartbeat reply carries the open session's outbox: its work and attempt grants.
+MAX_MACHINE_REPLY_BYTES = 4 * 1024 * 1024
 MAX_LAUNCH_REQUEST_BYTES = 32 * 1024 * 1024
 MAX_QUOTE_REQUEST_BYTES = 1024 * 1024
 MACHINE_JOIN_ROUTE = "/api/machines/join"
@@ -259,7 +261,7 @@ class OperatorGrant(_Grant):
     sha256: Digest
 
 
-_MachineText = Annotated[str, Field(min_length=1, pattern=r"^[^\x00-\x1f\x7f]+$")]
+MachineText = Annotated[str, Field(min_length=1, pattern=r"^[^\x00-\x1f\x7f]+$")]
 # A machine's name is its key and one URL path segment.
 MachineName = Annotated[str, Field(min_length=1, max_length=255, pattern=r"^[^/\x00-\x1f\x7f]+$")]
 _Gigabytes = Annotated[float, Field(gt=0, allow_inf_nan=False)]
@@ -290,7 +292,7 @@ class MachineCredential(Record):
 
 
 class MachineGPU(Record):
-    name: _MachineText
+    name: MachineText
     count: int = Field(default=1, ge=1)
     memory_gb: _Gigabytes | None = None
 
@@ -300,16 +302,8 @@ class MachineHardware(Record):
     memory_gb: _Gigabytes | None = None
     gpus: tuple[MachineGPU, ...] = ()
     accelerator: Literal["cuda", "metal", "cpu"] | None = None
-    platform: _MachineText | None = None
-    arch: _MachineText | None = None
-
-
-class MachineHeartbeat(Record):
-    """Current hardware and labels from a joined machine. A final heartbeat marks a clean stop."""
-
-    labels: tuple[_MachineText, ...] = ()
-    hardware: MachineHardware
-    ended: bool = False
+    platform: MachineText | None = None
+    arch: MachineText | None = None
 
 
 class ExperimentCapture(Record):
@@ -553,13 +547,7 @@ def post_experiment(
     _send("POST", grant.origin, grant.sign(signer.key), "/api/experiments", data, seconds=seconds)
 
 
-def put_heartbeat(
-    signer: ServerSigner, name: str, heartbeat: MachineHeartbeat, *, seconds: float | None
-) -> None:
-    """Issue a fresh grant for each heartbeat, including retries and clean stops."""
-    body = heartbeat.model_dump_json().encode()
-    if len(body) > MAX_MACHINE_REQUEST_BYTES:
-        raise LauncherError("machine heartbeat exceeds 64 KiB")
+def _machine_grant(signer: ServerSigner, name: str) -> str:
     now = int(time.time())
     try:
         grant = MachineGrant(
@@ -574,8 +562,42 @@ def put_heartbeat(
         raise LauncherError(
             "machine name must be 1-255 characters without '/' or controls"
         ) from None
-    route = "/api/machines/" + quote(name, safe="")
-    _send("PUT", signer.origin, grant.sign(signer.key), route, body, seconds=seconds)
+    return grant.sign(signer.key)
+
+
+def _machine_route(name: str) -> str:
+    return "/api/machines/" + quote(name, safe="")
+
+
+def put_heartbeat(signer: ServerSigner, name: str, body: bytes, *, seconds: float | None) -> bytes:
+    """Send one serialized heartbeat with a fresh grant and return the server's reply body."""
+    if len(body) > MAX_MACHINE_REQUEST_BYTES:
+        raise LauncherError("machine heartbeat exceeds 64 KiB")
+    token = _machine_grant(signer, name)
+    return _send("PUT", signer.origin, token, _machine_route(name), body, seconds=seconds)
+
+
+def get_machine_source(
+    signer: ServerSigner, name: str, digest: str, *, seconds: float | None
+) -> bytes:
+    """Read the source archive an open attempt on this machine runs, verified by its digest."""
+    route = f"{_machine_route(name)}/sources/{digest}"
+    token = _machine_grant(signer, name)
+
+    def exchange() -> bytes:
+        with _response("GET", signer.origin, token, route, b"", {}) as response:
+            body = response.read(MAX_FILE_BYTES + 1)
+            if response.status != 200:
+                code = body[:128].decode("ascii", errors="replace")
+                raise OSError(
+                    f"Etude Server refused source {digest} (HTTP {response.status}, {code})"
+                )
+        if sha256(body).hexdigest() != digest:
+            raise OSError(f"source archive {digest} arrived with another digest")
+        return body
+
+    with limit_time(seconds):
+        return call(exchange)
 
 
 def post_machine_join(
@@ -610,6 +632,8 @@ def _join_exchange(origin: str, token: str, request: MachineJoinRequest) -> Mach
             (401, "invalid_join_token"): "use a join token from etude server token create",
             (401, "join_token_expired"): "create a fresh join token",
             (401, "join_token_used"): "create a fresh join token",
+            (409, "pool_not_found"): "create a token for an existing pool",
+            (409, "machine_name_in_use"): "join under another name",
         }
         if fix := messages.get((response.status, code)):
             raise EtudeError(code, response.status, fix=fix)
@@ -678,11 +702,11 @@ def _send(
     *,
     seconds: float | None,
     headers: dict[str, str] | None = None,
-) -> None:
+) -> bytes:
     content_headers = headers or {"Content-Type": "application/json"}
     # Even a peer that slowly drips bytes cannot hold up final delivery.
     with limit_time(seconds):
-        call(lambda: _exchange(method, origin, token, route, body, content_headers))
+        return call(lambda: _exchange(method, origin, token, route, body, content_headers))
 
 
 def _exchange(
@@ -692,10 +716,10 @@ def _exchange(
     route: str,
     body: bytes,
     headers: dict[str, str],
-) -> None:
+) -> bytes:
     with _response(method, origin, token, route, body, headers) as response:
         if response.status == 200:
-            return
+            return response.read(MAX_MACHINE_REPLY_BYTES)
         if response.status == 401:
             raise KeyRefused(
                 f"Etude Server rejected the grant for {route} (HTTP 401). "

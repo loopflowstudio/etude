@@ -35,6 +35,7 @@ from etude.eval.block import Block
 from etude.eval.records import Environment, TournamentRun, find_line_experiments
 from etude.experiment_declaration import ExperimentDeclaration
 from etude.identity import resume_conflicts, run_address
+from etude.launch.schemas import MachineHeartbeat, MachineReply
 from etude.page import DEFAULT_REPORT, build_page, run_chart_data
 from etude.push import (
     CLOCK_SKEW_SECONDS,
@@ -46,7 +47,6 @@ from etude.push import (
     IssuerKey,
     MachineCredential,
     MachineGrant,
-    MachineHeartbeat,
     MachineJoinRequest,
     OperatorGrant,
     evaluation_table,
@@ -62,6 +62,7 @@ from etude.server.control import (
     RUN_PLACEMENT_JOIN,
     PostgresLauncherStore,
 )
+from etude.server.journal import open_outbox
 from etude.server.keys import (
     EncryptionKeyring,
     configured_encryption_keyring,
@@ -624,7 +625,8 @@ class ServerStore:
         assert name is not None
         return MachineCredential(name=name, key=issuer.key.text())
 
-    def record_heartbeat(self, grant: MachineGrant, heartbeat: MachineHeartbeat) -> None:
+    def record_heartbeat(self, grant: MachineGrant, heartbeat: MachineHeartbeat) -> MachineReply:
+        """Keep the host's inventory and session reports; answer with its open sessions."""
         with self.pool.connection() as db:
             self._authorize(db, grant.kid, machine=grant.name)
             saved = db.execute(
@@ -645,6 +647,43 @@ class ServerStore:
             )
             if saved.rowcount != 1:
                 raise EtudeError("machine_name_in_use", 409)
+            # A report names its session; the machine's pin keeps it to its own.
+            for session, report in heartbeat.sessions.items():
+                db.execute(
+                    """UPDATE sessions SET report=%s, reported_at=statement_timestamp()
+                       WHERE id=%s AND machine=%s AND outbox IS NOT NULL""",
+                    (Jsonb(report.model_dump(mode="json")), session, grant.name),
+                )
+            rows = db.execute(
+                """SELECT id, outbox FROM sessions
+                   WHERE machine=%s AND outbox IS NOT NULL
+                     AND ended_at IS NULL AND refused_at IS NULL
+                   ORDER BY seq""",
+                (grant.name,),
+            ).fetchall()
+        return MachineReply(
+            sessions=tuple(
+                open_outbox(self._keyring, session, grant.name, sealed) for session, sealed in rows
+            )
+        )
+
+    def machine_source(self, grant: MachineGrant, digest: str) -> bytes:
+        """A source archive, only for the machine holding an open attempt that runs it."""
+        with self.pool.connection() as db:
+            self._authorize(db, grant.kid, machine=grant.name)
+            row = db.execute(
+                """SELECT a.body, EXISTS (
+                       SELECT FROM launcher_attempts t JOIN launcher_runs r ON r.id=t.run
+                       WHERE t.machine=%s AND t.outcome IS NULL
+                         AND r.source_archive_sha256=a.sha256)
+                   FROM source_archives a WHERE a.sha256=%s""",
+                (grant.name, digest),
+            ).fetchone()
+        if row is None:
+            raise EtudeError("source_not_found", 404)
+        if not row[1]:
+            raise EtudeError("server_machine_scope_refused", 403)
+        return bytes(row[0])
 
     @contextmanager
     def _attempt(self, grant: AttemptGrant) -> Iterator[tuple[Connection, int, str | None]]:

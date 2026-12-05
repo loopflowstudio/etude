@@ -437,8 +437,8 @@ MachineState = Literal["starting", "available", "unavailable", "deleted"]
 class Machine(Record):
     """A machine you own, in a pool, or one rented from an on-demand.
 
-    Kind describes how it was acquired: this computer, an added SSH host, or
-    rented. Provider names the account separately. What the provider said about
+    Kind describes how it was acquired: this computer, an added SSH host, a
+    host that joined Etude Server, or rented. Provider names the account separately. What the provider said about
     making and deleting a rented machine is recorded on its one session and read
     here; only rented machines may be deleted. An owned machine's cost is
     committed when it is added and it leaves its pool at `expires_at`.
@@ -446,7 +446,7 @@ class Machine(Record):
     """
 
     name: str
-    kind: Literal["local", "ssh", "rented"]
+    kind: Literal["local", "ssh", "joined", "rented"]
     pool: str | None = None  # an owned machine's pool
     ondemand: str | None = None  # the on-demand a rented machine came from
     cost_usd: Decimal = Decimal(0)  # an owned machine's committed cost
@@ -461,6 +461,8 @@ class Machine(Record):
     address: str | None = None  # SSH address for an added host; never a provider receipt
     storage: str | None = None
     deleted_at: datetime | None = None  # only a rented machine is ever deleted
+    off: bool = False  # a joined machine its owner turned off: it takes no new work
+    online: bool = True  # False for a joined machine whose host stopped or went quiet
 
     @property
     def supply(self) -> str:
@@ -478,7 +480,7 @@ class Machine(Record):
         """Acquisition state at `now`; pool withdrawal also makes a machine unavailable."""
         if self.deleted_at is not None:
             return "deleted"
-        if off or self.refused_at is not None or self.expired(now):
+        if off or self.off or not self.online or self.refused_at is not None or self.expired(now):
             return "unavailable"
         if self.kind == "rented" and self.started_at is None:
             return "starting"

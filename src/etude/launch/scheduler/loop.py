@@ -2250,6 +2250,8 @@ class Scheduler:
         for machine in self._store.machines(pool.name):
             if (
                 machine.name in busy
+                or machine.off
+                or not machine.online
                 or machine.expired(now)
                 or self._store.machine_busy(machine.name)
             ):
