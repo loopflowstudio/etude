@@ -612,7 +612,8 @@ class ServerStore:
                      ended_at=excluded.ended_at,
                      joined_at=CASE WHEN machines.ended_at IS NOT NULL AND excluded.ended_at IS NULL
                                     THEN excluded.joined_at ELSE machines.joined_at END
-                   WHERE machines.kind = 'joined' OR (machines.kind = 'rented' AND %s)""",
+                   WHERE machines.kind = 'joined' OR (machines.kind = 'rented' AND %s)
+                   RETURNING kind""",
                 (
                     grant.name,
                     list(heartbeat.labels),
@@ -620,9 +621,9 @@ class ServerStore:
                     heartbeat.ended,
                     pinned,
                 ),
-            )
+            ).fetchone()
             self._authorize(db, grant.kid, machine=grant.name)
-            if saved.rowcount != 1:
+            if saved is None:
                 raise EtudeError("machine_name_in_use", 409)
             # The partial unique index bounds this to one open session per machine.
             # Leave a large unchanged outbox in TOAST rather than fetching or opening it.
@@ -642,7 +643,18 @@ class ServerStore:
                 return MachineReply()
             session, sealed, unsent, digest = row
             report = heartbeat.sessions.get(session)
-            if sealed is None:
+            closed = (
+                saved[0] == "rented"
+                and report is not None
+                and report.ended_at is not None
+                and not report.observation.alive
+            )
+            if closed:
+                # Keep the final report but stop dispatch in this transaction.
+                # The host must be free to finish its bootstrap log and delete
+                # itself before the provisioner can confirm provider absence.
+                reply = MachineReply()
+            elif sealed is None:
                 reply = MachineReply(unchanged=(session,))
             else:
                 reply = MachineReply(
@@ -661,12 +673,14 @@ class ServerStore:
                         }
                     )
                     reply = reply.model_copy(update={"usage_accepted": session})
+                close_dispatch = ", outbox=NULL" if closed else ""
                 db.execute(
-                    """UPDATE sessions SET report=%s, reported_at=statement_timestamp()
+                    f"""UPDATE sessions SET report=%s, reported_at=statement_timestamp()
+                           {close_dispatch}
                        WHERE id=%s AND ended_at IS NULL AND refused_at IS NULL""",
                     (Jsonb(report.model_dump(mode="json")), session),
                 )
-            if unsent and sealed is not None:
+            if unsent and sealed is not None and not closed:
                 db.execute(
                     """UPDATE sessions SET outbox_sent_at=statement_timestamp()
                        WHERE id=%s AND outbox_sent_at IS NULL""",

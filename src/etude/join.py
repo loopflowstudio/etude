@@ -33,6 +33,7 @@ from etude.errors import EtudeError, LauncherError, sanitize
 from etude.hardware import Accelerator, Device, available_cpus, detect_accelerator, memory_bytes
 from etude.home import home
 from etude.identity import machine_name
+from etude.launch.environment import startup_timeout
 from etude.launch.records import BootstrapLinks
 from etude.launch.schemas import (
     MachineHeartbeat,
@@ -196,8 +197,11 @@ def _probe_hardware() -> MachineHardware:
 class _Host:
     """This host's session folders, as `etude worker` reads and writes them."""
 
-    def __init__(self, signer: ServerSigner, name: str, root: Path) -> None:
+    def __init__(
+        self, signer: ServerSigner, name: str, root: Path, *, ephemeral: bool = False
+    ) -> None:
         self._signer, self._name = signer, name
+        self._ephemeral = ephemeral
         self._sessions = root.resolve() / "sessions"
         self._sources = root / "sources"  # archives by SHA256, shared by sessions
         self._open: dict[str, str | None] = {}  # open sessions and their last applied digest
@@ -239,13 +243,15 @@ class _Host:
     def heartbeat(self, beat: MachineHeartbeat) -> MachineReply:
         """Send current progress and one bounded batch from the open session's journal."""
         reports = self.reports()
-        beat = beat.model_copy(update={"sessions": reports})
-        body = beat.model_dump_json().encode()
         # Web admits one open session per machine. After a join restart, its
         # first reply tells us which journal to read. Replayed IDs deduplicate.
         session = next(iter(self._open), None)
+        report = reports.get(session) if session is not None else None
+        finished = self._ephemeral and report is not None and report.ended_at is not None
+        beat = beat.model_copy(update={"sessions": reports, "ended": beat.ended or finished})
+        body = beat.model_dump_json().encode()
         end = self._usage_position
-        if session is not None and (report := reports.get(session)) is not None:
+        if session is not None and report is not None:
             batch, end = self._transfers(session, MAX_MACHINE_REQUEST_BYTES - len(body))
             if batch:
                 reports[session] = report.model_copy(
@@ -332,21 +338,12 @@ class _Host:
             self._usage_position = 0
 
     def drain(self) -> None:
-        """Stop local workers and let their couriers finish within the rental window."""
+        """Stop local workers and let their couriers finish within the caller's allowance."""
         for session in self._children:
             self._end(self._sessions / session)
-        seconds: float = _SHUTDOWN_SECONDS
-        until = os.environ.get("ETUDE_DEADLINE")
-        if until:
-            seconds = min(
-                seconds, (datetime.fromisoformat(until) - datetime.now(UTC)).total_seconds()
-            )
-        if seconds <= 0:
-            return
-        with limit_time(seconds):
-            for child in self._children.values():
-                with suppress(TimeoutError, TimeoutExpired):
-                    child.wait(timeout=remaining())
+        for child in self._children.values():
+            with suppress(TimeoutError, TimeoutExpired):
+                child.wait(timeout=remaining())
 
     def _apply(self, outbox: Outbox) -> None:
         packet = outbox.packet
@@ -497,6 +494,16 @@ def _running(pid: int | None) -> bool:
         return True
 
 
+def _shutdown_allowance(stopped_at: float, *, ephemeral: bool) -> float:
+    allowance = stopped_at + _SHUTDOWN_SECONDS - time.monotonic()
+    deadline = os.environ.get("ETUDE_DEADLINE")
+    if ephemeral and deadline:
+        allowance = min(
+            allowance, (datetime.fromisoformat(deadline) - datetime.now(UTC)).total_seconds()
+        )
+    return allowance
+
+
 def join_machine(
     *,
     name: str | None = None,
@@ -506,12 +513,19 @@ def join_machine(
 ) -> None:
     """Send heartbeats on the main thread and bound the final write on a clean stop."""
     join_token = os.environ.pop("ETUDE_JOIN_TOKEN", None)
-    signer, local_name, joined = _join_credentials(
-        name, token if token is not None else join_token, ephemeral=ephemeral
-    )
+    with limit_time(startup_timeout() if ephemeral else None):
+        signer, local_name, joined = _join_credentials(
+            name, token if token is not None else join_token, ephemeral=ephemeral
+        )
     heartbeat = MachineHeartbeat(labels=labels, hardware=_probe_hardware())
-    host = _Host(signer, local_name, Path("/run/etude") if ephemeral else home() / "machine")
+    host = _Host(
+        signer,
+        local_name,
+        Path("/run/etude") if ephemeral else home() / "machine",
+        ephemeral=ephemeral,
+    )
     closed = False
+    stopped_at: float | None = None
 
     def send(update: MachineHeartbeat, *, report_failure: bool) -> bool:
         nonlocal closed
@@ -535,7 +549,8 @@ def join_machine(
                     detail = sanitize(" ".join(str(error).splitlines()))
                 print("Etude Server: " + detail, file=sys.stderr, flush=True)
             return False
-        host.apply(response)
+        if stopped_at is None:
+            host.apply(response)
         closed = ephemeral and not (response.sessions or response.unchanged)
         return True
 
@@ -543,7 +558,6 @@ def join_machine(
         wake, notify = socket.socketpair()
         scope.enter_context(wake)
         scope.enter_context(notify)
-        stopped_at: float | None = None
 
         def stop(signum: int, frame: FrameType | None) -> None:
             nonlocal stopped_at
@@ -554,9 +568,6 @@ def join_machine(
         for sig in (signal.SIGINT, signal.SIGTERM):
             previous = signal.signal(sig, stop)
             scope.callback(signal.signal, sig, previous)
-        if ephemeral:
-            scope.callback(host.drain)
-
         backoff = 1
         printed_link = False
         while stopped_at is None:
@@ -570,11 +581,21 @@ def join_machine(
                 delay = backoff
                 backoff = min(backoff * 2, _HEARTBEAT_SECONDS)
             if closed:
+                # An ordinary final reply arrives after the courier has finished.
+                # Revocation can instead happen while a local child still runs.
+                allowance = _shutdown_allowance(time.monotonic(), ephemeral=ephemeral)
+                if ephemeral and allowance > 0:
+                    with limit_time(allowance):
+                        host.drain()
                 return
             select([wake], [], [], delay)
 
         # An in-flight heartbeat counts toward the clean-stop allowance.
-        allowance = stopped_at + _SHUTDOWN_SECONDS - time.monotonic()
+        allowance = _shutdown_allowance(stopped_at, ephemeral=ephemeral)
         if allowance > 0:
             with limit_time(allowance):
-                send(heartbeat.model_copy(update={"ended": True}), report_failure=backoff == 1)
+                if ephemeral:
+                    host.drain()
+                with suppress(TimeoutError):
+                    remaining()
+                    send(heartbeat.model_copy(update={"ended": True}), report_failure=backoff == 1)

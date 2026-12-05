@@ -687,7 +687,7 @@ def test_join_token_states_and_atomic_exchange(
 
 @pytest.mark.parametrize("refused", [False, True])
 def test_rental_join_is_scoped_to_its_open_session(
-    postgres: str, refused: bool, monkeypatch: pytest.MonkeyPatch
+    postgres: str, refused: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     now = datetime.now(UTC)
     request = MachineJoinRequest(name="hostname", ephemeral=True)
@@ -697,8 +697,12 @@ def test_rental_join_is_scoped_to_its_open_session(
     monkeypatch.setattr("etude.server.store._KEY_REFRESH_SECONDS", float("inf"))
     with (
         psycopg.connect(postgres, autocommit=True) as db,
-        live_server(postgres, audience=_ORIGIN) as url,
+        live_server(postgres) as url,
     ):
+
+        def signed(name: str, key: IssuerKey = KEY) -> str:
+            return _grant(name, key=key).model_copy(update={"origin": url}).sign(key)
+
         store = PostgresLauncherStore(db, owner="fixture")
         store.add_storage(
             Storage(name="bucket", provider="s3", bucket="b", prefix="p", region="us-west-2")
@@ -717,13 +721,12 @@ def test_rental_join_is_scoped_to_its_open_session(
         journal = PostgresJournal(db, lambda: keyring)
         journal.start(Allocation(id="fixture", address=None, created_at=now), packet, None)
         assert not journal.observe("rental").start_unknown
-        previous = create_rental_join_token(db, "rental", deadline)
         token = create_rental_join_token(db, "rental", deadline)
+        retry = create_rental_join_token(db, "rental", deadline)
         bearer = "Bearer " + token
         owned_token = "Bearer " + create_join_token(
             postgres, owner="alice", machine_name="gpu", pool=None, hours=1
         )
-        assert _join_request(url, "Bearer " + previous, request) == (401, "join_token_used")
         assert _join_request(url, bearer, MachineJoinRequest(name="gpu")) == (
             403,
             "join_token_scope_refused",
@@ -733,18 +736,21 @@ def test_rental_join_is_scoped_to_its_open_session(
             409,
             "machine_name_in_use",
         )
-        assert _put(url, "gpu", _grant("gpu").sign(KEY), body, length=size) == (
+        assert _put(url, "gpu", signed("gpu"), body, length=size) == (
             409,
             "machine_name_in_use",
         )
 
+        # The host received the first boot, but its acknowledgement was lost.
+        # Neither the retry nor an accidental owned join strands its first token.
         status, reply = _join_request(url, bearer, request)
         assert status == 200
         membership = MachineCredential.model_validate_json(reply)
         assert membership.name == "gpu"
         key = IssuerKey.parse(membership.key)
-        grant = _grant("gpu", key=key).sign(key)
+        grant = signed("gpu", key)
         assert _join_request(url, bearer, request) == (401, "join_token_used")
+        assert _join_request(url, "Bearer " + retry, request) == (401, "join_token_used")
         status, reply = _put(url, "gpu", grant, body, length=size)
         assert status == 200
         (outbox,) = MachineReply.model_validate_json(reply).sessions
@@ -755,7 +761,7 @@ def test_rental_join_is_scoped_to_its_open_session(
         sent = report_body.model_dump_json().encode()
         assert _put(url, "gpu", grant, sent, length=str(len(sent)))[0] == 200
         assert journal.started("rental")
-        assert _put(url, "other", _grant("other", key=key).sign(key), body, length=size) == (
+        assert _put(url, "other", signed("other", key), body, length=size) == (
             403,
             "server_machine_scope_refused",
         )
@@ -768,11 +774,52 @@ def test_rental_join_is_scoped_to_its_open_session(
         if refused:
             store.record_refusal(session, datetime.now(UTC), "rental refused")
         else:
+            # A local end frees the host to publish bootstrap diagnostics and
+            # delete itself. It does not certify the provider's deletion.
+            root = tmp_path / "sessions" / packet.session
+            root.mkdir(parents=True)
+            packet.place(root, {})
+            (root / "pid").touch()
+            host = join._Host(ServerSigner(url, key), "gpu", tmp_path, ephemeral=True)
+            host.apply(MachineReply(sessions=(outbox,)))
+            finished = datetime.now(UTC)
+            (root / "ended").write_text(finished.isoformat())
+            transfer = Transfer(
+                id="final-upload",
+                observed_at=finished,
+                key="user-output",
+                backend="bucket.example",
+                completed=True,
+                operation="PUT",
+                purpose="result",
+                status=200,
+                supplied_bytes=256,
+            )
+            (root / "usage.jsonl").write_text(transfer.model_dump_json() + "\n")
+
+            def lose_reply(
+                signer: ServerSigner, name: str, body: bytes, *, seconds: float
+            ) -> bytes:
+                put_heartbeat(signer, name, body, seconds=seconds)
+                raise OSError("final reply lost")
+
+            with monkeypatch.context() as outage:
+                outage.setattr(join, "put_heartbeat", lose_reply)
+                with pytest.raises(OSError, match="final reply lost"):
+                    host.heartbeat(heartbeat)
+            assert host.heartbeat(heartbeat) == MachineReply()  # lost final reply
+            assert store.usage(machine="gpu").supplied_bytes == 256
+            assert journal.ended("rental") == finished
+            assert store.session("rental").ended_at is None
+            assert db.execute(
+                "SELECT ended_at IS NOT NULL FROM machines WHERE name='gpu'"
+            ).fetchone() == (True,)
+            assert _join_request(url, "Bearer " + unused, request) == (401, "join_token_expired")
             store.confirm_ended(session, datetime.now(UTC))
         assert _put(url, "gpu", grant, body, length=size) == (401, "server_key_revoked")
         assert _join_request(url, "Bearer " + unused, request) == (401, "join_token_used")
     dump = _dump_postgres(postgres)
-    if any(value.encode() in dump for value in (previous, token, unused, membership.key)):
+    if any(value.encode() in dump for value in (retry, token, unused, membership.key)):
         pytest.fail("Postgres retained raw rental credentials")
 
 
@@ -971,7 +1018,11 @@ def test_ephemeral_join_waits_for_an_unchanged_open_session(
 ) -> None:
     host_class = join._Host
     monkeypatch.setattr(
-        join, "_Host", lambda signer, name, root: host_class(signer, name, tmp_path)
+        join,
+        "_Host",
+        lambda signer, name, root, *, ephemeral: host_class(
+            signer, name, tmp_path, ephemeral=ephemeral
+        ),
     )
     monkeypatch.setattr(join, "_probe_hardware", lambda: HARDWARE)
     monkeypatch.setattr(

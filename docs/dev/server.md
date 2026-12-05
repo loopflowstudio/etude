@@ -230,18 +230,19 @@ or `rental_startup_deadline` for rentals), `used_at` and `created_at`.
 `etude server token create --pool NAME` requires `NAME` to exist in `pools`,
 and `POST /api/machines/join` never creates a pool: pool binding has one owner,
 `join_tokens.pool`. For cloud rentals, the provisioner calls
-`create_rental_join_token(db, session_id, expires_at)` inside `Startup.prepare()`,
-burning any prior unused token for that session so startup retries never leave
-multiple live tokens. `POST /api/machines/join` checks state, refuses a mismatch
+`create_rental_join_token(db, session_id, expires_at)` inside `Startup.prepare()`.
+If a boot acknowledgement was lost, the host may already be installing with
+the first token. A retry leaves it valid until a successful join consumes that
+session's outstanding tokens. `POST /api/machines/join` checks state, refuses a mismatch
 between `MachineJoinRequest.ephemeral` and `join_tokens.session IS NOT NULL`
 with `403 join_token_scope_refused`, and atomically sets `used_at` only for an
 unused, unexpired token in the same transaction that binds the machine and
 issues its key. An operator token (`session IS NULL`) only touches
 `kind='joined'` rows (an unpinned token cannot claim an existing name, and no
 operator token can take over a rental: `409 machine_name_in_use`). A rental
-session token (`session IS NOT NULL`) requires the session to be open
-(`ended_at IS NULL AND refused_at IS NULL AND machine = row.machine_name`, else
-`401 join_token_expired`) on `kind='rented'`, updating `joined_at`/`seen_at`
+session token (`session IS NOT NULL`) requires the session to be open on its
+assigned rental, without a refusal, provider end or final host report
+(`401 join_token_expired` otherwise), updating `joined_at`/`seen_at`
 without touching `kind`, `ondemand` or `pool`. A pinned token revokes every
 prior `role='machine'` key for that name before inserting the fresh scoped key,
 wrapped under the first encryption key, commits, and populates the in-memory
@@ -282,6 +283,12 @@ after applying the change, so a lost reply is retried and older hosts that do
 not acknowledge a digest keep receiving whole outboxes. A live heartbeat after a
 clean stop starts a new join on an owned host. If an owned machine row was
 deleted, the next heartbeat recreates it.
+
+For a rental, a report with `observation.alive=false` and `ended_at` closes
+dispatch. Web stores that final report and clears the outbox in the same
+transaction. If the reply is lost, the next heartbeat still sees no work. The
+host can exit and its bootstrap can finish without waiting for provider
+deletion. Only the provisioner confirms provider absence and revokes the key.
 
 The host fits pending `usage.jsonl` entries into the space left by each
 heartbeat under 64 KiB. Web commits the batch directly to `transfers` in the

@@ -25,7 +25,7 @@ def upgrade() -> None:
             ADD CONSTRAINT join_tokens_rental_scope CHECK (
                 session IS NULL OR (machine_name IS NOT NULL AND pool IS NULL)
             );
-        CREATE UNIQUE INDEX unused_rental_join_token ON join_tokens(session)
+        CREATE INDEX unused_rental_join_tokens ON join_tokens(session)
             WHERE session IS NOT NULL AND used_at IS NULL;
         CREATE INDEX active_issuer_keys_by_machine ON issuer_keys(machine_name)
             WHERE role='machine' AND revoked_at IS NULL;

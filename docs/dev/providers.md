@@ -688,12 +688,14 @@ whose heartbeat reply would exceed 4 MiB), and calls the provider's
 storage under `PREFIX/programs/DIGEST.zip` once per digest, signs
 `ETUDE_PACKAGE_URL` and `ETUDE_BOOTSTRAP_LOG_URL`
 (`PREFIX/sessions/SESSION/out/bootstrap.log`), mints a single-use
-session-scoped join token expiring at `rental_startup_deadline` (burning any
-prior unused token for that session), and places `ETUDE_SERVER_URL`,
-`ETUDE_JOIN_TOKEN`, `ETUDE_GUARDIAN`, `ETUDE_PACKAGE_URL` and
+session-scoped join token expiring at `rental_startup_deadline`, and places
+`ETUDE_SERVER_URL`, `ETUDE_JOIN_TOKEN`, `ETUDE_GUARDIAN`, `ETUDE_PACKAGE_URL` and
 `ETUDE_BOOTSTRAP_LOG_URL` in `Boot.env`. On Vast, the `lzma`-compressed `ETUDE_BOOT`
 environment stays under Vast's 32,000-byte `env` limit and 4,048-byte `onstart`
 limit even when both signed URLs carry ~2 KB AWS session tokens.
+A retry leaves earlier tokens valid in case the first bootstrap already
+started. The first successful exchange consumes all outstanding tokens for
+that session.
 
 Stdlib-only `bootstrap.py` starts the independent deadline guardian (waiting
 for its handshake marker), starts key-only OpenSSH on RunPod, ensures `uv`,

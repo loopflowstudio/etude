@@ -290,18 +290,18 @@ def _insert_join_token(
 
 
 def create_rental_join_token(db: Connection[TupleRow], session: str, expires_at: datetime) -> str:
-    """Issue a rental's next startup token, invalidating any unspent predecessor."""
+    """Issue a startup token without stranding a boot whose acknowledgement was lost."""
     with db.transaction():
         row = db.execute(
             """SELECT s.machine FROM sessions s JOIN machines m ON s.machine=m.name
                WHERE s.id=%s AND s.ended_at IS NULL AND s.refused_at IS NULL
+                 AND s.report ->> 'ended_at' IS NULL
                  AND m.kind='rented' AND %s>clock_timestamp()
                FOR NO KEY UPDATE OF s""",
             (session, expires_at),
         ).fetchone()
         if row is None:
             raise Refused(f"rental session {session!r} is closed or past its startup deadline")
-        _burn_rental_tokens(db, session)
         return _insert_join_token(db, "provisioner", row[0], None, expires_at, session=session)
 
 
@@ -382,6 +382,11 @@ def redeem_join_token(
         raise EtudeError("join_token_expired", 401)
     if row.session is None:
         _bind_owned(db, machine, row.pool, pinned=row.machine_name is not None)
+    else:
+        # Lium and Colab can lose a boot acknowledgement after the host has
+        # claimed startup, but before it finishes installing and joins. Leave
+        # earlier offers usable until one wins under the session lock.
+        _burn_rental_tokens(db, row.session)
     if row.machine_name is not None:
         _revoke_machine_keys(db, machine)
     issuer = Issuer(key=IssuerKey.generate(), owner=row.owner, role="machine", machine_name=machine)
@@ -391,7 +396,7 @@ def redeem_join_token(
 
 def _bind_rental(db: Connection[TupleRow], session: str, machine: str) -> None:
     # Heartbeats take the machine lock before writing a report. Retirement and
-    # token replacement lock the session before touching its tokens or keys.
+    # token issuance lock the session before touching its tokens or keys.
     bound = db.execute(
         """UPDATE machines SET joined_at=statement_timestamp(), seen_at=statement_timestamp()
            WHERE name=%s AND kind='rented'""",
@@ -401,7 +406,8 @@ def _bind_rental(db: Connection[TupleRow], session: str, machine: str) -> None:
         bound.rowcount != 1
         or db.execute(
             """SELECT FROM sessions WHERE id=%s AND machine=%s
-           AND ended_at IS NULL AND refused_at IS NULL FOR NO KEY UPDATE""",
+           AND ended_at IS NULL AND refused_at IS NULL AND report ->> 'ended_at' IS NULL
+           FOR NO KEY UPDATE""",
             (session, machine),
         ).fetchone()
         is None
