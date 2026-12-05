@@ -31,7 +31,6 @@ from etude.aws import Keys
 from etude.carriage import restore_set
 from etude.errors import LauncherError
 from etude.jobs import continue_from
-from etude.launch.database import Database
 from etude.launch.executor import Execution, Executor, ProviderService, local
 from etude.launch.listing import show_machines, show_runs
 from etude.launch.logging import CLOSED, log_to, write_log
@@ -39,7 +38,15 @@ from etude.launch.provisioner.providers.bootstrap import guard
 from etude.launch.provisioner.providers.runpod.api import RunPodAPI
 from etude.launch.provisioner.providers.runpod.machines import RunPodMachines
 from etude.launch.provisioner.providers.runpod.pod import GuardianAPI
-from etude.launch.records import Image, Machine, MachineTemplate, OnDemand, Provider, Status
+from etude.launch.records import (
+    Image,
+    Machine,
+    MachineTemplate,
+    OnDemand,
+    Pool,
+    Provider,
+    Status,
+)
 from etude.launch.records import Storage as Place
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import (
@@ -60,6 +67,7 @@ from etude.launch.worker.courier import Courier
 from etude.launch.worker.courier import run as run_in_pod
 from etude.records import ArtifactRef, Clock
 from etude.s3 import Bucket
+from etude.server.control import PostgresLauncherStore
 from etude.spec import Input, Job, RunRequest, Until
 from etude.storage_timeout import StorageUnavailable
 from etude.train.tracking import TrainingRun as TrackedRun
@@ -67,7 +75,7 @@ from etude.transport import HTTPReply, emit
 from tests.experiments import authored
 from tests.launch.counting import Counting, Counts, job_text
 from tests.launch.fake import Clock as TestClock
-from tests.launch.fake import open_store
+from tests.launch.fake import join, open_store
 from tests.train.tracking import open_run
 
 TRAIN = """
@@ -331,8 +339,13 @@ class Cloud:
     scheduler: Scheduler
     storage: Storage
     provider: RunPod
-    store: Database
+    store: PostgresLauncherStore
     service: Executor
+
+    def join(self, name: str, *, storage: str | None = None) -> None:
+        """Join an owned machine in a pool of its name, keeping its runs' folders in `storage`."""
+        self.scheduler.add_pool(Pool(name=name, storage=storage))
+        join(self.store, name, name)
 
 
 def cloud(
@@ -346,7 +359,7 @@ def cloud(
 ) -> Cloud:
     """A RunPod account and its storage: S3, or with `r2` an R2 bucket that has no API token.
 
-    `owned` serves the SSH machines added to it.
+    `owned` serves the machines joined to it.
     """
     storage = Storage()
     provider = RunPod(storage, tmp_path / "pod")
@@ -384,7 +397,7 @@ def cloud(
         "runpod": ProviderService(lambda held: service, startup_seconds=60)
     }
     if owned is not None:
-        services["ssh"] = lambda held: owned
+        services["joined"] = lambda held: owned
     scheduler = Scheduler(store, services)
     scheduler.add_storage(place)
     scheduler.set_provider(account)

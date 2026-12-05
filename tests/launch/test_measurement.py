@@ -16,13 +16,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from etude.launch.database import launcher_file, upgrade
 
 from etude.aws import Keys
 from etude.cli import main, server_app
 from etude.errors import LauncherError
 from etude.launch import cli, client, remote_controller
 from etude.launch.commands import Kind
-from etude.launch.database import launcher_file, upgrade
 from etude.launch.executor import Execution, Executor
 from etude.launch.provisioner.machines import OwnedMachine
 from etude.launch.provisioner.providers.runpod.http import PodHTTP
@@ -394,7 +394,6 @@ def test_counting_covers_physical_transports(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Installed archives carry provenance without consulting the checkout's Git history.
-    monkeypatch.setattr("etude.launch.provisioner.providers.package.frontier", lambda root: b"{}")
     b = bench()
     counting = Counting(b.store, b.service)
 
@@ -472,7 +471,6 @@ def test_idle_pace_query_count_ignores_finished_run_history(
 
 
 def test_pure_ssh_launch_rpc_counts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("etude.launch.provisioner.providers.package.frontier", lambda root: b"{}")
     b = bench()
     ssh = SSH("lab-host", str(tmp_path / "remote"))
     service = Executor(OwnedMachine("lab-host"), SSHStart(ssh), SSHJournal(ssh))
@@ -542,7 +540,6 @@ def test_pure_ssh_launch_rpc_counts(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 def test_owned_pool_unconfirmed_end_retried_by_admit_without_finish_rpc(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("etude.launch.provisioner.providers.package.frontier", lambda root: b"{}")
     b = bench()
     ssh = SSH("lab-host", str(tmp_path / "remote"))
     service = Executor(OwnedMachine("lab-host"), SSHStart(ssh), SSHJournal(ssh))

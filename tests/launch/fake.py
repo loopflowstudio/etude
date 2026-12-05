@@ -404,9 +404,15 @@ def join(
     """
     if pool is None:
         store.add_pool(Pool(name=name))
+    held = pool or name
     store.add_machine(
         Machine(
-            name=name, pool=pool or name, kind="joined", cost_usd=cost_usd, expires_at=expires_at
+            name=name,
+            pool=held,
+            kind="joined",
+            storage=store.pool(held).storage,  # a joined machine reads its pool's
+            cost_usd=cost_usd,
+            expires_at=expires_at,
         )
     )
     store._db.execute("UPDATE machines SET seen_at=now() WHERE name=%s", (name,))

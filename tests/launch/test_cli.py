@@ -13,12 +13,12 @@ from pathlib import Path
 from threading import Thread
 
 import pytest
+from etude.launch.database import launcher_file, upgrade
 
 from etude.cli import main
 from etude.errors import LauncherError
 from etude.experiment import observe
 from etude.launch.client import default
-from etude.launch.database import launcher_file, upgrade
 from etude.launch.schemas import Packet
 from etude.reconciler.declarations import read_training_jobs
 from etude.reconciler.local import train

@@ -14,6 +14,7 @@ from typing import Literal
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from etude.launch.database import migrations, open_home, upgrade
 from websockets.sync.server import ServerConnection, serve
 
 from etude.aws import Keys
@@ -21,7 +22,6 @@ from etude.cli import main
 from etude.errors import LauncherError
 from etude.launch import database
 from etude.launch.client import _open
-from etude.launch.database import migrations, open_home, upgrade
 from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.executor import Execution, Executor, ProviderService
 from etude.launch.listing import show_availability, show_machines, show_quote

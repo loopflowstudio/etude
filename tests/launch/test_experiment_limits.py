@@ -6,19 +6,19 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
-
-from etude.cli import main
-from etude.errors import LauncherError
-from etude.launch.client import limit, limits, queue
 from etude.launch.database import launcher_file
-from etude.launch.provisioner.machines import check_creation
-from etude.launch.records import Launch, Offer, OnDemand, Pool, RunAttempt
 from etude.launch.remote_controller import (
     FailLaunchRequest,
     LaunchInput,
     SubmissionRequest,
     _answer,
 )
+
+from etude.cli import main
+from etude.errors import LauncherError
+from etude.launch.client import limit, limits, queue
+from etude.launch.provisioner.machines import check_creation
+from etude.launch.records import Launch, Offer, OnDemand, Pool, RunAttempt
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import Packet
 from etude.push import ExperimentCapture, ServerGrantTarget

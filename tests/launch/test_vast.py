@@ -18,13 +18,13 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from etude.launch.database import Database, upgrade
 from pydantic import TypeAdapter
 
 from etude.aws import Keys
 from etude.cli import main
 from etude.errors import LauncherError
 from etude.launch.client import _open
-from etude.launch.database import Database, upgrade
 from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.executor import Executor, ProviderService
 from etude.launch.listing import show_availability

@@ -7,11 +7,11 @@ from importlib import import_module
 from pathlib import Path
 
 import pytest
+from etude.launch.database import upgrade
 
 from etude.cli import main
 from etude.errors import LauncherError
 from etude.launch.client import launch, queue, wait
-from etude.launch.database import upgrade
 from etude.launch.errors import LaunchError, Refused
 from etude.launch.records import Offer, OnDemand, Pool, Stale
 from etude.launch.scheduler.loop import Scheduler

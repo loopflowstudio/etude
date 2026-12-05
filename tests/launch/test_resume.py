@@ -6,12 +6,12 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
+from etude.launch.database import upgrade
 
 from etude.cli import main
 from etude.errors import LauncherError
 from etude.jobs import TrainingJob
 from etude.launch.client import default
-from etude.launch.database import upgrade
 from etude.spec import RunRequest, Runtime, Until
 from etude.storage import default_root
 from etude.train.read import read

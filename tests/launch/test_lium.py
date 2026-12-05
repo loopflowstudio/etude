@@ -15,13 +15,13 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 import pytest
+from etude.launch.database import Database, migrations, open_home, upgrade
 
 from etude.aws import Keys
 from etude.cli import main
 from etude.errors import LauncherError
 from etude.launch import cli, database
 from etude.launch.client import _open
-from etude.launch.database import Database, migrations, open_home, upgrade
 from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.executor import Executor, ProviderService
 from etude.launch.listing import show_machines

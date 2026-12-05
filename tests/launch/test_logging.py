@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request
 
 import pytest
+from etude.launch.remote_controller import PythonClient
 
 from etude.aws import Keys
 from etude.cli import main
@@ -35,7 +36,6 @@ from etude.launch.provisioner.providers.package import program_archive
 from etude.launch.provisioner.providers.runpod import pod
 from etude.launch.records import Diagnostic, LogSnapshot, LogStream, Pool
 from etude.launch.records import Storage as StorageRecord
-from etude.launch.remote_controller import PythonClient
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import (
     WORKER_LOG,

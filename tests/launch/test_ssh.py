@@ -23,13 +23,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from etude.launch.database import launcher_file
 from pydantic import ValidationError
 
 from etude.aws import Keys
 from etude.cli import main
 from etude.jobs import continue_from
 from etude.launch import ssh_boot
-from etude.launch.database import launcher_file
 from etude.launch.errors import Refused
 from etude.launch.executor import Executor, local
 from etude.launch.openssh import ssh_command
