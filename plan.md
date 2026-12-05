@@ -153,10 +153,10 @@ Finding: `Inbox.work` needs bucket `Grant`s, so storage-less dispatch uses a cum
 
 **1b part built (1da5960b, 59457dd4):** review targets #1, #3, #4 pinned in `tests/test_machines.py` (`_JoinedPool` fixture exposes host, counting `FakeService` rentals, url); `POST /api/machines/{name}/off|on` + browser form + `etude machine off|on` (`client.turn_machine`, first thin-HTTP call; `client._server()` is the seed of Pass 2's `ServerClient`); `PUT /api/pools/{name}` (`set_pool` upsert, 409 `ondemand_name_in_use`).
 
-**1c remaining (next pass):**
-- Extend `POST /api/launch` / `/api/quote` for `pool`, `rent`, `resume`, `declaration`.
+**1c part built (8bd917de):** `/api/quote` + `/api/launch` take `pool`, `rent`, both, or the default target (`Scheduler.target`), `resume` (`Scheduler.resumed` + `source.resubmitted_run`, shared with `_freeze`) and `declaration`; `ControlRun.pool`; `ControlQuote.offer_observed_at` is None for pool-only. CUDA filter: `Machine.accepts(job)` + `Machine.accelerator` (from `machines.hardware`), applied in `_plan` open sessions, `_plan_owned` and `_capacity.place_on_machine`; wait reads "no free machine with CUDA". Tests in `tests/test_machines.py` (`..._quote_launch_and_resume_pool_runs_over_http`, `..._cuda_job_waits_...`). Not done: `queued`/`labels` request fields (server launch is always an ask that queues; labels per #14) — questions #19.
+
+**1d remaining (next pass):**
 - Storage-backed pool: `pools.storage` column in the unmerged `owned_machine_dispatch` migration, `Pool.storage`, `Executor(OwnedMachine, PostgresJournal, BucketJournal, control=PostgresJournal)` with bootstrap links in the outbox; then `PUT /api/pools/x {"storage": "nowhere"}` turns from 422 to 404 `storage_not_found` (test in `test_operators_create_and_change_pools_over_http`).
-- CUDA filter: per run, not per machine — a run whose `Job.runtime.cuda` is set goes only to a joined machine whose heartbeat `hardware.accelerator == "cuda"`; filter the waiting runs in `_plan_owned` (loop.py ~2135) and `place_owned` by the machine `_free_owned` picks.
 
 ### Pass 2: Complete Operator API & Stateless Thin HTTP Client CLI
 Replaces all local controller calls in the CLI, Python client, and reconciler with authenticated HTTP calls to `ETUDE_SERVER_URL`, while keeping standalone local commands server-free.
