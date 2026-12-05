@@ -1,51 +1,12 @@
 """Project stored training and evaluation evidence into a report.
 
 `build_page` uses the supplied run listing and captured experiment declaration.
-`render` embeds its data and chart assets for the server.
+`render` embeds its data and chart assets for export and server pages.
 
-Evals come from the experiment's eval database (`etude.eval.query.statsdb`).
-A model is placed where its seats say it stood (`players.seated_at`, from
-`etude.eval.records.CheckpointRef.at`, merged with the latest winning), else,
-for a key a training run of the experiment recorded, where that run's clocks
-stood (`players.checkpoint` joined to `training_checkpoints`). Where both
-give a clock and differ, the seat's value is drawn and noted. Its line, the
-learner whose other checkpoints `Crosstable` compares it with, is its latest
-seat's (`players.lines`), else its training run's line: the first run of the
-chain of continuations that led to it (`etude.experiment.Checkpoint.line`).
-A bound model is drawn in its run's job; every other placed model is drawn in
-its line's curve, or in the one curve of checkpoints with no line. Two keys
-holding the same bytes are two models. An unplaced player can be a checkpoint's
-opponent. Its scores against other unplaced players and its strength in
-matches without placed checkpoints are drawn as anchors.
-
-What each tournament has played is `etude.eval.tournament.played`: for a
-tournament `eval_jobs(state)` returns, what it wants now; for any other the
-experiment's eval runs hold, or one `eval_jobs(state)` now defines otherwise than
-they were held with, everything they were held for. Each delivered
-match counts once, from the eval run `played` says delivered it last, so at
-its latest version. Matches of eval runs held for no tournament are one more
-selection, each counting once per environment from its latest record. Values
-are computed by `compare` over those matches, once for each selection
-(`Matches`: each tournament, each of its tags, each seating or tag a panel names,
-over every tournament unless it names one, and panels' unions; and
-`OutsideTournaments`), each score and each combination of
-the columns panels name. Scorecards carry declared scenario items and their
-selected first-seat results so cells and drawers summarize the same items.
-A value played in several
-environments shows the environment whose latest match is newest.
-Overlap notes count the values reachable eval panels can show.
-
-A curve of seatings draws points (`Point`): each checkpoint a seating was
-held for, where it stood, with the first seat's score against the second
-over that checkpoint's matches, or why it has none. Relative seats find
-their checkpoints among the experiment's training lines
-(`etude.jobs.ExperimentState.lines`), read once with its runs.
-
-Gaps stay visible. A checkpoint nothing played is not evaluated; one with a
-match no eval run delivered is not yet played; one whose relative seat has
-no checkpoint says so, not yet or never; failed matches are counted and
-listed.
-
+Training curves use the stored metrics. Evaluation curves use the matches and
+checkpoint positions recorded by each tournament, even if a later declaration
+changes its seats. The page carries missing and failed matches alongside scores
+so charts can show gaps. Run pages and experiment cards use the same projections.
 """
 
 from __future__ import annotations
@@ -91,11 +52,7 @@ from etude.report import (
     Series,
 )
 from etude.run import LocatedRun, RunListing, under
-from etude.storage import (
-    DirectoryStorage,
-    S3Storage,
-    Storage,
-)
+from etude.storage import DirectoryStorage, S3Storage, Storage
 from etude.train.read import RunData, read_all, read_located
 from etude.train.report import BUCKETS, Trace, Training, shift_clocks, training
 
@@ -366,7 +323,7 @@ class Page(Record):
     report: Report
     # "FILE:report" when the file defines it; None for the default.
     origin: str | None
-    # What the reader must know first, such as why the report is the default.
+    # Evidence gaps and disagreements to show above the charts.
     notes: tuple[str, ...]
     training: Training
     scores: tuple[Score, ...]
@@ -982,7 +939,6 @@ def render_overview(charts: str, beside: str) -> str:
 def render_run(address: str, charts: str, heading: str, beside: str) -> str:
     """Show already-indexed chart data alongside the current run status."""
     return _inline(
-        "page.html",
         address,
         charts,
         heading,
@@ -2636,7 +2592,7 @@ def _failures(
 
 def render(page: Page, *, heading: str = "") -> str:
     """Render the report with its charts and data embedded."""
-    return _inline("page.html", page.experiment, _payload(page.model_dump(mode="json")), heading)
+    return _inline(page.experiment, _payload(page.model_dump(mode="json")), heading)
 
 
 def _payload(data: dict[str, object]) -> str:
@@ -2651,10 +2607,9 @@ def read_asset(name: str) -> str:
 
 
 def _inline(
-    template: str,
     title: str,
     payload: str,
-    heading: str = "",
+    heading: str,
     *,
     beside: str = "",
     sections: tuple[tuple[str, str], ...] = (("perf", "Perf"), ("ml", "ML details")),
@@ -2679,4 +2634,4 @@ def _inline(
         ),
         "<!--metric-sections-->": (render_overview(metrics, beside) if beside else metrics),
     }
-    return re.sub("|".join(map(re.escape, fields)), lambda m: fields[m[0]], read_asset(template))
+    return re.sub("|".join(map(re.escape, fields)), lambda m: fields[m[0]], read_asset("page.html"))

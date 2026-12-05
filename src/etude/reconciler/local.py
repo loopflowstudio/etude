@@ -16,7 +16,7 @@ import sys
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stdout
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -103,7 +103,7 @@ def train(
         with redirect_stdout(sys.stderr) if json_output else nullcontext():
             if definition.eval is not None and (state is None or state.experiment != label):
                 state = observe(base, label, retained=())
-            publish_local_experiment(signer, definition, state, experiment=label)
+            publish_local_experiment(signer, replace(definition, name=label), state)
 
     if definition.training is not None:
         # A direct train in the default directory knows the local launcher's

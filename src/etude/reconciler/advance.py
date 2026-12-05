@@ -329,9 +329,7 @@ def advance(
     # Hosted reports draw the wanted tournaments as captured: matches to play here
     # mean `eval_jobs(state)` now wants checkpoints an earlier capture lacked.
     if server is not None and (declare_local or groups):
-        publish_local_experiment(
-            server, experiment, state, experiment=experiment.name, tournaments=tournaments
-        )
+        publish_local_experiment(server, experiment, state, tournaments=tournaments)
     failed_here: EtudeError | None = None
     for group in groups.values():
         members = [each.spec for each in group]

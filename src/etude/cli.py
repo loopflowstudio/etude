@@ -684,37 +684,44 @@ def token_list(
 @app.command()
 @kind(Kind.wait)
 def report(
-    path: Annotated[Path | None, typer.Argument(help="the experiment's Python file")] = None,
+    file: Annotated[Path | None, typer.Argument(help="the experiment's Python file")] = None,
     experiment: ExperimentOption = None,
     source: SourceOption = None,
     out: Annotated[Path | None, typer.Option(help="the directory to write the report to")] = None,
     open_: Annotated[bool, typer.Option("--open", help="show it in the browser")] = False,
 ) -> None:
-    """Draw one experiment's report as an HTML file."""
+    """Export one HTML report from FILE, or the default report with --experiment NAME."""
     # Entry points load only the command being run.
     import webbrowser
+    from tempfile import TemporaryDirectory
 
     from etude.page import build_page, render
-    from etude.reconciler.experiment import read_experiment
-    from etude.reconciler.report import build_report_page
     from etude.reconciler.source import open_source
     from etude.storage import DirectoryStorage
 
-    if path is None and experiment is None:
+    if file is None and experiment is None:
         raise typer.BadParameter("give FILE or --experiment NAME")
     storage = open_source(source)
-    if path is None:
+    if file is not None:
+        # Only a file needs the authored declaration reader.
+        from etude.reconciler.experiment import read_experiment
+        from etude.reconciler.report import build_report_page
+
+        page = build_report_page(storage, read_experiment(file, experiment=experiment))
+    else:
         assert experiment is not None
         page = build_page(experiment, None, storage)
-    else:
-        page = build_report_page(storage, read_experiment(path, experiment=experiment))
     directory = out or (
         storage.root / "reports" if isinstance(storage, DirectoryStorage) else Path("reports")
     )
     written = directory.absolute() / f"{page.experiment}.html"
     html = render(page)
     written.parent.mkdir(parents=True, exist_ok=True)
-    written.write_text(html, encoding="utf-8")
+    # Concurrent exports can replace the same report. Publish a complete file each time.
+    with TemporaryDirectory(dir=written.parent) as staging:
+        ready = Path(staging) / written.name
+        ready.write_text(html, encoding="utf-8")
+        ready.replace(written)
     print(written, flush=True)
     if open_:
         webbrowser.open(written.resolve().as_uri())

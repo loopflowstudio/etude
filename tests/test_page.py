@@ -11,7 +11,6 @@ from pathlib import Path
 import pytest
 
 from etude.cli import main
-from etude.errors import EtudeError
 from etude.page import (
     Drawn,
     PanelSelection,
@@ -73,7 +72,7 @@ def trained(runs: Path, experiment: str, run: str) -> None:
         pass
 
 
-def test_the_report_is_the_files_and_the_experiment_is_named_for_it(tmp_path: Path) -> None:
+def test_file_selects_the_experiment_and_its_authored_panels(tmp_path: Path) -> None:
     runs = tmp_path / "runs"
     trained(runs, "lab", "a")
     trained(runs, "other", "b")
@@ -136,16 +135,6 @@ def test_without_a_report_the_page_draws_the_default(tmp_path: Path) -> None:
         read_experiment(experiment_file(tmp_path / "declared", "lab", declared)),
     )
     assert "custom/score" not in page.training.metrics
-
-
-def test_a_file_that_is_not_an_experiments_is_refused(tmp_path: Path) -> None:
-    runs = tmp_path / "runs"
-    trained(runs, "lab", "a")
-    with pytest.raises(EtudeError, match="experiment_report_returns_a_report"):
-        build_report_page(
-            DirectoryStorage(runs),
-            read_experiment(experiment_file(tmp_path, "lab", "def report():\n    return {}\n")),
-        )
 
 
 def test_an_absent_experiment_names_the_ones_the_source_holds(
@@ -215,9 +204,7 @@ def test_an_absent_experiments_error_names_the_source_as_it_was_given(tmp_path: 
     trained(tmp_path / "runs", "lab", "a")
     given = re.escape(f"no runs of 'fresh' in {tmp_path / 'runs'};")
     with pytest.raises(ValueError, match=given):
-        build_report_page(
-            DirectoryStorage(tmp_path / "runs"), read_experiment(experiment_file(tmp_path, "fresh"))
-        )
+        build_page("fresh", None, DirectoryStorage(tmp_path / "runs"))
 
 
 def test_planned_marker_uses_the_current_continuation_not_an_older_overrun(
@@ -286,9 +273,13 @@ def test_report_accepts_experiment_name_without_a_file_and_requires_one_target(
     with open_run(experiment="inline-exp", run="inline-exp/train@0", directory=source) as run:
         run.log({"score": 4.0}, updates=1)
 
-    assert main(["report", "--experiment", "inline-exp", "--source", str(source)]) == 0
-    assert capsys.readouterr().out.strip() == str(source / "reports/inline-exp.html")
-    assert (source / "reports/inline-exp.html").is_file()
+    out = tmp_path / "export"
+    assert (
+        main(["report", "--experiment", "inline-exp", "--source", str(source), "--out", str(out)])
+        == 0
+    )
+    assert capsys.readouterr().out.strip() == str(out / "inline-exp.html")
+    assert (out / "inline-exp.html").is_file()
 
     assert main(["report", "--source", str(source)]) == 1
     assert "give FILE or --experiment NAME" in capsys.readouterr().err
@@ -320,10 +311,7 @@ def test_report_headline_keeps_the_logged_endpoint_of_a_reduced_curve(tmp_path: 
     with open_run(experiment="lab", run="a", clocks=["updates"], directory=tmp_path) as run:
         for updates in range(1, 601):
             run.log({"rl/loss": updates / 2}, updates=updates)
-    page = build_report_page(
-        DirectoryStorage(tmp_path),
-        read_experiment(experiment_file(tmp_path, "lab", "def train(config): pass")),
-    )
+    page = build_page("lab", None, DirectoryStorage(tmp_path))
     trace = page.training.series["updates"]["rl/loss"][0]
     assert (len(trace.mean), trace.mean[-1], trace.last) == (120, 299, 300)
     assert page.headline() == "rl/loss 300"

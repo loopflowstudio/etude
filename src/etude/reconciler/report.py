@@ -12,5 +12,5 @@ def build_report_page(source: Storage, definition: ExperimentFile) -> Page:
     """Share one listing between declaration capture and report projection."""
     listing = RunListing.read(source)
     state = stored_state(listing, definition.name) if definition.eval is not None else None
-    captured = declare_experiment(definition, state, experiment=definition.name)
-    return build_page(definition.name, captured, listing)
+    declaration = declare_experiment(definition, state)
+    return build_page(definition.name, declaration, listing)

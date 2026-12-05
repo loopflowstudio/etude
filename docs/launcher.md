@@ -23,6 +23,7 @@ experiment/base@0  finished
 eval ladder: 3 new, 0 running, 0 failed, queued experiment/evals-a1b2c3d4e5f6
 ...
 experiment: $0.31 of $2.00 committed, rented machines deleted
+report: etude report experiment.py --source s3://YOUR_BUCKET/etude/demo --open
 ```
 
 `etude run` takes an experiment file through training, evaluation and rental
@@ -677,7 +678,7 @@ explicitly lists that whole prefix so experiment-folder sources
 
 | Command | What it does |
 | --- | --- |
-| `run FILE.py` | Trains, evaluates, streams progress and writes the report (locally, with `--gpu`, or on `--rent`/`--pool`). |
+| `run FILE.py` | Trains and evaluates locally, with `--gpu`, or on `--rent`/`--pool`. Prints the server report link or an export command on completion. |
 | `check FILE.py` | Validates declarations offline and prints planned runs, matches or fixes. |
 | `guide` | Prints conventions, workflow, a minimal experiment file and all commands. |
 | `limit set EXPERIMENT --max-usd D` | Stores or changes an experiment label's spending limit (`0` freezes paid spend). |

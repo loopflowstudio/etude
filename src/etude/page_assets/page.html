@@ -564,7 +564,7 @@ function renderMetrics(vis) {
     }
     if (!TRAINED) { host.appendChild(node("div", "na", "No training runs")); document.getElementById(section + "-sub").textContent = ""; return; }
     control(ctl, "X axis", CLOCKS, clockKey); control(ctl, "Lines", [["on", "Smoothed"], ["off", "Raw"]], "smooth");
-    const clock = S[clockKey], opts = {xLabel: clock, band: true, sync: section};
+    const clock = S[clockKey], opts = {xLabel: clock, sync: section};
     if (checkpoint && panels.some(p => ["series", "pace", "elapsed"].includes(p.kind))) {
       opts.checkpoint = JSON.parse(checkpoint.dataset.lastCheckpoint)[clock];
       if (opts.checkpoint != null) {

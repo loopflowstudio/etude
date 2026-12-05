@@ -95,7 +95,7 @@ from etude.push import (
     post_file,
     run_file,
 )
-from etude.reconciler.declarations import capture_experiment
+from etude.reconciler.declarations import declare_experiment
 from etude.reconciler.experiment import read_experiment
 from etude.records import (
     ArtifactRef,
@@ -3895,7 +3895,7 @@ def report() -> Report:
                   ml=(Series(title="Progress",keys=("first",)),))
 """
     file.write_text(declaration)
-    captured = capture_experiment(read_experiment(file), None, experiment="grouped")
+    captured = declare_experiment(read_experiment(file), None).capture()
     file.unlink()
     recipe = tmp_path / "evaluate.py"
     recipe.write_text("""from etude.jobs import hold_group

@@ -16,6 +16,7 @@ from etude.block_file import block_key, tail_key
 from etude.cache import Artifact, Cache, Content, ContentMismatch
 from etude.carriage import publication
 from etude.errors import EtudeError
+from etude.page import build_page
 from etude.reconciler.experiment import read_experiment
 from etude.reconciler.report import build_report_page
 from etude.records import Clock, RunWriter
@@ -44,9 +45,7 @@ def test_reports_fetch_each_runs_metadata_once(tmp_path: Path) -> None:
         with open_run(experiment="e", run=name, clocks=[], directory=tmp_path):
             pass
     measured = MeasuredStorage(DirectoryStorage(tmp_path))
-    page = build_report_page(
-        measured, read_experiment(experiment_file(tmp_path / "experiments", "e"))
-    )
+    page = build_page("e", None, measured)
     assert len(page.training.runs) == 2
     # One declaration, one attempt and one state per run, from one publication of
     # the source. An empty run needs no metric reads.
@@ -72,8 +71,7 @@ def test_seed_band_reuses_the_run_traces_to_find_its_span(tmp_path: Path) -> Non
         write_block(root, block_key(2, 0, 0, writer), block.columns(writer, 0))
 
     measured = MeasuredStorage(DirectoryStorage(tmp_path))
-    file = experiment_file(tmp_path / "experiments", "e")
-    training = build_report_page(measured, read_experiment(file)).training
+    training = build_page("e", None, measured).training
     assert [trace.mean for trace in training.series["step"]["loss"]] == [[0, 2], [2, 6]]
     (band,) = training.bands["step"]["loss"]
     assert band.mean == [1, 2, 6] and band.runs == [2, 1, 1]
@@ -841,13 +839,12 @@ def test_report_projection_reads_each_training_bucket_file_once_per_computer(
     client = MemoryBucket("etude-report")
     assert sync(local, storages=[S3Storage(client.bucket)]) == {}
     written = client.stored()
-    file = experiment_file(tmp_path / "experiments", "e")
-    first = build_report_page(S3Storage(client.bucket), read_experiment(file))
+    first = build_page("e", None, S3Storage(client.bucket))
     assert 0 < client.bytes <= written
     read_once = client.bytes
     requests_once = client.requests
     for _ in range(5):
-        assert build_report_page(S3Storage(client.bucket), read_experiment(file)) == first
+        assert build_page("e", None, S3Storage(client.bucket)) == first
     assert client.bytes == read_once
     assert client.requests == requests_once
 
@@ -1130,7 +1127,6 @@ def test_placing_a_checkpoint_verifies_and_reuses_its_bytes(
 
 
 def test_report_lists_current_versions_across_stale_bucket_splits(tmp_path: Path) -> None:
-    file = experiment_file(tmp_path / "experiments", "exp")
     local = DirectoryStorage(tmp_path / "runs")
     with open_run(experiment="exp", run="historical", clocks=[], directory=local.root):
         pass
@@ -1143,14 +1139,14 @@ def test_report_lists_current_versions_across_stale_bucket_splits(tmp_path: Path
     for i in range(40):
         for j in range(26):
             bucket.put(f"exp/eval-{i:02d}/artifacts/b-{j:02d}", b"first")
-    first = build_report_page(bucket, read_experiment(file))
+    first = build_page("exp", None, bucket)
     assert [run.name for run in first.training.runs] == ["historical"]
     inventory = bucket.versions("")
     assert len(inventory) == 1040 + len(local.keys(""))
     (boundary,) = bucket._split_points(sorted(inventory))
 
     before = client.list_pages
-    assert build_report_page(bucket, read_experiment(file)) == first
+    assert build_page("exp", None, bucket) == first
     assert client.list_pages - before == 2
 
     bucket.delete(boundary)
@@ -1172,7 +1168,7 @@ def test_report_lists_current_versions_across_stale_bucket_splits(tmp_path: Path
     )
     assert bucket.versions("", split_points=(boundary, boundary + "-new")) == expected
     before = client.list_pages
-    assert {run.name for run in build_report_page(bucket, read_experiment(file)).training.runs} == {
+    assert {run.name for run in build_page("exp", None, bucket).training.runs} == {
         "historical",
         "later",
     }

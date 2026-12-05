@@ -7,29 +7,17 @@ These notes help existing Etude users upgrade their experiments to the next rele
 ```sh
 uv run etude report examples/prototype.py --open
 
-# Start a local server (see docs/tracking.md#etude-server for one-time key setup):
-uv run --extra server etude server run
-
-# Push an updated report() declaration without re-running training or eval:
+# Update the live report on a configured server
 uv run etude push experiment examples/prototype.py
-
-# Import a retained local or bucket run into a running server:
-uv run etude push run --root ~/.etude/track/prototype
 ```
 
 `etude report` exports one self-contained HTML file to `SOURCE/reports/NAME.html`
-for a directory source or `./reports/NAME.html` for a bucket. Use `etude server`
-for live reports, either hosted or with local embedded Postgres. This release
-removes folder reports, `index.html` generation, `--watch`, and the
-`~/.etude/pages/` cache. `etude run` and `etude smoke` stop writing HTML
-automatically.
+for a directory source or `./reports/NAME.html` for a bucket. For live reports,
+use the [Etude Server](../docs/tracking.md#etude-server). This release removes
+folder reports, `index.html` generation, `--watch` and the `~/.etude/pages/` cache.
 
-- `etude smoke` still validates `report()` and renders the page in memory
-  through the same declaration pipeline as `etude server`, without writing HTML
-  files.
-- Pushed files remain capped at 32 MiB; oversized files stay in the retained
-  run directory or bucket (readable locally via `etude.statsdb` and
-  `etude.train.read`) and are omitted from hosted reports.
+`etude run` finishes with the server report link or a command to export the
+report. `etude smoke` checks report rendering in memory.
 
 ## Unified TLS 1.3 S3/R2 storage without boto3
 

@@ -324,7 +324,6 @@ def declare_experiment(
     definition: ExperimentFile,
     state: ExperimentState | None,
     *,
-    experiment: str,
     tournaments: Sequence[TournamentRun] | None = None,
 ) -> ExperimentDeclaration:
     """Validate the panels and wanted tournaments in the authored experiment."""
@@ -337,25 +336,12 @@ def declare_experiment(
             else ()
         )
     return ExperimentDeclaration(
-        experiment=experiment,
+        experiment=definition.name,
         declared_at=declared_at,
         report=report,
         origin=f"{definition.file.name}:report" if definition.file and report is not None else None,
         tournaments=tuple(each.as_tournament() for each in tournaments),
     )
-
-
-def capture_experiment(
-    definition: ExperimentFile,
-    state: ExperimentState | None,
-    *,
-    experiment: str,
-    tournaments: Sequence[TournamentRun] | None = None,
-) -> ExperimentCapture:
-    """Serialize a declaration for submission to Etude Server."""
-    return declare_experiment(
-        definition, state, experiment=experiment, tournaments=tournaments
-    ).capture()
 
 
 def capture_for_submission(
@@ -366,9 +352,7 @@ def capture_for_submission(
 ) -> ExperimentCapture | None:
     """An invalid display declaration cannot stop a job submission."""
     try:
-        return capture_experiment(
-            definition, state, experiment=definition.name, tournaments=tournaments
-        )
+        return declare_experiment(definition, state, tournaments=tournaments).capture()
     except (Exception, SystemExit) as error:
         _declaration_failed(definition, error)
         return None
@@ -379,15 +363,14 @@ def publish_local_experiment(
     definition: ExperimentFile,
     state: ExperimentState | None,
     *,
-    experiment: str,
     tournaments: Sequence[TournamentRun] | None = None,
 ) -> None:
     """Give the parent one bounded chance to publish before running local work."""
     try:
-        body = capture_experiment(definition, state, experiment=experiment, tournaments=tournaments)
+        body = declare_experiment(definition, state, tournaments=tournaments).capture()
         post_experiment(signer, body, seconds=1.0)
     except (Exception, SystemExit) as error:
-        _declaration_failed(definition, error, experiment=experiment)
+        _declaration_failed(definition, error)
 
 
 def push_experiment(
@@ -414,7 +397,7 @@ def push_experiment(
         state = (
             observe(open_source(source), definition.name, retained=()) if definition.eval else None
         )
-        body = capture_experiment(definition, state, experiment=definition.name)
+        body = declare_experiment(definition, state).capture()
         if signer is not None:
             post_experiment(signer, body, seconds=None)
             return body.experiment
@@ -422,14 +405,11 @@ def push_experiment(
         return PythonClient(controller).push_experiment(body)
 
 
-def _declaration_failed(
-    definition: ExperimentFile, error: BaseException, *, experiment: str | None = None
-) -> None:
+def _declaration_failed(definition: ExperimentFile, error: BaseException) -> None:
     file = display_path(definition.file) if definition.file is not None else "FILE"
     args = ["etude", "push", "experiment", str(file)]
-    label = experiment or definition.name
-    if definition.file is not None and label != definition.file.stem:
-        args += ["--name", label]
+    if definition.file is not None and definition.name != definition.file.stem:
+        args += ["--name", definition.name]
     retry = shlex.join(args)
     print(
         f"Etude Server: could not push experiment declaration: {explain(error).splitlines()[0]}. "

@@ -25,6 +25,11 @@ from tests.train.tracking import open_run
         (["report", "--help"], 8, ("numpy", "pydantic")),
         (["run", "--help"], 8, ("numpy", "pydantic")),
         (
+            ["report", "--experiment", "pilot", "--source", "{directory}"],
+            37,
+            ("duckdb", "psycopg", "etude.experiment", "etude.jobs", "etude.reconciler.report"),
+        ),
+        (
             ["sync", "--directory", "{directory}"],
             24,  # run and job specification, out membership, home and shared bucket modules
             ("numpy", "etude.page", "etude.train.report"),
@@ -44,7 +49,9 @@ def test_tracking_command_import_counts(
 ) -> None:
     directory = tmp_path / "files"
     directory.mkdir()
-    (directory / "pilot.py").write_text("")
+    if "--experiment" in command:
+        with open_run(experiment="pilot", run="one", clocks=[], directory=directory):
+            pass
     args = [value.format(directory=directory) for value in command]
     done = subprocess.run(
         [
