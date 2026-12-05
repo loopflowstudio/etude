@@ -472,7 +472,7 @@ Hosted reports stage Parquet from Postgres for sandboxed DuckDB reads.
 | `sessions` | Internal per-start execution sessions with provider IDs, claim/start/refusal/end timestamps and `terminate_requested_at` |
 | `rentals` | Paid cloud rental windows keyed by `machine`, with the rate, dollar cap, deadline and billed totals |
 | `launcher_attempts` | Scheduler `RunAttempt` lifecycle, separate from evidence ingest in `attempts` |
-| `billing_hours` | Attributed spend by rental, UTC hour and run UID (`rate` or `provider_bill`), indexed by experiment |
+| `billing_hours` | Attributed spend by rental, UTC hour and run UID, indexed by experiment |
 | `locks`, `launches`, `launcher_settings`, `diagnostics`, `log_streams`, `transfers`, `launcher_experiment_declarations` | Scheduler placement locks, launch records, provisioner pass heartbeat (`provisioner_last_pass_at`) and retained launcher evidence |
 
 `http.py` owns the routes, `control.py` owns `PostgresLauncherStore` (the
