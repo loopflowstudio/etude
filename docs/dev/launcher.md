@@ -863,7 +863,11 @@ functions, not launcher commands. `queue` and `launch` stay asks for a file that
 takes no state; for one whose declarations take `state` they read the source
 once before recording. `fetch` reads the latest attempt's location from
 `GET /api/outputs?run=RUN`, then resolves and verifies the file using the
-laptop's own bucket credentials. `source` reads the recorded commit from
+laptop's own bucket credentials. The provisioner also uses the session's
+stored location when collecting logs or restoring a run, even if its pool
+or machine now points elsewhere. An input's unsigned locator can select an
+older checkpoint within its producer's folder in a configured bucket.
+`source` reads the recorded commit from
 Etude Server and checks it out locally via git. `eval`, `smoke`, `train` and
 `check` run locally on this computer with zero server, zero database and zero
 provider keys. `run` runs in process on this computer with no target flags, or

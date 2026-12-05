@@ -285,7 +285,9 @@ The host needs Python 3.12, `uv`, and the base `etude-sdk` install.
   machine. Pass `--storage NAME` on `pool add` to deliver checkpoints and outputs
   to S3 or R2, just like cloud rentals. Workers with a bucket can also restore
   saved state or fetch declared inputs from a run in another provisioner-managed
-  bucket.
+  bucket. Changing the pool's storage or rejoining a host to a different pool
+  affects new sessions only. Earlier attempts keep their original storage, and
+  a checkpoint selected there still points to that bucket.
 - **Disk cleanup and outages.** After an attempt finishes, Etude deletes its
   working trees (`src/`, `prepared-source/`, `prepared-inputs/` and `inputs/`)
   while keeping its outputs, logs and session journal. With `--storage`, Etude

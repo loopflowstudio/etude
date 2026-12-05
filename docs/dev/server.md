@@ -376,7 +376,7 @@ admitted = operator_request(
 
 | Route | Auth & Kind | Purpose & key error states |
 | --- | --- | --- |
-| `PUT /api/storages/{name}` | `OperatorGrant` (ask) | Register or update S3/R2 storage metadata (bucket, prefix, region). Active rentals prevent a location change (`409 storage_in_use`). A location change clears upload receipts for that storage. |
+| `PUT /api/storages/{name}` | `OperatorGrant` (ask) | Register or update S3/R2 storage metadata (bucket, prefix, region). Once a session uses a storage, its location cannot change (`409 storage_in_use`). Register a new name and change the pool or on-demand to use it. Updating an unused storage clears its upload receipts. |
 | `PUT /api/providers/{name}` | `OperatorGrant` (ask) | Register or update a cloud provider account (`kind`, `storage`, optional `registry` or `usd_per_unit`). Missing storage returns `404 storage_not_found`. On-demands that use the account prevent a change of kind (`409 provider_in_use`). |
 | `PUT /api/pools/{name}` | `OperatorGrant` (ask) | Create or update an owned `Pool` (`slots`, `off`, optional `storage`, timing allowances). Missing storage returns `404 storage_not_found`; an on-demand name clash returns `409`. |
 | `PUT /api/ondemands/{name}` | `OperatorGrant` (ask) | Register or update a cloud on-demand (`template`, `max_machines`, `max_usd_per_hour`, `slots`, timing allowances, optional `storage`). The template names a registered provider. Changed settings clear the cached offer and wait. Active rentals prevent moving the on-demand to another provider or storage (`409 ondemand_in_use`). |
@@ -527,7 +527,7 @@ Hosted reports stage Parquet from Postgres for sandboxed DuckDB reads.
 | `limits` | Shared per-experiment dollar ceilings (`max_usd`) |
 | `source_archives`, `source_uploads` | Bounded launch archives keyed by SHA256, with upload receipts per storage and object key |
 | `launcher_runs` | Scheduler submissions linked 1:1 to the owner and identity in `runs(uid)`, with a target supply, optional `required_labels`, optional staged archive and cancellation time |
-| `sessions` | Internal per-start execution sessions with provider IDs, AES-256-GCM wrapped `outbox`, reported `observation`/`observed_at`, claim/start/refusal/end timestamps and `terminate_requested_at` |
+| `sessions` | Internal per-start execution sessions with provider IDs, the storage selected at placement, AES-256-GCM wrapped `outbox`, reported `observation`/`observed_at`, claim/start/refusal/end timestamps and `terminate_requested_at` |
 | `rentals` | Paid cloud rental windows keyed by `machine`, with the rate, dollar cap, deadline and billed totals |
 | `launcher_attempts` | Scheduler `RunAttempt` lifecycle, separate from evidence ingest in `attempts` |
 | `billing_hours` | Attributed spend by rental, UTC hour and run UID, indexed by experiment |

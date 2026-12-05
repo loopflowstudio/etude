@@ -172,7 +172,7 @@ def test_a_job_file_launches_runs_and_continues_one_seed_on_its_host(
         assert tracked.points("start", "steps").y.tolist() == [26000]
         assert tracked.points("seed", "steps").y.tolist() == [2]
         assert main(["fetch", child, "weights.pt", str(tmp_path / "out")]) == 1
-        assert "ran on local-host, whose pool keeps no storage" in capsys.readouterr().err
+        assert "ran on local-host without bucket storage" in capsys.readouterr().err
 
 
 def test_an_experiment_file_launches_runs_of_its_experiment(

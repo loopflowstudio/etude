@@ -40,6 +40,7 @@ from etude.launch.usage import Transfer
 from etude.out import MEMBERSHIP, OutFiles
 from etude.push import ServerGrantTarget
 from etude.s3 import GRANT_LIMIT, WEEK, Bucket, Grant
+from etude.spec import Input
 from etude.storage_timeout import StorageUnavailable
 from etude.transport import attribute
 
@@ -101,10 +102,12 @@ class BucketJournal:
         bucket: Bucket,
         *,
         source_journal: Callable[[str], BucketJournal] | None = None,
+        input_storage: Callable[[Input], str | None] | None = None,
     ) -> None:
         self._storage = storage
         self._prefix, self._bucket = storage.prefix, bucket
         self._source_journal = None if source_journal is None else cache(source_journal)
+        self._input_storage = input_storage
         self._kept: dict[str, bytes] = {}
         # The version last read of each object, by session, most recent last.
         self._versions: OrderedDict[str, dict[str, Fetched]] = OrderedDict()
@@ -126,9 +129,25 @@ class BucketJournal:
     def _source(self, work: Work, run: str | None) -> BucketJournal:
         if run is None or (storage := work.read_from.get(run)) is None:
             return self
+        return self._journal(storage)
+
+    def _journal(self, storage: str) -> BucketJournal:
         if self._source_journal is None:
             raise LauncherError(f"no provisioner storage connection for {storage!r}")
         return self._source_journal(storage)
+
+    def _input(self, work: Work, given: Input, until: datetime) -> Download:
+        holder = self._source(work, given.run)
+        key = holder._storage.input_key(given, within_run=holder is not self)
+        if key is None and self._input_storage is not None:
+            if source := self._input_storage(given):
+                holder = self if source == self._storage.name else self._journal(source)
+                key = holder._storage.input_key(given)
+        if key is None:
+            key = given.key if given.run is None else holder._run_prefix(given.run) + given.key
+        return Download(
+            url=holder._bucket.get_url(key, until), sha256=given.sha256, size_bytes=given.size_bytes
+        )
 
     def prepare(
         self,
@@ -227,31 +246,9 @@ class BucketJournal:
                     size_bytes=archive.size_bytes,
                 )
             for given in work.inputs:
-                if given.sha256 in inputs:
-                    continue
-                holder = self._source(work, given.run)
-                key = given.key if given.run is None else holder._run_prefix(given.run) + given.key
-                if given.uri is not None:
-                    # Storage.uri uses literal object keys for s3/r2 locators;
-                    # percent signs, question marks and hashes belong to the key.
-                    scheme, _, address = given.uri.partition("://")
-                    bucket, _, source_key = address.partition("/")
-                    if (
-                        scheme == holder._bucket.provider
-                        and bucket == holder._bucket.name
-                        and (
-                            source_key.startswith(holder._run_prefix(given.run))
-                            if holder is not self and given.run is not None
-                            else not holder._prefix or source_key.startswith(holder._prefix + "/")
-                        )
-                    ):
-                        key = source_key
                 # Named by digest, so attempts given the same file share one download.
-                inputs[given.sha256] = Download(
-                    url=holder._bucket.get_url(key, until),
-                    sha256=given.sha256,
-                    size_bytes=given.size_bytes,
-                )
+                if given.sha256 not in inputs:
+                    inputs[given.sha256] = self._input(work, given, until)
         return Fetch(sources=sources, inputs=tuple(inputs.values()))
 
     def _restore(self, works: Sequence[Work], until: datetime) -> dict[str, str]:

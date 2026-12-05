@@ -1477,7 +1477,7 @@ def test_status_delivery_age_uses_only_retained_successful_writes(
     with operating(b.url, monkeypatch):
         with counting.record():
             snapshot = client.server().runs(runs=(run,))
-        assert counting.snapshot() == Counts(http=1, database=20)
+        assert counting.snapshot() == Counts(http=1, database=18)
         (standing,) = snapshot.runs
         elapsed = (snapshot.observed_at - good.observed_at).total_seconds()
         assert standing.status.delivery_age_seconds == elapsed

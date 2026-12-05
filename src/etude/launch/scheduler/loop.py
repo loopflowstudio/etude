@@ -222,14 +222,13 @@ _NO_CUDA = "no free machine with CUDA"
 
 
 def _folder_wait(
-    folders: Mapping[str, Machine], machine: str | None, storage: str | None
+    folders: Mapping[str, Session], machine: str | None, storage: str | None
 ) -> str | None:
     for run, holder in folders.items():
-        if holder.name == machine:
-            continue
         if holder.storage is None:
-            return f"run {run!r} keeps its files on machine {holder.name!r}"
-        if storage is None:
+            if holder.machine != machine:
+                return f"run {run!r} keeps its files on machine {holder.machine!r}"
+        elif storage is None:
             return f"run {run!r} keeps its files in storage {holder.storage!r}; choose a pool with storage"
     return None
 
@@ -240,6 +239,7 @@ def _new_session(id: str, supply: Supply, machine: Machine, now: datetime) -> Se
         id=id,
         supply=supply.name,
         machine=machine.name,
+        storage=machine.storage,
         planned_at=now,
         claimed_at=None,
         provider_id=None,
@@ -1053,7 +1053,7 @@ class Scheduler:
                             )
                         else:
                             session = _new_session(_id(), supply, machine, now)
-                        self._store.plan(session, (), rented, rental, launch=launch)
+                        session = self._store.plan(session, (), rented, rental, launch=launch)
                         made.append(session)
                         if rented is not None:
                             # Boot an empty inbox. No executable work leaves before
@@ -1186,7 +1186,7 @@ class Scheduler:
         }
         folders = {
             run.id: self._folders(
-                run, self._store.holding_machine(run.id) if run.launch.resume_after else None
+                run, self._store.holding_session(run.id) if run.launch.resume_after else None
             )
             for run in records
         }
@@ -1208,8 +1208,9 @@ class Scheduler:
                 reason = _NO_CUDA
                 return
             fit = []
+            storage = machine.storage if session is None else session.storage
             for run in hardware:
-                if wait := _folder_wait(folders[run.id], machine.name, machine.storage):
+                if wait := _folder_wait(folders[run.id], machine.name, storage):
                     folder_reason = wait
                 else:
                     fit.append(run)
@@ -1671,7 +1672,6 @@ class Scheduler:
     def files(self, run: str) -> RunFiles:
         """Where the run's latest attempt keeps its files, read from the records alone."""
         attempt, session = self._latest(run)
-        storage = self._store.session_storage(session)
         return RunFiles(
             observed_at=self._clock(),
             run=run,
@@ -1679,7 +1679,7 @@ class Scheduler:
             attempt=attempt.id,
             machine=session.machine,
             finished=attempt.outcome is not None,
-            storage=None if storage is None else self._store.storage(storage),
+            storage=None if session.storage is None else self._store.storage(session.storage),
         )
 
     def usage(self, *, run: str | None = None, machine: str | None = None) -> Usage:
@@ -1721,11 +1721,15 @@ class Scheduler:
         session = None if last is None else self._store.session(last.session)
         rental = None if session is None else self._store.rental_for(session)
         delivery_age: float | None = None
-        if last is not None and last.outcome is None and session is not None:
-            if self._store.session_storage(session) is not None:
-                delivered = self._store.last_delivery(last.id)
-                since = delivered or last.planned_at or session.planned_at
-                delivery_age = max(0.0, (now - since).total_seconds())
+        if (
+            last is not None
+            and last.outcome is None
+            and session is not None
+            and session.storage is not None
+        ):
+            delivered = self._store.last_delivery(last.id)
+            since = delivered or last.planned_at or session.planned_at
+            delivery_age = max(0.0, (now - since).total_seconds())
         superseded = last is not None and last.number <= record.launch.resume_after
         spend = self._run_spend(run, paid, now)
         seen = Status(
@@ -2036,15 +2040,15 @@ class Scheduler:
             if not status.done:
                 waiting.append(run)
                 folders[run.id] = self._folders(
-                    run, self._store.holding_machine(run.id) if status.attempts else None
+                    run, self._store.holding_session(run.id) if status.attempts else None
                 )
 
-        def accepted(machine: Machine) -> list[RunRecord]:
+        def accepted(machine: Machine, storage: str | None) -> list[RunRecord]:
             return [
                 run
                 for run in waiting
                 if (isinstance(supply, OnDemand) or machine.accepts(run.launch.spec))
-                and not _folder_wait(folders[run.id], machine.name, machine.storage)
+                and not _folder_wait(folders[run.id], machine.name, storage)
             ]
 
         def folder_wait() -> str | None:
@@ -2061,7 +2065,7 @@ class Scheduler:
             if not waiting:
                 return
             fit = (
-                accepted(self._store.machine(held.machine))
+                accepted(self._store.machine(held.machine), held.storage)
                 if isinstance(supply, Pool) or any(folders[run.id] for run in waiting)
                 else waiting
             )
@@ -2133,7 +2137,7 @@ class Scheduler:
                 elif tried:
                     self._trouble[supply.name] = PlacementWait(message=_NO_CUDA)
                 return
-            fit = accepted(owned)
+            fit = accepted(owned, owned.storage)
             if not fit:
                 tried.add(owned.name)
                 continue
@@ -2659,7 +2663,7 @@ class Scheduler:
             self._diagnose("machine readiness", allocation.readiness, session=session.id)
         return session, rental
 
-    def _folders(self, run: RunRecord, holder: Machine | None) -> dict[str, Machine]:
+    def _folders(self, run: RunRecord, holder: Session | None) -> dict[str, Session]:
         """Where a retry or its inputs can find the tracked files they need."""
         folders = {run.id: holder} if holder is not None else {}
         producers = dict.fromkeys(
@@ -2670,7 +2674,7 @@ class Scheduler:
         for producer in producers:
             if (
                 producer not in folders
-                and (source := self._store.holding_machine(producer)) is not None
+                and (source := self._store.holding_session(producer)) is not None
             ):
                 folders[producer] = source
         return folders
@@ -2697,12 +2701,12 @@ class Scheduler:
             uid = self._store.identify_run(run.id)
         spec = run.launch.spec
         holder = (
-            self._store.holding_machine(run.id, before=attempt.number)
+            self._store.holding_session(run.id, before=attempt.number)
             if attempt.number > 1
             else None
         )
         folders = self._folders(run, holder)
-        storage = self._store.session_storage(session) if folders else None
+        storage = session.storage
         if wait := _folder_wait(folders, session.machine, storage):
             raise LauncherError(wait)
         # Placement and delivery use the same selection: a claimed child resumes
@@ -2727,7 +2731,9 @@ class Scheduler:
             run=run.id,
             run_uid=uid,
             resumes=holder is not None,
-            here=holder is not None and holder.name == attempt.machine,
+            here=holder is not None
+            and holder.machine == attempt.machine
+            and (holder.storage is None or holder.storage == storage),
             read_from={
                 producer: source.storage
                 for producer, source in folders.items()
@@ -2790,9 +2796,8 @@ class Scheduler:
         """Put source where an owned machine with storage fetches it, as a rental's is put."""
         if self._stage_sources is None or self._store.rental_for(session) is not None:
             return  # a rental's source was staged before it was rented
-        storage = self._store.session_storage(session)
-        if storage is not None:
-            self._stage_sources(storage, [self._store.run(run) for run in runs])
+        if session.storage is not None:
+            self._stage_sources(session.storage, [self._store.run(run) for run in runs])
 
     def _packet(self, session: Session) -> tuple[Packet, dict[str, ServerGrantTarget]]:
         """What one session is sent: its deadline, its work and where its records go."""
@@ -3285,7 +3290,7 @@ class Scheduler:
         """Reach this session through its owned machine or its on-demand's provider."""
         machine = self._store.machine(session.machine)
         if machine.kind != "rented":
-            return self._reach(machine)
+            return self._reach(machine.model_copy(update={"storage": session.storage}))
         ondemand = self._store.ondemand(session.supply)
         template = ondemand.template.model_copy(
             update={
@@ -3293,9 +3298,7 @@ class Scheduler:
                 "provider": machine.provider or ondemand.template.provider,
             }
         )
-        ondemand = ondemand.model_copy(
-            update={"template": template, "storage": machine.storage or ondemand.storage}
-        )
+        ondemand = ondemand.model_copy(update={"template": template, "storage": session.storage})
         return self._reach(ondemand)
 
     def _rental_service(self, supply: RentalSupply) -> ProviderService:

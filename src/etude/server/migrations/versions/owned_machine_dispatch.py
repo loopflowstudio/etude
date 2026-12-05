@@ -29,7 +29,15 @@ def upgrade() -> None:
             ADD COLUMN outbox bytea,
             ADD COLUMN report jsonb,
             ADD COLUMN reported_at timestamptz,
-            ADD COLUMN pushed_console boolean NOT NULL DEFAULT false;
+            ADD COLUMN pushed_console boolean NOT NULL DEFAULT false,
+            ADD COLUMN storage text REFERENCES storages(name);
+        -- Before joined dispatch only rentals had a bucket journal.
+        UPDATE sessions s SET storage=coalesce(m.storage,o.storage,p.storage)
+        FROM machines m
+        LEFT JOIN ondemands o ON o.name=m.ondemand
+        LEFT JOIN providers p ON p.name=m.provider
+        WHERE s.machine=m.name AND m.kind='rented';
+        CREATE INDEX sessions_by_storage ON sessions(storage) WHERE storage IS NOT NULL;
         ALTER TABLE attempts ADD COLUMN observed_at timestamptz;
         CREATE TABLE rental_requests (
             id text PRIMARY KEY,

@@ -280,8 +280,8 @@ def test_reads_need_only_one_request_and_no_provider_keys(
     monkeypatch.delenv("RUNPOD_API_KEY", raising=False)
     machine = b.store.sessions()[0].machine
     reads = {
-        "status": (["status", run], 19),
-        "history": (["runs"], 19),
+        "status": (["status", run], 18),
+        "history": (["runs"], 18),
         "pools": (["pools"], 19),
         "ondemands": (["ondemands"], 19),
         "machines": (["machines", "--all"], 8),

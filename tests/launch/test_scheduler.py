@@ -1067,7 +1067,7 @@ def test_a_retry_without_storage_waits_for_the_host_that_holds_its_folder() -> N
         b.run(1)
     (first,) = b.scheduler.attempts(run)
     assert first.machine == "first" and first.started_at is not None
-    plan = query_plan(b.store, lambda: b.store.holding_machine(run, before=2))
+    plan = query_plan(b.store, lambda: b.store.holding_session(run, before=2))
     assert any(
         "Index Scan Backward using launcher_attempts_run_number_key" in step for step in plan
     )

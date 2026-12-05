@@ -161,7 +161,10 @@ def _bucket_journal(
         storage.bucket, storage.provider, region=storage.region, send=send, read=read
     )
     return BucketJournal(
-        storage, bucket, source_journal=partial(_bucket_journal, store, read=read, send=send)
+        storage,
+        bucket,
+        source_journal=partial(_bucket_journal, store, read=read, send=send),
+        input_storage=store.input_storage,
     )
 
 
@@ -199,6 +202,7 @@ def rental_services(
                     storage,
                     bucket,
                     source_journal=partial(_bucket_journal, store, read=read, send=send),
+                    input_storage=store.input_storage,
                 ),
             )
 
@@ -293,7 +297,7 @@ def run_provisioner(
         def reach_joined(machine: Machine | OnDemand) -> Execution:
             if machine.storage is None:
                 return Executor(OwnedMachine(), joined, joined)
-            # Its runs' folders live in its pool's storage: the host runs a courier.
+            # Its runs' folders live in the session's storage: the host runs a courier.
             journal = _bucket_journal(store, machine.storage, read=read_secret)
             return Executor(OwnedMachine(), joined, journal, control=joined)
 

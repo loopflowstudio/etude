@@ -1654,6 +1654,7 @@ def test_thin_cli_reads_and_asks_about_runs_through_etude_server(
         offer = Offer(available=True, hardware=None, usd_per_hour=Decimal("0.5"))
         store = PostgresLauncherStore(pool.db, owner="fixture")
         assert store.record_ondemand_offer(demand, offer, datetime.now(UTC))
+        store.set_pool(Pool(name="mini", storage="bucket"))
         capsys.readouterr()
 
         requests: list[str] = []
@@ -1675,7 +1676,7 @@ def test_thin_cli_reads_and_asks_about_runs_through_etude_server(
         assert main(["wait", "--experiment", "demo"]) == 0
         assert main(["fetch", run, "anything"]) == 1
         out, err = capsys.readouterr()
-        assert "whose pool keeps no storage; its files stay on that machine" in err
+        assert "without bucket storage; its files stay on that machine" in err
         lines = out.splitlines()
         assert lines[0].startswith(f"{waiting}  idle@0  queued")
         assert f"{run}  greet@0  done: succeeded" in lines[2]
@@ -1695,7 +1696,7 @@ def test_thin_cli_reads_and_asks_about_runs_through_etude_server(
             f"POST /api/runs/{quote(waiting, safe='')}/cancel",
             f"GET /api/runs?run={quote(waiting, safe='')}",
             "GET /api/runs?experiment=demo&done=1",
-            f"GET /api/runs?run={named}&run={quote(waiting, safe='')}",
+            f"GET /api/runs?run={named}&run={quote(waiting, safe='')}&finishing=1",
             f"GET /api/runs?run={named}&run={quote(waiting, safe='')}",
             f"GET /api/outputs?run={named}",
         ]

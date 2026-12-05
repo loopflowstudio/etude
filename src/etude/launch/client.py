@@ -160,7 +160,7 @@ class ServerClient:
         files = RunFiles.model_validate(self._read("outputs", run=run))
         if files.storage is None:
             raise LauncherError(
-                f"run {run} ran on {files.machine}, whose pool keeps no storage; "
+                f"run {run} ran on {files.machine} without bucket storage; "
                 "its files stay on that machine",
                 fix="give the pool a storage with etude pool add NAME --storage STORAGE",
             )
@@ -270,7 +270,7 @@ class ServerClient:
         self._put("providers", provider.name, provider)
 
     def add_storage(self, storage: Storage) -> None:
-        """Record a storage; Etude Server refuses to change one that open sessions use."""
+        """Record a storage; Etude Server refuses to change one that a session used."""
         self._put("storages", storage.name, storage)
 
     def add_pool(self, pool: Pool) -> None:

@@ -90,7 +90,7 @@ from etude.push import ConsoleObservation, ExperimentCapture
 from etude.records import Cause, Outcome, RunRecord, RunWriter, Tally
 from etude.server.billing import billing_hours
 from etude.server.schema import check
-from etude.spec import Record, RunRequest
+from etude.spec import Input, Record, RunRequest
 
 _LEASE = timedelta(minutes=5)
 _RUNS = """SELECT r.*, e.uid, e.experiment, CASE WHEN a.sha256 IS NOT NULL
@@ -500,12 +500,7 @@ class PostgresLauncherStore(LauncherStore):
             elif previous != storage:
                 if (
                     self._db.execute(
-                        """SELECT FROM sessions s JOIN machines m ON m.name=s.machine
-                       LEFT JOIN ondemands o ON o.name=m.ondemand
-                       LEFT JOIN providers p ON p.name=m.provider
-                       LEFT JOIN pools l ON l.name=m.pool
-                       WHERE s.ended_at IS NULL AND s.refused_at IS NULL
-                         AND coalesce(m.storage,o.storage,p.storage,l.storage)=%s LIMIT 1""",
+                        "SELECT FROM sessions WHERE storage=%s LIMIT 1",
                         (storage.name,),
                     ).fetchone()
                     is not None
@@ -526,6 +521,24 @@ class PostgresLauncherStore(LauncherStore):
 
     def storages(self) -> tuple[Storage, ...]:
         return self._records(Storage, "SELECT * FROM storages ORDER BY created_at,name")
+
+    def input_storage(self, given: Input) -> str | None:
+        """Find a configured bucket that contains an explicitly located producer file."""
+        if given.run is None or given.uri is None:
+            return None
+        provider, _, address = given.uri.partition("://")
+        if provider not in ("s3", "r2"):
+            return None
+        bucket, _, _ = address.partition("/")
+        for storage in self._records(
+            Storage,
+            "SELECT * FROM storages WHERE provider=%s AND bucket=%s ORDER BY length(prefix) DESC,name",
+            provider,
+            bucket,
+        ):
+            if storage.input_key(given) is not None:
+                return storage.name
+        return None
 
     @contextmanager
     def configuring_rental(
@@ -1528,7 +1541,7 @@ class PostgresLauncherStore(LauncherStore):
         rental: Rental | None = None,
         *,
         launch: str | None = None,
-    ) -> None:
+    ) -> Session:
         """Make the session identity durable before a claim can reach a provider."""
         with self._db.transaction():
             now = self.check_lock(session.supply)
@@ -1536,9 +1549,22 @@ class PostgresLauncherStore(LauncherStore):
                 self._keep_launch(self._lock_launch(launch, "admitting"), now)
             if self.machine_busy(session.machine):
                 raise Stale(f"machine {session.machine!r} still has a run on it")
+            storage: Storage | None = None
             if rented is None:
-                if self.pool(session.supply).off:
+                pool = self._record(
+                    Pool,
+                    """SELECT p.* FROM pools p JOIN machines m ON m.pool=p.name
+                       WHERE p.name=%s AND m.name=%s FOR SHARE OF p,m""",
+                    session.supply,
+                    session.machine,
+                )
+                if pool is None:
+                    raise Stale(f"machine {session.machine!r} left pool {session.supply!r}")
+                if pool.off:
                     raise Stale(f"pool {session.supply!r} is turned off")
+                if pool.storage != session.storage:
+                    raise Stale(f"pool {session.supply!r} changed storage before placement")
+                storage_name = pool.storage
             else:
                 demand = self._require(
                     self._body(
@@ -1560,11 +1586,12 @@ class PostgresLauncherStore(LauncherStore):
                 if not manual and len(self.unsettled_sessions(supply=session.supply)) >= limit:
                     raise Stale(f"on-demand {session.supply!r} is at its machine limit")
                 self.add_machine(rented.model_copy(update={"storage": storage.name}))
+                storage_name = storage.name
             inserted = self._db.execute(
-                """INSERT INTO sessions(id,machine,planned_at,autorun)
-                   VALUES (%s,%s,%s,%s) ON CONFLICT (machine)
+                """INSERT INTO sessions(id,machine,planned_at,autorun,storage)
+                   VALUES (%s,%s,%s,%s,%s) ON CONFLICT (machine)
                    WHERE ended_at IS NULL AND refused_at IS NULL DO NOTHING""",
-                (session.id, session.machine, session.planned_at, session.autorun),
+                (session.id, session.machine, session.planned_at, session.autorun, storage_name),
             ).rowcount
             if inserted != 1:
                 raise Stale(f"machine {session.machine!r} already has a session")
@@ -1588,7 +1615,8 @@ class PostgresLauncherStore(LauncherStore):
                 )
             if launch is not None:
                 self.link_launch(launch, session.id, acquired=True)
-            self._place(attempts, storage=storage if rented is not None else None)
+            self._place(attempts, storage=storage)
+        return session.model_copy(update={"storage": storage_name})
 
     def place(self, session: Session, attempts: Sequence[RunAttempt]) -> None:
         with self._db.transaction():
@@ -1596,7 +1624,7 @@ class PostgresLauncherStore(LauncherStore):
             self._change("sessions", session.id, session.version)
             machine = self.machine(session.machine)
             storage = (
-                self._placement_storage(machine.storage, machine.provider)
+                self._placement_storage(session.storage, machine.provider)
                 if machine.kind == "rented"
                 else None
             )
@@ -1949,17 +1977,14 @@ class PostgresLauncherStore(LauncherStore):
             )
             self._record_rental_hours(session, self._clock())
 
-    def session_storage(self, session: Session) -> str | None:
-        return self.machine(session.machine).storage
-
-    def holding_machine(self, run: str, before: int | None = None) -> Machine | None:
-        """The latest started attempt's machine, optionally below an attempt number."""
+    def holding_session(self, run: str, before: int | None = None) -> Session | None:
+        """The latest started attempt's session, optionally below an attempt number."""
         where = "" if before is None else " AND number<%s"
         args = (run,) if before is None else (run, before)
         return self._record(
-            Machine,
-            f"""{_MACHINES} WHERE m.name=(
-                SELECT machine FROM launcher_attempts WHERE run=%s AND started_at IS NOT NULL
+            Session,
+            f"""{_SESSIONS} WHERE w.id=(
+                SELECT session FROM launcher_attempts WHERE run=%s AND started_at IS NOT NULL
                 {where} ORDER BY number DESC LIMIT 1
             )""",
             *args,

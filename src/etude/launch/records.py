@@ -27,6 +27,7 @@ from typing import Literal, Self
 
 from pydantic import Field, field_validator, model_validator
 
+from etude.carriage import within
 from etude.errors import LauncherError as LauncherError
 from etude.errors import sanitize
 from etude.launch.commands import ProviderKind
@@ -129,7 +130,7 @@ class Provider(Record):
 class Storage(Record):
     """A named place in a bucket where sessions keep their packets, logs and outputs.
 
-    It never changes once added, because live sessions are read from it.
+    It never changes once a session uses it, so historical files remain addressable.
     The launcher resolves its keys when it opens the bucket
     (`etude.s3.open_bucket`). An R2 bucket's account is
     `R2_ACCOUNT_ID`, so no account is recorded here.
@@ -154,6 +155,19 @@ class Storage(Record):
 
     def source_key(self, digest: str) -> str:
         return f"{self.prefix}/sources/{digest}.tar"
+
+    def input_key(self, given: Input, *, within_run: bool = True) -> str | None:
+        """The literal key in an unsigned locator, scoped to the named producer if present."""
+        if given.uri is None:
+            return None
+        # Unlike file URLs, %, ? and # are part of an S3/R2 key.
+        address = f"{self.provider}://{self.bucket}/"
+        folder = self.prefix + "/" if self.prefix else ""
+        if within_run and given.run is not None:
+            folder += given.run + "/"
+        if given.uri.startswith(address + folder) and within(given.uri[len(address + folder) :]):
+            return given.uri[len(address) :]
+        return None
 
     def require_unambiguous_source(self) -> None:
         """A CLI source name must identify either this bucket or a path."""
@@ -579,6 +593,7 @@ class Session(Record):
     id: str
     supply: str  # read from its machine: the pool or on-demand it belongs to
     machine: str
+    storage: str | None = None  # where this session delivered, independent of later pool changes
     planned_at: datetime
     claimed_at: datetime | None  # the right to create it was taken; only the claimer asks
     startup_deadline: datetime | None = None

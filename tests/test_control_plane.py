@@ -163,6 +163,45 @@ def test_control_plane_upgrade_preserves_slice_two_rows(postgres_database: str) 
         ]
 
 
+def test_owned_dispatch_upgrade_keeps_the_original_rental_storage(postgres_database: str) -> None:
+    engine = create_engine(make_url(postgres_database).set(drivername="postgresql+psycopg"))
+    try:
+        with engine.begin() as connection:
+            cfg = _migrations()
+            cfg.attributes["connection"] = connection
+            command.upgrade(cfg, "control_plane")
+    finally:
+        engine.dispose()
+
+    with psycopg.connect(postgres_database) as db:
+        db.execute(
+            """INSERT INTO storages(name,bucket,prefix,provider,region)
+               VALUES ('west','journals','west','s3','us-west-2')"""
+        )
+        db.execute(
+            "INSERT INTO providers(name,kind,registry,storage) VALUES ('fake','runpod','','west')"
+        )
+        db.execute(
+            "INSERT INTO ondemands(name,body) VALUES ('l4',%s::jsonb)",
+            (OnDemand(name="l4", template=L4).model_dump_json(),),
+        )
+        db.execute("INSERT INTO pools(name,slots) VALUES ('lab',1)")
+        db.execute(
+            """INSERT INTO machines(name,kind,pool,ondemand,storage,provider) VALUES
+               ('rental','rented',NULL,'l4','west','fake'), ('mini','local','lab',NULL,NULL,NULL)"""
+        )
+        db.execute(
+            """INSERT INTO sessions(id,machine,planned_at,ended_at,autorun)
+               SELECT name,name,now(),now(),false FROM machines"""
+        )
+
+    assert main(["server", "upgrade"]) == 0
+    with psycopg.connect(postgres_database) as db:
+        store = PostgresLauncherStore(db)
+        assert store.session("rental").storage == "west"
+        assert store.session("mini").storage is None
+
+
 def test_hourly_rental_cost_preserves_each_run_share() -> None:
     start = datetime(2026, 10, 11, 12, tzinfo=UTC)
     joined = start + timedelta(minutes=15)
@@ -305,9 +344,20 @@ def test_postgres_admission_stages_source_and_termination_retains_the_rental(
             assert web.machine(machine.name).deleted_at == now
             assert web.rentals(held_only=True) == ()
 
-            operator_request(signer, "PUT", storage_route, body=change)
-            assert not worker.record_source_upload(digest, storage, "source.tar")
-            assert worker.pending_source_archive(digest, storage.name, "source.tar") == archive
+            # A settled session still has logs and its storage name cannot be repointed.
+            with pytest.raises(EtudeError, match="storage_in_use"):
+                operator_request(signer, "PUT", storage_route, body=change)
+            assert worker.storage(storage.name) == storage
+
+            unused = storage.model_copy(update={"name": "unused"})
+            unused_route = f"/api/storages/{unused.name}"
+            operator_request(signer, "PUT", unused_route, body=unused)
+            assert worker.record_source_upload(digest, unused, "source.tar")
+            operator_request(
+                signer, "PUT", unused_route, body=change.model_copy(update={"name": unused.name})
+            )
+            assert not worker.record_source_upload(digest, unused, "source.tar")
+            assert worker.pending_source_archive(digest, unused.name, "source.tar") == archive
             db.execute(
                 """INSERT INTO billing_hours(rental_machine,hour_start,run,experiment,usd,estimated)
                    SELECT %s,hour,%s,'demo',1,true

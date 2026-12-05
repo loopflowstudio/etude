@@ -30,6 +30,7 @@ from etude import join as machine_join
 from etude.aws import Keys
 from etude.errors import LauncherError
 from etude.jobs import continue_from
+from etude.launch import client
 from etude.launch.executor import Executor, ProviderService
 from etude.launch.listing import show_machines, show_runs
 from etude.launch.logging import CLOSED, log_to, write_log
@@ -41,6 +42,7 @@ from etude.launch.provisioner.providers.runpod.pod import GuardianAPI
 from etude.launch.records import (
     BootstrapLinks,
     Image,
+    Machine,
     MachineTemplate,
     OnDemand,
     Pool,
@@ -65,6 +67,7 @@ from etude.launch.storage.files import write
 from etude.launch.worker import courier as courier_module
 from etude.launch.worker.courier import Courier
 from etude.launch.worker.courier import run as run_in_pod
+from etude.push import ServerSigner, operator_request
 from etude.records import ArtifactRef, Clock
 from etude.s3 import Bucket
 from etude.server import provisioner
@@ -427,19 +430,18 @@ def joined_bucket(
         time.sleep(seconds)
         host.heartbeat()
 
+    def reach(machine: Machine | OnDemand) -> Executor:
+        assert machine.storage is not None
+        journal = provisioner._bucket_journal(
+            cloud.store, machine.storage, read=keys.get, send=send
+        )
+        return Executor(OwnedMachine(), control, journal, control=control)
+
     scheduler = Scheduler(
         cloud.store,
         {
             "runpod": ProviderService(lambda _: cloud.service, startup_seconds=60),
-            "joined": ProviderService(
-                lambda _: Executor(
-                    OwnedMachine(),
-                    control,
-                    provisioner._bucket_journal(cloud.store, "east", read=keys.get, send=send),
-                    control=control,
-                ),
-                startup_seconds=0,
-            ),
+            "joined": ProviderService(reach, startup_seconds=0),
         },
         sleep=pulse,
     )
@@ -720,6 +722,89 @@ def test_a_pods_checkpoint_reaches_a_joined_worker_in_another_bucket(
     )
     assert not any(key.startswith(f"etude/e/{first}/") for key in east.objects)
     assert not (tmp_path / "mini/track" / first).exists()
+
+
+def test_joined_history_keeps_its_storage_after_the_pool_moves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    postgres = fresh_database()
+    cloud_fixture = cloud(tmp_path, postgres=postgres)
+    job = Job(
+        experiment="capacity",
+        command=f"{sys.executable} train.py",
+        repo=str(tracked_repository(tmp_path)),
+        until=Until.parse("steps=3"),
+        max_hours=1,
+        max_attempts=2,
+    )
+    root = tmp_path / "mini"
+    with operating(postgres, monkeypatch) as origin:
+        scheduler, east = joined_bucket(cloud_fixture, postgres, origin, root, monkeypatch)
+        (run,) = scheduler.queue(RunRequest(job=job, seed=7), "mini")
+        (first,) = scheduler.wait(run, every=0.05, timeout=30)
+        assert first.outcome == "succeeded"
+        prior = scheduler.record(run)
+        old_path = f"etude/e/{run}/checkpoints/steps-3.pt"
+        assert east.objects[old_path] == b"trained to 3\n"
+
+        signer = ServerSigner.configured()
+        assert signer is not None
+        operator_request(signer, "PUT", "/api/pools/mini", body={"storage": "west"})
+        assert cloud_fixture.store.machine("mini-host").storage == "west"
+
+        def open_bucket(name: str, provider: str, *, region: str | None = None) -> Bucket:
+            assert name == "other" and provider == "s3" and region is not None
+            return Bucket(name, region, Keys(access_key="a", secret_key="s"), east)
+
+        monkeypatch.setattr(client, "open_bucket", open_bucket)
+        assert (
+            client.fetch(run, "weights.pt", tmp_path / "fetched").read_bytes() == b"trained to 3\n"
+        )
+        assert job_text(client.logs(run=run)).splitlines()[-1] == "seed 7 from 0 to 3"
+
+        # Simulate a log that wasn't retained at settlement. The ended session still points east.
+        attempt = scheduler.attempts(run)[0]
+        cloud_fixture.store._db.execute(
+            "DELETE FROM log_streams WHERE id=%s", (f"{attempt.session}/{attempt.id}",)
+        )
+        assert (
+            job_text(scheduler.logs(run=run, refresh=True)).splitlines()[-1] == "seed 7 from 0 to 3"
+        )
+
+        revised = job.model_copy(update={"until": Until.parse("steps=7")})
+        scheduler.queue(RunRequest(job=revised, seed=7, id=run, resume=True), "mini")
+        (resumed,) = scheduler.wait(run, every=0.05, timeout=30)
+        assert (resumed.outcome, authored(resumed.clocks)) == ("succeeded", {"steps": 7})
+        assert scheduler.record(run).uid == prior.uid
+        west = cloud_fixture.storage
+        assert west.objects[f"etude/t/{run}/checkpoints/steps-7.pt"] == (
+            b"trained to 3\ntrained to 7\n"
+        )
+
+        # Restore copied the latest state, but the explicit old locator still wins
+        # if the old checkpoint is no longer in the producer's new bucket.
+        west.objects.pop(f"etude/t/{run}/checkpoints/steps-3.pt", None)
+        earlier = continue_from(
+            scheduler.record(run), "steps=5", source=BucketObjects(east, "other"), ordinal=1
+        )
+        (child,) = scheduler.queue(earlier, "mini")
+        (continued,) = scheduler.wait(child, every=0.05, timeout=30)
+        assert (continued.outcome, authored(continued.clocks)) == ("succeeded", {"steps": 5})
+        (attempt,) = scheduler.attempts(child)
+        bootstrap = Bootstrap.model_validate_json(
+            west.objects[f"etude/t/sessions/{attempt.session}/bootstrap.json"]
+        )
+        (checkpoint,) = bootstrap.fetch.inputs
+        located = urlsplit(checkpoint.url)
+        assert located.hostname is not None and located.hostname.startswith("other.")
+        assert unquote(located.path) == "/" + old_path
+        assert west.objects[f"etude/t/{child}/checkpoints/steps-5.pt"] == (
+            b"trained to 3\ntrained to 5\n"
+        )
+        assert not any(
+            method == "GET" and key.startswith(f"etude/t/{run}/checkpoints/steps-3.pt?")
+            for method, key in west.asked
+        )
 
 
 @pytest.mark.parametrize("change", [None, b"other bytes\n", b"trained to 9\n"])
