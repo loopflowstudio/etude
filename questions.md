@@ -63,3 +63,6 @@ Use the pushed attempt's bounded console for sessions without a bucket journal. 
 
 ## 38. Lium keeps its rental SSH bootstrap, with one OpenSSH invocation (3j)
 Use the existing startup/rental deadline to bound Lium's subprocess, and leave connection liveness settings to OpenSSH configuration. No separate `ssh -G` probe or launcher-owned liveness defaults. Owned hosts have no SSH transport.
+
+## 39. A retained pass is evidence, and a finished run can still owe cleanup (3k)
+Use one dated, sanitized map of placement waits in the existing launcher settings rather than introducing separate pool and rental records. Etude Server surfaces it in operator reads and run pages. Keep the frozen migration's unused on-demand wait column for older binaries. Attached runs require two distinct blocked passes so two polls between provisioner ticks cannot strand a run whose target just freed up. Named and unscoped waits count idle automatic rentals before their finish note is recorded, but do not hold for manual rentals. Preserve Python's zero-time one-read check and use a shared caller deadline for positive waits. Local training still opts into publishing when both server variables are set.
