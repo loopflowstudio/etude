@@ -280,6 +280,15 @@ def _writers(attempt: RunAttempt, writers: tuple[RunWriter, ...]) -> Jsonb:
     return Jsonb([writer.model_dump(mode="json") for writer in attempt.merge_writers(writers)])
 
 
+def _missing_managed_run(address: str) -> EtudeError:
+    return EtudeError(
+        "run_not_found",
+        404,
+        detail=f"no run named {address!r}; for a run started with etude train, "
+        "use etude checkpoints or etude report FILE",
+    )
+
+
 def store_declaration(
     db: Connection[TupleRow], declaration: ExperimentDeclaration, owner: str, digest: str
 ) -> bool:
@@ -998,7 +1007,7 @@ class PostgresLauncherStore(LauncherStore):
             "SELECT run_uid FROM launcher_runs WHERE id=%s", (address,)
         ).fetchone()
         if row is None:
-            raise EtudeError("run_not_found", 404, detail=f"no run named {address!r}")
+            raise _missing_managed_run(address)
         return str(row[0])
 
     def request_cancel(self, uid: str, at: datetime) -> None:
@@ -1092,7 +1101,7 @@ class PostgresLauncherStore(LauncherStore):
         if runs:
             for id in runs:
                 if self._record(RunRecord, f"{_RUNS} WHERE r.id=%s", id) is None:
-                    raise EtudeError("run_not_found", 404, detail=f"no run named {id!r}")
+                    raise _missing_managed_run(id)
             found = tuple(Standing(record=self.run(id), status=reader.read(id)) for id in runs)
         else:
             found = tuple(
@@ -1105,7 +1114,7 @@ class PostgresLauncherStore(LauncherStore):
     def run_files(self, at: datetime, run: str) -> RunFiles:
         """Where the run's files are; the reader fetches them with its own bucket keys."""
         if self._record(RunRecord, f"{_RUNS} WHERE r.id=%s", run) is None:
-            raise EtudeError("run_not_found", 404, detail=f"no run named {run!r}")
+            raise _missing_managed_run(run)
         try:
             return Scheduler(self, {}, clock=lambda: at).files(run)
         except LauncherError as error:
@@ -1120,7 +1129,7 @@ class PostgresLauncherStore(LauncherStore):
                 (run, run),
             ).fetchone()
             if known is None:
-                raise EtudeError("run_not_found", 404, detail=f"no run named {run!r}")
+                raise _missing_managed_run(run)
         if (
             machine is not None
             and self._record(Machine, f"{_MACHINES} WHERE m.name=%s", machine) is None

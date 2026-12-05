@@ -748,7 +748,10 @@ Declare inputs on the job rather than fetching arbitrary paths from another
 host. Fingerprints verify bytes; the producer run enables host relay.
 `TrainingJob(start=checkpoint)` transfers its model; `continue --run RUN --until
 updates=4000` creates a new run carrying the parent's retained state and absolute
-coordinates. An interrupted run retries from its latest complete save.
+coordinates. Use `--source NAME` for a storage-backed run. If the parent ran
+in a pool without storage, run the command where you can read the host's
+tracked files and point `--source` at that directory (`$ETUDE_HOME/machine/track`
+on the joined host). An interrupted run retries from its latest complete save.
 
 Use `source RUN` and `runs` for retained provenance and run history.
 Run source is a git snapshot, and restarting on edited source is an explicit

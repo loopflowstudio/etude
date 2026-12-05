@@ -831,9 +831,8 @@ def continue_run(
     source: Annotated[
         str | None,
         typer.Option(
-            help="where the parents' tracked folders are: a bucket URI, stored storage name or "
-            "runs directory; default: where runs are written on this computer, else the "
-            "machine that last ran the parent"
+            help="where to read the parent's tracked run: a bucket URI, stored storage name or "
+            "runs directory; defaults to this computer's tracking directory"
         ),
     ] = None,
     ordinal: Annotated[
@@ -864,8 +863,10 @@ def continue_run(
     launcher = server()
     try:
         (found,) = launcher.standing(runs=(run_address(run, experiment),))
-    except (LauncherError, EtudeError) as error:
-        raise LauncherError(f"{error}; a changed config needs a new --experiment") from error
+    except EtudeError as error:
+        if error.code != "run_not_found":
+            raise
+        raise LauncherError(str(error), fix="a changed config needs a new --experiment") from error
     parent = found.record
     listing = RunListing.read(open_source(source), run=parent.id.rsplit("/", 1)[-1])
     request = continue_from(
@@ -885,6 +886,7 @@ app.command()(kind(Kind.wait)(sync))
 
 
 _EXPERIMENT_COMMANDS = ("check", "launch", "queue", "run", "smoke", "train", "eval")
+
 
 def main(argv: Sequence[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
