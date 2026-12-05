@@ -69,8 +69,8 @@ def test_live_session_costs(count: int, monkeypatch: pytest.MonkeyPatch) -> None
         b.scheduler.tick()
         results["tick"] = counting.snapshot()
     assert results == {
-        "status": Counts(http=1, database=17 * count + 3),
-        "runs": Counts(http=1, database=14 * count + 4),
+        "status": Counts(http=1, database=14 * count + 4),
+        "runs": Counts(http=1, database=13 * count + 5),
         "tick": Counts(provider=count, bucket=count, database=19 * count + 14),
     }
 

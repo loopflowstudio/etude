@@ -20,7 +20,8 @@ def main() -> int:
         for file in merged.splitlines()
         if file.endswith(".py")
         and (
-            not Path(file).exists() or Path(file).read_bytes() != _git("show", f"origin/main:{file}")
+            not Path(file).exists()
+            or Path(file).read_bytes() != _git("show", f"origin/main:{file}")
         )
     ]
     for problem in problems:
