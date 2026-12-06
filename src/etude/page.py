@@ -41,19 +41,31 @@ from etude.eval.records import (
     Scheduled,
     Tournament,
 )
+from etude.markdown import Heading, render_markdown
 from etude.records import BUILT_IN_NAMES, Record, TableValue
 from etude.report import (
+    Anchors,
+    Attempts,
     Counters,
+    Crosstable,
     Curve,
+    Elapsed,
     Flame,
     Include,
     Leaderboard,
+    Markdown,
     Matches,
+    Matrix,
     MetricPanel,
+    Pace,
+    Ranking,
     Report,
+    ReportTier,
     Score,
     Scorecard,
     Series,
+    Snippet,
+    Verdict,
 )
 from etude.run import LocatedRun, RunListing, under
 from etude.storage import DirectoryStorage, S3Storage, Storage
@@ -313,6 +325,48 @@ class HeadlinePanel(Record):
     subjects: frozenset[int] | None = None
 
 
+class ArticleBlock(Record):
+    """One rendered block in an editorial report article."""
+
+    kind: Literal["markdown", "snippet", "eval", "metric"]
+    html: str | None = None
+    label: str | None = None
+    source: str | None = None
+    language: str | None = None
+    panel_index: int | None = None
+    metric_index: int | None = None
+    caption: str | None = None
+
+
+class RelatedReport(Record):
+    """Summary link to a synthesized source experiment or parent digest/milestone."""
+
+    experiment: str
+    title: str
+    tier: ReportTier = "experiment"
+    verdict: Verdict | None = None
+    summary: str | None = None
+    headline: str | None = None
+    report_url: str
+
+
+class Article(Record):
+    """Pre-rendered editorial article built from `Report.lead` and `Report.body`."""
+
+    title: str
+    summary: str | None = None
+    tier: ReportTier = "experiment"
+    verdict: Verdict | None = None
+    tags: tuple[str, ...] = ()
+    sources: tuple[RelatedReport, ...] = ()
+    summarized_by: tuple[RelatedReport, ...] = ()
+    revisit: tuple[str, ...] = ()
+    colab_url: str | None = None
+    toc: tuple[Heading, ...] = ()
+    lead: ArticleBlock | None = None
+    blocks: tuple[ArticleBlock, ...] = ()
+
+
 @dataclass(frozen=True)
 class ReportPreview:
     headline: str | None
@@ -347,6 +401,7 @@ class Page(Record):
     failures: tuple[Failure, ...]
     latest_result_ms: int | None
     absent: tuple[Absent, ...]
+    article: Article | None = None
 
     # A selective report need only retain one summary from outside its named panels.
     ungrouped_metric: str | None = None
@@ -356,9 +411,10 @@ class Page(Record):
         return self.report.clock if self.report.clock in clocks else clocks[0]
 
     def _primary_panel(self, kind: type[Curve] | type[Scorecard]) -> int | None:
-        panels = [
-            (i, panel.score) for i, panel in enumerate(self.report.evals) if isinstance(panel, kind)
-        ]
+        all_panels = self.report.all_eval_panels()
+        if isinstance(self.report.lead, kind):
+            return len(self.report.evals)
+        panels = [(i, panel.score) for i, panel in enumerate(all_panels) if isinstance(panel, kind)]
         # A panel following the score control takes precedence over a pinned score.
         return next((i for i, score in panels if score is None), panels[0][0] if panels else None)
 
@@ -378,10 +434,16 @@ class Page(Record):
         """The first drawable curve for cards and the primary curve or scorecard headline."""
         if not self.scores:
             return ReportPreview(self._training_headline(), None)
+        all_panels = self.report.all_eval_panels()
         primary = self._primary_panel(Curve)
         chart = None
         headline = None
-        for i, panel in enumerate(self.report.evals):
+        order = list(range(len(all_panels)))
+        if primary is not None and primary in order:
+            order.remove(primary)
+            order.insert(0, primary)
+        for i in order:
+            panel = all_panels[i]
             if not isinstance(panel, Curve) or (chart and i != primary):
                 continue
             picked = self._headline_panel(i, panel)
@@ -392,7 +454,7 @@ class Page(Record):
             if i == primary:
                 headline = f"{drawn.metric} {drawn.value}"
         if headline is None and (number := self._primary_panel(Scorecard)) is not None:
-            scorecard = self.report.evals[number]
+            scorecard = all_panels[number]
             assert isinstance(scorecard, Scorecard)
             picked = self._headline_panel(number, scorecard)
             title = scorecard.title or "Scorecard"
@@ -712,7 +774,7 @@ def build_page(
     metrics_filter = None if report.other_metrics else frozenset(report.keys())
     flames = _flames(report)
     data = read_all(listing, experiment, metrics=metrics_filter, prefixes=flames)
-    if not data:
+    if not data and not report.has_narrative():
         held = sorted({run.file.experiment for run in listing.declarations})
         raise ValueError(
             f"no runs of {experiment!r} in {_source_name(storage)}"
@@ -806,7 +868,11 @@ def _ungrouped_metric(source: RunListing, page: Page) -> str | None:
 
 
 def _flames(report: Report) -> tuple[str, ...]:
-    return tuple(panel.prefix for panel in (*report.perf, *report.ml) if isinstance(panel, Flame))
+    return tuple(
+        dict.fromkeys(
+            panel.prefix for panel in report.all_metric_panels() if isinstance(panel, Flame)
+        )
+    )
 
 
 class CardTrace(Trace):
@@ -954,6 +1020,87 @@ def render_run(address: str, charts: str, heading: str, beside: str) -> str:
     )
 
 
+def _build_article(experiment: str, report: Report) -> Article | None:
+    if not report.has_narrative():
+        return None
+    slugs: dict[str, int] = {}
+    toc: list[Heading] = []
+    eval_cursor = len(report.evals)
+    metric_cursor = 0
+    lead_block: ArticleBlock | None = None
+    if report.lead is not None:
+        if isinstance(
+            report.lead, Curve | Matrix | Scorecard | Ranking | Crosstable | Anchors | Leaderboard
+        ):
+            lead_block = ArticleBlock(
+                kind="eval",
+                panel_index=eval_cursor,
+                caption=report.lead.caption,
+            )
+            eval_cursor += 1
+        elif isinstance(report.lead, Series | Counters | Flame | Pace | Elapsed | Attempts):
+            lead_block = ArticleBlock(
+                kind="metric",
+                metric_index=metric_cursor,
+                caption=report.lead.caption,
+            )
+            metric_cursor += 1
+
+    blocks: list[ArticleBlock] = []
+    first_markdown = True
+    for item in report.body:
+        if isinstance(item, Markdown):
+            rendered = render_markdown(
+                item.text,
+                seen_slugs=slugs,
+                strip_first_h1=first_markdown and report.title is None,
+            )
+            first_markdown = False
+            toc.extend(rendered.headings)
+            if rendered.html:
+                blocks.append(ArticleBlock(kind="markdown", html=rendered.html))
+        elif isinstance(item, Snippet):
+            blocks.append(
+                ArticleBlock(
+                    kind="snippet",
+                    label=item.label,
+                    source=item.source,
+                    language=item.language,
+                )
+            )
+        elif isinstance(
+            item, Curve | Matrix | Scorecard | Ranking | Crosstable | Anchors | Leaderboard
+        ):
+            blocks.append(ArticleBlock(kind="eval", panel_index=eval_cursor, caption=item.caption))
+            eval_cursor += 1
+        elif isinstance(item, Series | Counters | Flame | Pace | Elapsed | Attempts):
+            blocks.append(
+                ArticleBlock(kind="metric", metric_index=metric_cursor, caption=item.caption)
+            )
+            metric_cursor += 1
+
+    return Article(
+        title=report.resolved_title(experiment),
+        summary=report.resolved_summary(),
+        tier=report.tier,
+        verdict=report.verdict,
+        tags=report.tags,
+        sources=tuple(
+            RelatedReport(
+                experiment=source,
+                title=source,
+                report_url=f"/reports/{source}",
+            )
+            for source in report.sources
+        ),
+        revisit=report.revisit,
+        colab_url=report.colab_url,
+        toc=tuple(toc),
+        lead=lead_block,
+        blocks=tuple(blocks),
+    )
+
+
 def _assemble(
     experiment: str,
     storage: Storage,
@@ -991,7 +1138,7 @@ def _assemble(
         selections=evals.selections,
         drawn=evals.drawn,
         panel_selections=tuple(
-            _panel_selection(panel.matches, evals.selections) for panel in report.evals
+            _panel_selection(panel.matches, evals.selections) for panel in report.all_eval_panels()
         ),
         players=evals.players,
         environments=evals.environments,
@@ -1004,6 +1151,7 @@ def _assemble(
         failures=evals.failures,
         latest_result_ms=evals.latest_result_ms,
         absent=evals.absent,
+        article=_build_article(experiment, report),
     )
 
 
@@ -1824,7 +1972,7 @@ def _selections(
     selections.update(dict.fromkeys(Matches(tournament=t, tag=tag) for t, tag in tags))
     notes: list[str] = []
     undeclared = "which no tournament declares."
-    for panel in report.evals:
+    for panel in report.all_eval_panels():
         if panel.matches is None:
             continue
         title = f"{type(panel).__name__} panel"
@@ -1857,7 +2005,9 @@ def _selections(
     # Union selections follow their components so result-aware resolution can use
     # the component cells. SQL unions rows before compare computes any statistic.
     selections.update(
-        dict.fromkeys(panel.matches for panel in report.evals if isinstance(panel.matches, tuple))
+        dict.fromkeys(
+            panel.matches for panel in report.all_eval_panels() if isinstance(panel.matches, tuple)
+        )
     )
     return list(selections), tuple(notes)
 
@@ -2111,7 +2261,11 @@ def _leaderboards(
     scores: Sequence[Score],
 ) -> dict[str, dict[str, JsonValue]]:
     """Compute Bradley-Terry `RatingTable` payloads for every declared `Leaderboard` panel."""
-    panels = [(i, panel) for i, panel in enumerate(report.evals) if isinstance(panel, Leaderboard)]
+    panels = [
+        (i, panel)
+        for i, panel in enumerate(report.all_eval_panels())
+        if isinstance(panel, Leaderboard)
+    ]
     if not panels:
         return {}
     # Only reports with leaderboard panels load the NumPy Bradley-Terry fitter.
@@ -2263,7 +2417,11 @@ def _scorecards(
     scenarios: Mapping[int, Scenarios],
 ) -> tuple[Scorecards, set[_Overlap]]:
     """Select views first, then fetch each table's required rows and columns once."""
-    panels = [(i, panel) for i, panel in enumerate(report.evals) if isinstance(panel, Scorecard)]
+    panels = [
+        (i, panel)
+        for i, panel in enumerate(report.all_eval_panels())
+        if isinstance(panel, Scorecard)
+    ]
     if not scenarios or not panels:
         return Scorecards(), set()
 
@@ -2437,7 +2595,7 @@ def _newest_environment[K, T](
 def _panel_kinds(evals: _Evals, report: Report) -> dict[tuple[int, int], set[str]]:
     """Which panels can display each (selection, score) through their pins or controls."""
     kinds: dict[tuple[int, int], set[str]] = defaultdict(set)
-    for panel in report.evals:
+    for panel in report.all_eval_panels():
         resolved = _panel_selection(panel.matches, evals.selections)
         measure = (
             panel.score if isinstance(panel, Curve | Scorecard) and panel.score else report.score

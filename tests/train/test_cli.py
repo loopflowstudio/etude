@@ -25,7 +25,7 @@ from tests.train.tracking import open_run
         (["run", "--help"], 8, ("numpy", "pydantic")),
         (
             ["report", "--experiment", "pilot", "--source", "{directory}"],
-            37,
+            38,  # includes stdlib-only etude.markdown for narrative report blocks
             ("duckdb", "psycopg", "etude.experiment", "etude.jobs", "etude.reconciler.report"),
         ),
         (

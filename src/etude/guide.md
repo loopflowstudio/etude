@@ -81,6 +81,18 @@ uv run etude report experiment.py --open
 - **Python 3.12 and uv.** Run commands with `uv run etude ...`. Use
   `import etude` for common author names; import report panels, relative seats,
   storage and launcher helpers from their defining modules (`__all__`).
+- **Reports and notebooks.** `report() -> etude.Report` supports a narrative
+  article alongside the interactive chart explorer: set `verdict`, `tags`,
+  `revisit` (concrete conditions that should make the team revisit this
+  experiment later), up to one `lead` figure with a `caption` shown at the top,
+  and `body` built from `Markdown`, `Snippet`, `markdown_file(..., slots={...})`,
+  and typed panels (`etude.report`). Write for a colleague catching up on what
+  you learned—not procedural receipts—covering what the experiment tried to
+  learn, main results, how behavior changed beyond the headline numbers, why it
+  worked or did not, and recommendations going forward. Query published reports
+  and revisit triggers with `etude reports [--query TEXT] [--revisit TEXT] [--json]`,
+  open them interactively in Python or Colab with `etude.open_experiment(...)`,
+  and publish a Colab-ready `.ipynb` to GitHub with `etude publish notebook FILE --repo OWNER/REPO`.
 - **Experiment files.** Define `train(config)` for local training and
   `eval_jobs(state: etude.ExperimentState)` to select matches.
   `training_jobs()` declares runs for the launcher and can take

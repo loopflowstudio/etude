@@ -58,6 +58,7 @@ from etude.launch.schemas import (
     QuoteRequest,
     RentalOrder,
     RentalRequest,
+    ReportCatalog,
     TerminationRequest,
 )
 from etude.launch.source import freeze, source_archive
@@ -79,6 +80,7 @@ __all__ = (
     "standing",
     "limit",
     "limits",
+    "reports",
 )
 
 
@@ -124,6 +126,34 @@ class ServerClient:
         return self._read(
             RunStandings, "runs", experiment=experiment, job=job, done="1" if done else None
         )
+
+    def reports(
+        self,
+        *,
+        experiment: str | None = None,
+        query: str | None = None,
+        tier: str | None = None,
+        verdict: str | None = None,
+        tag: str | None = None,
+        summarizes: str | None = None,
+        revisit: str | None = None,
+        has_revisit: bool = False,
+        written: bool = False,
+    ) -> ReportCatalog:
+        """Query structured experiment reports, tiers, and revisit triggers from Etude Server."""
+        reply = self._read(
+            "reports",
+            experiment=experiment,
+            query=query,
+            tier=tier,
+            verdict=verdict,
+            tag=tag,
+            summarizes=summarizes,
+            revisit=revisit,
+            has_revisit="1" if has_revisit else None,
+            written="1" if written else None,
+        )
+        return ReportCatalog.model_validate(reply)
 
     def standing(
         self,
@@ -486,6 +516,32 @@ def limit(experiment: str) -> ExperimentLimit | None:
 def limits() -> tuple[ExperimentLimit, ...]:
     """Read all configured spending ceilings and commitments."""
     return server().limits().limits
+
+
+def reports(
+    *,
+    experiment: str | None = None,
+    query: str | None = None,
+    tier: str | None = None,
+    verdict: str | None = None,
+    tag: str | None = None,
+    summarizes: str | None = None,
+    revisit: str | None = None,
+    has_revisit: bool = False,
+    written: bool = False,
+) -> ReportCatalog:
+    """Query structured reports, tiers, verdicts, tags, and revisit triggers from Etude Server."""
+    return server().reports(
+        experiment=experiment,
+        query=query,
+        tier=tier,
+        verdict=verdict,
+        tag=tag,
+        summarizes=summarizes,
+        revisit=revisit,
+        has_revisit=has_revisit,
+        written=written,
+    )
 
 
 def server() -> ServerClient:

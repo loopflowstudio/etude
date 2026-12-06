@@ -1174,7 +1174,7 @@ def test_experiment_cards_merge_runs_and_keep_their_chart_when_evaluations_fall_
         poll = home + "?observe=1"
         status = origin + "/status"
         declare(report)
-        _wait_for(lambda: "<td>loss 1 nats</td>" in _get(reports_url))
+        _wait_for(lambda: '<span class="ledger-headline">loss 1 nats</span>' in _get(reports_url))
         training_runs = [("large", "large@1"), ("small", "small@0"), ("small", "small@1")]
 
         def training_arrived() -> bool:
@@ -1285,7 +1285,7 @@ def test_experiment_cards_merge_runs_and_keep_their_chart_when_evaluations_fall_
         _wait_for(current_evaluation)
         assert log.read_bytes()[build_offset:].count(b"INSERT INTO reports") == 2
         # The primary curve is pending, so the reports index keeps its training headline.
-        assert "<td>loss 1 nats</td>" in _get(reports_url)
+        assert '<span class="ledger-headline">loss 1 nats</span>' in _get(reports_url)
 
         def unexpected_read(*args: object, **kwargs: object) -> None:
             raise AssertionError("Experiment cards must read only their Postgres projection")
@@ -1367,7 +1367,9 @@ def test_experiment_cards_merge_runs_and_keep_their_chart_when_evaluations_fall_
         assert rebuilt_chart.value != updated["lab"].value
 
         declare(report.model_copy(update={"evals": (*report.evals, Scorecard(title="Tactics"))}))
-        _wait_for(lambda: "<td>plays.won 0.75–1</td>" in _get(reports_url))
+        _wait_for(
+            lambda: '<span class="ledger-headline">plays.won 0.75–1</span>' in _get(reports_url)
+        )
         page = _training(_get(report_url))
         assert list(page.scorecards.items.values()) == [scenarios.items]
         assert len(page.scorecards.matches) == len(matches)
@@ -1646,7 +1648,7 @@ def test_hosted_report_accepts_only_the_issuer_declaration(postgres: str) -> Non
         run_grant = _claims(origin).sign(KEY)
         assert _post(origin, run_grant, "run.json", _DECLARATION.encode()) == 200
         index = _get(origin + "/reports")
-        assert "<th>Report from</th>" in index
+        assert "Report from " in index
         assert (
             f'<time datetime="{captured.isoformat()}">{captured:%Y-%m-%d %H:%M:%S UTC}</time>'
             " · report &lt;owner&gt;"
