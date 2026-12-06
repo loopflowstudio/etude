@@ -526,7 +526,9 @@ server_app.add_typer(key_app, name="key")
 @kind(Kind.wait)
 def key_create(
     owner: Annotated[str, typer.Option(help="who the runs belong to across keys")],
-    role: Annotated[Literal["operator", "machine"], typer.Option(help="issuer role")] = "operator",
+    role: Annotated[
+        Literal["admin", "member", "machine"], typer.Option(help="issuer role")
+    ] = "member",
     machine: Annotated[
         str | None, typer.Option(help="the name a machine key can heartbeat")
     ] = None,

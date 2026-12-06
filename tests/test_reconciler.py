@@ -210,7 +210,7 @@ def test_a_pass_leaves_known_runs_alone_and_queues_only_a_new_stage(
     measured = MeasuredStorage(source)
     with counts.record():
         advance(definition, source=measured, target=ConfiguredTarget(pool="waiting"))
-    assert counts.snapshot() == Counts(database=27, http=3)
+    assert counts.snapshot() == Counts(database=26, http=3)
     assert measured.listings == 1
     assert [r.id for r in b.scheduler.runs()] == ["two/base@0", "two/base@1", "two/fine@0"]
     assert "two/base@0  finished" in capsys.readouterr().out
@@ -248,7 +248,7 @@ def test_declared_queue_and_resume_leave_an_independent_same_seed_request_alone(
             )
         assert backend.scheduler._store.run(repeat) == prior
         assert backend.scheduler._store.run("two/base@0").launch.version == (2 if resume else 1)
-    assert counts.snapshot() == Counts(database=27, http=3)
+    assert counts.snapshot() == Counts(database=26, http=3)
 
 
 @pytest.mark.parametrize("quote", [False, True])
@@ -555,7 +555,7 @@ def eval_jobs(state: ExperimentState) -> list[EvalJob]:
     assert re.search(r"eval free: 0 new, [1-9]\d* running", second.out)
     assert "launched_pass_failed" in second.err
     assert len(b.scheduler.runs(done=True)) == 3
-    assert first_counts == Counts(database=50, http=4)
+    assert first_counts == Counts(database=48, http=4)
     assert second_counts == Counts(database=27, http=2)
     assert main(["launch", *args[1:], "--quote"]) == 0
     quoted = capsys.readouterr()

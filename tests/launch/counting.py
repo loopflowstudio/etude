@@ -19,7 +19,7 @@ from psycopg import Cursor
 from psycopg.rows import TupleRow
 
 from etude.launch.records import LogSnapshot
-from etude.push import OperatorMethod
+from etude.push import ControlMethod
 from etude.server.control import PostgresLauncherStore
 from etude.server.http import _ServerHandler
 from etude.spec import Record
@@ -74,7 +74,7 @@ class Counting:
     def record(self) -> Iterator[Counting]:
         self.reset()
         original = subprocess.run
-        operator = _ServerHandler._operator
+        handle = _ServerHandler._control_request
         send = HTTPConnection.request
         request_sql = ContextVar("request_sql", default=False)
 
@@ -90,7 +90,7 @@ class Counting:
 
         def serve(
             handler: _ServerHandler,
-            method: OperatorMethod,
+            method: ControlMethod,
             action: str,
             name: str = "",
             *,
@@ -99,7 +99,7 @@ class Counting:
             # Include authorization and the route's SQL, not background projection work.
             token = request_sql.set(True)
             try:
-                operator(handler, method, action, name, limit=limit)
+                handle(handler, method, action, name, limit=limit)
             finally:
                 request_sql.reset(token)
 
@@ -115,7 +115,7 @@ class Counting:
             _traced(trace),
             patch("subprocess.run", run),
             patch.object(HTTPConnection, "request", request),
-            patch.object(_ServerHandler, "_operator", serve),
+            patch.object(_ServerHandler, "_control_request", serve),
         ):
             yield self
 

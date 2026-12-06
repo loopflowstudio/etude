@@ -9,9 +9,10 @@ transfer window is 720 hours (30 days). An observation expires once it reaches
 that age and any associated run has been finished for at least that long.
 Unfinished runs keep all their observations. Billing and rental records stay.
 
-Run `etude server upgrade`, then restart every `etude server run` process before
-starting the upgraded provisioner. The new Web code locks a staged archive
-during admission so a concurrent sweep cannot remove bytes the run needs.
+Run `etude server upgrade`, reissue keys as described below, then restart every
+`etude server run` process before starting the upgraded provisioner. The new
+Web code locks a staged archive during admission so a concurrent sweep cannot
+remove bytes the run needs.
 Set the window at startup, as shown here for 90 days of transfers.
 
 ```sh
@@ -21,6 +22,30 @@ uv run --extra server etude server provisioner --transfer-retention-hours 2160
 The provisioner also deletes staged source bytes once no unfinished run
 references them. Finished runs keep their digest, and relaunches can reuse
 the bucket upload receipt. [Postgres retention](../docs/dev/server.md#postgres-retention)
+
+## Admin, member, and machine issuer key roles
+
+```sh
+uv run --extra server etude server upgrade
+admin_key="$(uv run --extra server etude server key create --owner alice --role admin)"
+member_key="$(uv run --extra server etude server key create --owner bob)"
+```
+
+This upgrade revokes all existing issuer keys. Reissue a key for each owner
+with queued runs before restarting the provisioner: a queued run whose owner
+has no active key fails at dispatch, and `--resume` relaunches it once a key
+exists. Rejoin owned machines with fresh join tokens.
+
+Members can launch jobs and cancel or resume their own runs. Admins can
+configure the server, set limits and manage any run or machine. Machine keys
+are pinned to one host. Browser controls remain available to anyone admitted
+by the proxy.
+
+For later rotations, keep the old key active until workers using it finish
+delivering evidence. See [Issuer keys](../docs/tracking.md#issuer-keys).
+
+Cancelling a queued run releases its reservation. The experiment card and
+Status tab show `cancelled`, and run details show `Cancelled before starting.`
 
 ## Cloud rentals join Etude Server over HTTPS
 
@@ -64,7 +89,7 @@ See [Running on machines](../docs/launcher.md),
 # 1. Start Etude Server and its provisioner on this machine
 export ETUDE_SERVER_ENCRYPTION_KEY="$(uv run --extra server etude server encryption-key generate)"
 uv run --extra server etude server upgrade
-export ETUDE_SERVER_KEY="$(uv run --extra server etude server key create --owner alice)"
+export ETUDE_SERVER_KEY="$(uv run --extra server etude server key create --owner alice --role admin)"
 export ETUDE_SERVER_URL="http://127.0.0.1:8765"
 uv run --extra server etude server run &
 uv run --extra server etude server provisioner &
@@ -90,7 +115,7 @@ Remote and pool CLI commands (`launch`, `run --pool/--rent/--gpu`,
 `terminate`, `limits`, `limit set|unset`, `pools`, `pool add|on|off|startup`,
 `ondemands`, `ondemand add|max|startup|image`, `providers`, `provider set`,
 `storages`, `storage add`, `default`, `rent`, `availability`, `usage`,
-`source`, `fetch`) are now stateless `OperatorGrant`-authenticated HTTP calls
+`source`, `fetch`) are now stateless `ControlGrant`-authenticated HTTP calls
 to `ETUDE_SERVER_URL`. Standalone local commands (`check`, `smoke`, `train`,
 `eval`, `report`, `guide`) work with zero server and zero database.
 
@@ -869,7 +894,7 @@ uses retained billed coverage; its unused alternate arithmetic switch is gone.
 # (Python 3.12 on macOS and Linux x86_64), or point it at a shared Postgres.
 export ETUDE_SERVER_ENCRYPTION_KEY="$(uv run --extra server etude server encryption-key generate)"
 uv run --extra server etude server upgrade
-issuer_key="$(uv run --extra server etude server key create --owner alice)"
+issuer_key="$(uv run --extra server etude server key create --owner alice --role admin)"
 # Save the encryption key and issuer_key in your secret store.
 uv run --extra server etude server run
 
@@ -889,8 +914,9 @@ database at `$ETUDE_HOME/postgres`. Other server commands attach after the first
 upgrade. The bundled database is available with Python 3.12 on macOS and Linux
 x86_64. Set `ETUDE_SERVER_DATABASE_URL` to use external Postgres.
 `etude server key create` prints a 384-bit issuer key once for the issuer's
-`ETUDE_SERVER_KEY`. Keys default to the `operator` role; pass
-`--role machine --machine NAME` for a heartbeat-only key pinned to `NAME`.
+`ETUDE_SERVER_KEY`. Keys default to the `member` role; pass `--role admin` for
+server administration or `--role machine --machine NAME` for a heartbeat-only
+key pinned to `NAME`.
 `etude server key list` shows each key's role and pinned machine.
 Postgres stores keys with AES-256-GCM
 encryption under `ETUDE_SERVER_ENCRYPTION_KEY`. The server validates that it can
@@ -907,7 +933,7 @@ setting `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` where you train or launch make
 and print `server:` links.
 
 Run `uv run --extra server etude server provisioner` in a separate process to
-advance rentals admitted through the operator API. It uploads staged sources,
+advance rentals admitted through the control-plane API. It uploads staged sources,
 dispatches workers, settles cancellations and terminations, and retains hourly
 bills in Postgres. Give that process the provider and bucket credentials and
 set `ETUDE_SERVER_URL` so it can sign worker grants for the run's owner. See

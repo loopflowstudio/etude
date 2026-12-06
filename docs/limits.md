@@ -114,11 +114,14 @@ failure recovery requires.
   write keys. Staged bytes expire when no unfinished run references them.
   See [Postgres retention](dev/server.md#postgres-retention) for transfer
   limits. When `ETUDE_SERVER_URL` is configured, dispatch fails before
-  starting work if the run owner has no active operator key.
+  starting work if the run owner has no active `admin` or `member` key.
   Browser **Cancel**, **Terminate**, **Off** and **On** buttons on
   `/experiments/NAME`, `/runs/UID` and `/machines` check same-origin headers.
-  On a shared deployment, anyone who passes the authentication proxy can use
-  them from the UI. Control-plane API routes require an `operator` issuer key.
+  Roles limit a key, not a person: on a shared deployment, anyone who passes
+  the authentication proxy can use them from the UI. Control-plane API routes
+  require a `ControlGrant` from an `admin` or `member` key (configuring
+  targets, spending limits and machine state requires `admin`; `member` keys
+  can cancel or resume only their own runs).
   Live CPU, GPU and memory utilization samples are unavailable.
   `/machines` shows static hardware detected by `etude machine join`, live
   heartbeat/run status, `off` state, pool assignment and active cloud rentals
