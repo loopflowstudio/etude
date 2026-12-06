@@ -1,12 +1,12 @@
-"""Git owns run source; archives are only the worker/server transport cache.
+"""Git owns run source; archives carry it to the server and worker.
 
-Submission freezes working bytes and history before recording a run. The cache
-is keyed by repository and absolute commit, never by a movable branch name.
+Submission freezes working bytes and history before recording a run. The
+client archives the frozen commit, never a movable branch name.
 """
 
 from __future__ import annotations
 
-import hashlib
+import gzip
 import os
 import re
 import subprocess
@@ -14,12 +14,12 @@ import tempfile
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime
+from io import BytesIO
 from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 from etude.errors import LauncherError
-from etude.home import home
 from etude.identity import run_address
 from etude.launch.records import Target
 from etude.records import RunRecord, RunSubmission
@@ -35,33 +35,7 @@ def validate_commit(commit: str) -> str:
     return commit
 
 
-def stored(repo: str, commit: str) -> Path:
-    key = hashlib.sha256((repo + "\0" + commit).encode()).hexdigest()
-    return home() / "sources" / f"{key}.tar"
-
-
-def retain(repo: str, commit: str, body: bytes) -> None:
-    """Publish a complete archive once; concurrent clients must agree on its bytes."""
-    validate_commit(commit)
-    target = stored(repo, commit)
-    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with tempfile.NamedTemporaryFile(dir=target.parent) as temporary:
-        temporary.write(body)
-        temporary.flush()
-        try:
-            os.link(temporary.name, target)
-        except FileExistsError:
-            if target.read_bytes() != body:
-                raise LauncherError("frozen source archive conflict") from None
-
-
 def resolve(repo: str, revision: str) -> str:
-    if (
-        _COMMIT.fullmatch(revision)
-        and revision not in (".", "..")
-        and stored(repo, revision).is_file()
-    ):
-        return revision
     found = subprocess.run(
         ["git", "-C", repo, "rev-parse", "--verify", revision + "^{commit}"],
         capture_output=True,
@@ -73,15 +47,17 @@ def resolve(repo: str, revision: str) -> str:
 
 
 def source_archive(repo: str, commit: str) -> bytes:
-    cached = stored(repo, commit)
-    if cached.is_file():
-        return cached.read_bytes()
+    """Archive the frozen commit with repeatable gzip bytes on this client."""
     done = subprocess.run(
         ["git", "-C", repo, "archive", "--format=tar", commit], capture_output=True
     )
     if done.returncode:
         raise LauncherError(f"cannot archive commit {commit} in {repo}")
-    return done.stdout
+    buffer = BytesIO()
+    # GzipFile writes a platform-neutral header instead of exposing zlib's OS byte.
+    with gzip.GzipFile(filename="", mode="wb", fileobj=buffer, compresslevel=6, mtime=0) as file:
+        file.write(done.stdout)
+    return buffer.getvalue()
 
 
 def _git(repo: str, *args: str, env: dict[str, str] | None = None) -> str:
@@ -355,6 +331,6 @@ def checkout(run: RunRecord, destination: Path) -> Path:
         _git(temporary, "remote", "add", "origin", address)
         _git(temporary, "fetch", "--quiet", "origin", run.launch.spec.revision)
         _git(temporary, "checkout", "--quiet", "--detach", run.launch.spec.revision)
-        # Rename only the finished checkout. Never use the tar cache as source truth.
+        # Rename only the finished checkout.
         os.rename(temporary, destination)
     return destination

@@ -2,14 +2,16 @@
 
 import hmac
 import json
+import re
 from base64 import b64encode, urlsafe_b64encode
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
 from http.client import HTTPConnection
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote as quote_path
@@ -742,9 +744,7 @@ def test_control_grant_preserves_v1_wire_format(monkeypatch: pytest.MonkeyPatch)
     )
 
 
-def test_control_grants_bind_each_request_and_enforce_roles(
-    postgres_database: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_control_grants_bind_each_request_and_enforce_roles(postgres_database: str) -> None:
     assert main(["server", "upgrade"]) == 0
     admin, machine, member, revoked = (IssuerKey.generate() for _ in range(4))
     create_key(postgres_database, admin, owner="alice", role="admin")
@@ -845,13 +845,10 @@ def test_control_grants_bind_each_request_and_enforce_roles(
             {"code": "server_grant_refused"},
         )
         token = signer.control_grant("POST", "/api/launch")
+        assert MAX_LAUNCH_REQUEST_BYTES == 64 * 1024 * 1024
         assert _control_http(
             origin, "POST", "/api/launch", token, content_length=MAX_LAUNCH_REQUEST_BYTES + 1
         ) == (413, {"code": "payload_too_large"})
-        # The client rejects an oversized request before attempting a send.
-        monkeypatch.setattr(push, "MAX_LAUNCH_REQUEST_BYTES", 8)
-        with pytest.raises(EtudeError, match="payload_too_large"):
-            control_request(signer, "POST", "/api/launch", body={"source_archive": "AAAA"})
         for key in (revoked, admin):
             if key is admin:
                 revoke_key(postgres_database, admin.kid)
@@ -860,6 +857,50 @@ def test_control_grants_bind_each_request_and_enforce_roles(
                 401,
                 {"code": "server_key_revoked"},
             )
+
+
+@pytest.mark.parametrize(
+    ("action", "size", "actual"),
+    [("launch", 2 * 1024 * 1024, "2.0"), ("quote", 1024 * 1024 + 1, "1.1")],
+)
+def test_control_client_reports_oversized_json_before_sending(
+    monkeypatch: pytest.MonkeyPatch, action: str, size: int, actual: str
+) -> None:
+    monkeypatch.setattr(push, "MAX_LAUNCH_REQUEST_BYTES", 1024 * 1024)
+    monkeypatch.setattr(push, "_response", lambda *_: pytest.fail("sent an oversized request"))
+    signer = ServerSigner("https://etude.example", IssuerKey.generate())
+    body = {"source": "x" * (size - len(json.dumps({"source": ""})))}
+
+    with pytest.raises(EtudeError) as error:
+        control_request(signer, "POST", f"/api/{action}", body=body)
+
+    assert (error.value.status, error.value.code) == (413, "payload_too_large")
+    assert error.value.detail == f"{action} request is {actual} MiB (limit 1 MiB)"
+
+
+@pytest.mark.parametrize("size", [64, 65])
+def test_machine_source_uses_the_launch_limit(monkeypatch: pytest.MonkeyPatch, size: int) -> None:
+    monkeypatch.setattr(push, "MAX_FILE_BYTES", 32)
+    monkeypatch.setattr(push, "MAX_LAUNCH_REQUEST_BYTES", 64)
+    archive = b"x" * size
+    response = SimpleNamespace(status=200, read=BytesIO(archive).read)
+    monkeypatch.setattr(push, "_response", lambda *_: nullcontext(response))
+    signer = ServerSigner("https://etude.example", IssuerKey.generate())
+    digest = sha256(archive).hexdigest()
+
+    if size == 64:
+        assert push.get_machine_source(signer, "mini", digest, seconds=None) == archive
+    else:
+        with pytest.raises(OSError, match="exceeds the launch request limit"):
+            push.get_machine_source(signer, "mini", digest, seconds=None)
+
+
+def test_server_run_help_shows_the_request_timeout_default(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert main(["server", "run", "--help"]) == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert re.search(r"--request-timeout [^-]*\[default: 60(?:\.0)?\]", help_text)
 
 
 def test_member_can_only_cancel_or_resume_runs_owned_by_their_key(postgres_database: str) -> None:
