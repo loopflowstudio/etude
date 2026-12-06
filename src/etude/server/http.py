@@ -695,9 +695,10 @@ class _ServerHandler(BaseHTTPRequestHandler):
             current = sdk_version()
             release = _release(sent) if sent is not None else None
             server_release = _release(current)
+            # A missing header only tells us the client predates 0.7.0.
             if server_release is not None and (
-                CLIENT_VERSION_HEADER not in self.headers
-                or (release is not None and release < server_release)
+                (release is not None and release < server_release)
+                or (CLIENT_VERSION_HEADER not in self.headers and server_release >= (0, 7, 0))
             ):
                 older = sent or "before 0.7"
                 advice = (

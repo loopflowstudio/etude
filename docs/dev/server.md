@@ -604,9 +604,12 @@ clients and servers, wire strictness belongs to each decode site:
   `extra="ignore"`, so additive server fields do not break older clients.
 - **Strict request reads (`extra="forbid"`):** control-plane request decoders in
   `etude.server.http` reject unknown fields with `422 invalid_request`. When a
-  control request fails validation and the caller's version is missing or older
-  than the server's own `etude-sdk` version, the server appends
+  control request fails validation and the caller is known to be older than the
+  server's `etude-sdk` release, the server appends
   `this client (etude-sdk <ver|before 0.7>) is older than the server (<ver>); upgrade etude-sdk`.
+  A missing version header identifies a client from before `0.7.0`, so it
+  only triggers a hint from a server on `0.7.0` or later. Invalid or repeated
+  version headers never trigger a hint.
 - **Rolling worker tolerance and strict auth:** `MachineHeartbeat` and
   `AttemptObservation` reads stay tolerant so a newer joined worker can talk to
   a server one deploy behind during a roll. Grants, `MachineJoinRequest`, and
@@ -639,7 +642,8 @@ transport error; upgrade and rejoin owned `0.6.0` hosts when raising the floor.
 green `main` commits; `etude-sdk` releases on PyPI remain explicit
 (`release/README.md`). Cut and publish an `etude-sdk` release when clients need
 a new feature, and always before committing a bump to `MIN_CLIENT_VERSION` in
-`src/etude/server/http.py`.
+`src/etude/server/http.py`. Keep the floor at or below the server's own SDK
+release because rentals install the package bundled with the server.
 
 **Known limit (whole-record upserts).** `ServerClient.turn_pool`, `set_startup`,
 `set_ondemand_max`, and `set_ondemand_image` read a full `Pool` or `OnDemand`

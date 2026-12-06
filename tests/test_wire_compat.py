@@ -105,6 +105,15 @@ def _join_token(postgres: str, *, pool: str | None = None) -> str:
     return create_join_token(postgres, owner="fixture", machine_name=None, pool=pool, hours=1)
 
 
+def test_client_version_floor_accepts_the_bundled_sdk() -> None:
+    minimum = server_http.MIN_CLIENT_VERSION
+    if minimum is not None:
+        floor = server_http._release(minimum)
+        bundled = server_http._release(sdk_version())
+        assert floor is not None and bundled is not None
+        assert floor <= bundled, "rentals install the server's bundled etude-sdk"
+
+
 def test_newer_replies_keep_every_client_read_working(
     postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -269,16 +278,25 @@ def test_control_writes_refuse_unknown_fields_and_guide_an_old_client(
             assert refused.value.status == 422
             assert "upgrade etude-sdk" not in str(refused.value)
 
-        monkeypatch.setattr(server_http, "sdk_version", lambda: "0.7.0")
         path = "/api/pools/mini"
         data = b'{"slots":2}'
         token = signer.control_grant("PUT", path, data)
+        message = "Pool.slots: Extra inputs are not permitted"
+        monkeypatch.setattr(server_http, "sdk_version", lambda: "0.6.0")
+        status, response = _http(origin, "PUT", path, token=token, body=data)
+        assert status == 422
+        assert json.loads(response) == {"code": "invalid_request", "message": message}
+
+        monkeypatch.setattr(server_http, "sdk_version", lambda: "0.7.0")
+        status, response = _http(origin, "PUT", path, token=token, body=data, version="do-not-echo")
+        assert status == 422
+        assert json.loads(response) == {"code": "invalid_request", "message": message}
         for sent, label in ((None, "before 0.7"), ("0.6.0", "0.6.0")):
             status, response = _http(origin, "PUT", path, token=token, body=data, version=sent)
             assert status == 422
             assert json.loads(response) == {
                 "code": "invalid_request",
-                "message": "Pool.slots: Extra inputs are not permitted; "
+                "message": f"{message}; "
                 f"this client (etude-sdk {label}) is older than the server (0.7.0); upgrade etude-sdk",
             }
         status, _ = _http(
