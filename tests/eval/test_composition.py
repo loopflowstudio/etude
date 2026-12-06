@@ -27,8 +27,9 @@ from etude.eval.records import (
 )
 from etude.eval.tournament import evaluating, played, scores
 from etude.jobs import ExperimentState, checkpoint_inputs, hold_group
-from etude.page import build as build_page
+from etude.page import build_page
 from etude.records import ArtifactRef
+from etude.storage import DirectoryStorage
 from tests.eval.arithmetic import Shift, checkpoint, play_batch
 from tests.eval.trees import Ensemble, Tagged
 from tests.test_eval_groups import group, job, plain, tournament
@@ -188,7 +189,7 @@ def test_group_restores_nested_players_and_loads_the_shared_leaf_once(
         ).fetchall() == [(2, 4), (3, 4), (5, 4)]
     finally:
         db.close()
-    page = build_page(tmp_path, None, experiment="grouped")
+    page = build_page("grouped", None, DirectoryStorage(tmp_path))
     assert {p.key for p in page.players} == {small.key, shifted.key, deeper.key}
     note = next(n for n in page.notes if n.startswith("Drawn as anchors"))
     assert all(p.name in note for p in page.players)

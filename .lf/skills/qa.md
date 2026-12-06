@@ -157,8 +157,13 @@ the metric values in `.y`. Each update must appear once, in order, across
 both metric writers.
 
 Capture `etude run` with stdout and stderr on one pipe. Check that the state
-line arrives before job output or a later error. Open the printed report path
-and compare its spelling with `etude report` from the same directory.
+line arrives before job output or a later error. Check that it closes with
+`report: etude report FILE … --open` or, with a configured server,
+`server: …/experiments/NAME/report`. Check that the run creates no HTML.
+Run the export command without `--open` and open the result. Check that the
+training curves and eval scores reflect the recorded steps and matches.
+For a plain `train(config)` experiment whose eval needs checkpoints, smoke a
+fresh home and check that eval and report both read `not smoked`.
 SIGINT prints `continue with etude run …`
 (with the file's own flags) and exits 75; the plain command resumes a stopped
 run. A failure (raise on an `os.environ` switch at update N) prints
@@ -297,169 +302,52 @@ Returning-user checks explicitly read released config panels and multi-game
 records with their original keys and seeds. They do not teach those formats for
 new declarations. Use a disposable retained-data copy, never operational state.
 
-## Etude: local launcher and source-free continuation
+## Etude: a joined pool on this Mac
 
-In a fresh lab home, run `uv run etude controller upgrade --development` before
-launcher commands for unmerged SQL. Reads never initialize the database.
-`uv run etude launch experiment.py --pool local` submits pending work;
-`uv run etude wait --experiment experiment` drives it. Launch again to discover
-evals after training, then wait again. Read printed outcomes, logs (`etude logs --run RUN --job-only`) and cleanup
-receipts: exit 0 from wait alone does not establish success. `wait` takes no
-time limit and macOS has no `timeout`; bound it with the shell tool's own timeout. Each job uses an
-environment separate from the client. Keep `max_hours` and `max_usd` bounded.
+Every remote command talks to Etude Server; there is no local launcher database,
+`etude controller`, `machine add` or SSH host any more. A lab whose dependency is
+`etude-sdk[server]` runs all three processes. Port 8765 is often taken here: pick
+another. Run Web and the provisioner from `env -i` wrapper scripts (see the
+hosted control plane section) so neither inherits lab variables:
 
-Check a continuation with `uv run etude continue --run ADDRESS --until updates=N`.
-The parent must have logged at least one metric row: `continue` refuses a
-clock that was only stepped (`a continuation needs a target on a clock its
-parent recorded`). A continuation keeps the parent's config, so a recipe that
-asserts its final count against `config.updates` fails past the old target.
-For the SSH scheduler path, submit frozen source once, make the client's
-checkout unavailable, and continue the retained run. The server must reuse its
-source archive without requiring another client checkout or transferring the
-same archive again. Preserve source-free output fetch and launch-failure evidence.
-The controlled stand-in SSH scenario is
-`tests/launch/test_server.py::test_remote_launch_freezes_sources_config_and_returns_outputs`.
+```sh
+(umask 077; ETUDE_HOME=LAB/srv/home etude server encryption-key generate > srv/enc)
+ETUDE_HOME=LAB/srv/home ETUDE_SERVER_ENCRYPTION_KEY="$(cat srv/enc)" etude server upgrade
+(umask 077; ... etude server key create --owner qa > srv/issuer)
+srv/web.sh &   # etude server run --port 8791
+srv/prov.sh &  # etude server provisioner --poll-seconds 3, plus ETUDE_SERVER_URL
+etude pool add mini --slots 1
+(umask 077; ... etude server token create --owner qa --machine mac-mini --pool mini > srv/jointoken)
+etude machine join --token "$(cat srv/jointoken)" --label m4 &   # its own ETUDE_HOME
+```
 
-An unreachable owned host: `etude machine add dead qa@10.255.255.1 --pool lab`
-times out in ConnectTimeout (30 s) with the ssh reason. The failed launch must
-not lock the run's address: relaunch with `--pool local` should admit it.
-A run's `max_hours` covers its whole attempt; a sleep per update that is longer
-than that settles `out_of_time` and retries. Time the steady state of `wait` by
-sampling `ps -o time=` of the child of `uv run` (`pgrep -P`).
-Placement errors need pending work: an empty owned pool quotes no free machine;
-a disabled pool refuses placement. Cancel lab work and wait for cleanup before
-finishing. Credentials for explicitly authorized bucket/remote scenarios come
-from Doppler, injected into the command; never print them. Keep each scenario's
-home and storage prefix isolated and remove only its own resources.
+Put the client's `ETUDE_HOME`, `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` in a
+`cli.sh` ending `exec .venv/bin/etude "$@"`. Put `uv` on the join wrapper's
+PATH. Append the getting-started
+`training_jobs()` to the prototype and commit; give each scenario its own
+`--experiment NAME`. `etude run experiment.py --pool mini` trains in about 15 s.
+Have `train` print `sorted(k for k in os.environ if k.startswith('ETUDE_SERVER'))`
+to stderr: the job console must show `[]`.
 
-To hold the local pool busy, add a second `TrainingJob` (`slow`) whose config
-sleeps 1 s per update for 40 updates, and `launch --job slow` first: the local
-pool has one place, so `launch --resume --job coin …` fails with `no free
-machine; etude queue would wait`, while `queue --resume --job coin …` records
-it. Drive the queue with `wait`. Extending a finished prototype seed with
-`run --resume --job coin --seed 0 --until updates=25` should preserve its
-20-update checkpoint and play eight new matches for its 25-update checkpoint.
+A pool without storage keeps checkpoints on the joined host
+(`JOIN_HOME/machine/track`). A launch from the laptop names those runs and plays
+nothing; `--source JOIN_HOME/machine/track` places the eval on that host.
+`etude pools` says which (`files stay on each machine` or `stores to NAME`).
+`pool add` on an existing name updates it, including clearing `--storage`.
+Launched jobs do not inherit lab variables: drive a pause from a committed
+`pause` file beside the experiment. With a 1 s pause, `etude cancel` ends the
+job in about 8 s (exit status 143), and the logs read `session started` /
+`session end confirmed`. `etude machine off mac-mini` leaves work `queued
+(waiting for mini: no free machine)` until `machine on`. To check an outage,
+start `etude wait` from a bash script, kill Web for 8 s and restart it: wait must
+print `cannot reach Etude Server at ETUDE_SERVER_URL: …; still waiting` once and
+exit 0. A provisioner exception kills the process; `etude status` then shows
+only `setting_up`, so read the provisioner log when nothing moves. Inspect rows
+with a `psql.sh` around the bundled server's socket (`-h LAB/srv/home/postgres
+-U postgres postgres`); `run_files` holds each run's pushed checkpoints.
 
-For HTTP disconnects, use `test_hosted_view_suppresses_aborted_client_tracebacks`
-in `tests/test_server.py`. It checks that a cancelled request leaves no traceback
-and the next request succeeds.
-
-## Etude: an owned SSH host on this Mac
-
-Remote Login is off and Docker is stopped, but an unprivileged sshd works.
-In the lab, generate `host_key` and `client_key` (`ssh-keygen -t ed25519 -N ''`),
-and run `/usr/sbin/sshd -f CONFIG -E LOG` with `Port 2222`, `ListenAddress
-127.0.0.1`, `HostKey`, `PidFile`, `AuthorizedKeysFile` (the client key),
-`UsePAM no`, `StrictModes no`, `PasswordAuthentication no` and `ForceCommand
-LAB/force.sh`. `force.sh` exports `HOME=LAB/remote/home`, `ETUDE_HOME` below it,
-`SHELL=/bin/sh` and a PATH with `~/.local/bin`, then `exec /bin/sh -c
-"$SSH_ORIGINAL_COMMAND"`: sessions and programs stay in the lab. Put an `ssh`
-shim first on the client PATH that runs `/usr/bin/ssh -F LAB/ssh_config "$@"`
-(a `qa-host` alias with port, key, `StrictHostKeyChecking no`), then `etude
-pool add lab` and `etude machine add qa qa-host --pool lab`. Stop sshd by its
-PidFile before finishing.
-
-The host needs `python3.12` on that PATH: link `$(uv python find 3.12)` into
-`remote/home/.local/bin`. Without it every probe exits 127 and the run only
-reads `renting`. The login shell runs `/etc/profile` (path_helper puts
-`/opt/homebrew/bin` first); to shadow a remote tool, prepend its folder in
-`LAB/remote/home/.profile`. The courier logs to `SESSION/worker.log`
-(`courier.log` stays empty): the post-receipt window is between its `receipt
-upload: confirmed` line and the `pid` file. Poll for that line every few ms,
-then SIGSTOP and SIGKILL the courier.
-Controlled faults, all on the real path:
-
-- Lost start reply / lost request: the client `ssh` shim reads stdin, and on a
-  `"action": "start"` payload with a one-shot `LAB/drop` file either sends it
-  and discards the reply, or never sends it; exit 255.
-- Paused install: delete `remote/home/.etude/programs` and shadow `uv` with a
-  script that sleeps 60 s on `--no-editable` while `LAB/remote/slow-sync` exists.
-  `boot-claim` holds the boot PID; kill its process group to simulate death.
-- Bucket-backed host: `machine add qa-r2 qa-host --storage r2` with the R2
-  storage of the RunPod section. Freeze the courier with SIGSTOP from a driver
-  polling `SESSION/courier-pid` after its parent PID becomes 1. If the original
-  parent exits while the courier is stopped, the orphaned group gets SIGHUP.
-  Open the `r2://` storage with
-  `etude.storage.storage_from_uri` and use `put` to edit objects. Purge the
-  prefix afterward.
-- Late flush: give the lab an append-only out file (a `flush` job appending a
-  line per update), delete the host's `track/experiment/RUN` folder, freeze the
-  resume's courier, append to the stored object, continue. Do not append to
-  an `out/coin-*.json` file: it is a by-reference checkpoint, so restore refuses it and
-  the retry's final delivery then fails forever, leaving the run `stopping`.
-
-A run stuck in delivery keeps `etude wait` waiting: bound waits with a Python
-driver that sends SIGINT. Read an SSH run's metrics from the host's track root.
-
-## Etude: explicit launcher upgrades
-
-Use an empty lab `ETUDE_HOME` and explicitly run `etude controller upgrade
---development` before launcher scenarios with unmerged SQL. Ordinary status
-and library opens must leave missing or outdated state unchanged. Real-data
-snapshots are inspection inputs only: never call wait, tick, cancel, rent or
-refresh against them. Keep remote training and guardians running. Recovery
-requires stopping scheduling and reconciling provider state.
-
-Use controlled additive and breaking migrations on the canonical file. Check
-that a compatible open writer keeps working, an incompatible writer stops,
-failed SQL rolls back, and backups and exports preserve the original facts.
-Inspect with a compatible writer holding committed WAL data; status must read
-it without copying the database. Normal SQLite sidecar coordination is allowed.
-Read-only inspection must not change scientific or operational records.
-
-Working route on the installed wheel: `uv build --wheel`, `uv venv --python 3.12`,
-`uv pip install` it, then drive `VENV/bin/etude` with `ETUDE_HOME` per scenario.
-Before merge, `controller upgrade` without `--development` refuses
-(`unmerged or unproven migrations: …`): `merged.json` is `{}` in a branch wheel,
-so upgrading an existing home and the backup/rollback path stay test-only until merge.
-A newer etude's migration, simulated by a fixture, must insert the ledger row
-(`name, sha256, floor, program, applied_at`) **and** set `PRAGMA user_version` to the
-row count, as `_apply` does; without the pragma an open writer's fence never sees it.
-For a returning user, `cp -c` (APFS clone) the retained consolidated snapshot into a
-lab home, and deny the network with
-`sandbox-exec -p '(version 1)(allow default)(deny network-outbound (remote ip))' CMD`.
-Copy a live old file only with `sqlite3 "file:SRC?mode=ro" ".backup DST"`.
-Old QA folders under `/tmp` can hold read-only prepared venvs; use a new folder.
-`etude usage` with no filter reads every transfer (about 135 s on 1.77 M rows); run it once.
-
-RunPod billing on returning data: on a `cp -c` clone of `~/.etude/launcher.sqlite`
-(no `-wal` present), call `default().bill()` from a `uv run python` driver with the
-RunPod and R2 credentials injected from Doppler. The sweep saves bills to the clone.
-Count billing requests by wrapping `urllib.request.urlopen` in the driver, since
-provider requests write no `transfers` rows.
-Without R2 keys the RunPod service cannot be built and the sweep makes no request.
-A `429 ... day window` means the account's daily quota is spent; settlement then
-waits for the next day's sweep.
-
-## Etude: rehearsing a launcher database upgrade on this machine's data
-
-The one-time conversion of this machine's pre-ledger files is separate from the
-shipped forward-upgrade API. Inventory and snapshot actual files first, using
-SQLite's read-only backup API. Rehearse the conversion in a private temporary
-home without scheduling. Compare distinct facts and allocation identities,
-including runs, sessions, rentals, attempts, cohorts and transfers. Deduplicate
-inherited facts and retain original policy definitions in recovery snapshots.
-Never infer exclusive ownership from a quiet WAL or heartbeat.
-
-Operational conversion requires stopping identified local scheduling clients,
-updating every relevant environment including Manabot, and retiring old active
-filenames to private recovery storage. Workers and guardians continue. Use
-merged code for the final schema, verify the one operational database through
-CLI and library reads across experiments, and never rent as part of validation.
-Do not complete the Task on merge alone.
-
-Before QA, read the PR's CI (`gh pr checks N`, `gh run view RUN --log-failed`).
-An `unmerged or unproven migrations` failure in a fixture that upgrades a
-non-empty home means it patches `_merged` too late: patch it before the first upgrade.
-A `launcher.sqlite is not initialized` failure can mean a fixture sets its own
-`ETUDE_HOME` or calls `client._open(path)` without `upgrade(path,
-development=True)`. Conftest initializes only its autouse home. `etude smoke`
-initializes its own folder.
-
-When a pinned `Counts(database=N)` moves, compare statements with main. Use a
-temporary trace in `tests/launch/counting.py` to record normalized statements
-in a file named by an environment variable, then remove the trace. Fenced
-writes add `BEGIN IMMEDIATE`, `PRAGMA user_version` and `COMMIT`.
+Check continuations with `etude continue --run ADDRESS --until updates=N`; the
+parent must have logged a metric row on that clock.
 
 ## Etude: the Postgres server
 
@@ -500,11 +388,10 @@ time. join takes about 2 s to its first heartbeat: wait for its `server:` line b
 a SIGKILL that should leave a stale row (stale shows after 120 s). Age a row past
 the 14-day cutoff with `update machines set seen_at = now() - interval '15 days'`. zsh does not word-split a `$PSQL` variable: put
 `exec $BIN/psql -h /tmp/SHORT -U etude postgres "$@"` in a small `psql.sh`. For a declared
-job with launcher budgets, install the `controller` extra, launch with
-`--pool local`, and drive it with `etude wait`.
+job with launcher budgets, use [a joined pool](#etude-a-joined-pool-on-this-mac).
 `examples/prototype.py` imports `coin_model`: copy `examples/coin_model.py` into the
 lab too. It is a plain `train(config)` file; append a `training_jobs()` before
-`etude launch`, and run `etude controller upgrade --development` first. Launched jobs
+`etude launch`. Launched jobs
 do not inherit a lab pause variable such as `QA_PAUSE`; local `etude train` does.
 `etude train FILE --resume --until updates=N` adds a new attempt to the same run UID,
 which is how to watch Overview pace and **Ends about** across a resume. Local CLI runs
@@ -570,6 +457,48 @@ every five seconds to watch live refresh. After clicking **Refresh report**, wai
 for the navigation before reading text. Stop the server's Python child too: killing
 the `uv run` wrapper can leave it serving. Stop Postgres with `pg_ctl -m fast stop`.
 
+## Etude: the hosted control plane (operator API and provisioner)
+
+Run both processes from wrapper scripts that start with `env -i` so the
+isolation is real: Web gets only `PATH`, `HOME`, `ETUDE_HOME` (bundled
+Postgres) and `ETUDE_SERVER_ENCRYPTION_KEY`; the provisioner adds
+`ETUDE_SERVER_URL` and `ETUDE_SECRETS_DIR=LAB/secrets` (mode 700). Fill secret
+files with `doppler secrets get NAME --plain -p PROJECT -c prd > secrets/NAME`
+under `umask 077`: `RUNPOD_API_KEY` (etude) plus `R2_ACCOUNT_ID`,
+`R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` and `R2_API_TOKEN` (manabot). Start
+with the folder empty to see the missing-secret wait, then add files while
+`etude server provisioner --poll-seconds 5` runs: the next pass uses them.
+Web takes 5–10 s to listen. `ps eww -p $(lsof -tiTCP:PORT -sTCP:LISTEN)`
+lists Web's environment names.
+
+There is no operator CLI yet. Drive the API with a small `op.py` that calls
+`etude.push.operator_request(ServerSigner.configured(), METHOD, PATH, body=...)`
+and prints `EtudeError`; build quote and launch bodies from
+`etude.spec.Job(command=..., repo=".", revision=resolve(".", "HEAD"),
+experiment=..., name=..., max_usd=..., max_hours=...)` and
+`etude.launch.source.source_archive`. A command job that `cat`s a committed
+file and copies it to `$ETUDE_OUT` proves the staged archive reached the pod.
+On RunPod's `cpu3c` ($0.06/hour) a `max_usd` of 0.01 never covers the
+rental (the run waits, explained); 0.03 runs. Five runs cost about $0.003.
+
+Rentals join Etude Server over HTTPS, so a provisioner whose
+`ETUDE_SERVER_URL` is loopback rents nothing: `availability`, `launch --quote`
+and queued runs all name the provisioner's origin as the reason, and RunPod
+`/v2/pods` stays `[]`. A live rental needs a public HTTPS origin for Web; this
+Mac has none without opening a public tunnel, which needs its own approval. Click **Cancel** and **Terminate** with Playwright
+(`page.get_by_role("button", name=...)`, then read the 303 target). For the
+revoked-owner check, stop the provisioner, launch with a second owner's key,
+`etude server key revoke KID`, then `--once`: no session is claimed and no pod
+exists. Read rows with the bundled server's `psql -h ETUDE_HOME/postgres -U
+postgres postgres`; refused sessions never get `ended_at`, so wait on
+`ended_at IS NULL AND refused_at IS NULL`. Compare `pg_dump --data-only`
+against the secret files in-process without printing them; `R2_ACCOUNT_ID`
+appears in R2 endpoint hostnames. Purge the storage prefix and delete the
+secret files afterwards.
+
+Run full `uv run mypy`, not targeted runs: it caught `etude run --gpu` passing
+five arguments to a six-argument `RentalProvider.machines`.
+
 ## Etude: a live RunPod check, when a Task authorizes spend
 
 Clone the checkout into `scratch/qa/repo` (commit first; a clone misses
@@ -581,7 +510,7 @@ budget from the getting-started guide and commit it in the clone. Drive `repo/.v
 R2_ACCESS_KEY_ID --only-secrets R2_SECRET_ACCESS_KEY --only-secrets R2_API_TOKEN --`.
 
 ```sh
-etude controller upgrade --development     # a branch build refuses without it
+# needs Etude Server and its provisioner holding these credentials (see above)
 etude storage add r2 --bucket manabot --prefix launch/etude-r2-smoke-DATE-TASK --provider r2
 etude provider set runpod --kind runpod --storage r2
 etude ondemand add demo-cpu --provider runpod --vcpus 2 --memory-gb 4 --max 1 --max-usd-per-hour 0.20
@@ -614,7 +543,7 @@ eval budget must cover the quoted GPU time. Raise `games` when you need the
 eval to add matches.
 RunPod's catalog can say `rentable now` while every create is refused with 400.
 To find stock, add one throwaway on-demand per GPU (`--gpu "NVIDIA GeForce RTX 4090"`,
-`"NVIDIA RTX A5000"`, `"NVIDIA L4"`, …) and run `etude availability NAME --timeout 30`;
+`"NVIDIA RTX A5000"`, `"NVIDIA L4"`, …) and run `etude availability NAME`;
 only `rentable now` under its ceiling is worth a create. A queued run needs a loop: drive
 `etude wait` from a Python subprocess driver that samples `etude status` and sends SIGINT
 (exit 130), since `wait` keeps waiting while creates are refused. A cancelled eval run reads
@@ -643,25 +572,23 @@ $0.0052; one seed alone needs $0.0156 and is refused). Commit each variant in th
 `etude rent cpu3 --hours 0.3 --max-usd 0.02` gives a manual machine whose free slots a
 launch fills; `etude terminate MACHINE` ends it. If displayed spend drops at
 completion, compare the last estimate with `etude.launch.client.status(RUN).usd`
-after settlement. The machine total includes idle time. Open the lab
-`launcher.sqlite` without `?mode=ro`: read-only opens of its WAL file fail.
+after settlement. The machine total includes idle time.
 
 ## Etude: Colab without spending
 
-Quotes, availability and `queue` cost nothing; only a server loop or `wait` assigns a VM.
-Use the RunPod Doppler wrapper and lab `ETUDE_HOME`, install `etude-sdk[controller]`,
+Quotes and availability do not assign a VM. A plain `launch` queues work the
+provisioner may place immediately, so use only `--quote` in this check.
+Use the RunPod Doppler wrapper and lab `ETUDE_HOME`, install `etude-sdk[server]`,
 and copy `~/.etude/colab-token.json` into the lab home with `umask 077`. Delete the copy afterwards.
 
 ```sh
 etude provider set colab --kind colab --storage r2          # $0/CU; add --usd-per-unit 0.10 for a priced account
 etude ondemand add colab-l4 --provider colab --gpu L4 --max 1 --max-usd-per-hour 0.30
-etude availability colab-l4 --timeout 30                    # CU balance and other sessions' active assignments
+etude availability colab-l4                                 # latest cached offer
 etude launch experiment.py --rent colab-l4 --quote
-etude queue experiment.py --rent colab-l4 && etude cancel experiment/coin@0
 ```
 
 The account carries other sessions' assignments: never unassign what you did not create.
-After a cancel, the next launch with that experiment label reads `failed`. Use `--experiment NAME` to get a fresh one.
 
 ## Etude: a live Lium check, when a Task authorizes spend
 
@@ -693,7 +620,7 @@ its machine retries on a fresh rental: set `etude ondemand max NAME 0` and
 Rent from the repo clone (as for RunPod), never from a `/tmp` lab whose
 `etude-sdk` source is an editable path on this Mac: the remote job's `uv`
 cannot resolve that path and the run fails after the machine boots. Install
-`etude-sdk[controller]` in the lab for S3 access.
+`etude-sdk[server]` in the lab for S3 access.
 AWS keys come from the SSO role, Lambda keys from Doppler:
 
 ```sh
@@ -702,7 +629,7 @@ doppler run -p etude -c prd --only-secrets LAMBDA_API_KEY --only-secrets LAMBDA_
 etude storage add west --bucket etudefantasia --prefix manabot/etude-launch/qa-TASK --provider s3 --region us-west-2
 etude provider set aws --kind ec2 --storage west
 etude ondemand add t4 --provider aws --gpu T4 --max 1 --max-usd-per-hour 0.70
-etude availability t4 --timeout 60        # g4dn.xlarge ... $0.5438/hour
+etude availability t4                     # g4dn.xlarge ... $0.5438/hour
 ```
 
 `availability` reads are free; probe spot, quota (`--data-center us-east-1`
@@ -722,5 +649,4 @@ updates, then `aws ec2 terminate-instances` on the instance tagged with its
 session. A standard-price loss reads `2 of 3 attempts used`; a spot loss keeps
 `1 of 3`. The attempt is recorded lost only after the old volume is gone
 (about six minutes). `etude fetch RUN NAME DIR` takes the directory positionally;
-the fetched file should list both attempt ids. `status` prints `last loop: never`
-under `etude wait`: only `etude controller run` writes that heartbeat.
+the fetched file should list both attempt ids.

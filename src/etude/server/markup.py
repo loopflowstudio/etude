@@ -4,6 +4,15 @@ from datetime import datetime
 from html import escape
 
 
+def control_form(action: str, label: str, *, subject: str) -> str:
+    target = escape(action)
+    return (
+        f'<form class="control" method="post" action="{target}">'
+        f'<button id="{target}" type="submit" aria-label="{escape(f"{label} {subject}")}">'
+        f"{escape(label)}</button></form>"
+    )
+
+
 def table(columns: tuple[str, ...], rows: list[str]) -> str:
     headers = "".join(f"<th>{escape(column)}</th>" for column in columns)
     return (

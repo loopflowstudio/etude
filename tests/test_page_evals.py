@@ -36,9 +36,10 @@ from etude.eval.records import (
 from etude.eval.result import Result, Row
 from etude.eval.tournament import evaluating
 from etude.experiment import observe
-from etude.page import Absent, Drawn, OutsideTournaments, Page, PanelSelection, build
+from etude.page import Absent, Drawn, OutsideTournaments, Page, PanelSelection
 from etude.reconciler.advance import advance
 from etude.reconciler.experiment import read_experiment
+from etude.reconciler.report import build_report_page
 from etude.records import ArtifactRef, Clock, Continuation, SourceKey
 from etude.report import Matches, Report, Score, Scorecard
 from etude.run import declare
@@ -137,7 +138,7 @@ def test_report_explains_recorded_team_scores_it_cannot_draw(
         play=play_teams,
         directory=runs,
     )
-    page = build(runs, file)
+    page = build_report_page(DirectoryStorage(runs), read_experiment(file))
     assert page.cells == ()
     assert (
         "Team results for teams.won are recorded, but report charts only draw individual players. "
@@ -188,7 +189,8 @@ def lab(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Path, Path]]
 
 @pytest.fixture(scope="module")
 def page(lab: tuple[Path, Path]) -> Page:
-    return build(*lab)
+    runs, file = lab
+    return build_report_page(DirectoryStorage(runs), read_experiment(file))
 
 
 def run_name(page: Page, key: str | None) -> str | None:
@@ -325,7 +327,7 @@ def eval_jobs(state):
     return EvalJob(tournament=standing, play=play, checkpoints=state.checkpoints)
 """
     file = experiment_file(tmp_path, "standing", report + jobs)
-    page = build(runs, file)
+    page = build_report_page(DirectoryStorage(runs), read_experiment(file))
     assert not page.cells and not page.points
     assert [note for note in page.notes if note.startswith("A Curve panel")] == [
         "A Curve panel names seatings 'typo-0', 'typo-1' and 3 more, which no tournament declares.",
@@ -337,7 +339,7 @@ def eval_jobs(state):
     )
 
     file.write_text(report)
-    archived = build(runs, file)
+    archived = build_report_page(DirectoryStorage(runs), read_experiment(file))
     assert [note for note in archived.notes if note.startswith("A Curve panel")] == [
         "A Curve panel names seatings 'vs-0', 'vs-1' and 314 more, which no tournament declares.",
         "A Curve panel names seatings 'vs-0', 'typo-0' and 4 more, which no tournament declares.",
@@ -346,7 +348,7 @@ def eval_jobs(state):
     ]
 
 
-def test_a_watched_page_reads_each_bucket_file_once_per_computer(
+def test_report_projection_reads_each_bucket_file_once_per_computer(
     lab: tuple[Path, Path], page: Page
 ) -> None:
     runs, file = lab
@@ -354,12 +356,11 @@ def test_a_watched_page_reads_each_bucket_file_once_per_computer(
     local = DirectoryStorage(runs)
     for key in local.keys(""):
         S3Storage(client.bucket).put(key, local.get(key))
-    # `etude report --watch` builds the page every few seconds, eval_jobs(state) included.
-    first = build(S3Storage(client.bucket), file)
+    first = build_report_page(S3Storage(client.bucket), read_experiment(file))
     assert first.cells == page.cells and first.coverage == page.coverage
     read_once = client.bytes
     for _ in range(3):
-        assert build(S3Storage(client.bucket), file) == first
+        assert build_report_page(S3Storage(client.bucket), read_experiment(file)) == first
     assert client.bytes == read_once
 
 
@@ -371,7 +372,7 @@ def test_a_report_reads_no_checkpoint_bytes(lab: tuple[Path, Path], page: Page) 
     for key in local.keys(""):
         S3Storage(client.bucket).put(key, local.get(key))
     assert stored
-    assert build(S3Storage(client.bucket), file).cells == page.cells
+    assert build_report_page(S3Storage(client.bucket), read_experiment(file)).cells == page.cells
     assert client.read and not [key for key in client.read if checkpoint_file(key)]
 
 
@@ -418,7 +419,7 @@ def test_a_page_offers_each_commit_its_matches_were_played_at(
         run.finish(timeout=30)
         monkeypatch.setenv("ETUDE_COMMIT", commit)
         advance(read_experiment(file), source=DirectoryStorage(runs), directory=runs)
-    page = build(runs, file)
+    page = build_report_page(DirectoryStorage(runs), read_experiment(file))
     assert [(each.commit, each.matches) for each in page.commits] == [("a" * 40, 2), ("b" * 40, 1)]
     weak = player(page, "weak")
     played = {
@@ -543,7 +544,7 @@ def test_mixed_execution_fills_requested_games_and_replays_count_once(
         == 0
     )
 
-    page = build(runs, file)
+    page = build_report_page(DirectoryStorage(runs), read_experiment(file))
     assert len(page.players) == 2
     selected = selection(page, "mixed")
     subject = next(i for i, p in enumerate(page.players) if p.name == "u100.pt")
@@ -626,7 +627,7 @@ def test_an_evaluation_only_experiment_draws_checkpoints_where_their_seats_say(
 ) -> None:
     runs, file = evaluation_only
     monkeypatch.setenv("ETUDE_HOME", str(runs.parent / "home"))
-    page = build(runs, file)
+    page = build_report_page(DirectoryStorage(runs), read_experiment(file))
     assert page.training.runs == ()
     outside_tournaments = page.selections.index(OutsideTournaments())
     assert not page.drawn[outside_tournaments].seated
@@ -699,7 +700,7 @@ def test_commit_views_keep_each_environment_of_a_match(
                 run=f"{commit[0]}-{name}",
                 directory=runs,
             )
-    page = build(runs, file)
+    page = build_report_page(DirectoryStorage(runs), read_experiment(file))
     # A commit view counts the match once in each environment, just like the latest view.
     assert [(each.commit, each.matches) for each in page.commits] == [
         ("a" * 40, 2),
@@ -717,12 +718,12 @@ def test_an_evaluation_only_page_reads_each_bucket_object_once(
     local = DirectoryStorage(runs)
     for key in local.keys(""):
         S3Storage(client.bucket).put(key, local.get(key))
-    first = build(S3Storage(client.bucket), file)
+    first = build_report_page(S3Storage(client.bucket), read_experiment(file))
     assert first.training.runs == () and first.cells
     sizes = {key: len(local.get(key)) for key in local.keys("")}
     assert all(read <= sizes[key] for key, read in client.read.items())
     read_once = client.bytes
-    assert build(S3Storage(client.bucket), file) == first
+    assert build_report_page(S3Storage(client.bucket), read_experiment(file)) == first
     assert client.bytes == read_once
 
 
@@ -745,7 +746,7 @@ def test_checkpoints_of_two_named_lines_at_the_same_positions_are_two_lines(
         run="plain",
         directory=runs,
     )
-    page = build(runs, file)
+    page = build_report_page(DirectoryStorage(runs), read_experiment(file))
     placed = sorted((each.line, each.name, each.at["updates"]) for each in page.players)
     assert placed == [
         ("seed-1", "u0", 0),
@@ -797,7 +798,7 @@ def test_a_tracked_checkpoint_is_placed_by_its_seat_first_and_its_training_recor
         run="plain",
         directory=runs,
     )
-    page = build(runs, file)
+    page = build_report_page(DirectoryStorage(runs), read_experiment(file))
     placed = {
         each.name: (run_name(page, each.run), authored(each.at))
         for each in page.players
@@ -835,7 +836,7 @@ def test_a_failure_outside_a_tournament_is_kept_until_its_environment_plays_it(
         run="done-in-other",
         directory=runs,
     )
-    page = build(runs, file)
+    page = build_report_page(DirectoryStorage(runs), read_experiment(file))
     (failure,) = page.failures
     assert failure.tournament is None
     assert [page.players[i].name for i in failure.players] == ["u0", "heuristic"]
@@ -880,7 +881,7 @@ def test_a_continued_run_is_one_line_with_the_run_it_continues(
         run="plain",
         directory=runs,
     )
-    page = build(runs, file)
+    page = build_report_page(DirectoryStorage(runs), read_experiment(file))
     lines = {(run_name(page, each.run), each.line, each.at["updates"]) for each in page.players}
     assert lines == {("a", "a", 100), ("b", "a", 600)}
     # The continuation shares its parent's learner line.
@@ -903,11 +904,14 @@ def test_a_running_eval_runs_results_show_and_are_marked_partial(
         directory=runs,
     )  # fmt: skip
     root = runs / "lab/killed"
-    assert not any("Partial results" in note for note in build(DirectoryStorage(runs), file).notes)
+    assert not any(
+        "Partial results" in note
+        for note in build_report_page(DirectoryStorage(runs), read_experiment(file)).notes
+    )
     declare(experiment="lab", run="killed", kind="evaluation", clocks=(),
             directory=runs, resume=True, assigned=False)  # fmt: skip
     assert not (root / "outcome.json").exists()
-    built = build(DirectoryStorage(runs), file)
+    built = build_report_page(DirectoryStorage(runs), read_experiment(file))
     assert any("Partial results" in note and "killed" in note for note in built.notes)
     assert built.latest_result_ms is not None
 
@@ -935,7 +939,7 @@ def report():
     ))
 """,
     )
-    page = build(runs, file)
+    page = build_report_page(DirectoryStorage(runs), read_experiment(file))
     ladder = selection(page, "ladder")
     unions = [i for i, s in enumerate(page.selections) if isinstance(s, tuple)]
     assert len(unions) == 2
@@ -1021,7 +1025,7 @@ def test_a_page_reads_metrics_from_training_jobs_once_and_no_eval_blob(
     assert metrics and all(_attempt(key) for key in metrics)
 
     storage.read.clear()
-    page = build(storage, file)
+    page = build_report_page(storage, read_experiment(file))
     assert "loss" in page.training.metrics and page.cells
     assert not [key for key in storage.read if key.endswith(EVAL_BLOCK_PACK)]
     # The training reader takes an eval run's declaration and state, nothing more;
@@ -1094,11 +1098,11 @@ def test_a_report_draws_what_eval_runs_recorded_after_the_file_changes(
         read_experiment(file), source=DirectoryStorage(runs), directory=runs
     ).tournaments
     assert first.played == 2
-    drawn = build(runs, file)
+    drawn = build_report_page(DirectoryStorage(runs), read_experiment(file))
 
     file.write_text(REVISED.replace("SOURCE", "'v2'"))
     storage = MeasuredStorage(DirectoryStorage(runs))
-    page = build(storage, file)
+    page = build_report_page(storage, read_experiment(file))
     # Exactly what the held runs recorded, with a note rather than a refusal.
     assert page.cells == drawn.cells and page.points == drawn.points
     assert [note for note in page.notes if "ladder" in note] == [
@@ -1108,7 +1112,8 @@ def test_a_report_draws_what_eval_runs_recorded_after_the_file_changes(
     # Both completed matches share one block index. Their tables stay cached.
     assert sum(key.endswith("/block.json") for key in storage.got) == 1
     assert not any(key.endswith(".parquet") for key in storage.got)
-    assert (storage.listings, storage.requests) == (1, 9)
+    # Declaration capture reads five local metadata files before projection.
+    assert (storage.listings, storage.requests) == (1, 14)
     # Scheduling new games still needs the definition to agree.
     with pytest.raises(EtudeError, match="tournament_conflict"):
         advance(read_experiment(file), source=DirectoryStorage(runs), directory=runs)
@@ -1163,7 +1168,7 @@ def test_a_seating_pools_every_tournament_and_setup_that_played_it(
     ).tournaments
     # The CUDA ladder reuses the match the CPU one played for 100: one match, one setup apart.
     assert {each.tournament: each.played for each in passes} == {"cpu": 1, "cuda": 1}
-    page = build(runs, file)
+    page = build_report_page(DirectoryStorage(runs), read_experiment(file))
     assert len(page.environments) == 1
     assert not [note for note in page.notes if "also played in" in note]
     weak = player(page, "weak")
@@ -1221,7 +1226,7 @@ def test_fixed_pairs_are_drawn_once_where_their_first_seat_stood(
         play=play,
         directory=runs,
     )
-    page = build(runs, file)
+    page = build_report_page(DirectoryStorage(runs), read_experiment(file))
     (pairs,) = [i for i, each in enumerate(page.selections) if isinstance(each, tuple)]
     assert page.drawn[pairs].seated
     # One point per pair, at the first seat's checkpoint and line: none for the second seat.
@@ -1249,7 +1254,7 @@ def report():
                   evals=(Curve(score=rate), Curve(), Curve(score=rate)))
 """,
     )
-    page = build(runs, file)
+    page = build_report_page(DirectoryStorage(runs), read_experiment(file))
     assert [s.per for s in page.scores] == [None, "won"]
     assert any(0 < c.value < 1 for c in page.cells if c.score == 0)
     rates = [c.value for c in page.cells if c.score == 1]
@@ -1271,7 +1276,7 @@ def report():
     return Report(score=Score(table="plays", value="won"), evals=(Curve(score=rate), Curve()))
 """,
     )
-    page = build(runs, file)
+    page = build_report_page(DirectoryStorage(runs), read_experiment(file))
     assert [s.range for s in page.scores] == [None, (0.0, 1.0)]
     assert '"range": [0.0, 1.0]' in json.dumps(page.model_dump(mode="json"))
     with pytest.raises(ValueError, match="low to high"):
@@ -1407,7 +1412,7 @@ def report():
         return traced
 
     monkeypatch.setattr(reports, "_score_evals", trace(reports._score_evals))
-    page = build(runs, file)
+    page = build_report_page(DirectoryStorage(runs), read_experiment(file))
     assert "<fork>" not in reports.render(page)
     assert sum("r join selected using (run, match)" in q for q in query_log) == 1
     assert Absent(table="tactics", column="nulls") not in page.absent
@@ -1466,8 +1471,6 @@ def report():
             item: (policy.columns["solved"][i], policy.columns["trials"][i])
             for item, i in item_rows.items()
         } == {"<fork>": (1, 3), "guard": (1, 1), "pin": (None, 50)}
-    (indexed,) = reports.index(runs, {file: page}).entries
-    assert indexed.page is not None and not indexed.page.scorecards.matches
 
 
 def test_scorecard_keeps_scenarios_without_a_scored_value(
@@ -1503,7 +1506,7 @@ def report():
         with pytest.raises(EtudeError, match="match_failed"):
             active.fail(failed, ValueError("unable to load position"))
 
-    page = build(runs, file)
+    page = build_report_page(DirectoryStorage(runs), read_experiment(file))
     cards = page.scorecards
     (view,) = cards.views
     assert {
@@ -1549,7 +1552,7 @@ def report():
         row: Row = {"seat": 0, "item": "fork", "category": "attack", "solved": 1}
         active.store(match, {"tactics": [row]})
 
-    page = build(runs, file)
+    page = build_report_page(DirectoryStorage(runs), read_experiment(file))
     assert {card.panel for card in page.scorecards.views} == ({0} if declare else set())
     assert Absent(table="tactic", column="solved") in page.absent
 
@@ -1589,7 +1592,7 @@ def report():
         ) as active:  # fmt: skip
             (match,) = active.matches
             active.store(match, {"tactics": [{"item": version, "solved": value, "trials": 4}]})
-    page = build(runs, file)
+    page = build_report_page(DirectoryStorage(runs), read_experiment(file))
     cards = page.scorecards
     assert len(cards.matches) == 3
     assert {item.name for items in cards.items.values() for item in items} == {
@@ -1614,12 +1617,6 @@ def report():
     }
     assert any("1 value was also played in first" in note for note in page.notes)
     assert page.headline() == "tactics.solved 0.75"
-    (entry,) = reports.index(runs, {file: page}).entries
-    assert entry.page is not None and not entry.page.scorecards.matches
-    (cell,) = entry.page.cells
-    (headline,) = entry.headlines
-    assert headline.subjects == frozenset({cell.subject}) and headline.score == cell.score
-    assert cell.value == 0.75
 
 
 def test_one_unplaced_opponent_keeps_the_paired_comparisons(tmp_path: Path) -> None:
@@ -1630,7 +1627,7 @@ def test_one_unplaced_opponent_keeps_the_paired_comparisons(tmp_path: Path) -> N
     ) as active:  # fmt: skip
         (match,) = active.matches
         active.store(match, {"games": [{"seat": 0, "won": 1}, {"seat": 1, "won": 0}]})
-    page = build(tmp_path / "runs", file)
+    page = build_report_page(DirectoryStorage(tmp_path / "runs"), read_experiment(file))
     (cell,) = page.cells
     assert not cell.fixed and cell.opponent is not None
     assert (page.players[cell.subject].name, page.players[cell.opponent].name, cell.value) == (
@@ -1653,7 +1650,7 @@ def test_opponents_are_named_as_anchors_only_after_they_meet(tmp_path: Path) -> 
         run="opponents",
         directory=runs,
     )
-    page = build(runs, file)
+    page = build_report_page(DirectoryStorage(runs), read_experiment(file))
     assert not any("Drawn as anchors" in n for n in page.notes)
     assert {page.players[c.subject].name for c in page.cells} == {"u100"}
     assert {page.players[c.opponent].name for c in page.cells if c.opponent is not None} == {
@@ -1669,7 +1666,7 @@ def test_opponents_are_named_as_anchors_only_after_they_meet(tmp_path: Path) -> 
         run="anchors",
         directory=runs,
     )
-    page = build(runs, file)
+    page = build_report_page(DirectoryStorage(runs), read_experiment(file))
     (note,) = [n for n in page.notes if "Drawn as anchors" in n]
     assert "weak" in note and "strong" in note
 
@@ -1687,7 +1684,7 @@ def test_environment_note_counts_only_the_overlapping_checkpoint_score(tmp_path:
             run=name,
             directory=runs,
         )
-    page = build(runs, file)
+    page = build_report_page(DirectoryStorage(runs), read_experiment(file))
     assert not any("also played in" in n for n in page.notes)
 
     play_matches(
@@ -1698,7 +1695,7 @@ def test_environment_note_counts_only_the_overlapping_checkpoint_score(tmp_path:
         run="overlap",
         directory=runs,
     )
-    page = build(runs, file)
+    page = build_report_page(DirectoryStorage(runs), read_experiment(file))
     (note,) = [n for n in page.notes if "also played in" in n]
     assert note.startswith("1 value was also played in first")
     assert {
@@ -1719,7 +1716,7 @@ def test_curve_names_an_outside_checkpoint_only_when_it_draws_its_score(tmp_path
         run="vs-baseline",
         directory=runs,
     )
-    page = build(runs, file)
+    page = build_report_page(DirectoryStorage(runs), read_experiment(file))
     assert not any("Drawn as anchors" in n for n in page.notes)
     assert not any(c.subject == c.opponent for c in page.cells)
 
@@ -1731,7 +1728,11 @@ def test_curve_names_an_outside_checkpoint_only_when_it_draws_its_score(tmp_path
         run="vs-heuristic",
         directory=runs,
     )
-    (note,) = [n for n in build(runs, file).notes if "Drawn as anchors" in n]
+    (note,) = [
+        n
+        for n in build_report_page(DirectoryStorage(runs), read_experiment(file)).notes
+        if "Drawn as anchors" in n
+    ]
     assert note.endswith(": baseline.")
 
 
@@ -1767,7 +1768,11 @@ def test_environment_notes_count_selectable_placed_pairs(
             run=name,
             directory=runs,
         )
-    notes = [n for n in build(runs, file).notes if "also played in" in n]
+    notes = [
+        n
+        for n in build_report_page(DirectoryStorage(runs), read_experiment(file)).notes
+        if "also played in" in n
+    ]
     assert [n.split(" also played in")[0] for n in notes] == (
         [f"{count} values were"] if count else []
     )
@@ -1809,7 +1814,7 @@ def report():
             if comparison.subject == (subject.key,) and comparison.opponent is None
         ]
 
-    page = build(runs, file)
+    page = build_report_page(DirectoryStorage(runs), read_experiment(file))
     (panel,) = page.panel_selections
     (point,) = [p for p in page.points if p.selection == panel.selection]
     (cell,) = [
@@ -1869,7 +1874,7 @@ def report():
             run=f"outside-{name}",
             directory=runs,
         )
-    page = build(runs, file)
+    page = build_report_page(DirectoryStorage(runs), read_experiment(file))
     (note,) = [n for n in page.notes if "also played in" in n]
     # Both the union and the reversed seating have an older result.
     assert note.startswith("2 values were also played in first;")
@@ -1964,7 +1969,7 @@ def report():
             directory=runs,
         )
 
-    page = build(runs, file)
+    page = build_report_page(DirectoryStorage(runs), read_experiment(file))
     sel = page.panel_selections[0].selection
     assert sel is not None
     by_updates = {int(p.at["updates"]): p for p in page.points if p.selection == sel}
@@ -1988,7 +1993,7 @@ def report():
             lines=state.lines,
             directory=runs,
         )
-    page_failed = build(runs, file)
+    page_failed = build_report_page(DirectoryStorage(runs), read_experiment(file))
     sel_failed = page_failed.panel_selections[0].selection
     assert sel_failed is not None
     by_updates_failed = {
@@ -2099,7 +2104,7 @@ def report():
             directory=runs,
         )
 
-    page = build(runs, file)
+    page = build_report_page(DirectoryStorage(runs), read_experiment(file))
     sel = page.panel_selections[0].selection
     assert sel is not None
     scored = [p for p in page.points if p.selection == sel and p.value is not None]

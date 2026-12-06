@@ -46,7 +46,7 @@ const TRAINED = T.runs.length > 0;
 const ownClock = c => !BUILT_IN.includes(c);
 const clockNames = [...new Set([...T.clocks.map(c => c.name).filter(ownClock), ...M.atClocks.filter(ownClock), ...BUILT_IN.filter(c => TRAINED || !M.atClocks.length || M.atClocks.includes(c))])];
 const firstClock = clockNames.includes(R.clock) ? R.clock : clockNames[0];
-const defaults = {hide: "", filter: "{}", eclock: firstClock, pclock: firstClock, mlclock: firstClock, opp: "first", score: "0", sel: choices[0]?.[0] ?? "", lines: "on", mjob: "", mkey: "", xline: "", smooth: "on", fpath: "", fscale: "share", live: "1", commit: ""};
+const defaults = {hide: "", filter: "{}", eclock: firstClock, pclock: firstClock, mlclock: firstClock, opp: "first", score: "0", sel: choices[0]?.[0] ?? "", lines: "on", mjob: "", mkey: "", xline: "", smooth: "on", fpath: "", fscale: "share", commit: ""};
 const keys = D.run_charts ? ["mlclock", "pclock", "smooth", "fpath", "fscale"] : Object.keys(defaults);
 const params = new URLSearchParams(location.hash.slice(1));
 const S = {...defaults, ...Object.fromEntries(keys.filter(k => params.has(k)).map(k => [k, params.get(k)])), commit: COMMIT};
@@ -306,11 +306,6 @@ function renderReport(hidden, vis) {
   if (D.environments.length > 1) kv("Environments", D.environments.map(e => e.name + (Object.keys(e.config).length ? " " + JSON.stringify(e.config) : "")).join(", "));
   if (D.latest_result_ms != null) kv("Latest result", `${when(D.latest_result_ms)} (${ago(D.latest_result_ms, D.generated_ms)} this page)`);
   kv("Read", `${when(D.generated_ms)} from ${D.source}`);
-  if (D.refresh) {
-    const l = node("label", "chip"), box = node("input"); box.type = "checkbox"; box.checked = S.live === "1";
-    box.onchange = () => { S.live = box.checked ? "1" : "0"; writeHash(); };
-    l.append(box, `Reload every ${D.refresh} s`); ctx.appendChild(l);
-  }
 
   // ---- global: job selection (at least one stays on) and filters
   const jobsHost = document.getElementById("jobs"); jobsHost.replaceChildren();
@@ -348,7 +343,7 @@ function renderReport(hidden, vis) {
   const keyName = k => `${M.alignClock || "checkpoint"} ${num(k)}`;
   const finalKey = j => j.line == null && j.runs.every(r => T.runs.find(x => runKey(x) === r)?.state === "finished") ? (marks.get(j.members[0]?.key) || []).at(-1)?.align ?? null : null;
   const unselected = panel => { const m = panel.matches || {}; return node("div", "na", `No eval run holds the matches this panel names (${[m.tournament && "tournament " + m.tournament, m.seating && "seating " + m.seating, m.tag && "tag " + m.tag].filter(Boolean).join(", ")}).`); };
-  if (!D.selections.length) card(body, "No evaluations", "", "full").appendChild(node("div", "na", `${D.file} defines no eval_jobs(state) yet. Define one and run etude eval on the file; its matches appear here.`));
+  if (!D.selections.length) card(body, "No evaluations", "", "full").appendChild(node("div", "na", `No eval matches are recorded for ${D.experiment}. Declare eval_jobs(state) and run etude eval on the experiment file.`));
   else for (const [k, panel] of R.evals.entries()) {
     const number = panelScore(D, panel, section.score), E = {score: number, info: D.scores[number]};
     const ref = E.info?.reference, scoreName = nameOf(E.info);
@@ -604,7 +599,7 @@ function renderMetrics(vis) {
     }
     if (!TRAINED) { host.appendChild(node("div", "na", "No training runs")); document.getElementById(section + "-sub").textContent = ""; return; }
     control(ctl, "X axis", CLOCKS, clockKey); control(ctl, "Lines", [["on", "Smoothed"], ["off", "Raw"]], "smooth");
-    const clock = S[clockKey], opts = {xLabel: clock, band: true, sync: section};
+    const clock = S[clockKey], opts = {xLabel: clock, sync: section};
     if (checkpoint && panels.some(p => ["series", "pace", "elapsed"].includes(p.kind))) {
       opts.checkpoint = JSON.parse(checkpoint.dataset.lastCheckpoint)[clock];
       if (opts.checkpoint != null) {
@@ -795,7 +790,6 @@ for (const tab of tabs) io.observe(document.getElementById(tab.dataset.s));
 
 render();
 let pending; addEventListener("resize", () => { clearTimeout(pending); pending = setTimeout(render, 120); });
-if (D.refresh) setInterval(() => { if (S.live === "1" && !document.hidden) location.reload(); }, D.refresh * 1000);
 </script>
 </body>
 </html>

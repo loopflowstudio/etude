@@ -1,6 +1,4 @@
-// What a report page and the index share: formatting, tooltips, uPlot line charts, and
-// the model of an experiment's page data (`etude.page.Page`): its jobs over seeds and the
-// value of each checkpoint, so the index's headline is the report's own curve.
+// Charts and controls for experiment reports, run pages and server cards.
 "use strict";
 // Etude's clocks, in hours, on every training row and checkpoint (`BUILT_IN_CLOCKS`).
 const BUILT_IN = ["running_hours", "hours_since_start"];
@@ -109,7 +107,7 @@ function breakBeside(ys) {
 // never bridged. A skipped point is no point of the line (undefined, which uPlot joins over).
 // A point with a `gap` is marked along the bottom: ○ not yet played, × failed or some seeds
 // only, | not evaluated. `lo`/`hi` are a band, or whiskers on a line of five points or fewer.
-// o: {height, compact, xLabel, yFormat, xFormat, ref, refs: [{y, label}], range: [lo, hi], log, band, sync, dots, spark}.
+// o: {height, compact, xLabel, yFormat, xFormat, ref, refs: [{y, label}], range: [lo, hi], log, sync}.
 // Charts in one `sync` group share a cursor; dragging zooms, a double click zooms out.
 // A page redraw releases every plot. A card refresh releases only its own host.
 const charts = new Map();
@@ -133,7 +131,7 @@ function line(host, series, o = {}) {
     });
     // With anchor lines still to draw, the reasons sit above them as captions.
     const kind = o.refs?.length ? "na chart-withheld" : "na chart-empty";
-    for (const text of notes.length ? notes : [o.empty || "Nothing recorded for this selection"]) host.appendChild(node("div", kind, text));
+    for (const text of notes.length ? notes : ["Nothing recorded for this selection"]) host.appendChild(node("div", kind, text));
     if (!o.refs?.length) return;
   }
   const positions = new Set(series.flatMap(s => s.points.filter(p => p.x != null).map(p => p.x)));
@@ -149,13 +147,13 @@ function line(host, series, o = {}) {
   const muted = css("--muted"), grid = css("--grid"), ink2 = css("--ink-2");
   const data = [xs], spec = [{}], bands = [], whiskers = [];
   series.forEach((s, i) => {
-    const pts = s.points.filter(drawn), sparse = pts.length <= 5 && !o.spark;
+    const pts = s.points.filter(drawn), sparse = pts.length <= 5;
     const color = s.opacity != null && s.opacity < 1 ? alpha(s.color, s.opacity) : s.color;
     data.push(column(maps[i], p => p.y));
-    spec.push({label: s.label, stroke: color, width: s.width ?? (o.spark ? 1.5 : 2), dash: s.dotted ? [1, 4] : undefined, cap: s.dotted ? "round" : "butt",
+    spec.push({label: s.label, stroke: color, width: s.width ?? 2, dash: s.dotted ? [1, 4] : undefined, cap: s.dotted ? "round" : "butt",
       // A dense line marks only its isolated points, which have no segment to show them.
-      points: {show: true, size: sparse ? 7 : 5, fill: s.pointFill ?? color, stroke: color, filter: sparse || o.dots ? null : (u, k) => isolated(u.data[k])}});
-    const banded = o.band !== false && pts.some(p => p.lo != null);
+      points: {show: true, size: sparse ? 7 : 5, fill: s.pointFill ?? color, stroke: color, filter: sparse ? null : (u, k) => isolated(u.data[k])}});
+    const banded = pts.some(p => p.lo != null);
     if (banded && !sparse) {
       data.push(column(maps[i], p => p.hi ?? p.y), column(maps[i], p => p.lo ?? p.y));
       spec.push({stroke: "transparent", points: {show: false}}, {stroke: "transparent", points: {show: false}});
@@ -172,12 +170,12 @@ function line(host, series, o = {}) {
   const opts = {
     width, height, legend: {show: false}, bands, series: spec,
     scales: {x: xScale, y: o.log ? {distr: 3, log: 10} : o.range ? {range: () => o.range} : {}},
-    axes: o.spark ? [{show: false}, {show: false}] : [
+    axes: [
       {...axis, label: o.compact ? null : o.xLabel, labelSize: o.compact ? 0 : 18, values: (u, vs, a, space, incr) => tickLabels(vs, xf, incr), space: o.compact ? 50 : 70},
       // A log axis labels its powers of ten; the ticks between stay unlabelled.
       {...axis, values: (u, vs, a, space, incr) => o.log ? vs.map(v => Math.abs(Math.log10(v) % 1) < 1e-9 ? yf(v) : "") : tickLabels(vs, yf, incr), size: o.compact ? 40 : 52, space: o.compact ? 24 : 32},
     ],
-    cursor: o.spark ? {show: false} : {sync: o.sync ? {key: o.sync} : undefined, drag: {x: o.zoom !== false, y: false}, points: {size: 6}},
+    cursor: {sync: o.sync ? {key: o.sync} : undefined, drag: {x: o.zoom !== false, y: false}, points: {size: 6}},
     hooks: {
       draw: [u => {
         const c = u.ctx, base = u.bbox.top + u.bbox.height - toPx(6);
@@ -433,10 +431,10 @@ function model(D) {
   };
   const usesSelection = (D.panel_selections || []).some(p => p.control);
   // Offer the unplaced players checkpoints met, in name order.
-  function opponents(score, sel, allowed = null) {
+  function opponents(score, sel) {
     const cells = D.cells.filter(c => c.selection === sel && c.score === score && !c.fixed);
-    const seen = new Set(cells.filter(c => placed(c.subject) && (allowed == null || allowed.has(c.subject))).map(c => c.opponent));
-    if (!seen.size && allowed == null)
+    const seen = new Set(cells.filter(c => placed(c.subject)).map(c => c.opponent));
+    if (!seen.size)
       for (const c of cells) if (isAnchorCell(c)) seen.add(c.opponent);
     // Use the same name order as the served headline, independent of browser locale.
     const names = i => D.players[i].name.toLowerCase();
@@ -498,10 +496,10 @@ function model(D) {
   // Each checkpoint's value in the requested matches: as seated, for a selection of seatings;
   // else against the opponent given, an unplaced player's index or "" for all. Scientific variants are
   // selected by their results, never averaged together behind a curve.
-  const evalValue = (score, sel, split, opponent, allowed = null) => {
+  const evalValue = (score, sel, split, opponent) => {
     if (seated(sel)) return seatedValue(score, sel, split);
     const o = opponent === "" ? null : +opponent;
-    const lookup = i => allowed == null || allowed.has(i) ? cellOf(sel, score, i, o, false, split) : undefined;
+    const lookup = i => cellOf(sel, score, i, o, false, split);
     return m => {
       const subject = subjectAt(m, i => !!lookup(i));
       if (subject.gap) return {missing: true, gap: "none", at: subject.at, meta: subject.gap};
@@ -669,24 +667,6 @@ function scorecardRows(D, M, score, view, clock, visible) {
   return {ranked, columns};
 }
 
-function headline(D, M, panels) {
-  for (const {score, selection: sel, subjects} of panels) {
-    if (sel == null || subjects?.length === 0) continue;
-    const info = D.scores[score], seated = M.seated(sel);
-    const allowed = subjects == null ? null : new Set(subjects);
-    const opp = seated ? "" : (M.opponents(score, sel, allowed)[0] || [""])[0];
-    const clock = M.alignClock || "hours_since_start";
-    const value = M.evalValue(score, sel, {}, opp, allowed);
-    const heads = M.JOBS.map(j => {
-      const pts = M.jobPoints(j, clock, value);
-      const latest = M.evaluated(pts).at(-1) ?? null;
-      return {job: j, points: pts, latest, info, against: subjects != null ? null : seated ? "as seated" : opp === "" ? "all opponents" : D.players[+opp].name};
-    });
-    if (heads.some(h => h.latest)) return heads;
-  }
-  return M.JOBS.map(job => ({job, points: [], latest: null}));
-}
-
 // How far an experiment's evaluation has got, by checkpoint, and its failed matches. Without
 // training runs, the checkpoints are those placed by their seats, each evaluated once played.
 function progress(D, M) {
@@ -699,17 +679,6 @@ function progress(D, M) {
   return {checkpoints: D.training.checkpoints.length, evaluated: played.size, pending: pending.size, failed: D.failures.length};
 }
 const progressText = p => [`${p.evaluated} of ${p.checkpoints} evaluated`, ...(p.pending ? [`${p.pending} not yet played`] : []), ...(p.failed ? [`${p.failed} failed match${p.failed > 1 ? "es" : ""}`] : [])].join(", ");
-// Seconds the runs' attempts were active, from each start to its last row.
-const trained = D => D.training.runs.reduce((t, r) => t + r.writers.reduce((a, s) => a + Math.max(0, (s.last_row ?? s.started) - s.started), 0), 0);
-// The latest moment anything of the experiment was recorded, in epoch milliseconds.
-function latestActivity(D) {
-  const times = [D.latest_result_ms ?? 0];
-  for (const r of D.training.runs) for (const s of r.writers) times.push((r.started + (s.last_row ?? s.started)) * 1000);
-  const started = new Map(D.training.runs.map(r => [r.key ?? r.name, r.started]));
-  for (const m of D.training.checkpoints) times.push(((started.get(m.run) ?? 0) + m.elapsed) * 1000);
-  return Math.max(...times) || null;
-}
-
 const metricPanel = p => p.kind === "series" || p.kind === "counters";
 function metricLayout(D) {
   const panels = [...D.report.ml, ...D.report.perf];

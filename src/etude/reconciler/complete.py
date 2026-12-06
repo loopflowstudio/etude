@@ -1,4 +1,4 @@
-"""Drive one experiment from its declarations to delivered results and a report.
+"""Drive one experiment from its declarations to delivered results.
 
 The attached loop observes before admitting work. It uses the scheduler's
 retained evidence and owns cancellation only for runs it submitted.
@@ -13,30 +13,29 @@ import signal
 import subprocess
 import sys
 import time
-import webbrowser
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from types import FrameType
+from urllib.parse import quote as url_quote
 
 from typer import BadParameter
 
 from etude.deadline import limit_time, remaining
-from etude.errors import LauncherError, RetryRequested, explain, sanitize
-from etude.experiment import find_eval_groups
+from etude.errors import LauncherError, RetryRequested, display_path, explain, sanitize
+from etude.experiment_state import find_eval_groups
 from etude.launch import client
 from etude.launch.commands import ProviderKind
 from etude.launch.errors import SchemaAdvanced
 from etude.launch.listing import describe_status
 from etude.launch.logs import LogCursor
+from etude.launch.pacing import Pacer, pace_state
 from etude.launch.records import RunObservation, Standing
-from etude.launch.remote_controller import selected
 from etude.launch.rental import AutomaticRental
-from etude.launch.scheduler.loop import Pacer, pace_state
 from etude.launch.target import ConfiguredTarget
-from etude.page import Page, Pages, render, target, write
+from etude.push import configured_origin
 from etude.reconciler.advance import FailedTraining, Pass, advance
 from etude.reconciler.declarations import require_training_options
 from etude.reconciler.experiment import (
@@ -80,7 +79,6 @@ def complete(
     source: str | None,
     detach: bool,
     timeout: float | None,
-    open_: bool,
     retry_failed: bool,
     gpu: str | None,
     provider: ProviderKind | None,
@@ -106,11 +104,6 @@ def complete(
         raise BadParameter("--resume cannot be combined with --quote")
     if detach and not launched:
         raise BadParameter("--detach needs --gpu, --rent or --pool")
-    if gpu is not None and selected():
-        raise LauncherError(
-            "--gpu uses this computer's launcher; configure an on-demand on the server "
-            "and use --rent NAME"
-        )
     if source is None and gpu is not None:
         source = os.environ.get("ETUDE_STORAGE")
 
@@ -126,7 +119,6 @@ def complete(
         experiment=experiment,
         spot=spot,
         retry_failed=retry_failed,
-        open=open_,
         quote=quote,
     )
     reattach = run_command()
@@ -152,7 +144,6 @@ def complete(
                     given,
                     source,
                     experiment,
-                    open_,
                     retry_failed,
                     selection=selection,
                     reattach=reattach,
@@ -161,7 +152,7 @@ def complete(
             scoped = source is None or gpu is not None
             launch_target: ConfiguredTarget | AutomaticRental
             if gpu is None:
-                launch_target = ConfiguredTarget(pool=pool, rent=rent, refresh_quote=False)
+                launch_target = ConfiguredTarget(pool=pool, rent=rent)
                 storage = open_source(source, target=launch_target)
             else:
                 launch_target = AutomaticRental(
@@ -187,6 +178,9 @@ def complete(
                 )
                 remaining()
                 return int(bool(result.refused))
+            report_source = source
+            if report_source is None and not isinstance(storage, DirectoryStorage):
+                report_source = storage.uri("")
             return _follow(
                 definition,
                 given,
@@ -196,11 +190,11 @@ def complete(
                 target=launch_target,
                 retry_failed=retry_failed,
                 scoped=scoped,
+                report_source=report_source,
                 selection=selection,
                 reattach=reattach,
                 selected_reattach=selected_reattach,
                 detach=detach,
-                open_=open_,
             )
     except (TimeoutError, subprocess.TimeoutExpired) as error:
         if timeout is None:
@@ -236,7 +230,6 @@ def _complete_here(
     given: Sequence[str],
     source: str | None,
     experiment: str | None,
-    open_: bool,
     retry_failed: bool,
     *,
     selection: _TrainingSelection,
@@ -245,7 +238,6 @@ def _complete_here(
     trains = definition.training is not None or definition.train is not None
     storage = training_source(source) if trains else open_source(source)
     directory = storage.root if isinstance(storage, DirectoryStorage) else None
-    report = _Report(definition, storage, open_=open_)
     training = 0
     if trains:
         assert directory is not None
@@ -261,7 +253,6 @@ def _complete_here(
             directory=directory,
         )
         if training == _UNFINISHED:
-            report.show((), final=True)
             remaining()
             return training
     if definition.eval is not None:
@@ -278,7 +269,6 @@ def _complete_here(
         except Stopped:
             remaining()
             print(f"continue with {reattach}", flush=True)
-            report.show((), final=True)
             return _UNFINISHED
         except RetryRequested:
             remaining()  # A local eval can report a retry when the caller's deadline stops it.
@@ -288,7 +278,7 @@ def _complete_here(
     else:
         failed = False
     remaining()
-    report.show((), final=True)
+    _show_report_location(definition, configured_origin(), source)
     return int(bool(training or failed))
 
 
@@ -302,13 +292,12 @@ def _follow(
     target: ConfiguredTarget | AutomaticRental,
     retry_failed: bool,
     scoped: bool,
+    report_source: str | None,
     selection: _TrainingSelection,
     reattach: str,
     selected_reattach: str,
     detach: bool,
-    open_: bool,
 ) -> int:
-    report = _Report(definition, source, open_=open_)
     observed = client.observe_runs(definition.name)
     pacer = Pacer()
     stream = _RunStream()
@@ -333,7 +322,6 @@ def _follow(
                     source=source,
                     given=given,
                     target=target,
-                    queued=bool(active),
                     retry_failed=retry_failed,
                     scoped=scoped,
                     retained=observed.runs,
@@ -358,22 +346,24 @@ def _follow(
             )
         if not unfinished and not finishing:
             assert result is not None
-            return _finish(definition.name, result, observed.runs, stream, report, reattach)
-        if result is not None and result.has_results:
-            report.show(observed.runs, final=False)
+            return _finish(definition, result, observed.runs, stream, reattach, report_source)
+        placement_at = observed.placement_observed_at
         observed = _refresh(definition.name, pacer, active, stream.positions())
         next_active = observed.active
         active_ids = {item.record.id for item in active}
         next_ids = {item.record.id for item in next_active}
-        # A tick plans before it confirms deletions. Give queued work a tick
-        # with the slot already free before deciding it cannot move.
+        # A pass plans before it confirms deletions. Require two passes to
+        # see the same blocked work, not two reads of the same pass.
         if (
             next_active
             and not finishing
             and not observed.finishing
+            and placement_at is not None
+            and observed.placement_observed_at is not None
+            and observed.placement_observed_at > placement_at
             and active_ids == next_ids
             and all(item.status.phase == "queued" for item in (*active, *next_active))
-            and all(item.status.blocked for item in next_active)
+            and all(item.status.blocked for item in (*active, *next_active))
         ):
             for item in next_active:
                 run = item.record.id
@@ -384,7 +374,6 @@ def _follow(
                     ),
                     file=sys.stderr,
                 )
-            report.show(observed.runs, final=True)
             return 1
         if active_ids - next_ids:
             pass_at = time.monotonic()
@@ -411,20 +400,20 @@ def _detach(experiment: str, result: Pass | None, reattach: str) -> int:
 
 
 def _finish(
-    experiment: str,
+    definition: ExperimentFile,
     result: Pass,
     seen: tuple[Standing, ...],
     stream: _RunStream,
-    report: _Report,
     reattach: str,
+    report_source: str | None,
 ) -> int:
+    experiment = definition.name
     ids = tuple(item.record.id for item in seen)
     settled = client.wait(*ids, timeout=remaining()) if ids else []
     if positions := stream.positions():
         stream.show(client.observe_runs(experiment, positions), final=True)
     if result.failed_training:
         _show_training_retries(result.failed_training, reattach)
-    report.show(seen, final=True)
     summary = []
     if limit := client.limit(experiment):
         summary.append(limit.format_committed(show_limit=True))
@@ -433,6 +422,7 @@ def _finish(
     if summary:
         print(f"{experiment}: {', '.join(summary)}", flush=True)
     result.require_eval_delivery()
+    _show_report_location(definition, configured_origin(), report_source)
     return int(
         bool(
             result.refused
@@ -448,7 +438,7 @@ def _show_training_retries(
 ) -> None:
     for failure in failures:
         if failure.prior.standing is None:
-            print(f"Resume {failure.prior.address} on the launcher that holds its run record.")
+            print(f"Resume {failure.prior.address} on the Etude Server that holds its run record.")
     if len(failures) == 1:
         (failure,) = failures
         show_resume(reattach, job=failure.job, seed=failure.seed)
@@ -462,7 +452,7 @@ def _refresh(
     previous_error: str | None = None
     while True:
         try:
-            return client.observe_runs(experiment, positions, refresh=True)
+            return client.observe_runs(experiment, positions)
         except (TimeoutError, SchemaAdvanced):
             raise
         except (OSError, StorageUnavailable, LauncherError) as failure:
@@ -529,25 +519,20 @@ def _interrupt(label: str, submitted: Sequence[str], reattach: str, *, launched:
         return _UNFINISHED
 
 
-class _Report:
-    def __init__(self, definition: ExperimentFile, source: Storage, *, open_: bool) -> None:
-        self.definition = definition
-        self.pages = Pages(source)
-        self.path = target(source, definition.name)
-        self.open = open_
-        self.page: Page | None = None
-
-    def show(self, seen: tuple[Standing, ...], *, final: bool) -> None:
-        page = self.pages.build(self.definition, retained=seen, allow_empty=True)
-        if page == self.page and not final:
-            return
-        write(render(page, refresh=None if final else _PASS_SECONDS), self.path)
-        # A path first shown mid-run is repeated at the end, where a reader looks.
-        if self.page is None or final:
-            print(f"report: {self.path}", flush=True)
-        if self.page is None and self.open:
-            webbrowser.open(self.path.resolve().as_uri())
-        self.page = page
+def _show_report_location(
+    definition: ExperimentFile, origin: str | None, source: str | None
+) -> None:
+    if origin:
+        name = url_quote(definition.name, safe="")
+        print(f"server: {origin}/experiments/{name}/report", flush=True)
+        return
+    assert definition.file is not None
+    file = display_path(definition.file)
+    experiment = definition.name if definition.name != file.stem else None
+    report = ExperimentCommand(file, ()).format(
+        "report", experiment=experiment, source=source, open=True
+    )
+    print(f"report: {sanitize(report)}", flush=True)
 
 
 class _RunStream:

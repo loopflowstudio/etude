@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import etude.storage
 from etude.errors import LauncherError
-from etude.home import CONTROLLER_FILE, LAUNCHER_DATABASE, home
 from etude.storage import DirectoryStorage, Storage, default_root
 
 if TYPE_CHECKING:
@@ -21,14 +21,16 @@ def _resolve_source(source: Source, *, launching: bool) -> Source:
     """Resolve bare names on the selected launcher before they can be used as paths."""
     if not isinstance(source, str) or "/" in source or source in (".", ".."):
         return source
-    root = home()
-    if (root / CONTROLLER_FILE).is_file() or (root / LAUNCHER_DATABASE).is_file():
+    named: BucketLocation | None = None
+    if os.environ.get("ETUDE_SERVER_URL"):
         # The launcher is optional for tracking commands; only a name needs its records.
-        from etude.launch.remote_controller import StorageRequest  # noqa: PLC0415
+        from etude.launch.client import server  # noqa: PLC0415
 
-        if (named := StorageRequest(name=source).read()) is not None:
-            named.require_unambiguous_source()
-            return named
+        found = [item for item in server().overview().storages if item.name == source]
+        named = found[0] if found else None
+    if named is not None:
+        named.require_unambiguous_source()
+        return named
     if launching and not Path(source).is_dir():
         raise LauncherError(
             f"--source {source!r} names no storage or existing runs directory",

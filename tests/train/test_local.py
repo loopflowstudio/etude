@@ -628,12 +628,9 @@ def test_interrupted_declared_run_reports_stopped_and_can_resume(
         output.err if json_output else output.out
     )
     assert read(tmp_path / "home/track", "interrupted", "base@1").writers == before.writers
-    for command in ("queue", "launch"):
-        assert main([command, str(file), "--source", str(tmp_path / "home/track")]) == 0
-        assert (
-            "interrupted/base@1  stopped; --job base --seed 1 --resume" in capsys.readouterr().out
-        )
-        assert read(tmp_path / "home/track", "interrupted", "base@1").writers == before.writers
+    assert main(["launch", str(file), "--source", str(tmp_path / "home/track")]) == 0
+    assert "interrupted/base@1  stopped; --job base --seed 1 --resume" in capsys.readouterr().out
+    assert read(tmp_path / "home/track", "interrupted", "base@1").writers == before.writers
     assert main([*args, "--job", "base", "--seed", "1", "--resume"]) == 0
     resumed = read(tmp_path / "home/track", "interrupted", "base@1")
     assert resumed.outcome is not None and resumed.outcome.state == "finished"

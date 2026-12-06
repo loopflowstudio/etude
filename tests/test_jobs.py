@@ -31,6 +31,7 @@ from etude.jobs import (
     checkpoint_inputs,
     evaluation_group,
 )
+from etude.launch import client
 from etude.launch.smoke import tiny
 from etude.reconciler.declarations import read_training_jobs
 from etude.records import ArtifactRef
@@ -41,9 +42,10 @@ from tests.eval.arithmetic import checkpoint
 from tests.eval.games import play
 from tests.experiments import authored
 from tests.launch.counting import job_text
+from tests.launch.fake import submit
 from tests.launch.tasks import Command, train_command
 from tests.launch.test_runpod_machines import cloud
-from tests.launch.test_worker_attempts import local
+from tests.served import Served
 from tests.train.tracking import open_run
 
 
@@ -213,7 +215,7 @@ def _restore_imports(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_a_training_job_calls_its_function_with_its_typed_config(
-    tmp_path: Path, job_python: str
+    tmp_path: Path, job_python: str, joined_pool: Served
 ) -> None:
     # The experiment file sits beside its training code, below the checkout's root.
     repo = checkout(
@@ -225,10 +227,9 @@ def test_a_training_job_calls_its_function_with_its_typed_config(
     )
     (run,) = read_training_jobs(repo / "experiments" / "job.py", ["--python", job_python])
     assert run.job.repo == str(repo)
-    scheduler = local(tmp_path)
-    (launched,) = scheduler.launch(run)
-    (status,) = scheduler.wait(launched, every=0.05, timeout=60)
-    text = job_text(scheduler.logs(refresh=True, run=launched))
+    (launched,) = client.launch(run)
+    (status,) = client.wait(launched, every=0.05, timeout=60)
+    text = job_text(client.logs(run=launched))
     assert status.outcome == "succeeded", text
     # The tuple crossed as JSON and arrived as the function's own type again.
     assert "TrainConfig lr=0.25 layers=(64, 64)" in text
@@ -240,6 +241,7 @@ def test_a_plain_training_file_supplies_the_recipes_experiment(
     job_python: str,
     monkeypatch: pytest.MonkeyPatch,
     experiment: str | None,
+    joined_pool: Served,
 ) -> None:
     module = "plain_" + (experiment or "unnamed").replace("-", "_")
     repo = checkout(
@@ -272,28 +274,70 @@ def training_jobs(python: str) -> Job:
 """,
         },
     )
-    scheduler = local(tmp_path)
-    monkeypatch.setattr(importlib.import_module("etude.launch.cli"), "default", lambda: scheduler)
-    monkeypatch.setattr(
-        importlib.import_module("etude.launch.client"), "default", lambda: scheduler
-    )
-    monkeypatch.setattr(
-        "etude.launch.client.standing", lambda experiment: scheduler.standing(experiment)
-    )
-    monkeypatch.setattr(
-        importlib.import_module("etude.launch.client"), "_client", lambda: scheduler
-    )
     assert main(["launch", str(repo / "plain.py"), "--python", job_python]) == 0
-    (record,) = scheduler.runs()
-    (status,) = scheduler.wait(record.id, every=0.05, timeout=30)
-    assert status.outcome == "succeeded", job_text(scheduler.logs(refresh=True, run=record.id))
+    (record,) = joined_pool.scheduler.runs()
+    (status,) = client.wait(record.id, every=0.05, timeout=30)
+    assert status.outcome == "succeeded", job_text(client.logs(run=record.id))
     assert record.launch.spec.experiment == "plain"
-    assert len(scheduler.attempts(record.id)) == 1
-    tracked = tmp_path / "track"
+    assert len(joined_pool.scheduler.attempts(record.id)) == 1
+    tracked = tmp_path / "machine" / "track"
     data = read(tracked, "plain", record.id)
     assert authored(data.reached) == {"updates": 1}
     assert len(data.checkpoints) == 1
     assert (tracked / record.id / "out/final.txt").read_text() == "7"
+
+
+def test_a_launch_names_trained_runs_whose_checkpoints_stay_on_a_storageless_pool(
+    tmp_path: Path,
+    job_python: str,
+    capsys: pytest.CaptureFixture[str],
+    joined_pool: Served,
+) -> None:
+    repo = checkout(
+        tmp_path / "lab",
+        {
+            "kept_train.py": """
+from pydantic import BaseModel
+from etude.records import Clock
+from etude.train.tracking import track
+
+class Config(BaseModel):
+    value: int = 7
+
+def train(config: Config) -> None:
+    with track(clocks=[Clock(name='updates', kind='step', meaning='optimizer updates')], strict=True) as run:
+        saved = run.out / "final.txt"
+        saved.write_text(str(config.value))
+        run.checkpoint(saved, updates=1)
+""",
+            "kept.py": """
+from etude.eval.records import Code
+from etude.jobs import EvalJob, ExperimentState, TrainingJob
+from etude.spec import Runtime
+from kept_train import Config, train
+from tests.eval.games import play
+
+def training_jobs(python: str) -> TrainingJob[Config]:
+    return TrainingJob(name="base", train=train, config=Config(), max_hours=0.01, max_attempts=1,
+                       runtime=Runtime(python=python))
+
+def eval_jobs(state: ExperimentState) -> EvalJob:
+    return EvalJob(play=play, checkpoints=state.checkpoints, vs=Code(name="fair"), games=1,
+                   max_hours=0.01)
+""",
+        },
+    )
+    file = str(repo / "kept.py")
+    assert main(["launch", file, "--python", job_python, "--source", str(tmp_path / "laptop")]) == 0
+    (record,) = joined_pool.scheduler.runs()
+    (status,) = client.wait(record.id, every=0.05, timeout=30)
+    assert status.outcome == "succeeded", job_text(client.logs(run=record.id))
+    capsys.readouterr()
+    # The checkpoint stayed on the host: the laptop says why it evaluates nothing.
+    assert main(["launch", file, "--python", job_python, "--source", str(tmp_path / "laptop")]) == 0
+    said = capsys.readouterr().out
+    assert f"{record.id} ended without records in this source" in said
+    assert "eval kept: nothing to play" in said
 
 
 @pytest.mark.filterwarnings("ignore:Pydantic serializer warnings")
@@ -496,7 +540,7 @@ def arena(config: ArenaConfig) -> Benchmark:
     assert {each.key for each in job.plain().inputs} == {
         "checkpoints/updates-100" + ("/" + name if name else "") for name in members
     }
-    (run,) = c.scheduler.launch(executable, rent="l4")
+    (run,) = submit(c.scheduler, executable, rent="l4", place=True)
     (status,) = c.scheduler.wait(run, every=0.05, timeout=60)
     assert status.outcome == "succeeded", job_text(c.scheduler.logs(refresh=True, run=run))
     assert c.provider.creates == 1
@@ -602,7 +646,7 @@ def training_jobs():
 
 
 def test_one_allocation_owns_many_writers_without_changing_its_limits(
-    tmp_path: Path, job_python: str, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, job_python: str, monkeypatch: pytest.MonkeyPatch, joined_pool: Served
 ) -> None:
     source = (
         """from etude.records import Clock
@@ -614,7 +658,6 @@ from etude.train.tracking import track
     repo = checkout(tmp_path / "writers", {"allocation_writers.py": source})
     monkeypatch.syspath_prepend(str(repo))
     author = importlib.import_module("allocation_writers")
-    scheduler = local(tmp_path)
     job = TrainingJob(
         name="base",
         train=author.write,
@@ -623,17 +666,17 @@ from etude.train.tracking import track
         max_attempts=1,
         runtime=Runtime(python=job_python),
     )
-    (run,) = scheduler.launch(job.model_copy(update={"experiment": "pilot"}))
-    (status,) = scheduler.wait(run, every=0.05, timeout=30)
+    (run,) = client.launch(job.model_copy(update={"experiment": "pilot"}))
+    (status,) = client.wait(run, every=0.05, timeout=30)
     assert (status.outcome, status.attempts, status.usd) == ("succeeded", 1, Decimal(0)), str(
-        scheduler.logs(refresh=True, run=run)
+        client.logs(run=run)
     )
-    (attempt,) = scheduler.attempts(run)
+    (attempt,) = joined_pool.scheduler.attempts(run)
     assert len(attempt.writers) == 3
     assert len({writer.writer for writer in attempt.writers}) == 3
     assert {writer.attempt for writer in attempt.writers} == {attempt.id}
     assert {writer.run for writer in attempt.writers} == {run}
-    data = read(tmp_path / "track", "pilot", run.removeprefix("pilot/"))
+    data = read(tmp_path / "machine" / "track", "pilot", run.removeprefix("pilot/"))
     points = data.points("loss", "updates")
     assert list(points.x) == [1, 2, 3]
     assert list(points.y) == [10, 200, 300]

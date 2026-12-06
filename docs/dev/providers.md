@@ -2,6 +2,25 @@
 
 This reference is for maintainers changing provider acquisition; authors start with [the guide](../launcher.md).
 
+```text
+provisioner (Executor + PostgresJournal + BucketStorage)
+  │  1. seal Outbox(packet, grants, StorageDelivery) in Postgres sessions.outbox (<= 4 MiB)
+  │  2. Startup.prepare(): mint one-time session join token, sign package + bootstrap.log URLs
+  │  3. provider API create(Boot.env: ETUDE_SERVER_URL, ETUDE_JOIN_TOKEN, ETUDE_GUARDIAN, ...)
+  ▼
+rented machine (stdlib-only bootstrap.py)
+  │  4. start independent deadline guardian (handshake) → SSH (RunPod) → ensure uv → install client
+  │  5. spawn `etude machine join --ephemeral` (ETUDE_SERVER_URL + ETUDE_JOIN_TOKEN in env)
+  │       ├── POST /api/machines/join ──▶ Web (in-memory MachineCredential, pinned to machine)
+  │       ├── PUT /api/machines/{name} ⇄ Web (SessionReport + outbox digest ⇄ changed Outbox)
+  │       ├── local Courier (SESSION/.storage/outbox.json) ⇄ S3/R2 (sources, restore, checkpoints, out/, outputs/, attempts/<id>.json)
+  │       └── isolated `etude worker DIRECTORY` ──▶ Web (POST /api/attempts, POST /api/files)
+  │  6. outbox.finish=True → final delivery + final heartbeat (ended=True) → join exits 0
+  │  7. bootstrap.py publishes final bootstrap.log (CLOSED) and calls delete_self() in finally
+  ▼
+provisioner confirms provider absence (confirm_ended) → revokes ephemeral key & burns unused join tokens
+```
+
 ## Rented machines
 
 ```sh
@@ -12,7 +31,7 @@ etude ondemand add l4 --provider runpod --gpu "NVIDIA L4" \
 etude launch job.py --rent l4
 ```
 
-For Vast.ai, inject `VAST_API_KEY` in the launcher's environment (RunPod uses
+For Vast.ai, supply `VAST_API_KEY` to `etude server provisioner` (RunPod uses
 `RUNPOD_API_KEY`). Etude connects to Vast over TLS 1.3 at
 `https://cloud.vast.ai/` (`console.vast.ai` accepts only TLS 1.2). Register an
 SSH public key in the Vast account before renting. Use the same experiment file
@@ -22,26 +41,26 @@ and storage, with an explicit provider:
 etude provider set vast --kind vast --storage west
 etude ondemand add rtx4090 --provider vast --gpu "RTX 4090" \
     --vcpus 4 --memory-gb 16 --disk-gb 40 --max 1 --max-usd-per-hour 0.80
-etude availability rtx4090 --timeout 30
+etude availability rtx4090
 etude launch job.py --rent rtx4090 --quote
 etude launch job.py --rent rtx4090
 etude wait
 etude fetch RUN checkpoint.pt out
 ```
 
-The equivalent Python path uses the same scheduler and ordinary runs:
+The equivalent Python path uses the thin HTTP client against Etude Server:
 
 <!-- implementation-reference -->
 ```python
 from decimal import Decimal
 
 from etude.launch.client import default, launch, wait
-from etude.spec import Job
 from etude.launch.records import MachineTemplate, OnDemand, Provider
+from etude.spec import Job
 
-launcher = default()
-launcher.set_provider(Provider(name="vast", kind="vast", registry="", storage="west"))
-launcher.add_ondemand(
+client = default()
+client.set_provider(Provider(name="vast", kind="vast", registry="", storage="west"))
+client.add_ondemand(
     OnDemand(
         name="rtx4090",
         template=MachineTemplate(provider="vast", gpu="RTX 4090", disk_gb=40),
@@ -91,7 +110,7 @@ $ etude provider set lium --kind lium --storage west
 $ etude ondemand add lium-4090 --provider lium --gpu "RTX 4090" --gpu-count 1 \
     --vcpus 6 --memory-gb 48 --disk-gb 60 --max 1 --max-usd-per-hour 0.80 \
     --data-center US
-$ etude availability lium-4090 --timeout 30
+$ etude availability lium-4090
 lium-4090  RTX 4090 with at least 23 vCPUs, 111 GB at $0.46/hour (ceiling $0.80)  available  0 of 1 in use  rentable now  asked 2026-12-03 01:35:39 UTC
 $ etude launch job.py --rent lium-4090 --quote
 $ etude launch job.py --rent lium-4090
@@ -100,19 +119,21 @@ $ etude fetch RUN checkpoint.pt out
 ```
 
 Use a funded Lium account with `read` and `rent` permissions.
-Set `LIUM_SSH_PUBLIC_KEY` to an Ed25519 or ECDSA public key. Etude refuses
-`ssh-rsa` before writing session intent or renting. Keep the private SSH
-key in the launcher's OpenSSH agent or configuration. Because Lium exposes no SSH
-host key for ephemeral pods, Etude always bootstraps Lium pods trust-on-first-use
-(`StrictHostKeyChecking=accept-new`) with a private per-session `known_hosts` file
-under the launcher's session directory. Bootstrap opens a fresh SSH connection
-with agent forwarding disabled. The first connection trusts the pod's key, so
-signed bootstrap links go to whoever answers at the address Lium returned.
-Owned SSH hosts and `etude controller` keep their normal host-key checking. If SSH bootstrap
-fails, Etude retries until the startup or rental deadline and retains a sanitized
-stderr excerpt from `ssh` in the diagnostic (`Lium SSH bootstrap failed: ...`).
-Configuration and retained status reads work without keys or network; availability
-and rental operations need the launcher's credentials.
+Set `LIUM_SSH_PUBLIC_KEY` on `etude server provisioner` to an Ed25519 or ECDSA
+public key. Etude refuses `ssh-rsa` before writing session intent or renting.
+Keep the private SSH key in the provisioner's OpenSSH agent or configuration.
+Because Lium exposes no SSH host key for ephemeral pods, Etude bootstraps Lium
+pods trust-on-first-use (`StrictHostKeyChecking=accept-new`) with a private
+per-session `known_hosts` file under the session directory. Bootstrap opens a
+fresh SSH connection with agent forwarding disabled and uses the remaining
+startup or rental allowance for the SSH command. The first connection trusts
+the pod's key, so the one-time session join token and signed package/log links
+go to whoever answers at the address Lium returned (`intent.json` stores zero
+secrets or signed URLs in S3). If SSH bootstrap fails, Etude retries until the startup or rental
+deadline and retains a sanitized stderr excerpt from `ssh` in the diagnostic
+(`Lium SSH bootstrap failed: ...`). Configuration, availability and retained
+status reads need no provider keys; rental creation and offer refresh use
+`etude server provisioner`'s credentials.
 
 <!-- implementation-reference -->
 ```python
@@ -166,8 +187,10 @@ rechecks stock, allocation and price before sending one create.
 
 Etude supplies its public pinned image through a Dockerfile, then bootstraps over
 SSH after RUNNING and acknowledged exact scheduled removal. Custom public images
-need Python 3.12 and OpenSSH support. Signed bootstrap links travel over SSH;
-`LIUM_API_KEY` never goes to the pod. The client and job keep separate environments.
+need Python 3.12 and OpenSSH support. The boot environment (`ETUDE_SERVER_URL`,
+one-time `ETUDE_JOIN_TOKEN`, `ETUDE_GUARDIAN`, and signed package/bootstrap-log
+links) travels over SSH; `LIUM_API_KEY` never goes to the pod, and `intent.json`
+stores no secrets or signed URLs. The client and job keep separate environments.
 
 Lium shutdown is **best effort**. Creation includes a whole-hour timer from boot;
 the scheduler immediately schedules the absolute rental deadline and verifies
@@ -262,7 +285,7 @@ name before then is recorded and deleted like any other.
 $ etude storage add west --bucket BUCKET --prefix etude/launch --provider s3 --region us-west-2
 $ etude provider set aws --kind ec2 --storage west
 $ etude ondemand add l4 --provider aws --gpu L4 --max 1 --max-usd-per-hour 0.90
-$ etude availability l4 --timeout 60
+$ etude availability l4
 l4  g6.xlarge: L4 with at least 4 vCPUs, 16 GB at $0.8226/hour (ceiling $0.90)  available  0 of 1 in use  rentable now  asked 2026-11-17 19:02:11 UTC
 $ etude limit set job --max-usd 2
 $ etude launch job.py --rent l4
@@ -331,9 +354,11 @@ the rental deadline. When the launcher notices a spot reclaim late, its cost
 estimate uses the quoted rate through the time it noticed the loss.
 
 The host schedules power-off for the rental deadline before fetching the signed,
-digest-checked boot script with `curl --tlsv1.3`. The URL expires at the startup
-deadline. The host also powers off when the worker exits. The scheduler can
-terminate the instance by its
+digest-checked boot script with `curl --tlsv1.3`. The bucket script carries the
+guardian, not the join token or storage links. Those capabilities go directly
+in EC2 user data and are inherited by the container. The boot script's URL
+expires at the startup deadline. The host also powers off when the worker
+exits. The scheduler can terminate the instance by its
 `etude-session` tag as the third path, and `RunInstances` carries the session
 id (with the zone, for a request that names one) as its idempotency token, so a
 lost reply never rents a second instance.
@@ -349,7 +374,7 @@ aws ec2 describe-instances --filters Name=tag-key,Values=etude-session \
 ```text
 $ etude provider set lambda --kind lambda --storage west
 $ etude ondemand add a10 --provider lambda --gpu "A10 (24 GB PCIe)" --max 1 --max-usd-per-hour 1.50
-$ etude availability a10 --timeout 60
+$ etude availability a10
 a10  gpu_1x_a10: A10 (24 GB PCIe) with at least 30 vCPUs, 200 GB at $1.29/hour (ceiling $1.50)  available  0 of 1 in use  rentable now  asked 2026-11-17 19:10:52 UTC
 $ etude limit set job --max-usd 2
 $ etude launch job.py --rent a10
@@ -443,13 +468,14 @@ gcloud auth application-default login \
 
 etude provider set colab --kind colab --storage r2 --usd-per-unit 0.10
 etude ondemand add colab-l4 --provider colab --gpu L4 --max 1 --max-usd-per-hour 0.30
-etude availability colab-l4 --timeout 30
+etude availability colab-l4
 etude launch job.py --rent colab-l4 --quote
 etude launch job.py --rent colab-l4
 etude wait
 ```
 
-The launcher looks for Google OAuth2 credentials in this order:
+The provisioner (`etude-sdk[server]`, which includes `websockets` for Colab)
+looks for Google OAuth2 credentials in this order:
 
 1. A bearer token in `COLAB_ACCESS_TOKEN`.
 2. Authorized-user JSON in `COLAB_OAUTH_TOKEN`, then the file named by `COLAB_OAUTH_TOKEN_FILE`.
@@ -462,8 +488,15 @@ On macOS, you can export an existing `colab-cli` Keychain token once:
 umask 077 && security find-generic-password -s google-colab-cli -a oauth_token -w > ~/.etude/colab-token.json
 ```
 
-The launcher keeps the OAuth credentials. The runtime receives signed storage
-links for bootstrap. Configuring the account and its on-demands works offline.
+The provisioner keeps the OAuth credentials. The runtime receives the boot
+environment (`ETUDE_SERVER_URL`, one-time `ETUDE_JOIN_TOKEN`, `ETUDE_GUARDIAN`,
+and signed package/bootstrap-log links) over the HTTPS runtime proxy. Etude
+submits the kernel request silently, without broadcasting the cell input or
+saving it in history, and waits for the kernel's busy status. See the
+[Jupyter messaging protocol](https://jupyter-client.readthedocs.io/en/stable/messaging.html#execute).
+
+`intent.json` stores no secrets or signed URLs. Configuring the account and its
+on-demands works offline.
 
 Omit `--gpu` for a CPU runtime, or choose one `T4`, `L4`, `G4`, `A100` or
 `H100`. A request above 16 GB selects High-RAM where available. Colab chooses
@@ -592,17 +625,19 @@ etude launch job.py --rent cpu --quote
 etude launch job.py --rent cpu     # rents up to the on-demand's 2 machines
 ```
 
-`availability` asks the provider, so it is a wait: it prints what would be
-rented, the price and ceiling, how many of the on-demand's machines are in use
-and when the provider answered; `--timeout` bounds it. When the provider has nothing to rent, the line
+`availability` is a read of the on-demand's cached offer stored on Etude Server
+(refreshed by `etude server provisioner`): it makes one HTTP request with no
+provider call behind it, prints what would be rented, the price and ceiling, how
+many of the on-demand's machines are in use and when the provider answered
+(`offer_observed_at`). When the provider had nothing to rent, the line
 reads `none available: REASON` in the provider's terms (stock, quota, no spot
-machines, or a GPU name it does not use) and names no price. `rentable now` is the
-provider's stock signal, not a reservation: the create can still be refused,
-and is then
-[a refusal](launcher.md#ownership-and-failure-behavior) carrying the provider's reason. `--quote` places the
-first wave as launch would, asking the provider for prices, and prints one line
-per run: an owned or already rented machine it would use, or the hardware it
-would rent and that window's planned rental cost. It then prints the planned
+machines, or a GPU name it does not use) and names no price. `rentable now` is
+the provider's cached stock signal, not a reservation: the create can still be
+refused, and is then [a refusal](launcher.md#ownership-and-failure-behavior)
+carrying the provider's reason. `--quote` dry-runs first-wave placement against
+the cached offer and prints one line per run: an owned or already rented machine
+it would use, or the hardware it would rent and that window's planned rental
+cost. It then prints the planned
 first-wave rental cost and the jobs' rental budget for the whole launch.
 These amounts assume timely deletion at the quoted rate, not a guaranteed
 total bill; provider delays can exceed the budget and external storage is excluded. It
@@ -631,7 +666,8 @@ before installing it. The guardian starts before either download.
 
 Every S3/R2 storage request (tracking, reports, sync, launcher, workers and
 guardians), Etude's AWS STS call, provider API, log publication and Colab WebSocket
-requires TLS 1.3 (`etude.tls`). Host `curl` calls on EC2 and Lambda pass
+requires TLS 1.3 (`etude.tls`). Provider API calls never follow redirects.
+Host `curl` calls on EC2 and Lambda pass
 `--tlsv1.3`. OpenSSL 3.5 offers hybrid `X25519MLKEM768` by default,
 and the group that the handshake selects depends on both peers. Etude uses
 the OpenSSL linked to the launcher or worker's Python.
@@ -651,16 +687,54 @@ session logs under it. On versioned S3 buckets, expire noncurrent versions as we
 [R2 lifecycle rules](https://developers.cloudflare.com/r2/buckets/object-lifecycles/),
 [R2 temporary credentials](https://developers.cloudflare.com/api/resources/r2/subresources/temporary_credentials/methods/create/)
 
-The provider's `Startup` prepares the rental environment and entrypoint. It
-sends the guardian archive in `ETUDE_GUARDIAN` and stores the private client
-package in the on-demand's storage under `PREFIX/programs/DIGEST.zip`, once per
-digest. Boot fetches it by a scoped link, checks its digest, installs with
-`uv sync --frozen` into `~/.etude/programs/DIGEST/.venv`, then runs
-`etude worker --bootstrap URL`.
-Etude is never fetched by package name from an index. The client and each job
-use separate environments. RunPod/Vast start commands, Lium's SSH start and the
-EC2/Lambda host script carry or fetch a small standard-library bootstrap; no
-Etude files need to be present in the image.
+Before getting an offer or acquiring a machine, the provisioner requires a
+non-loopback HTTPS `ETUDE_SERVER_URL` reachable by the rental. This does not
+prevent reconciliation or deletion of existing rentals. To dispatch work, it
+stages `StorageDelivery`, seals the `Outbox` into Postgres `sessions.outbox`
+(refusing heartbeat replies that would exceed 4 MiB), and starts the provider's
+boot path.
+`Startup.prepare()` stores the private client package in the on-demand's
+storage under `PREFIX/programs/DIGEST.zip` once per digest, signs
+`ETUDE_PACKAGE_URL` and `ETUDE_BOOTSTRAP_LOG_URL`
+(`PREFIX/sessions/SESSION/out/bootstrap.log`), mints a single-use
+session-scoped join token expiring at `rental_startup_deadline`, and places
+`ETUDE_SERVER_URL`, `ETUDE_JOIN_TOKEN`, `ETUDE_GUARDIAN`, `ETUDE_PACKAGE_URL` and
+`ETUDE_BOOTSTRAP_LOG_URL` in `Boot.env`. On Vast, the `lzma`-compressed `ETUDE_BOOT`
+environment stays under Vast's 32,000-byte `env` limit and 4,048-byte `onstart`
+limit even when both signed URLs carry ~2 KB AWS session tokens.
+A retry leaves earlier tokens valid in case the first bootstrap already
+started. The first successful exchange records admission and consumes all
+outstanding tokens for that session. Lium and Colab then recover a lost boot
+reply without minting another token or starting the bootstrap again.
+
+Stdlib-only `bootstrap.py` starts the independent deadline guardian (waiting
+for its handshake marker), starts key-only OpenSSH on RunPod, ensures `uv`,
+fetches and digest-checks `ETUDE_PACKAGE_URL`, installs with `uv sync --frozen`
+into `~/.etude/programs/DIGEST/.venv`, and runs
+`python -m etude machine join --ephemeral` (passing `ETUDE_SERVER_URL` and
+`ETUDE_JOIN_TOKEN` via environment variables, never argv). The guardian and
+bootstrap retain provider deletion keys. Only bootstrap uses the signed package
+and log links. Neither the installer nor its build processes inherit those
+credentials or the join token. Etude is never fetched by package name from an
+index. `etude machine join --ephemeral`
+exchanges the join token at `POST /api/machines/join` for an in-memory
+machine-scoped HMAC-SHA384 key. It retries transport failures and HTTP 5xx
+only within the remaining startup and rental allowance. Then it pulls its
+`Outbox` from `PUT /api/machines/{name}`, runs a local `Courier` process for
+S3/R2 data-plane delivery, and spawns `etude worker DIRECTORY` in an isolated child
+process with `ETUDE_SERVER_*`, `ETUDE_JOIN_TOKEN`, `ETUDE_GUARDIAN`,
+`ETUDE_PACKAGE_URL` and `ETUDE_BOOTSTRAP_LOG_URL` stripped. The client and each
+job use separate environments. RunPod/Vast start commands, Lium's SSH start and
+the EC2/Lambda host script carry or fetch the same small standard-library
+bootstrap; no Etude files need to be present in the image. The bootstrap log
+captures the rental courier's diagnostics with the join console. When
+`etude machine join --ephemeral` exits, `bootstrap.py` publishes final
+`bootstrap.log` (`CLOSED`). RunPod and Vast then request self-deletion.
+The provisioner gives the bootstrap log a bounded chance to arrive before
+requesting normal deletion. Explicit termination and the rental deadline do
+not wait for logs. Web stops accepting the rental's machine key at the paid
+deadline. On `confirm_ended` or `record_refusal`, the provisioner revokes the key
+and consumes any unused session join tokens in the same transaction.
 
 An on-demand's `--image` or `etude ondemand image` selects a user's own pinned image for
 training dependencies installed ahead of time. It must meet the same Python
@@ -696,7 +770,7 @@ Owned machines and existing rental windows come first. A rented machine
 always needs storage. A launch with `--pool` and `--rent` can still use its
 owned hosts when the on-demand has no storage; waiting runs report missing
 storage when renting is needed.
-A rental made by hand starts itself with an empty inbox:
+A rental made by hand starts itself with an empty outbox:
 
 ```sh
 etude rent l4 --hours 0.5 --max-usd 0.40
@@ -717,23 +791,21 @@ asked for and never rented (`unavailable, nothing rented DATE TIME UTC`). `termi
 the machine's name. `etude pools` shows each pool's machines and `etude ondemands` each
 on-demand's template, budget, machines and safeguards; both mark the default.
 
-A rental made by hand boots with no runs, then takes work from its bucket
-inbox. There is one rental record and execution path. A window made by hand stays
-until its deadline or termination; one rented for queued work ends when no work is left.
-Every rented machine takes waiting runs that fit its remaining time. The
-scheduler delivers each next run; keep its loop running to drain the queue.
-A machine rented for queued work ends when no waiting run fits any free slot; a
-manually rented one waits until its deadline or termination. Terminate refuses
-while it still has unfinished work. Ending a machine rented for queued work is asked of it
-through its inbox: its worker delivers its last files, the tail of its log and its end
-receipt, then deletes the machine, and the launcher confirms the deletion once the receipt
-arrives, or at the rental's deadline. `etude wait` returns after that confirmation.
+A rental made by hand starts with no runs and stays until its deadline or
+termination. All rentals pull waiting runs that fit their remaining time from
+`PUT /api/machines/{name}`. For a rental made for queued work, the provisioner
+sets `outbox.finish = True` once the work is delivered and no waiting run fits.
+The courier finishes uploads, then Web retains the host's final session report
+and clears the outbox. The join exits so bootstrap can close `bootstrap.log`.
+`etude wait` returns after the provisioner confirms provider deletion and
+revokes the machine key.
 
-The launcher needs its provider's keys and the storage's credentials (from
+The provisioner needs its provider's keys and the storage's credentials (from
 [AWS credential sources](../tracking.md#storage) or `R2_*` environment
-variables) from the configured secret manager. No secrets enter
-SQLite. An on-demand takes its provider's storage when added and keeps it. A storage
-cannot change; add another name. `ondemand image` affects future machines.
+variables) from the configured secret manager. Account keys stay outside
+Postgres. Outboxes seal only the scoped grants and links a session needs. An
+on-demand takes its provider's storage when added and keeps it. To change
+storage, add another name. `ondemand image` affects future machines.
 
 `--data-center` is the provider's own name for a place:
 

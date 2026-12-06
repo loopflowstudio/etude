@@ -12,6 +12,7 @@ import ssl
 import threading
 import time
 import urllib.parse
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -24,7 +25,7 @@ from etude.errors import LauncherError
 from etude.launch.errors import ProviderUnavailable
 from etude.launch.provisioner.providers.http import MAX_REPLY_BYTES, send_to_provider
 from etude.spec import Record
-from etude.tls import describe_tls_error, tls_context
+from etude.tls import describe_tls_error, loopback, tls_context
 from etude.transport import HTTPReply, Send
 
 if TYPE_CHECKING:
@@ -80,15 +81,15 @@ class ColabCredentials(Record):
         return credentials
 
 
-def load_credentials() -> ColabCredentials:
+def load_credentials(read: Callable[[str], str | None] = os.environ.get) -> ColabCredentials:
     """Resolve Google OAuth credentials from environment or standard local token files.
 
     Never invokes interactive GUI prompts, so the launcher works identically on
     laptops and headless servers.
     """
-    if token := os.environ.get("COLAB_ACCESS_TOKEN", "").strip():
+    if token := (read("COLAB_ACCESS_TOKEN") or "").strip():
         return ColabCredentials(access_token=token)
-    if raw := os.environ.get("COLAB_OAUTH_TOKEN", "").strip():
+    if raw := (read("COLAB_OAUTH_TOKEN") or "").strip():
         try:
             return ColabCredentials.from_authorized_user_json(raw)
         except ValueError as error:
@@ -235,9 +236,10 @@ class ColabHTTP:
         return reply.body.removeprefix(XSSI_PREFIX)
 
     def start_kernel(self, base_url: str, token: str) -> bytes:
+        proxy = _runtime_proxy(base_url)
         reply = self._request(
             "POST",
-            f"{base_url.rstrip('/')}/api/kernels",
+            f"{proxy.geturl().rstrip('/')}/api/kernels",
             b'{"name":"python3"}',
             {
                 **_proxy_headers(token),
@@ -251,9 +253,10 @@ class ColabHTTP:
         return reply.body
 
     def list_kernels(self, base_url: str, token: str) -> bytes:
+        proxy = _runtime_proxy(base_url)
         reply = self._request(
             "GET",
-            f"{base_url.rstrip('/')}/api/kernels",
+            f"{proxy.geturl().rstrip('/')}/api/kernels",
             None,
             {
                 "X-Colab-Runtime-Proxy-Token": token,
@@ -267,11 +270,27 @@ class ColabHTTP:
         return reply.body
 
 
+def _runtime_proxy(url: str) -> urllib.parse.SplitResult:
+    # The same proxy credential crosses REST and the kernel channel.
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        if (
+            not any(char.isspace() for char in url)
+            and parsed.hostname
+            and parsed.port != 0
+            and parsed.username is None
+            and not parsed.query
+            and not parsed.fragment
+            and (parsed.scheme == "https" or parsed.scheme == "http" and loopback(url))
+        ):
+            return parsed
+    except ValueError:
+        pass
+    raise ProviderUnavailable("Colab runtime proxy must use HTTPS or loopback HTTP")
+
+
 def _kernel_channel_url(base_url: str, proxy_token: str, kernel_id: str, ws_session: str) -> str:
-    parsed = urllib.parse.urlparse(base_url)
-    host = parsed.hostname
-    if not host or parsed.scheme not in {"http", "https"}:
-        raise ProviderUnavailable("Colab runtime proxy URL is invalid")
+    parsed = _runtime_proxy(base_url)
     path = (
         f"{parsed.path.rstrip('/')}/api/kernels/{urllib.parse.quote(kernel_id, safe='')}/channels"
     )
@@ -387,7 +406,8 @@ def execute_in_kernel(base_url: str, proxy_token: str, kernel_id: str, code: str
         "metadata": {},
         "content": {
             "code": code,
-            "silent": False,
+            # A busy status still arrives without broadcasting the boot environment.
+            "silent": True,
             "store_history": False,
             "user_expressions": {},
             "allow_stdin": False,
@@ -419,7 +439,7 @@ def execute_in_kernel(base_url: str, proxy_token: str, kernel_id: str, code: str
                         return
         raise ProviderUnavailable("Colab kernel did not acknowledge bootstrap execution")
     except ImportError as error:
-        raise LauncherError("install etude-sdk[controller] to launch on Colab") from error
+        raise LauncherError("install etude-sdk[server] to rent from Colab") from error
     except ssl.SSLError as error:
         raise ProviderUnavailable(f"Colab kernel: {describe_tls_error(error)}") from None
     except (OSError, WebSocketException, ValueError):

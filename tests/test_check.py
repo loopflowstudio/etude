@@ -16,12 +16,27 @@ from etude.cli import app, main
 from etude.eval.match import environment
 from etude.eval.records import Code, RoundRobin
 from etude.eval.tournament import evaluating
-from etude.launch import client, remote_controller
-from etude.launch.database import launcher_file
+from etude.launch import client
 from etude.reconciler import check
 from etude.records import ArtifactRef, Clock, RunRecord
 from etude.storage import DirectoryStorage, default_root
 from tests.run.storage import MeasuredStorage
+from tests.served import served
+
+
+@pytest.mark.parametrize("module", ["check", "declarations"])
+def test_declaration_commands_do_not_import_the_page(module: str) -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            f"import sys; import etude.reconciler.{module}; assert 'etude.page' not in sys.modules",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_guide_lists_registered_commands(capsys: pytest.CaptureFixture[str]) -> None:
@@ -55,7 +70,10 @@ def test_guide_lists_registered_commands(capsys: pytest.CaptureFixture[str]) -> 
         guide,
     )
     assert set(references) <= set(expected)
-    assert "`etude controller` (read) Show which machine holds the database" in commands
+    assert any(
+        line.startswith("- `etude wait` (wait)") and "machine shutdowns" in line
+        for line in commands.splitlines()
+    )
 
 
 def test_guide_example_checks_at_first_launch(
@@ -127,7 +145,7 @@ def test_check_requires_distinct_names_for_short_eval_jobs(
     assert [panel["name"] for panel in result["evals"]] == ["comparisons", "longer"]
 
 
-def test_short_prototype_trains_evaluates_and_reports(
+def test_short_prototype_trains_and_evaluates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     file = Path(__file__).resolve().parents[1] / "examples/prototype.py"
@@ -151,9 +169,6 @@ def test_short_prototype_trains_evaluates_and_reports(
     assert panel["matches"] == 0
     assert main(["eval", str(file)]) == 0
     assert "eval prototype: nothing to play" in capsys.readouterr().out
-    # Report refreshes checkout imports. Keep that process separate from pytest's modules.
-    subprocess.run([sys.executable, "-m", "etude", "report", str(file)], check=True)
-    assert (tmp_path / "reports/prototype.html").is_file()
 
 
 def _experiment(folder: Path, *, module: str, play: str = "def play(match)") -> Path:
@@ -254,7 +269,6 @@ def test_check_reports_independent_errors_and_the_runtime_uses_the_same_fixes(
     file.write_text(file.read_text().replace("from check_game ", "from check_game_fixed "))
     assert main(["check", str(file)]) == 0
     assert "no stored runs" in capsys.readouterr().out
-    assert not launcher_file(home).exists()
 
 
 def test_check_and_eval_locate_a_bad_play_signature_and_check_reports_bad_budget_and_report(
@@ -364,7 +378,11 @@ def test_check_reports_a_report_only_file(
         'from etude.report import Report\ntrain = "base@0"\ndef report(): return Report()\n'
     )
     assert main(["check", str(file)]) == 0
-    assert f"ok, report only: etude report {file}; nothing to launch" in capsys.readouterr().out
+    assert f"ok, report only: etude report {file}" in capsys.readouterr().out
+    assert main(["check", str(file), "--experiment", "variant", "--source", str(tmp_path)]) == 0
+    assert (
+        f"etude report {file} --experiment variant --source {tmp_path}" in capsys.readouterr().out
+    )
     assert main(["check", str(file), "--format", "json"]) == 0
     checked = json.loads(capsys.readouterr().out)
     assert checked["kind"] == "report_only"
@@ -390,7 +408,7 @@ def test_report_refusals_describe_the_authored_value(
         assert f"{diagnostic}\n  fix: {fix}" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("command", ["check", "launch", "queue", "smoke"])
+@pytest.mark.parametrize("command", ["check", "launch", "smoke"])
 def test_experiment_commands_refuse_unused_file_options(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -408,10 +426,9 @@ def test_experiment_commands_refuse_unused_file_options(
     assert "--typo" in captured.err
     assert "file has no training_jobs() options" in captured.err
     assert captured.out == ""
-    assert not launcher_file(home).exists()
 
 
-@pytest.mark.parametrize("command", ["check", "launch", "queue", "smoke", "train", "eval"])
+@pytest.mark.parametrize("command", ["check", "launch", "smoke", "train", "eval"])
 def test_experiment_commands_refuse_unusable_files(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str
 ) -> None:
@@ -472,7 +489,11 @@ def test_commands_refuse_non_callable_training_declarations(
     ],
 )
 def test_training_jobs_owns_training_even_when_train_is_bound(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], module: str, binding: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    module: str,
+    binding: str,
 ) -> None:
     (tmp_path / f"{module}.py").write_text(
         dedent("""\
@@ -499,7 +520,8 @@ def test_training_jobs_owns_training_even_when_train_is_bound(
     )
     assert main(["check", str(file)]) == 0
     assert "experiment/base@0" in capsys.readouterr().out
-    assert main(["launch", str(file), "--quote", "--source", str(tmp_path / "runs")]) == 0
+    with served(tmp_path, monkeypatch):
+        assert main(["launch", str(file), "--quote", "--source", str(tmp_path / "runs")]) == 0
     assert "experiment/base@0  new, would" in capsys.readouterr().out
 
 
@@ -904,12 +926,10 @@ def test_eval_runs_without_max_hours_and_launch_commands_require_it(
     fix = "\n  fix: max_hours=1\n"
     assert main(["check", str(file), "--source", str(source)]) == 1
     assert f"{file}:6: error: {message}{fix}" in capsys.readouterr().out
-    for command in ("launch", "queue"):
-        assert main([command, str(file), "--source", str(source)]) == 1
-        assert f"{file}:6: {message}{fix}" in capsys.readouterr().err
+    assert main(["launch", str(file), "--source", str(source)]) == 1
+    assert f"{file}:6: {message}{fix}" in capsys.readouterr().err
     assert main(["smoke", str(file), "--step", "eval", "--source", str(source)]) == 1
     assert f"{file}:6: {message}{fix}" in capsys.readouterr().err
-    assert client.default().runs(done=True) == ()
 
 
 def test_check_help_shows_declaration_flags_without_running_them(
@@ -921,7 +941,7 @@ def test_check_help_shows_declaration_flags_without_running_them(
     )
     assert main(["check", "--help"]) == 0
     assert "--source" in capsys.readouterr().out
-    for command in ("check", "launch", "queue", "smoke", "train"):
+    for command in ("check", "launch", "smoke", "train"):
         assert main([command, str(file), "--help"]) == 0
         captured = capsys.readouterr()
         assert "--width" in captured.out
@@ -1004,14 +1024,11 @@ def test_check_source_resolves_stored_aliases_and_cross_experiment_seats_offline
 ) -> None:
     home = tmp_path / "home"
     monkeypatch.setenv("ETUDE_HOME", str(home))
-    monkeypatch.delenv("ETUDE_CONTROLLER_LOCAL", raising=False)
     home.mkdir()
-    (home / "server").write_text("unreachable.invalid")
 
     def unreachable(*args: object, **kwargs: object) -> None:
         pytest.fail("offline check reached the launcher")
 
-    monkeypatch.setattr(remote_controller, "forward", unreachable)
     monkeypatch.setattr(client, "standing", unreachable)
     file = _planned_experiment(tmp_path)
     directory = tmp_path / "runs"
@@ -1042,7 +1059,6 @@ def test_check_source_resolves_stored_aliases_and_cross_experiment_seats_offline
     # The three games are divided across two held seeds. Only the first has saved.
     assert (panel["checkpoints"], panel["matches"], panel["games"]) == (1, 1, 2)
     assert (measured.listings, measured.requests, measured.ranges) == (1, 8, 0)
-    assert not launcher_file(home).exists()
 
 
 @pytest.mark.parametrize(

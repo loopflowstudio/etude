@@ -1,21 +1,22 @@
-"""Print runs the way every command and the controller lists them."""
+"""Format retained run standings for the CLI."""
 
-import os
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from datetime import UTC
 from decimal import Decimal
 
-from etude.identity import run_address
 from etude.launch.records import (
     Availability,
     HourlyRate,
-    Machine,
     MachineStatus,
+    OnDemand,
+    Pool,
     Quote,
     Spend,
+    Standing,
     Status,
+    Target,
 )
-from etude.launch.remote_controller import PythonClient
-from etude.launch.scheduler.loop import Scheduler
+from etude.launch.schemas import RentalRequest
 from etude.launch.source import line
 from etude.push import print_server
 from etude.records import RunRecord
@@ -40,68 +41,49 @@ def describe_status(status: Status, record: RunRecord) -> str:
     )
 
 
-def show_runs(
-    scheduler: Scheduler | PythonClient, ids: Sequence[str], *, origin: str | None = None
-) -> None:
-    linked: list[RunRecord] = []
-    for run in ids:
-        status = scheduler.read(run)
-        record = scheduler.record(run)
-        print(run, record.name, describe_status(status, record), sep="  ")
+def show_runs(runs: Sequence[Standing], *, origin: str | None = None) -> None:
+    for standing in runs:
+        record = standing.record
+        print(record.id, record.name, describe_status(standing.status, record), sep="  ")
         if record.launch.spec.repo is not None:
             print("  source: " + line(record.launch.source, record.launch.spec.revision or "HEAD"))
         if record.launch.smoke.outcome != "not_smoked":
             print(f"  smoke: {record.launch.smoke}")
-        if origin:
-            linked.append(record)
-    for record in linked:
-        print_server(record.uid, origin=origin)
+    if origin:
+        for standing in runs:
+            print_server(standing.record.uid, origin=origin)
 
 
-def resolve_runs(
-    scheduler: Scheduler,
-    names: Sequence[str],
-    *,
-    experiment: str | None = None,
-    job: str | None = None,
-) -> list[str]:
-    """Resolve addresses or select runs by their experiment and job labels."""
-    if names:
-        return [run_address(name, experiment) for name in names]
-    return [
-        r.id
-        for r in scheduler.runs(
-            done=experiment is not None or job is not None, experiment=experiment, job=job
-        )
-    ]
-
-
-def _here() -> str:
-    """What to call the machine that holds the database, as its owner would read it."""
-    return "the controller" if os.environ.get("ETUDE_CONTROLLER_LOCAL") else "this computer"
-
-
-def _machine_name(machine: Machine) -> str:
-    return _here() if machine.kind == "local" else machine.name
-
-
-def _marks(scheduler: Scheduler, name: str) -> str:
-    chosen = scheduler.default_target()
+def _marks(chosen: Target, name: str) -> str:
     return " (default)" if name in (chosen.pool, chosen.rent) else ""
 
 
-def show_pools(scheduler: Scheduler) -> None:
-    """One line per pool: the machines you own in it."""
-    for each in scheduler.pools():
-        owned = ", ".join(_machine_name(m) for m in scheduler.machines(each.name))
-        marks = _marks(scheduler, each.name) + (" (off)" if each.off else "")
+def show_pools(pools: Sequence[Pool], machines: Sequence[MachineStatus], chosen: Target) -> None:
+    """One line per pool: the machines you own in it and where its runs keep their files."""
+    for each in pools:
+        owned = ", ".join(m.machine.name for m in machines if m.machine.pool == each.name)
+        marks = _marks(chosen, each.name) + (" (off)" if each.off else "")
         slots = f"; {each.slots} runs at once on each" if each.slots > 1 else ""
-        print(each.name, (owned or "no machines") + slots + marks, sep="  ")
+        # Without storage a run's checkpoints stay on the machine that wrote them.
+        kept = f"; stores to {each.storage}" if each.storage else "; files stay on each machine"
+        print(each.name, (owned or "no machines") + slots + kept + marks, sep="  ")
 
 
-def show_ondemands(scheduler: Scheduler) -> None:
-    """One line per on-demand: what it rents, its budget and the machines it holds now."""
-    for each in scheduler.ondemands():
+def show_ondemands(
+    ondemands: Sequence[OnDemand],
+    machines: Sequence[MachineStatus],
+    chosen: Target,
+    safeguards: Mapping[str, Sequence[str]],
+    asked: Sequence[RentalRequest],
+) -> None:
+    """One line per on-demand: what it rents, its budget and the machines it holds now.
+
+    `asked` are `etude rent` requests still waiting for the provisioner, or refused.
+
+    `safeguards` names what ends each on-demand's machines; an on-demand absent from it
+    prints none, since only the process holding its provider driver knows them.
+    """
+    for each in ondemands:
         template = each.template
         kind = template.gpu or "CPU"
         if template.vcpus or template.memory_gb:
@@ -115,27 +97,39 @@ def show_ondemands(scheduler: Scheduler) -> None:
         parts = [f"{kind} on {source}", f"up to {each.max_machines} at once{ceiling}"]
         if each.slots > 1:
             parts.append(f"{each.slots} runs at once on each")
-        rented = [m.name for m in scheduler.machines(each.name) if m.held]
+        rented = [
+            m.machine.name for m in machines if m.machine.ondemand == each.name and m.machine.held
+        ]
         if rented:
             parts.append("rented: " + ", ".join(rented))
-        parts.append("safeguards: " + ", ".join(scheduler.safeguards(each.name)))
+        for request in asked:
+            if request.ondemand == each.name:
+                hours = f"{request.hours:g} hours"
+                parts.append(
+                    f"rent {hours} refused: {request.refusal}"
+                    if request.refusal is not None
+                    else f"rent {hours} asked"
+                )
+        if each.name in safeguards:
+            parts.append("safeguards: " + ", ".join(safeguards[each.name]))
         if each.storage:
             parts.append(f"records in {each.storage}")
-        print(each.name, "; ".join(parts) + _marks(scheduler, each.name), sep="  ")
+        print(each.name, "; ".join(parts) + _marks(chosen, each.name), sep="  ")
 
 
 def _describe_machine(status: MachineStatus) -> str:
     """Acquisition state, rental or owned window, and cost for a machine listing."""
     machine = status.machine
     if machine.kind != "rented":
-        where = f" ({_here()})" if machine.kind == "local" else ""
         expiry = "never expires"
         if machine.expires_at is not None:
             verb = "expired" if machine.expired(status.observed_at) else "expires"
-            expiry = f"{verb} {machine.expires_at:%Y-%m-%d %H:%M} UTC"
-        return f"{status.state}, owned{where}, ${machine.cost_usd:.2f} committed, {expiry}"
+            expiry = f"{verb} {machine.expires_at.astimezone(UTC):%Y-%m-%d %H:%M} UTC"
+        return f"{status.state}, owned, ${machine.cost_usd:.2f} committed, {expiry}"
     if machine.refused_at is not None:
-        return f"unavailable, nothing rented {machine.refused_at:%Y-%m-%d %H:%M} UTC"
+        return (
+            f"unavailable, nothing rented {machine.refused_at.astimezone(UTC):%Y-%m-%d %H:%M} UTC"
+        )
     spent = status.cost
     assert spent is not None  # A listed rental has either a refusal or a paid window.
     rental = spent.rental
@@ -148,9 +142,9 @@ def _describe_machine(status: MachineStatus) -> str:
             estimated=spent.estimated
         )
     window = (
-        f"rented, ended {machine.deleted_at:%Y-%m-%d %H:%M} UTC"
+        f"rented, ended {machine.deleted_at.astimezone(UTC):%Y-%m-%d %H:%M} UTC"
         if machine.deleted_at
-        else f"rented until {rental.deadline:%Y-%m-%d %H:%M} UTC"
+        else f"rented until {rental.deadline.astimezone(UTC):%Y-%m-%d %H:%M} UTC"
     )
     if status.spot:
         window += ", spot"
@@ -165,8 +159,8 @@ def _machine_warning(status: MachineStatus) -> str | None:
     return None
 
 
-def show_machines(scheduler: Scheduler, *, ended: bool) -> None:
-    for status in scheduler.machine_statuses(ended=ended):
+def show_machines(statuses: Sequence[MachineStatus]) -> None:
+    for status in statuses:
         print(status.machine.name, status.machine.supply, _describe_machine(status), sep="  ")
         if warning := _machine_warning(status):
             print(warning)
@@ -259,6 +253,6 @@ def show_availability(answer: Availability) -> None:
         description,
         f"{answer.in_use} of {answer.max_machines} in use",
         "rentable now" if answer.rentable else "not rentable now",
-        f"asked {answer.observed_at:%Y-%m-%d %H:%M:%S} UTC",
+        f"asked {answer.observed_at.astimezone(UTC):%Y-%m-%d %H:%M:%S} UTC",
         sep="  ",
     )

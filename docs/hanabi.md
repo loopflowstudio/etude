@@ -7,7 +7,7 @@ uv run --with torch --with 'open-spiel==2.0.2' etude train examples/hanabi.py --
 # Ctrl-C once after a few episodes: the current episode completes and saves (exit 75).
 uv run --with torch --with 'open-spiel==2.0.2' etude train examples/hanabi.py --resume
 uv run --with torch --with 'open-spiel==2.0.2' etude eval examples/hanabi.py
-uv run --with torch --with 'open-spiel==2.0.2' etude report examples/hanabi.py
+uv run --with torch --with 'open-spiel==2.0.2' etude report examples/hanabi.py --open
 ```
 
 Use `--experiment NAME` for a fresh variant on train and eval; `--resume --until updates=200` trains the same team further. `ETUDE_HOME=/path/to/demo` keeps these runs apart
@@ -43,6 +43,11 @@ import etude
 with etude.statsdb("hanabi") as db:
     print(db.sql("select avg(score), count(*) from teams").fetchall())
 ```
+
+With the [Etude Server](tracking.md#etude-server) configured (`ETUDE_SERVER_URL`
+and `ETUDE_SERVER_KEY`), `etude train` and `etude eval` push live curves and
+the report automatically; use `etude push experiment examples/hanabi.py` to
+update the report after editing `report()`.
 
 OpenSpiel 2.0.2 provides macOS arm64 and Linux wheels on
 [PyPI](https://pypi.org/project/open-spiel/2.0.2/). This example's Hanabi bindings

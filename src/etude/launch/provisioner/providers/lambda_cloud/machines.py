@@ -9,6 +9,7 @@ from etude.errors import sanitize
 from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.provisioner.machines import (
     Allocation,
+    JoinIssuer,
     MachineRequest,
     Machines,
     Safeguards,
@@ -23,7 +24,7 @@ from etude.launch.provisioner.providers.lambda_cloud.api import (
     Launch,
 )
 from etude.launch.provisioner.providers.startup import Startup
-from etude.launch.records import GPU, STOCK_IMAGE, MachineTemplate, Offer
+from etude.launch.records import GPU, STOCK_IMAGE, MachineTemplate, Offer, RentalTerms
 from etude.s3 import AlreadyThere, Bucket
 from etude.spec import Record
 from etude.storage_timeout import StorageUnavailable
@@ -63,7 +64,7 @@ END"""
 
 class LambdaMachines(Machines):
     safeguards = Safeguards(machine_timer=True)
-    startup_seconds = 900
+    startup_seconds = RentalTerms.for_provider("lambda").startup_seconds
     owned = False
 
     def __init__(
@@ -73,10 +74,14 @@ class LambdaMachines(Machines):
         key: str | None,
         bucket: Bucket,
         prefix: str,
+        *,
+        issue_join: JoinIssuer,
+        ssh_key_name: str | None = None,
     ) -> None:
         self.template, self.api, self.key = template, api, key
         self.bucket, self.prefix = bucket, prefix
-        self._startup = Startup(bucket, prefix)
+        self._ssh_key_name = ssh_key_name
+        self._startup = Startup(bucket, prefix, issue_join=issue_join)
         self._quote: LambdaOffer | None = None
 
     def offer(self) -> Offer:
@@ -103,8 +108,8 @@ class LambdaMachines(Machines):
         return instance_id
 
     def _prepare(self, request: MachineRequest) -> tuple[Intent, Launch]:
-        if not request.deadline or not request.bootstrap:
-            raise Refused("Lambda needs a deadline and storage bootstrap")
+        if not request.deadline:
+            raise Refused("Lambda needs a deadline")
         if not self.key:
             raise Refused("LAMBDA_TERMINATE_KEY is not set")
         quote = self._quote or self.api.offer(self.template)
@@ -130,7 +135,14 @@ class LambdaMachines(Machines):
             name=f"etude-{request.session}",
             region_name=quote.region,
             instance_type_name=gpu.flavor,
-            ssh_key_names=(os.environ.get("LAMBDA_SSH_KEY_NAME") or self.api.ssh_key(),),
+            ssh_key_names=(
+                (
+                    self._ssh_key_name
+                    if self._ssh_key_name is not None
+                    else os.environ.get("LAMBDA_SSH_KEY_NAME")
+                )
+                or self.api.ssh_key(),
+            ),
             user_data=user_data(
                 request.deadline,
                 "/bin/bash /run/etude-terminate",

@@ -22,8 +22,8 @@ dependencies = [
 Repository = "https://github.com/loopflowstudio/etude"
 
 [project.optional-dependencies]
-controller = ["websockets>=15,<17"]
 server = [
+    "websockets>=15,<17",
     "psycopg[binary,pool]>=3.2,<4",
     "alembic>=1.14,<2",
     "sqlalchemy>=2,<3",
@@ -42,7 +42,7 @@ dev = [
     "pytest>=8,<10",
     "mypy>=1.15,<3",
     "ruff>=0.11,<1",
-    "etude-sdk[controller,server]",
+    "etude-sdk[server]",
 ]
 
 [tool.mypy]
@@ -52,8 +52,6 @@ files = ["src", "tests"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = '-m "not scale"'
-markers = ["scale: opt-in counting workloads at 10, 100 and 1000 workers"]
 
 [tool.ruff]
 target-version = "py312"
@@ -78,5 +76,3 @@ ban-relative-imports = "all"
 
 [tool.uv.sources]
 etude-sdk = { workspace = true }
-
-[tool.hatch.build.hooks.custom]

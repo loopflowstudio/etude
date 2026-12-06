@@ -16,7 +16,7 @@ import sys
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stdout
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -28,11 +28,11 @@ from etude.cache import Artifact, Content, ContentMismatch, Corrupt
 from etude.call import changed_config, config_type
 from etude.deadline import remaining
 from etude.errors import EtudeError, LauncherError, SourceLocation, explain, sanitize
-from etude.experiment import TrainingRuns, observe
+from etude.experiment import observe
 from etude.experiment_file import git_checkout
+from etude.experiment_state import TrainingRuns
 from etude.identity import machine_name, run_address
 from etude.jobs import ExperimentState, TrainingRunSummary, load_job_function
-from etude.launch import client
 from etude.publisher import publish_local
 from etude.push import ServerSigner, configured_origin, print_server
 from etude.reconciler.declarations import (
@@ -103,19 +103,16 @@ def train(
         with redirect_stdout(sys.stderr) if json_output else nullcontext():
             if definition.eval is not None and (state is None or state.experiment != label):
                 state = observe(base, label, retained=())
-            publish_local_experiment(signer, definition, state, experiment=label)
+            publish_local_experiment(signer, replace(definition, name=label), state)
 
     if definition.training is not None:
-        # A direct train in the default directory knows the local launcher's
-        # allocations, including runs cancelled before their first save.
-        retained = client.standing(label, local=True) if directory is None and not complete else ()
         # Recipes may complete without writing records, so remember addresses tried here.
         attempted: set[str] = set()
         failed = False
         while True:
             remaining()
             selected = job is not None or seed is not None or resume
-            state = observe(base, label, retained=retained)
+            state = observe(base, label, retained=())
             requests = read_training_jobs(
                 file,
                 given,

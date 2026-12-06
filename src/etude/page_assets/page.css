@@ -199,10 +199,15 @@ body:has(> #experiment-rail) { display: grid; grid-template-columns: 12rem minma
 .reports-index tbody tr:hover, .reports-index tbody tr:focus-within { background: var(--wash); }
 .reports-index td a::after { content: ""; position: absolute; inset: 0; }
 .reports-index th, .reports-index time { white-space: nowrap; }
+form.control { margin: 0; }
+form.control button { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 3px 9px; cursor: pointer; }
+form.control button:hover:enabled { border-color: var(--bad); color: var(--bad); }
+form.control button:disabled { opacity: .6; cursor: wait; }
+.provisioner-warning { border-inline-start: 3px solid var(--warn); padding-inline-start: 10px; }
 /* Polling preserves the scroll position of the status fragment. */
 #experiment-status:has(> .machines) { overflow-x: auto; }
 .machines .scroll { overflow: visible; }
-.machines table { min-width: 740px; }
+.machines table { min-width: 860px; }
 .machines th, .machines td { padding-block: 8px; overflow-wrap: anywhere; }
 .machines th[scope=row] { color: var(--ink); font-weight: 600; }
 .machines time { white-space: nowrap; }
@@ -212,6 +217,8 @@ body:has(> #experiment-rail) { display: grid; grid-template-columns: 12rem minma
 .machines a { color: inherit; text-underline-offset: 2px; }
 .machines .state-dot[data-state=busy] { color: var(--j1); background: currentColor; }
 .machines .state-dot[data-state=stale] { color: var(--warn); }
+.machines .state-dot[data-state=off] { color: var(--muted); }
+.machines .state-dot:is([data-state=starting], [data-state=terminating]) { color: var(--warn); background: currentColor; }
 .run-dots { display: flex; flex-wrap: wrap; margin-top: 8px; }
 .run-dot { display: grid; place-items: center; width: 24px; height: 24px; color: var(--ink-2); }
 .run-dot .state-dot { margin: 0; }

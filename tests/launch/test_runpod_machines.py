@@ -14,52 +14,60 @@ import subprocess
 import sys
 import threading
 import time
-from collections import Counter
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
-from urllib.parse import parse_qs, quote, unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
 from pydantic import ValidationError
 
+from etude import join as machine_join
 from etude.aws import Keys
-from etude.carriage import restore_set
-from etude.errors import LauncherError
 from etude.jobs import continue_from
-from etude.launch.database import Database, launcher_file
-from etude.launch.executor import Execution, Executor, ProviderService, local
+from etude.launch import client
+from etude.launch.executor import Executor, ProviderService
 from etude.launch.listing import show_machines, show_runs
-from etude.launch.logging import CLOSED, log_to, write_log
+from etude.launch.logging import log_to
+from etude.launch.provisioner.machines import OwnedMachine
 from etude.launch.provisioner.providers.bootstrap import guard
 from etude.launch.provisioner.providers.runpod.api import RunPodAPI
 from etude.launch.provisioner.providers.runpod.machines import RunPodMachines
 from etude.launch.provisioner.providers.runpod.pod import GuardianAPI
-from etude.launch.records import Image, Machine, MachineTemplate, OnDemand, Provider, Status
+from etude.launch.records import (
+    Image,
+    Machine,
+    MachineTemplate,
+    OnDemand,
+    Pool,
+    Provider,
+    Status,
+)
 from etude.launch.records import Storage as Place
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import (
-    WORKER_LOG,
+    OUTBOX_PATH,
     AttemptRecord,
-    Bootstrap,
     Finished,
+    Outbox,
     Packet,
     Work,
-    WorkerLog,
-    attempt_log,
-    log_piece,
 )
-from etude.launch.storage.bucket import BucketJournal
+from etude.launch.storage.bucket import BucketStorage
 from etude.launch.storage.files import write
 from etude.launch.worker import courier as courier_module
 from etude.launch.worker.courier import Courier
 from etude.launch.worker.courier import run as run_in_pod
+from etude.push import ServerSigner, operator_request
 from etude.records import ArtifactRef, Clock
 from etude.s3 import Bucket
+from etude.server import provisioner
+from etude.server.control import PostgresLauncherStore
+from etude.server.journal import PostgresJournal
+from etude.server.keys import EncryptionKeyring, configured_encryption_keyring, run_issuer
 from etude.spec import Input, Job, RunRequest, Until
 from etude.storage_timeout import StorageUnavailable
 from etude.train.tracking import TrainingRun as TrackedRun
@@ -67,7 +75,17 @@ from etude.transport import HTTPReply, emit
 from tests.experiments import authored
 from tests.launch.counting import Counting, Counts, job_text
 from tests.launch.fake import Clock as TestClock
-from tests.launch.fake import open_database
+from tests.launch.fake import (
+    dispatch,
+    drive_courier,
+    fixture_join,
+    fixture_journal,
+    open_store,
+    stage_archives,
+    submit,
+)
+from tests.postgres import fresh_database
+from tests.served import join_host, operating
 from tests.train.tracking import open_run
 
 TRAIN = """
@@ -211,6 +229,7 @@ class RunPod:
     refusal: str | None = None
     available: str = "HIGH"
     envs: list[dict[str, str]] = field(default_factory=list)
+    journal: PostgresJournal | None = None
     # Pods delete themselves from their own threads while the client reads them.
     lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -222,17 +241,23 @@ class RunPod:
 
     def _delete(self, id: str) -> None:
         with self.lock:
-            self.pods.pop(id, None)
-            self._deleted(id)
+            self._remove_pod(id)
 
-    def _deleted(self, id: str) -> None:
-        with self.storage.lock:  # on the same timeline as storage requests and creates
-            self.storage.asked.append(("TERMINATE", id))
+    def _remove_pod(self, id: str) -> None:
+        # The guardian and provisioner can race to delete one pod.
+        if (pod := self.pods.pop(id, None)) is not None:
+            home = self.root / "sessions" / pod["name"].removeprefix("etude-")
+            if home.is_dir():
+                (home / "finish").touch()
+            with self.storage.lock:
+                self.storage.asked.append(("TERMINATE", id))
 
-    def boot(self, id: str, bootstrap_url: str) -> None:
-        run_in_pod(
-            bootstrap_url, lambda: self._delete(id), self.root, send=self.storage, every=0.05
-        )
+    def boot(self, id: str, env: dict[str, str]) -> None:
+        assert self.journal is not None
+        try:
+            drive_courier(self.journal, self.root, env, self.storage)
+        finally:
+            self._delete(id)
 
     def _answer(self, method: str, url: str, body: bytes | None) -> HTTPReply:
         path = urlsplit(url).path.removeprefix("/v2/")
@@ -267,9 +292,7 @@ class RunPod:
             assert asked["ports"] == ["22/tcp"] and asked["startSsh"] is True
             self.envs.append(env)
             if self.boot_on_create:
-                threading.Thread(
-                    target=self.boot, args=(id, env["ETUDE_BOOTSTRAP_URL"]), daemon=True
-                ).start()
+                threading.Thread(target=self.boot, args=(id, env), daemon=True).start()
             if self.lose_reply:
                 self.lose_reply = False
                 raise OSError("the reply never arrived")
@@ -281,8 +304,7 @@ class RunPod:
             )
         id = path.removeprefix("pods/")
         if method == "DELETE":
-            self.pods.pop(id, None)
-            self._deleted(id)
+            self._remove_pod(id)
             return HTTPReply(200, b"")
         if id not in self.pods:
             return HTTPReply(404, b"")
@@ -331,7 +353,7 @@ class Cloud:
     scheduler: Scheduler
     storage: Storage
     provider: RunPod
-    store: Database
+    store: PostgresLauncherStore
     service: Executor
 
 
@@ -342,15 +364,13 @@ def cloud(
     gpu: str | None = "NVIDIA L4",
     spot: bool = False,
     r2: bool = False,
-    owned: Executor | None = None,
+    postgres: str | None = None,
 ) -> Cloud:
-    """A RunPod account and its storage: S3, or with `r2` an R2 bucket that has no API token.
-
-    `owned` serves the SSH machines added to it.
-    """
+    """A RunPod account and its storage: S3, or R2 without an API token."""
     storage = Storage()
+    postgres = postgres or fresh_database()
     provider = RunPod(storage, tmp_path / "pod")
-    store = open_database(launcher_file(tmp_path))
+    store = open_store(postgres)
     account = Provider(name="runpod", kind="runpod", registry="reg1", storage="west")
     place = (
         Place(name="west", bucket="journals", prefix="etude/t", provider="r2")
@@ -375,17 +395,23 @@ def cloud(
         if r2
         else Bucket("journals", "us-west-2", keys, storage)
     )
+    provider.journal = fixture_journal(store, BucketStorage(place, bucket))
     service = Executor(
-        RunPodMachines(account, template, RunPodAPI("key", provider), bucket, place.prefix),
-        None,
-        BucketJournal(place, bucket),
+        RunPodMachines(
+            account,
+            template,
+            RunPodAPI("key", provider),
+            bucket,
+            place.prefix,
+            issue_join=fixture_join,
+        ),
+        provider.journal,
     )
-    services: dict[str, Callable[[Machine | OnDemand], Execution] | ProviderService] = {
-        "runpod": ProviderService(lambda held: service, startup_seconds=60)
-    }
-    if owned is not None:
-        services["ssh"] = lambda held: owned
-    scheduler = Scheduler(store, services)
+    scheduler = Scheduler(
+        store,
+        {"runpod": ProviderService(lambda held: service, startup_seconds=60)},
+        stage_sources=stage_archives(store, lambda name: bucket),
+    )
     scheduler.add_storage(place)
     scheduler.set_provider(account)
     scheduler.add_ondemand(
@@ -397,6 +423,71 @@ def cloud(
         )
     )
     return Cloud(scheduler, storage, provider, store, service)
+
+
+def joined_bucket(
+    cloud: Cloud,
+    postgres: str,
+    origin: str,
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Scheduler, Storage]:
+    """A joined pool consuming signed dispatch, with the courier's HTTP replaced by two buckets."""
+    east = Storage()
+
+    def send(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
+        storage = east if urlsplit(url).netloc.startswith("other.") else cloud.storage
+        return storage(method, url, body, headers)
+
+    def keyring() -> EncryptionKeyring:
+        return configured_encryption_keyring(postgres)
+
+    keys = {"AWS_ACCESS_KEY_ID": "access", "AWS_SECRET_ACCESS_KEY": "secret"}
+
+    def pulse(seconds: float) -> None:
+        time.sleep(seconds)
+        host.heartbeat()
+
+    def reach(machine: Machine | OnDemand) -> Executor:
+        assert machine.storage is not None
+        journal = provisioner._bucket_storage(
+            cloud.store, machine.storage, read=keys.get, send=send
+        )
+        return Executor(OwnedMachine(), PostgresJournal(cloud.store._db, keyring, journal))
+
+    scheduler = Scheduler(
+        cloud.store,
+        {
+            "runpod": ProviderService(lambda _: cloud.service, startup_seconds=60),
+            "joined": ProviderService(reach, startup_seconds=0),
+        },
+        sleep=pulse,
+        sign_run=lambda run: ServerSigner(
+            origin, run_issuer(cloud.store._db, keyring(), str(run.uid))
+        ),
+        stage_sources=stage_archives(
+            cloud.store,
+            lambda name: (
+                provisioner._bucket_storage(cloud.store, name, read=keys.get, send=send)._bucket
+            ),
+        ),
+    )
+    scheduler.add_storage(
+        Place(name="east", bucket="other", prefix="etude/e", provider="s3", region="us-east-1")
+    )
+    scheduler.add_pool(Pool(name="mini", storage="east"))
+
+    def start_courier(joined: machine_join._Host, session: Path, packet: Packet) -> None:
+        try:
+            (session / "start-claim").touch(exist_ok=False)
+        except FileExistsError:
+            return
+        with log_to(session / "courier.log"):
+            run_in_pod(session, send=send, every=0.02)
+
+    monkeypatch.setattr(machine_join._Host, "_start_courier", start_courier)
+    host = join_host(postgres, origin, "mini", root)
+    return scheduler, east
 
 
 def until(scheduler: Scheduler, run: str, phase: str) -> Status:
@@ -432,10 +523,7 @@ def repository(tmp_path: Path) -> Path:
     return repo
 
 
-@pytest.mark.parametrize("queued", [False, True])
-def test_a_runs_source_is_in_storage_before_any_pod_is_rented_for_it(
-    tmp_path: Path, queued: bool
-) -> None:
+def test_a_runs_source_is_in_storage_before_any_pod_is_rented_for_it(tmp_path: Path) -> None:
     c = cloud(tmp_path)
     c.scheduler.set_ondemand_max("l4", 2)
     job = Job(
@@ -445,11 +533,7 @@ def test_a_runs_source_is_in_storage_before_any_pod_is_rented_for_it(
         max_hours=0.05,
         max_usd=Decimal(1),
     )
-    if queued:
-        runs = c.scheduler.queue(job.runs(1, 2), rent="l4")
-        c.scheduler.tick()
-    else:
-        runs = c.scheduler.launch(job.runs(1, 2), rent="l4")
+    runs = submit(c.scheduler, job.runs(1, 2), rent="l4", place=True)
     timeline = [(method, key.partition("?")[0]) for method, key in c.storage.asked]
     uploads = [
         i for i, (method, key) in enumerate(timeline) if method == "PUT" and "/sources/" in key
@@ -470,9 +554,9 @@ def test_inputs_reach_the_job_by_name_once_and_wrong_bytes_are_refused(tmp_path:
     def settle(run: str) -> Status:
         (attempt,) = c.scheduler.attempts(run)
         (pod,) = c.provider.pods
-        # Deliver the inbox and its finish request before booting the simulated pod.
+        # Deliver the outbox and its finish request before booting the simulated pod.
         c.service.finish(attempt.session)
-        c.provider.boot(pod, c.provider.envs[-1]["ETUDE_BOOTSTRAP_URL"])
+        c.provider.boot(pod, c.provider.envs[-1])
         c.scheduler.tick()
         status = c.scheduler.read(run)
         assert status.rental_ended
@@ -488,30 +572,34 @@ def test_inputs_reach_the_job_by_name_once_and_wrong_bytes_are_refused(tmp_path:
     )
     job = Job(
         experiment="capacity",
-        command='cat "$ETUDE_INPUTS_DIR/weights.pt"',
+        command='cp "$ETUDE_INPUTS_DIR/weights.pt" "$ETUDE_OUTPUT_DIR/copy.pt"',
         inputs=(given,),
         max_hours=0.05,
         max_usd=Decimal(1),
         max_attempts=1,
     )
-    (run,) = c.scheduler.launch(job, rent="l4")
+    (run,) = submit(c.scheduler, job, rent="l4", place=True)
     assert settle(run).outcome == "succeeded"
-    verified, said = job_text(c.scheduler.logs(refresh=True, run=run)).split("\n", 1)
-    assert verified.startswith(f"inputs: verified weights.pt ({len(weights)} bytes, ")
-    assert said == weights.decode()
+    (attempt,) = c.scheduler.attempts(run)
+    assert c.storage.objects[f"etude/t/{run}/attempts/{attempt.id}/copy.pt"] == weights
     reads = [k for m, k in c.storage.asked if m == "GET" and k.startswith("shared/weights.pt")]
     assert len(reads) == 1  # one verified download, by the worker, through a scoped link
 
     wrong = given.model_copy(update={"sha256": hashlib.sha256(b"other").hexdigest()})
-    (refused,) = c.scheduler.launch(
-        job.model_copy(update={"inputs": (wrong,), "max_attempts": 3}), rent="l4"
+    (refused,) = submit(
+        c.scheduler,
+        job.model_copy(update={"inputs": (wrong,), "max_attempts": 3}),
+        rent="l4",
+        place=True,
     )
     status = settle(refused)
     assert (status.outcome, status.cause) == ("lost", "input_undelivered")
     assert len(c.scheduler.attempts(refused)) == 1  # a retry would be given the same bytes
-    said = job_text(c.scheduler.logs(refresh=True, run=refused))  # the job's command never started
-    assert said.startswith("source preparation failed: Undelivered: input weights.pt was not")
-    assert c.scheduler.record(refused).job != c.scheduler.record(run).job  # inputs are identity
+    (attempt,) = c.scheduler.attempts(refused)
+    assert f"etude/t/{refused}/attempts/{attempt.id}/copy.pt" not in c.storage.objects
+    assert (
+        c.scheduler._store.run(refused).job != c.scheduler._store.run(run).job
+    )  # inputs are identity
     assert c.provider.pods == {}
     with pytest.raises(ValidationError, match="portable relative path"):
         given.model_validate({**given.model_dump(), "name": "../weights.pt"})
@@ -546,39 +634,44 @@ def test_a_run_from_a_commit_runs_in_a_pod_and_continues_in_another(
         max_hours=0.05,
         max_usd=Decimal(1),
     )
-    (first,) = c.scheduler.launch(RunRequest(job=job, seed=7), rent="l4")
+    (first,) = submit(c.scheduler, RunRequest(job=job, seed=7), rent="l4", place=True)
     session = c.scheduler.attempts(first)[0].session
-    packet = Packet.model_validate_json(
-        c.storage.objects[f"etude/t/sessions/{session}/packet.json"]
-    )
+    assert c.provider.journal is not None
+    packet = dispatch(c.provider.journal, session).packet
     deadline = datetime.fromisoformat(c.provider.envs[0]["ETUDE_DEADLINE"])
     assert packet.deadline == deadline
     c.scheduler.wait(first, every=0.05, timeout=30)
     status = released(c.scheduler, first)
     assert (status.outcome, authored(status.clocks)) == ("succeeded", {"steps": 3})
+    (first_attempt,) = c.store.attempts(run=first)
     assert (
-        job_text(c.scheduler.logs(refresh=True, run=first)).splitlines()[-1] == "seed 7 from 0 to 3"
+        c.storage.objects[f"etude/t/{first}/attempts/{first_attempt.id}/weights.pt"]
+        == b"trained to 3\n"
     )
     assert c.provider.pods == {}  # the pod deleted itself once its work was delivered
 
     # The parent's checkpoint, resolved from the bucket, reaches the next pod as an input.
-    parent = c.scheduler.record(first)
-    (second,) = c.scheduler.launch(
-        continue_from(parent, "steps=7", source=BucketObjects(c.storage, "journals")), rent="l4"
+    parent = c.scheduler._store.run(first)
+    (second,) = submit(
+        c.scheduler,
+        continue_from(parent, "steps=7", source=BucketObjects(c.storage, "journals")),
+        rent="l4",
+        place=True,
     )
     c.scheduler.wait(second, every=0.05, timeout=30)
     status = released(c.scheduler, second)
     assert (status.outcome, authored(status.clocks)) == ("succeeded", {"steps": 7})
-    verified, said = job_text(c.scheduler.logs(refresh=True, run=second)).split("\n", 1)
-    assert verified.startswith("inputs: verified parent-checkpoint.pt (13 bytes, ")
-    assert said.splitlines()[-1] == "seed 7 from 3 to 7"
-    copy = c.scheduler.fetch(second, "weights.pt", tmp_path / "out")
-    assert copy.read_text() == "trained to 3\ntrained to 7\n"
+    (attempt,) = c.store.attempts(run=second)
+    key = f"etude/t/{second}/attempts/{attempt.id}/weights.pt"
+    assert c.storage.objects[key] == b"trained to 3\ntrained to 7\n"
     assert c.provider.creates == 2 and c.provider.pods == {}
 
     # The journal retains the rental deadline when a delivery allowance is set.
     session = c.scheduler.attempts(second)[-1].session
-    sent = json.loads(c.storage.objects[f"etude/t/sessions/{session}/packet.json"])
+    pulled = Outbox.model_validate_json(
+        (c.provider.root / "sessions" / session / OUTBOX_PATH).read_bytes()
+    )
+    sent = pulled.packet.model_dump(mode="json")
     pod_deadline = datetime.fromisoformat(c.provider.envs[-1]["ETUDE_DEADLINE"])
     assert datetime.fromisoformat(sent["deadline"]) == pod_deadline
     assert "access_deadline" not in sent
@@ -593,28 +686,21 @@ def test_a_run_from_a_commit_runs_in_a_pod_and_continues_in_another(
     )
     folder = f"etude/t/sessions/{session}/"
     keys = [k.removeprefix(folder) for k in c.storage.objects if k.startswith(folder)]
-    # The pod was deleted after its end note and the tail of its log arrived.
-    assert {"packet.json", "bootstrap.json", "inbox.json", "receipt.json"} <= set(keys)
-    assert {"out/ended", "out/worker-log.json"} <= set(keys)
+    assert set(keys) == {"receipt.json", "out/bootstrap.log"}
     # Everything about the run is in its own folder, whichever machine wrote it.
-    attempt = c.scheduler.attempts(second)[0].id
+    attempt_id = c.scheduler.attempts(second)[0].id
     folder = f"etude/t/{second}/"
     keys = [k.removeprefix(folder) for k in c.storage.objects if k.startswith(folder)]
-    assert {f"attempts/{attempt}.json", log_piece(attempt_log(attempt), 0)} <= set(keys)
+    assert f"attempts/{attempt_id}.json" in keys
     assert {"run.json", "checkpoints/steps-7.json", "checkpoints/steps-7.pt"} <= set(keys)
 
 
-@pytest.mark.parametrize("storage", [None, "east"])
-def test_a_pods_checkpoint_reaches_an_owned_host_without_its_storage_from_the_bucket(
-    tmp_path: Path, storage: str | None
+def test_a_pods_checkpoint_reaches_a_joined_worker_in_another_bucket(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The host keeps records on its own disk, or in a storage other than the pod's.
-    mini = local(tmp_path / "mini" / "sessions")
-    c = cloud(tmp_path, owned=mini)
-    c.scheduler.add_storage(
-        Place(name="east", bucket="other", prefix="etude/e", provider="s3", region="us-east-1")
-    )
-    c.scheduler.add_machine("mini", "mini.lan", storage=storage)
+    postgres = fresh_database()
+    c = cloud(tmp_path, postgres=postgres)
     job = Job(
         experiment="capacity",
         command=f"{sys.executable} train.py",
@@ -623,50 +709,124 @@ def test_a_pods_checkpoint_reaches_an_owned_host_without_its_storage_from_the_bu
         max_hours=0.05,
         max_usd=Decimal(1),
     )
-    (first,) = c.scheduler.launch(RunRequest(job=job, seed=7), rent="l4")
+    (first,) = submit(c.scheduler, RunRequest(job=job, seed=7), rent="l4", place=True)
     assert released(c.scheduler, first).outcome == "succeeded"
     assert c.provider.pods == {}  # nothing holds the parent's folder but the bucket
-
-    # A retry there would be given what a host holding the folder gives.
     folder = f"etude/t/{first}/"
-    copy = tmp_path / "copy"
-    for key, body in c.storage.objects.items():
-        if key.startswith((folder + "checkpoints/", folder + "out/")) or key == folder + "run.json":
-            (copy / key.removeprefix(folder)).parent.mkdir(parents=True, exist_ok=True)
-            (copy / key.removeprefix(folder)).write_bytes(body)
-    # Every launched run has out, carried with its membership even when empty.
     assert folder + "out.json" in c.storage.objects
-    (copy / "out").mkdir(exist_ok=True)
-    assert c.service.held(first) == restore_set(copy)
-
-    parent = c.scheduler.record(first)
+    parent = c.scheduler._store.run(first)
     source = BucketObjects(c.storage, "journals")
-    for until in ("steps=7", "steps=5"):
-        (run,) = c.scheduler.launch(continue_from(parent, until, source=source), "mini")
-        (status,) = c.scheduler.wait(run, every=0.05, timeout=30)
-        assert (status.outcome, authored(status.clocks)) == ("succeeded", {"steps": int(until[6:])})
-        verified, said = job_text(c.scheduler.logs(refresh=True, run=run)).split("\n", 1)
-        assert verified.startswith("inputs: verified parent-checkpoint.pt (13 bytes, ")
-        assert said.splitlines()[-1] == f"seed 7 from 3 to {until[6:]}"
-    relayed = tmp_path / "mini" / "track" / first / "checkpoints"
-    assert (relayed / "steps-3.pt").read_text() == "trained to 3\n"
-    # The server read the parent's file from storage once, through its cache.
-    reads = [
-        k
-        for m, k in c.storage.asked
-        if m == "GET" and k.startswith(folder + "checkpoints/steps-3.pt")
-    ]
-    assert len(reads) == 1
+    with operating(postgres, monkeypatch) as origin:
+        scheduler, east = joined_bucket(c, postgres, origin, tmp_path / "mini", monkeypatch)
+        for until in ("steps=7", "steps=5"):
+            (run,) = submit(
+                scheduler, continue_from(parent, until, source=source), "mini", place=True
+            )
+            (status,) = scheduler.wait(run, every=0.05, timeout=30)
+            assert (status.outcome, authored(status.clocks)) == (
+                "succeeded",
+                {"steps": int(until[6:])},
+            )
+            assert all(a.machine == "mini-host" for a in scheduler.attempts(run))
+            shown = job_text(scheduler.logs(refresh=True, run=run))
+            assert "inputs: verified parent-checkpoint.pt (13 bytes, " in shown
+            assert shown.splitlines()[-1] == f"seed 7 from 3 to {until[6:]}"
+            assert east.objects[f"etude/e/{run}/checkpoints/steps-{until[6:]}.pt"] == (
+                f"trained to 3\ntrained to {until[6:]}\n".encode()
+            )
+
+    # The second courier reused the first verified download. The producer's
+    # folder was never copied wholesale to the destination bucket or host.
+    assert (
+        sum(
+            m == "GET" and key.startswith(folder + "checkpoints/steps-3.pt?")
+            for m, key in c.storage.asked
+        )
+        == 1
+    )
+    assert not any(key.startswith(f"etude/e/{first}/") for key in east.objects)
+    assert not (tmp_path / "mini/track" / first).exists()
 
 
-# Replaced by other bytes of another length, or of the same length.
+def test_joined_history_keeps_its_storage_after_the_pool_moves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    postgres = fresh_database()
+    cloud_fixture = cloud(tmp_path, postgres=postgres)
+    job = Job(
+        experiment="capacity",
+        command=f"{sys.executable} train.py",
+        repo=str(tracked_repository(tmp_path)),
+        until=Until.parse("steps=3"),
+        max_hours=1,
+        max_attempts=2,
+    )
+    root = tmp_path / "mini"
+    with operating(postgres, monkeypatch) as origin:
+        scheduler, east = joined_bucket(cloud_fixture, postgres, origin, root, monkeypatch)
+        (run,) = submit(scheduler, RunRequest(job=job, seed=7), "mini")
+        (first,) = scheduler.wait(run, every=0.05, timeout=30)
+        assert first.outcome == "succeeded"
+        prior = scheduler._store.run(run)
+        old_path = f"etude/e/{run}/checkpoints/steps-3.pt"
+        assert east.objects[old_path] == b"trained to 3\n"
+
+        signer = ServerSigner.configured()
+        assert signer is not None
+        operator_request(signer, "PUT", "/api/pools/mini", body={"storage": "west"})
+        assert cloud_fixture.store.machine("mini-host").storage == "west"
+
+        def open_bucket(name: str, provider: str, *, region: str | None = None) -> Bucket:
+            assert name == "other" and provider == "s3" and region is not None
+            return Bucket(name, region, Keys(access_key="a", secret_key="s"), east)
+
+        monkeypatch.setattr(client, "open_bucket", open_bucket)
+        assert (
+            client.fetch(run, "weights.pt", tmp_path / "fetched").read_bytes() == b"trained to 3\n"
+        )
+        assert job_text(client.logs(run=run)).splitlines()[-1] == "seed 7 from 0 to 3"
+
+        # The job log is pushed to Web, independent of the pool's current storage.
+        assert (
+            job_text(scheduler.logs(run=run, refresh=True)).splitlines()[-1] == "seed 7 from 0 to 3"
+        )
+
+        revised = job.model_copy(update={"until": Until.parse("steps=7")})
+        submit(scheduler, RunRequest(job=revised, seed=7, id=run, resume=True), "mini")
+        (resumed,) = scheduler.wait(run, every=0.05, timeout=30)
+        assert (resumed.outcome, authored(resumed.clocks)) == ("succeeded", {"steps": 7})
+        assert scheduler._store.run(run).uid == prior.uid
+        west = cloud_fixture.storage
+        assert west.objects[f"etude/t/{run}/checkpoints/steps-7.pt"] == (
+            b"trained to 3\ntrained to 7\n"
+        )
+
+        # Restore copied the latest state, but the explicit old locator still wins
+        # if the old checkpoint is no longer in the producer's new bucket.
+        west.objects.pop(f"etude/t/{run}/checkpoints/steps-3.pt", None)
+        earlier = continue_from(
+            scheduler._store.run(run), "steps=5", source=BucketObjects(east, "other"), ordinal=1
+        )
+        (child,) = submit(scheduler, earlier, "mini")
+        (continued,) = scheduler.wait(child, every=0.05, timeout=30)
+        assert (continued.outcome, authored(continued.clocks)) == ("succeeded", {"steps": 5})
+        assert west.objects[f"etude/t/{child}/checkpoints/steps-5.pt"] == (
+            b"trained to 3\ntrained to 5\n"
+        )
+        assert not any(
+            method == "GET" and key.startswith(f"etude/t/{run}/checkpoints/steps-3.pt?")
+            for method, key in west.asked
+        )
+
+
 @pytest.mark.parametrize("change", [None, b"other bytes\n", b"trained to 9\n"])
 def test_a_checkpoint_gone_or_changed_in_the_bucket_ends_the_attempt_undelivered_without_retrying(
-    tmp_path: Path, change: bytes | None
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: bytes | None,
 ) -> None:
-    mini = local(tmp_path / "mini" / "sessions")  # its own disk, and no storage
-    c = cloud(tmp_path, owned=mini)
-    c.scheduler.add_machine("mini", "mini.lan")
+    postgres = fresh_database()
+    c = cloud(tmp_path, postgres=postgres)
     job = Job(
         experiment="capacity",
         command=f"{sys.executable} train.py",
@@ -676,35 +836,35 @@ def test_a_checkpoint_gone_or_changed_in_the_bucket_ends_the_attempt_undelivered
         max_usd=Decimal(1),
         max_attempts=3,
     )
-    (first,) = c.scheduler.launch(RunRequest(job=job, seed=7), rent="l4")
+    (first,) = submit(c.scheduler, RunRequest(job=job, seed=7), rent="l4", place=True)
     assert released(c.scheduler, first).outcome == "succeeded"
-    folder = f"etude/t/{first}/"
+    key = f"etude/t/{first}/checkpoints/steps-3.pt"
     child = continue_from(
-        c.scheduler.record(first), "steps=5", source=BucketObjects(c.storage, "journals")
+        c.scheduler._store.run(first), "steps=5", source=BucketObjects(c.storage, "journals")
     )
     if change is None:
-        del c.storage.objects[folder + "checkpoints/steps-3.pt"]
+        del c.storage.objects[key]
     else:
-        c.storage.objects[folder + "checkpoints/steps-3.pt"] = change
+        c.storage.objects[key] = change
 
-    (run,) = c.scheduler.queue(child, "mini")
-    (status,) = c.scheduler.wait(run, every=0.05, timeout=30)
-    assert (status.outcome, status.cause, status.attempts) == ("lost", "input_undelivered", 1)
-
-    def relayed() -> list[tuple[str, str]]:
-        return [(m, k) for m, k in c.storage.asked if quote(folder, safe="") in k or folder in k]
-
-    asked = relayed()
-    for _ in range(3):
-        c.scheduler.tick()
-    assert relayed() == asked  # nothing waits on the missing file
+    with operating(postgres, monkeypatch) as origin:
+        scheduler, east = joined_bucket(c, postgres, origin, tmp_path / "mini", monkeypatch)
+        (run,) = submit(scheduler, child, "mini")
+        (status,) = scheduler.wait(run, every=0.05, timeout=30)
+        assert (status.outcome, status.cause, status.attempts) == ("lost", "input_undelivered", 1)
+        assert not any(name.startswith(f"etude/e/{run}/checkpoints/") for name in east.objects)
+        for _ in range(3):
+            scheduler.tick()
+    assert sum(m == "GET" and target.startswith(key + "?") for m, target in c.storage.asked) == 1
 
 
 def test_a_lost_create_reply_finds_the_pod_by_name_and_never_asks_twice(tmp_path: Path) -> None:
     c = cloud(tmp_path)
     c.provider.lose_reply = True
-    (one,) = c.scheduler.queue(
-        Job(experiment="capacity", command="echo hi", max_hours=0.05, max_usd=Decimal(1)), rent="l4"
+    (one,) = submit(
+        c.scheduler,
+        Job(experiment="capacity", command="echo hi", max_hours=0.05, max_usd=Decimal(1)),
+        rent="l4",
     )
     c.scheduler.tick()
     assert c.scheduler.read(one).phase == "renting"
@@ -721,14 +881,17 @@ def test_machines_and_status_show_the_hardware_rented(
 ) -> None:
     # Without a GPU, 6 vCPUs and 48 GB round up to the 16 vCPU size of a 4 GB/vCPU flavor.
     c = cloud(tmp_path, gpu=gpu)
-    (one,) = c.scheduler.launch(
-        Job(experiment="capacity", command="true", max_hours=0.05, max_usd=Decimal(1)), rent="l4"
+    (one,) = submit(
+        c.scheduler,
+        Job(experiment="capacity", command="true", max_hours=0.05, max_usd=Decimal(1)),
+        rent="l4",
+        place=True,
     )
     (status,) = c.scheduler.wait(one, every=0.05, timeout=30)
     assert status.outcome == "succeeded"
     capsys.readouterr()
-    show_runs(c.scheduler, [one])
-    show_machines(c.scheduler, ended=True)
+    show_runs([s for s in c.scheduler.standing() if s.record.id == one])
+    show_machines(c.scheduler.machine_statuses(ended=True))
     run_line, machine_line = capsys.readouterr().out.splitlines()
     assert f"machine {status.machine} ({shown})" in run_line
     # `wait` returned, so the rented machine is already confirmed deleted.
@@ -741,17 +904,12 @@ def test_runpod_spot_reports_why_it_cannot_rent(tmp_path: Path) -> None:
     assert not answer.rentable and answer.refusal == "Etude rents no spot machines from RunPod"
 
 
-def test_no_stock_is_a_refusal_and_cancel_reaches_a_running_pod(tmp_path: Path) -> None:
+def test_no_stock_leaves_work_queued_and_cancel_reaches_a_running_pod(tmp_path: Path) -> None:
     c = cloud(tmp_path)
     c.provider.available = "NONE"
 
-    with pytest.raises(LauncherError, match="no available machines.*etude queue"):
-        c.scheduler.launch(
-            Job(experiment="capacity", command="true", max_hours=0.05, max_usd=Decimal(1)),
-            rent="l4",
-        )
-    assert not c.scheduler.runs(done=True)
-    (one,) = c.scheduler.queue(
+    (one,) = submit(
+        c.scheduler,
         Job(
             experiment="capacity",
             command="sleep 30",
@@ -760,11 +918,16 @@ def test_no_stock_is_a_refusal_and_cancel_reaches_a_running_pod(tmp_path: Path) 
             max_attempts=2,
         ),
         rent="l4",
+        place=True,
     )
     assert c.provider.creates == 0
     assert not c.scheduler.attempts(one)
     assert "no available machines" in str(c.scheduler.read(one))
     c.provider.available = "HIGH"
+    clock = TestClock()
+    clock.now = datetime.now(UTC)
+    clock.advance(61)
+    c.scheduler._clock = clock
     until(c.scheduler, one, "running")
     c.scheduler.cancel(one)
     status = until(c.scheduler, one, "done")
@@ -776,42 +939,47 @@ def test_no_stock_is_a_refusal_and_cancel_reaches_a_running_pod(tmp_path: Path) 
     assert c.provider.pods == {}
 
 
-def test_an_r2_storage_that_cannot_grant_keys_fails_the_launch_before_renting(
+def test_r2_without_grant_keys_refuses_startup_before_renting(
     tmp_path: Path,
 ) -> None:
     c = cloud(tmp_path, r2=True)
-    with pytest.raises(LauncherError, match="R2_API_TOKEN"):
-        c.scheduler.launch(
-            Job(experiment="capacity", command="true", max_hours=0.05, max_usd=Decimal(1)),
-            rent="l4",
-        )
-    assert (c.provider.creates, c.scheduler.runs(done=True)) == (0, ())
+    (run,) = submit(
+        c.scheduler,
+        Job(experiment="capacity", command="true", max_hours=0.05, max_usd=Decimal(1)),
+        rent="l4",
+        place=True,
+    )
+    assert c.provider.creates == 0
+    assert "R2_API_TOKEN" in str(c.scheduler.read(run))
     # Refused, not unknown: no pod was asked for, so none is looked for later.
     (session,) = c.store.sessions()
     assert session.refused_at is not None and session.provider_id is None
     assert not any(key.endswith("packet.json") for key in c.storage.objects)
 
 
-def test_a_kept_session_takes_work_through_its_inbox(tmp_path: Path) -> None:
+def test_a_kept_session_takes_work_through_its_outbox(tmp_path: Path) -> None:
     c = cloud(tmp_path)
     machine = c.scheduler.rent("l4", hours=0.05)
-    (first,) = c.scheduler.launch(
+    (first,) = submit(
+        c.scheduler,
         Job(experiment="capacity", command="echo one", max_hours=0.01, max_usd=Decimal(1)),
         rent="l4",
+        place=True,
     )
     (status,) = c.scheduler.wait(first, every=0.05, timeout=30)
-    (second,) = c.scheduler.launch(
+    (second,) = submit(
+        c.scheduler,
         Job(experiment="capacity", command="echo two", max_hours=0.01, max_usd=Decimal(1)),
         rent="l4",
+        place=True,
     )
     (again,) = c.scheduler.wait(second, every=0.05, timeout=30)
     assert (status.outcome, again.outcome) == ("succeeded", "succeeded")
     assert status.machine == again.machine == machine and c.provider.creates == 1
-    assert (
-        job_text(c.scheduler.logs(refresh=True, run=second)) == "two\n"
-        and len(c.provider.pods) == 1
-    )
-    assert c.scheduler.terminate(machine).deleted_at is not None and c.provider.pods == {}
+    assert len(c.provider.pods) == 1
+    c.store.request_terminate(machine, c.scheduler.now())
+    c.scheduler.tick()
+    assert c.store.machine(machine).deleted_at is not None and c.provider.pods == {}
 
 
 def test_the_guardian_deletes_the_pod_at_the_deadline_or_when_the_dollars_run_out() -> None:
@@ -855,8 +1023,8 @@ def test_shared_inputs_are_prepared_once(tmp_path: Path) -> None:
         ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
     ).stdout.strip()
     storage = Storage()
-    counting = Counting(open_database(tmp_path / "counting.db"))
-    journal = BucketJournal(
+    counting = Counting(open_store())
+    journal = BucketStorage(
         Place(name="west", bucket="journal", prefix="test", provider="s3", region="us-west-2"),
         Bucket(
             "journal",
@@ -883,12 +1051,8 @@ def test_shared_inputs_are_prepared_once(tmp_path: Path) -> None:
         work=(work, work.model_copy(update={"attempt": "b", "run": "two"})),
     )
     with counting.record():
-        journal.prepare(packet)
-    # Packet, one source publication/upload, inbox, bootstrap.
-    assert counting.snapshot() == Counts(bucket=5, git=1)
-    bootstrap = Bootstrap.model_validate_json(
-        storage.objects["test/sessions/shared/bootstrap.json"]
-    )
+        bootstrap = journal.prepare(packet.session, packet.work, packet.deadline)
+    assert counting.snapshot() == Counts(bucket=2, git=1)
     assert len(bootstrap.fetch.sources) == 1 and not bootstrap.fetch.inputs
     source = bootstrap.fetch.sources[commit]
     archive = storage.objects[f"test/sources/{source.sha256}.tar"]  # shared by every session
@@ -920,7 +1084,7 @@ def test_a_rented_sessions_grants_last_until_its_deadline(tmp_path: Path, second
     ).stdout.strip()
     weights = b"fixture weights"
     storage.objects["test/one/out/weights.pt"] = weights
-    journal = BucketJournal(
+    journal = BucketStorage(
         Place(name="west", bucket="journal", prefix="test", provider="s3", region="us-west-2"),
         Bucket(
             "journal",
@@ -952,56 +1116,14 @@ def test_a_rented_sessions_grants_last_until_its_deadline(tmp_path: Path, second
         ),
     )
     deadline = clock() + timedelta(seconds=seconds)
-    links = journal.prepare(Packet(session="long", deadline=deadline, work=(work,)))
-    # The session's own folder and its run's, subject to the STS minimum.
-    assert storage.durations == [max(900, seconds)] * 2
-    bootstrap = Bootstrap.model_validate_json(storage.objects["test/sessions/long/bootstrap.json"])
+    bootstrap = journal.prepare("long", (work,), deadline)
+    assert storage.durations == [max(900, seconds)]
     for url in (
-        links.url,
-        links.log_url,
-        links.worker_log_url,
-        bootstrap.inbox_url,
         bootstrap.fetch.sources[commit].url,
         bootstrap.fetch.inputs[0].url,
         bootstrap.restore["one/out/weights.pt"],
     ):
         assert signed_url_expiry(url) == deadline
-
-
-def test_lost_start_receipt_reply_cannot_leave_unreported_running_code(tmp_path: Path) -> None:
-    class LostReceipt(Storage):
-        def __call__(
-            self, method: str, url: str, body: bytes | None, headers: dict[str, str]
-        ) -> HTTPReply:
-            response = super().__call__(method, url, body, headers)
-            if method in ("POST", "PUT") and "test/sessions/r/out/receipt" in self.objects:
-                return HTTPReply(status=503, body=b"")
-            return response
-
-    storage = LostReceipt()
-    bucket = Bucket("journal", "us-west-2", Keys(access_key="access", secret_key="secret"), storage)
-    journal = BucketJournal(
-        Place(name="west", bucket="journal", prefix="test", provider="s3", region="us-west-2"),
-        bucket,
-    )
-    work = Work(
-        attempt="a",
-        command="echo ran",
-        limit_seconds=30,
-        limit_kind="out_of_time",
-        seed=None,
-        until=None,
-        config=None,
-        repo=None,
-        commit=None,
-        run="run-a",
-    )
-    packet = Packet(session="r", deadline=datetime.now(UTC) + timedelta(minutes=1), work=(work,))
-    bootstrap = journal.prepare(packet)
-    with pytest.raises(StorageUnavailable):
-        run_in_pod(bootstrap.url, lambda: None, tmp_path, send=storage, every=0.01)
-    assert "test/sessions/r/out/receipt" in storage.objects
-    assert not (tmp_path / "r" / "attempts").exists()
 
 
 def test_tracking_files_reach_storage_while_the_job_runs(tmp_path: Path) -> None:
@@ -1016,7 +1138,8 @@ run.log({"loss": 0.5}, steps=1)
 time.sleep(30)
 """
     )
-    (run,) = c.scheduler.launch(
+    (run,) = submit(
+        c.scheduler,
         Job(
             experiment="capacity",
             command=f"{sys.executable} {script}",
@@ -1024,6 +1147,7 @@ time.sleep(30)
             max_usd=Decimal(1),
         ),
         rent="l4",
+        place=True,
     )
     until(c.scheduler, run, "running")
     rows = f"etude/t/{run}/metrics/"
@@ -1051,42 +1175,8 @@ def machine(tmp_path: Path, storage: Storage, *, run: str = "run1") -> tuple[Cou
     (attempt / "run").write_text(run)
     tracked = tmp_path / "pod/track" / run
     (tracked / "metrics").mkdir(parents=True)
-    session = held.grant("etude/sessions/r/out/", until, "r")
-    courier = Courier(home, session, "unused", storage, {run: access}, home / "worker.log")
+    courier = Courier(home, {run: access}, storage)
     return courier, attempt, tracked
-
-
-def test_a_twelve_hour_log_is_sent_once_in_a_few_hundred_pieces(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    storage = Storage()
-    courier, attempt, _ = machine(tmp_path, storage)
-    now = [0.0]
-    monkeypatch.setattr(time, "monotonic", lambda: now[0])
-    log = attempt / "log"
-    log.write_bytes(b"")
-    # A line a second, carried every 15 seconds (the machine's loop carries every 3).
-    with log.open("ab") as job:
-        for second in range(12 * 3600):
-            job.write(f"step {second}\n".encode())
-            if second % 15 == 0:
-                job.flush()
-                now[0] = float(second)
-                courier.carry_out()
-    (attempt / "finished.json").write_text(_finished())
-    (courier._home / "session.log").touch()
-    courier.carry_out(final=True)
-    folder = "etude/run1/attempts/"
-    pieces = sorted(k for k in storage.objects if k.startswith(folder + "a1.log/"))
-    puts = [key for method, key in storage.asked if method in ("PUT", "POST")]
-    # Each piece is written once, so the bytes sent are the log's bytes, once.
-    assert sorted(key for key in puts if key in pieces) == pieces
-    assert b"".join(storage.objects[key] for key in pieces) == log.read_bytes()
-    # The record is rewritten only to name a new piece, the last with its ending,
-    # plus once when the job exits, so its exit is stored before its files.
-    assert (len(pieces), puts.count(folder + "a1.json")) == (197, 198)
-    record = AttemptRecord.model_validate_json(storage.objects[folder + "a1.json"])
-    assert ["etude/run1/" + key for key in record.log_pieces("a1")] == pieces
 
 
 def test_a_delivered_attempt_record_can_have_the_same_size_and_mtime_as_its_exit_record(
@@ -1111,53 +1201,7 @@ def test_a_delivered_attempt_record_can_have_the_same_size_and_mtime_as_its_exit
     prefix = "etude/run1/"
     record = AttemptRecord.model_validate_json(storage.objects[prefix + "attempts/a1.json"])
     assert record.delivered
-    (piece,) = record.log_pieces("a1")
-    assert storage.objects[prefix + piece] == body
-
-
-def test_a_growing_worker_log_is_sent_once_in_appended_pieces(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    class Writes(Storage):
-        """Counts the times each object is written, whether by PUT or by form."""
-
-        def __init__(self) -> None:
-            super().__init__()
-            self.writes: Counter[str] = Counter()
-
-        def __call__(
-            self, method: str, url: str, body: bytes | None, headers: dict[str, str]
-        ) -> HTTPReply:
-            before = dict(self.objects)
-            reply = super().__call__(method, url, body, headers)
-            self.writes.update(k for k, v in self.objects.items() if before.get(k) is not v)
-            return reply
-
-    storage = Writes()
-    courier, _, _ = machine(tmp_path, storage)
-    now = [0.0]
-    monkeypatch.setattr(time, "monotonic", lambda: now[0])
-    log = courier._home / "worker.log"
-    # A line every ten seconds for two hours, carried every fifteen.
-    with log_to(log):
-        for second in range(0, 2 * 3600, 5):
-            if second % 10 == 0:
-                write_log("inbox", f"{second} work, 0 to stop")
-            if second % 15 == 0:
-                now[0] = float(second)
-                courier.carry_out()
-        write_log("worker", CLOSED)
-        courier.carry_out(final=True)
-    out = "etude/sessions/r/out/"
-    pieces = sorted(k for k in storage.objects if k.startswith(out + WORKER_LOG + "/"))
-    # Each piece is sent once, so the bytes sent are the log's new bytes, each once,
-    # where a whole upload every fifteen seconds sent the log hundreds of times over.
-    assert all(storage.writes[key] == 1 for key in pieces)
-    assert b"".join(storage.objects[key] for key in pieces) == log.read_bytes()
-    # The record is rewritten only to name a new piece.
-    assert (len(pieces), storage.writes[out + "worker-log.json"]) == (77, 77)
-    record = WorkerLog.model_validate_json(storage.objects[out + "worker-log.json"])
-    assert [out + key for key in record.pieces()] == pieces
+    assert record.log_ends is None
 
 
 def test_a_finished_rental_delivers_its_end_and_log_tail_before_it_is_deleted(
@@ -1167,50 +1211,27 @@ def test_a_finished_rental_delivers_its_end_and_log_tail_before_it_is_deleted(
     monkeypatch.setenv("ETUDE_STORAGE_TIMEOUT_SECONDS", "120")
     monkeypatch.setenv("ETUDE_STORAGE_BYTES_PER_SECOND", "524288")
     c = cloud(tmp_path)
-    (run,) = c.scheduler.launch(
+    (run,) = submit(
+        c.scheduler,
         Job(experiment="capacity", command="echo done", max_hours=0.05, max_usd=Decimal(1)),
         rent="l4",
+        place=True,
     )
     c.scheduler.wait(run, every=0.05, timeout=30)
     released(c.scheduler, run)
     timeline = [(method, key.partition("?")[0]) for method, key in c.storage.asked]
     session = c.scheduler.attempts(run)[0].session
     out = f"etude/t/sessions/{session}/out/"
-    sent = [i for i, (method, key) in enumerate(timeline) if method in ("PUT", "POST")]
     (terminated,) = [i for i, (method, _) in enumerate(timeline) if method == "TERMINATE"]
-    (ended,) = [i for i in sent if timeline[i][1] == out + "ended"]
-    tail = max(i for i in sent if timeline[i][1].startswith(out + WORKER_LOG + "/"))
-    # The log's last piece, and the record naming it, arrive before the end receipt,
-    # and the machine is deleted only after that.
-    named = max(i for i in sent if timeline[i][1] == out + "worker-log.json")
-    assert tail < named < ended < terminated
-    worker = next(
-        s for s in c.scheduler.logs(refresh=True, run=run).streams if s.producer == "worker"
-    )
-    assert worker.complete and worker.text.rstrip().endswith(CLOSED)
+    (boot_log,) = [
+        i
+        for i, (method, key) in enumerate(timeline)
+        if method == "PUT" and key == out + "bootstrap.log"
+    ]
+    assert boot_log < terminated
+    assert not any(key.endswith(("inbox.json", "bootstrap.json")) for _, key in timeline)
     assert c.provider.envs[-1]["ETUDE_STORAGE_TIMEOUT_SECONDS"] == "120"
     assert c.provider.envs[-1]["ETUDE_STORAGE_BYTES_PER_SECOND"] == "524288"
-
-
-def test_output_printed_during_an_upload_waits_for_the_next_piece(tmp_path: Path) -> None:
-    class Printing(Storage):
-        """The job prints a line while each piece of its log is on the way."""
-
-        def __call__(
-            self, method: str, url: str, body: bytes | None, headers: dict[str, str]
-        ) -> HTTPReply:
-            if method == "PUT" and ".log/" in url:
-                with log.open("ab") as job:
-                    job.write(b"printed meanwhile\n")
-            return super().__call__(method, url, body, headers)
-
-    storage = Printing()
-    courier, attempt, _ = machine(tmp_path, storage)
-    log = attempt / "log"
-    log.write_bytes(b"first\n")
-    courier.carry_out()
-    pieces = [k for k in storage.objects if ".log/" in k]
-    assert [storage.objects[k] for k in pieces] == [b"first\n"]
 
 
 def test_a_machine_deletes_only_uploaded_files_in_the_removal_note(tmp_path: Path) -> None:
@@ -1518,7 +1539,7 @@ def test_a_retry_on_a_fresh_machine_resumes_from_the_runs_latest_checkpoint(
     courier.carry_out()
     written = sum(len(body) for key, body in storage.objects.items() if "/checkpoints/" in key)
 
-    journal = BucketJournal(
+    journal = BucketStorage(
         Place(name="east", bucket="b", prefix="etude", provider="s3", region="us-east-1"),
         Bucket("b", "us-east-1", Keys(access_key="AKIA", secret_key="secret"), storage),
     )
@@ -1536,10 +1557,9 @@ def test_a_retry_on_a_fresh_machine_resumes_from_the_runs_latest_checkpoint(
         resumes=True,
     )
     asked = len(storage.asked)
-    journal.prepare(Packet(session="r2", deadline=None, work=(retry,)))
+    bootstrap = journal.prepare("r2", (retry,), None)
     listed = [what for _, what in storage.asked[asked:] if "list-type" in what]
     assert len(listed) == 1  # links are made, not read
-    bootstrap = Bootstrap.model_validate_json(storage.objects["etude/sessions/r2/bootstrap.json"])
 
     fresh, _, there = machine(tmp_path / "two", storage)
     asked = len(storage.asked)
@@ -1640,7 +1660,7 @@ def test_a_retry_on_the_same_host_never_reuses_a_file_left_without_its_record(
 def test_a_retry_on_a_fresh_machine_never_reuses_a_name_storage_holds(tmp_path: Path) -> None:
     storage = Storage()
     _orphaned(tmp_path / "one", storage)
-    journal = BucketJournal(
+    journal = BucketStorage(
         Place(name="east", bucket="b", prefix="etude", provider="s3", region="us-east-1"),
         Bucket("b", "us-east-1", Keys(access_key="AKIA", secret_key="secret"), storage),
     )
@@ -1657,8 +1677,7 @@ def test_a_retry_on_a_fresh_machine_never_reuses_a_name_storage_holds(tmp_path: 
         run="run1",
         resumes=True,
     )
-    journal.prepare(Packet(session="r2", deadline=None, work=(retry,)))
-    bootstrap = Bootstrap.model_validate_json(storage.objects["etude/sessions/r2/bootstrap.json"])
+    bootstrap = journal.prepare("r2", (retry,), None)
     fresh, _, there = machine(tmp_path / "two", storage)
     fresh.restore(bootstrap.restore, [retry])
     assert not (there / "checkpoints/steps-3.pt").exists()  # listed, never read
@@ -1678,31 +1697,26 @@ def _finished() -> str:
     ).model_dump_json()
 
 
-def test_create_400_frees_admission_and_the_queue_pauses_across_scheduler_starts(
+def test_create_400_releases_capacity_and_pauses_across_scheduler_starts(
     tmp_path: Path,
 ) -> None:
     c = cloud(tmp_path)
     c.provider.refusal = "There are no longer any instances available"
     wanted = Job(experiment="refused", command="true", max_hours=0.05, max_usd=Decimal(1))
-    with pytest.raises(LauncherError, match="provider refused: There are no longer any instances"):
-        c.scheduler.launch(wanted, rent="l4")
-    assert not c.scheduler.runs(done=True)
+    (run,) = submit(c.scheduler, wanted, rent="l4", place=True)
+    assert "There are no longer any instances available" in str(c.scheduler.read(run))
     assert not c.store.unsettled_sessions()
     assert c.store.sessions()[-1].refused_at is not None
-    # Explicit launches bypass the queue pause and are not fenced by the refused request.
-    with pytest.raises(LauncherError, match="provider refused: There are no longer any instances"):
-        c.scheduler.launch(wanted, rent="l4")
-    assert c.provider.creates == 2
+    assert c.provider.creates == 1
     clock = TestClock()
     clock.now = datetime.now(UTC)
     scheduler = Scheduler(
         c.store, {"runpod": lambda held: c.service}, clock=clock, sleep=clock.advance
     )
-    (run,) = scheduler.queue(wanted, rent="l4")
     scheduler.tick()
-    assert c.provider.creates == 2
+    assert c.provider.creates == 1
     clock.advance(60)
     scheduler.tick()
-    assert c.provider.creates == 3
+    assert c.provider.creates == 2
     assert "There are no longer any instances available" in str(scheduler.read(run))
     assert not c.provider.pods and not c.store.unsettled_sessions()

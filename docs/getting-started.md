@@ -1,22 +1,24 @@
 # Your first experiment
 
 This guide takes an author from a local training/eval prototype to the same
-experiment on rented GPUs.
+experiment on an owned machine or rented GPU.
 
-In Etude's three roles, your laptop or SSH host is the controller, local or
-rented compute runs jobs as workers with the base install, and the shared
-Postgres server shows live results locally or in the cloud.
+With the base `etude-sdk` install, standalone local commands run with no server
+or database, and remote commands talk over HTTP to the Postgres-backed Etude
+Server (`etude-sdk[server]`), whose headless provisioner dispatches work to
+joined owned machines and rented compute.
 
 From this repository checkout, run:
 
 ```text
 $ uv sync
 $ uv run etude check examples/prototype.py
-$ uv run etude run examples/prototype.py --open
+$ uv run etude run examples/prototype.py
 prototype
 ... training output ...
 eval prototype: 8 new, 0 running, 0 failed, 8 played
-report: ~/.etude/track/reports/prototype.html
+report: etude report examples/prototype.py --open
+$ uv run etude report examples/prototype.py --open
 ```
 
 [`examples/prototype.py`](../examples/prototype.py) is the local
@@ -46,14 +48,16 @@ def eval_jobs(state: etude.ExperimentState) -> etude.EvalJob:
     )
 ```
 
-`etude run` trains at the compact address `prototype`, plays the matches from
-`state.checkpoints` against `fair`, and renders the report. Repeat it to skip
-completed training and delivered matches. Increase `games` to add seed
-indices while keeping matches you've already played. Use `--source DIR` to
-choose where the records and report go. To run the steps separately, use
-`etude train`, `etude eval` and `etude report`.
-For live curves and shared reports, start the [Etude Server](tracking.md#etude-server)
-before running the prototype.
+`etude run` trains at the compact address `prototype` and plays the matches from
+`state.checkpoints` against `fair`. Repeat it to skip completed training and
+delivered matches. Increase `games` to add seed indices while keeping matches
+you've already played. Use `--source DIR` to choose where the records go. To run
+the steps separately, use `etude train` and `etude eval`.
+Run `etude report FILE --open` to export and open a snapshot of those results.
+For live curves and reports, start the [Etude Server](tracking.md#etude-server)
+and set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` before running the prototype;
+each run prints a `server:` link to its curves and report. Query stored match
+tables locally with `etude.statsdb("prototype")`.
 
 Repeat the same `etude run` command after a saved stop. For a failed run, use
 the printed `etude run --resume` command to finish in the same records directory.
@@ -70,10 +74,10 @@ prototype reads each checkpoint's local `checkpoint.path` (cached in module
 state) and plays the `Code` baseline directly. See [evaluation](evaluation.md)
 for wrappers, vectorized `play_batch` engines and model libraries.
 
-## Rent a GPU for the same experiment
+## Run on an owned machine or rented GPU
 
-To run the prototype on a rental, add the declaration below to
-`examples/prototype.py`. Import `Decimal` at the top of the file, add
+To run the prototype on a joined pool or cloud rental, add the declaration below
+to `examples/prototype.py`. Import `Decimal` at the top of the file, add
 `max_usd=Decimal("0.50")` to its `EvalJob`, and commit the changes.
 
 ```python
@@ -94,26 +98,55 @@ def training_jobs() -> etude.TrainingJob[Config]:
     )
 ```
 
-The base `etude-sdk` install includes S3/R2 bucket access and launching (add
-`etude-sdk[controller]` if you launch on Colab). Set your bucket URI in
-`ETUDE_STORAGE` and inject the provider and bucket credentials through your
-secret store. Substitute your bucket and region.
+Point `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` on your laptop at your
+[Etude Server](tracking.md#etude-server). Cloud rentals connect outbound over
+HTTPS to `ETUDE_SERVER_URL`, so renting requires a server origin the rented
+machine can reach over HTTPS (a local `http://127.0.0.1:8765` server works for
+local runs and same-host pools). Cloud provider keys and bucket write
+credentials live on `etude server provisioner`, not on your laptop or in
+`etude server run`.
 
 ```sh
-export AWS_REGION=us-west-2
-export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo
+# Configure storage and a provider once (provisioner holds the credentials)
+uv run etude storage add west --bucket YOUR_BUCKET --prefix etude/demo --provider s3 --region us-west-2
+uv run etude provider set runpod --kind runpod --storage west
+
+# Quote, set a spending ceiling, and rent an L4
 uv run etude run examples/prototype.py --gpu L4 --quote
 uv run etude limit set prototype --max-usd 2
-uv run etude run examples/prototype.py --gpu L4 --open
+uv run etude run examples/prototype.py --gpu L4
 ```
 
-The quote previews offers. The last command rents the cheapest available L4,
-streams job output, queues evals as checkpoints land, and confirms the
-rentals were deleted. Repeat it to rebuild the report from delivered results.
+The quote previews cached offers from the server. The last command admits the
+work on the cheapest available L4, streams job output, queues evals as
+checkpoints land, and confirms the rentals were deleted. Repeat it to finish
+any remaining runs or matches; the experiment's report updates on the server as
+evaluations land.
+
+To run on a machine you own (such as a workstation or Mac Mini behind NAT) with
+zero SSH and no cloud keys, create a pool, join the machine with a one-time
+token, and pass `--pool`:
+
+```sh
+uv run etude pool add mini --slots 1
+# On the server host:
+join_token="$(uv run --extra server etude server token create --owner alice --machine mac-mini --pool mini)"
+# On the owned machine:
+ETUDE_SERVER_URL="$ETUDE_SERVER_URL" uv run etude machine join --token "$join_token"
+# On your laptop:
+uv run etude run examples/prototype.py --pool mini
+```
+
+A pool without storage keeps each run's checkpoints on the machine that trained
+it, so your laptop can launch training but cannot see what to evaluate. Either
+give the pool storage (`etude pool add mini --storage west`) or run the same
+command on the joined machine with `--source "$ETUDE_HOME/machine/track"`; its
+evals are then placed on that machine.
 
 If you've synced the compact local run to the delivery bucket, seed 0 can
-reuse that run by job name and seed. A fresh rental trains at
-`prototype/prototype@0`. Fetch its checkpoint with:
+reuse that run by job name and seed. A fresh launched run trains at
+`prototype/prototype@0`. Fetch its checkpoint from a storage-backed run (using
+your laptop's bucket read credentials) with:
 
 ```sh
 uv run etude fetch prototype/prototype@0 coin-20.json fetched

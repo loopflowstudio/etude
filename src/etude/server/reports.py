@@ -11,8 +11,7 @@ from pydantic import JsonValue
 
 from etude.page import CardChart, Page, read_asset, render
 
-_REFRESH_CONTROL_START = '<span data-etude-refresh-control="1">'
-_REFRESH_CONTROL_END = "</span>"
+_REFRESH_CONTROL_START = '<button id="refresh-report">'
 _PAGE_DATA_START = '<script type="application/json" id="data">'
 _PAGE_DATA_END = "</script>"
 
@@ -88,10 +87,10 @@ def strip_refresh_control(html: str) -> str:
     start = html.find(_REFRESH_CONTROL_START)
     if start < 0:
         return html
-    end = html.find(_REFRESH_CONTROL_END, start + len(_REFRESH_CONTROL_START))
+    end = html.find("</script>", start + len(_REFRESH_CONTROL_START))
     if end < 0:
         return html
-    return html[:start] + html[end + len(_REFRESH_CONTROL_END) :]
+    return html[:start] + html[end + len("</script>") :]
 
 
 def extract_page_data(html: str) -> dict[str, JsonValue] | None:
@@ -112,11 +111,9 @@ def extract_page_data(html: str) -> dict[str, JsonValue] | None:
 
 def render_report(page: Page, *, built: datetime) -> ServedReport:
     control = (
-        f"{_REFRESH_CONTROL_START}"
-        '<button id="refresh-report">Refresh report</button> '
+        f"{_REFRESH_CONTROL_START}Refresh report</button> "
         '<span id="refresh-status" role="status"></span>'
         f"<script>{read_asset('refresh_report.js')}</script>"
-        f"{_REFRESH_CONTROL_END}"
     )
     html = render(page, heading=control)
     preview = page.preview()

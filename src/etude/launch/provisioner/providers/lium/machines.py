@@ -18,17 +18,17 @@ from etude.deadline import limit_time, remaining
 from etude.errors import sanitize
 from etude.home import home
 from etude.launch.errors import ProviderUnavailable, Refused
-from etude.launch.openssh import ssh_command
 from etude.launch.provisioner.machines import (
     Allocation,
     Bill,
+    JoinIssuer,
     MachineRequest,
     Safeguards,
     check_creation,
 )
 from etude.launch.provisioner.providers.lium.api import Create, LiumAPI, LiumOffer, Pod
-from etude.launch.provisioner.providers.startup import Boot, Startup
-from etude.launch.records import STOCK_IMAGE, MachineTemplate, Offer, Session
+from etude.launch.provisioner.providers.startup import Boot, RentalAdmitted, Startup
+from etude.launch.records import STOCK_IMAGE, MachineTemplate, Offer, RentalTerms, Session
 from etude.s3 import Bucket
 from etude.spec import Record
 
@@ -73,22 +73,22 @@ def _start(session: str, pod: Pod, boot: Boot) -> None:
         known_hosts.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         known_hosts.touch(mode=0o600)
         # A fresh connection checks the session key without forwarding the agent.
-        argv = ssh_command(
-            address,
-            "python3.12 -c " + shlex.quote(_START),
-            batch=True,
-            options=(
+        result = subprocess.run(
+            [
+                "ssh",
                 "-a",
                 "-S",
                 "none",
                 "-o",
+                "BatchMode=yes",
+                "-o",
                 "StrictHostKeyChecking=accept-new",
                 "-o",
                 f'UserKnownHostsFile="{known_hosts}"',
-            ),
-        )
-        result = subprocess.run(
-            argv,
+                "--",
+                address,
+                "python3.12 -c " + shlex.quote(_START),
+            ],
             input=boot.model_dump_json().encode(),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
@@ -104,15 +104,24 @@ def _start(session: str, pod: Pod, boot: Boot) -> None:
 
 
 class LiumMachines:
-    safeguards = Safeguards(lifetime=True, reservation_hours=1)
-    startup_seconds = 1800
+    _terms = RentalTerms.for_provider("lium")
+    safeguards = Safeguards(lifetime=True, reservation_hours=_terms.reservation_hours)
+    startup_seconds = _terms.startup_seconds
     owned = False
 
     def __init__(
-        self, template: MachineTemplate, api: LiumAPI, bucket: Bucket, prefix: str
+        self,
+        template: MachineTemplate,
+        api: LiumAPI,
+        bucket: Bucket,
+        prefix: str,
+        *,
+        issue_join: JoinIssuer,
+        public_key: str | None = None,
     ) -> None:
         self._template, self._api, self._bucket, self._prefix = template, api, bucket, prefix
-        self._startup = Startup(bucket, prefix)
+        self._public_key = public_key
+        self._startup = Startup(bucket, prefix, issue_join=issue_join)
 
     def offer(self) -> Offer:
         selected = self._api.offer(self._template)
@@ -138,14 +147,18 @@ class LiumMachines:
         self._bucket.put(self._key(session, "receipt"), receipt.model_dump_json().encode())
 
     def create(self, request: MachineRequest) -> Allocation:
-        if request.deadline is None or request.bootstrap is None:
-            raise Refused("Lium rentals need a deadline and storage bootstrap")
+        if request.deadline is None:
+            raise Refused("Lium rentals need a deadline")
         if self._receipt(request.session) is not None:
             found = self.allocation(request.session)
             if found is None:
                 raise ProviderUnavailable("Lium accepted creation; pod not yet visible")
             return found
-        public_key = os.environ.get("LIUM_SSH_PUBLIC_KEY", "").strip()
+        public_key = (
+            self._public_key
+            if self._public_key is not None
+            else os.environ.get("LIUM_SSH_PUBLIC_KEY", "")
+        ).strip()
         if not public_key.startswith(("ssh-ed25519 ", "ecdsa-sha2-")) or "\n" in public_key:
             raise Refused(
                 "LIUM_SSH_PUBLIC_KEY must be one ssh-ed25519 or ecdsa-sha2 public key; "
@@ -204,12 +217,14 @@ class LiumMachines:
                 if pod.price > intent.offer.price:
                     self._api.delete(pod.id)
                     raise ProviderUnavailable("Lium allocated above the admitted hourly price")
-                with limit_time((cutoff - datetime.now(UTC)).total_seconds()):
-                    _start(
-                        request.session,
-                        pod,
-                        self._startup.prepare(request, self._template.image or STOCK_IMAGE),
-                    )
+                try:
+                    with limit_time((cutoff - datetime.now(UTC)).total_seconds()):
+                        boot = self._startup.prepare(request, self._template.image or STOCK_IMAGE)
+                        _start(request.session, pod, boot)
+                except RentalAdmitted:
+                    pass  # Web confirmed the boot even though the SSH reply was lost.
+                except Refused as error:
+                    raise ProviderUnavailable(str(error)) from error  # The pod already exists.
                 self._bucket.put(self._key(request.session, "booted"), b"true")
         return self._allocation(intent, pod)
 

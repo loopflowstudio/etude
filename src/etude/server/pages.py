@@ -22,7 +22,7 @@ from etude.page import (
 )
 from etude.push import AttemptStatus, run_path
 from etude.server.machines import render_machines
-from etude.server.markup import age, table
+from etude.server.markup import age, control_form, table
 from etude.server.projection import RunDetail, RunLink, RunRow
 from etude.server.reports import ReportCard, strip_refresh_control
 from etude.server.store import Snapshot
@@ -74,10 +74,29 @@ class Pages:
             return _waiting_for_push() if observe else None
         address = chart.address
         now = self.snapshot.now
-        message = _freshness(chart.received, chart.last_progress_at, now)
-        if chart.error:
-            message += f" · {chart.error}"
-        details = (chart.error, chart.parent.uid if chart.parent else None)
+        message = (
+            _freshness(chart.received, chart.last_progress_at, now)
+            if chart.has_evidence
+            else "No evidence received yet."
+        )
+        details: tuple[object, ...] = (
+            chart.parent.uid if chart.parent else None,
+            chart.launcher_attempt,
+        )
+        if not self.public:
+            for error in (chart.error, chart.dispatch_failure):
+                if error:
+                    message += f" · {error}"
+            waiting = chart.placement_wait if chart.launcher_state == "queued" else None
+            if waiting is not None:
+                message += f" · Waiting · {waiting}"
+            details += (
+                chart.error,
+                chart.dispatch_failure,
+                chart.launcher_cause,
+                chart.cancel_requested_at is not None,
+                waiting,
+            )
         token = f"{chart.revision}-{_version(details)}"
         if tab in ("files", "overview", "console", "config"):
             token += f"-{chart.evidence_revision}"
@@ -96,6 +115,7 @@ class Pages:
             _breadcrumbs(chart.experiment, run=chart)
             + f'<header class="head"><h1>{title}</h1></header>'
             + f"<p>{_run_summary(chart, state, public=self.public)}</p>"
+            + ("" if self.public else _cancel_control(chart))
         )
         if evaluation:
             heading += f'<p>Evaluation scores are in the <a href="/experiments/{quote(chart.experiment)}#report">experiment report</a>.</p>'
@@ -197,7 +217,15 @@ class Pages:
         if not rows:
             return None
         now = self.snapshot.now
-        selected = run or (rows[0].uid if rows else None)
+        selected = run or rows[0].uid
+        operations = ""
+        if not self.public:
+            (spend,) = self.snapshot.control.experiment_spending(experiment)
+            provisioner = self.snapshot.control.provisioner_status(
+                now, work_waiting=any(row.unfinished for row in rows)
+            )
+            operations = f'<p class="context">{escape(spend.format_committed())}</p>'
+            operations += _provisioner_warning(provisioner.warning)
         addresses = Counter(row.address for row in rows)
         labels = Counter(
             (row.address, row.first_push_at.replace(microsecond=0), row.machine) for row in rows
@@ -211,7 +239,9 @@ class Pages:
             state = row.display_state(now)
             current = ' aria-current="true"' if row.uid == selected else ""
             metric = row.latest if (row.definition, row.order) == panel else None
-            freshness = _freshness(row.received, row.last_progress_at, now)
+            freshness = (
+                _freshness(row.received, row.last_progress_at, now) if row.has_evidence else "—"
+            )
             label = row.job or ""
             if addresses[row.address] > 1:
                 first = row.first_push_at.replace(microsecond=0)
@@ -220,12 +250,13 @@ class Pages:
                 if labels[row.address, first, row.machine] > 1:
                     label += f" · {row.uid[:8]}"
             machine_cell = "" if self.public else f"<td>{escape(row.machine or '—')}</td>"
+            actions_cell = "" if self.public else f"<td>{_cancel_control(row) or '—'}</td>"
             body.append(
                 f'<tr><td><a title="{escape(row.address)}" href="{pick}{tab}#run-detail"{current}>{escape(short)}</a>'
                 f'<small>{escape(label)}</small></td><td><span class="pill">{escape(state)}</span></td>'
                 f"<td>{escape(row.position or '—')}<small>{freshness}</small></td>"
                 f"<td>{escape(metric or '—')}</td>{machine_cell}"
-                f"<td>{escape(row.owner)}</td></tr>"
+                f"<td>{escape(row.owner)}</td>{actions_cell}</tr>"
             )
             if row.uid == selected:
                 found = self.snapshot.detail(selected, tab=tab, observe=observe, mounted=curves)
@@ -240,8 +271,10 @@ class Pages:
                     )
                 else:
                     section = _attempt_panel(found, tab, public=self.public)
-                if found.error:
-                    section += f'<p role="status">{escape(found.error)}</p>'
+                if not self.public:
+                    for error in (found.error, found.dispatch_failure):
+                        if error:
+                            section += f'<p role="status">{escape(error)}</p>'
                 detail = _run_detail(
                     found,
                     pick,
@@ -252,7 +285,7 @@ class Pages:
                 )
         if run and not detail:
             detail = "<p>The selected run is unavailable in this experiment.</p>"
-        return _live_status(_experiment_table(body, detail, public=self.public))
+        return _live_status(operations + _experiment_table(body, detail, public=self.public))
 
     def browse(
         self,
@@ -289,7 +322,15 @@ class Pages:
             if self.public:
                 return None
             title = "Machines"
-            status = _live_status(render_machines(self.snapshot.machines(), self.snapshot.now))
+            machines = self.snapshot.machines()
+            provisioner = self.snapshot.control.provisioner_status(
+                self.snapshot.now,
+                work_waiting=True if any(row.rental for row in machines) else None,
+            )
+            status = _live_status(
+                _provisioner_warning(provisioner.warning)
+                + render_machines(machines, self.snapshot.now)
+            )
             section = route
         elif match := EXPERIMENT_ROUTE.fullmatch(path):
             if self.public and tab == "console":
@@ -373,10 +414,22 @@ def _experiment_table(rows: list[str], detail: str, *, public: bool = False) -> 
     columns = (
         ("Run", "State", "Clock", "Latest metric", "Owner")
         if public
-        else ("Run", "State", "Clock", "Latest metric", "Machine", "Owner")
+        else ("Run", "State", "Clock", "Latest metric", "Machine", "Owner", "Actions")
     )
-    runs = table(columns, rows) if rows else "<p>Waiting for the first push.</p>"
+    runs = table(columns, rows)
     return f'<div class="experiment-split"><section class="sec"><h2>Runs</h2>{runs}</section>{detail}</div>'
+
+
+def _cancel_control(run: RunRow | RunDetail) -> str:
+    if not run.unfinished:
+        return ""
+    if run.cancel_requested_at is not None:
+        return '<span class="context">Cancellation requested</span>'
+    return control_form(f"{run_path(run.uid)}/cancel", "Cancel", subject=run.address)
+
+
+def _provisioner_warning(warning: str | None) -> str:
+    return f'<p class="provisioner-warning" role="status">{escape(warning)}</p>' if warning else ""
 
 
 def _curves_section(kind: str | None, generation: str, payload: str | None) -> str:
@@ -660,9 +713,17 @@ def _attempt_panel(chart: RunDetail, tab: str, *, public: bool = False) -> str:
     if tab == "checkpoints":
         return checkpoints
     if tab == "console":
-        return "" if public else _attempt_console(attempt)
+        return (
+            ""
+            if public
+            else _attempt_console(attempt, dispatch_failed=chart.dispatch_failure is not None)
+        )
     if attempt is None:
-        waiting = "<p>Waiting for an attempt observation.</p>"
+        waiting = (
+            "<p>No attempt observation received.</p>"
+            if chart.dispatch_failure
+            else "<p>Waiting for an attempt observation.</p>"
+        )
         return waiting + checkpoints if tab == "overview" else waiting
     context = attempt.context
     config = ""
@@ -679,9 +740,11 @@ def _attempt_panel(chart: RunDetail, tab: str, *, public: bool = False) -> str:
     return config + checkpoints + _attempt_console(attempt)
 
 
-def _attempt_console(attempt: AttemptStatus | None) -> str:
+def _attempt_console(attempt: AttemptStatus | None, *, dispatch_failed: bool = False) -> str:
     console = attempt.console if attempt else None
     label = "Waiting for retained console."
+    if dispatch_failed and attempt is None:
+        label = "No console retained for this attempt."
     if attempt and attempt.phase == "done" and console is None:
         # A local CLI run prints to its own terminal; only launched workers retain console.
         label = "No console retained for this attempt."
@@ -712,13 +775,14 @@ def _headline_panel(rows: list[RunRow]) -> tuple[str | None, int | None]:
 
 
 def _run_summary(chart: RunDetail, state: str, *, public: bool = False) -> str:
-    summary = (
-        f"Attempt {chart.attempt_number}"
-        if public
-        else (chart.summary or f"Attempt {chart.attempt_number}")
-    )
+    attempt = chart.launcher_attempt or chart.attempt_number
+    # A newer allocation that has not pushed yet must not wear the previous attempt's machine.
+    summary = chart.summary if not public and attempt == chart.attempt_number else None
     facts = (
-        summary,
+        summary or (f"Attempt {attempt}" if attempt else None),
+        chart.launcher_cause.replace("_", " ")
+        if not public and chart.launcher_cause and not chart.unfinished
+        else None,
         chart.position,
         f"Owner {chart.owner}",
     )

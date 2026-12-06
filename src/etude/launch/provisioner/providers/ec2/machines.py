@@ -11,15 +11,21 @@ from etude.errors import sanitize
 from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.provisioner.machines import (
     Allocation,
+    JoinIssuer,
     MachineRequest,
     Machines,
     Safeguards,
     check_creation,
 )
 from etude.launch.provisioner.providers.ec2.api import EC2API, EC2Offer, Instance
-from etude.launch.provisioner.providers.host import container_boot, fetch_boot, user_data
-from etude.launch.provisioner.providers.startup import Startup
-from etude.launch.records import GPU, STOCK_IMAGE, MachineTemplate
+from etude.launch.provisioner.providers.host import (
+    container_boot,
+    export_environment,
+    fetch_boot,
+    user_data,
+)
+from etude.launch.provisioner.providers.startup import Boot, Startup
+from etude.launch.records import GPU, STOCK_IMAGE, MachineTemplate, RentalTerms
 from etude.s3 import AlreadyThere, Bucket
 from etude.spec import Record
 from etude.storage_timeout import StorageUnavailable
@@ -48,14 +54,21 @@ class Intent(Record):
 class EC2Machines(Machines):
     owned = False
     safeguards = Safeguards(machine_timer=True)
-    startup_seconds = 900
+    startup_seconds = RentalTerms.for_provider("ec2").startup_seconds
 
     def __init__(
-        self, template: MachineTemplate, api: EC2API, zone: str | None, bucket: Bucket, prefix: str
+        self,
+        template: MachineTemplate,
+        api: EC2API,
+        zone: str | None,
+        bucket: Bucket,
+        prefix: str,
+        *,
+        issue_join: JoinIssuer,
     ) -> None:
         self.template, self.api, self.zone = template, api, zone
         self.bucket, self.prefix = bucket, prefix
-        self._startup = Startup(bucket, prefix)
+        self._startup = Startup(bucket, prefix, issue_join=issue_join)
         self._quote: EC2Offer | None = None
 
     def offer(self) -> EC2Offer:
@@ -70,8 +83,8 @@ class EC2Machines(Machines):
         return None if raw is None else Intent.model_validate_json(raw)
 
     def _prepare(self, request: MachineRequest) -> tuple[Intent, dict[str, str], tuple[str, ...]]:
-        if request.deadline is None or request.bootstrap is None:
-            raise Refused("EC2 needs a deadline and storage bootstrap")
+        if request.deadline is None:
+            raise Refused("EC2 needs a deadline")
         quote = self._quote or self.offer()
         self._quote = None
         gpu = quote.hardware
@@ -88,7 +101,12 @@ class EC2Machines(Machines):
             raise Refused("EC2 deadline or reserved budget does not cover this rental")
 
         image = self.template.image or STOCK_IMAGE
-        boot = container_boot(image.resolved, self._startup.prepare(request, image)).encode()
+        prepared = self._startup.prepare(request, image)
+        # Only the guardian needs the bucket for size. Keep join and signed
+        # storage capabilities in the provider's host user data.
+        environment = prepared.env.copy()
+        staged = Boot(env={"ETUDE_GUARDIAN": environment.pop("ETUDE_GUARDIAN")}, code=prepared.code)
+        boot = container_boot(image.resolved, staged, inherited=tuple(environment)).encode()
         sha = hashlib.sha256(boot).hexdigest()
         key = f"{self.prefix}/sessions/{request.session}/boot/{sha}"
         if datetime.now(UTC) >= cutoff:
@@ -96,7 +114,9 @@ class EC2Machines(Machines):
         script = user_data(
             request.deadline,
             "systemctl --no-block poweroff",
-            fetch_boot(self.bucket.get_url(key, cutoff), sha),
+            export_environment(environment)
+            + "\n"
+            + fetch_boot(self.bucket.get_url(key, cutoff), sha),
         ).encode()
         if len(script) > 16 * 1024:
             raise Refused("EC2 user data exceeds 16 KiB")

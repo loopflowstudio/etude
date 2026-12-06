@@ -25,7 +25,7 @@ from etude.errors import (
 from etude.eval.records import Ladder, Match, RoundRobin, TournamentKind
 from etude.eval.tournament import StoredRuns, played
 from etude.eval.worker import _released_import_fix
-from etude.experiment import TrainingRuns, read_tournament_lines, stored_state
+from etude.experiment_state import TrainingRuns, read_tournament_lines, stored_state
 from etude.jobs import Evaluation, ExperimentState, evaluation_group
 from etude.reconciler.declarations import (
     asked,
@@ -194,7 +194,7 @@ def _plan_evaluations(
         pending: Iterable[Sequence[Match] | None]
         if listing is not None:
             tournaments = [job.recorded(state.experiment) for job in jobs]
-            lines = read_tournament_lines(listing, state, tournaments, include_standing=False)
+            lines = read_tournament_lines(listing, state, tournaments)
             pending = (
                 played(
                     recorded.tournament,
@@ -269,15 +269,17 @@ def _show_text(checked: Check, given: Sequence[str]) -> None:
         print(f"{file}: {', '.join(counts)}")
     if not checked.ok:
         return
-    arguments = list(given)
-    if checked.experiment != file.stem:
-        arguments.extend(("--experiment", checked.experiment))
+    experiment = checked.experiment if checked.experiment != file.stem else None
+    arguments = [*given, "--experiment", experiment] if experiment is not None else given
     command = ExperimentCommand(file, arguments)
     if checked.kind == "local_recipe":
         print(f"{file}: ok, local recipe: {command.format('run')}; nothing to launch")
         return
     if checked.kind == "report_only":
-        print(f"{file}: ok, report only: {command.format('report')}; nothing to launch")
+        report = ExperimentCommand(file, ()).format(
+            "report", experiment=experiment, source=checked.source
+        )
+        print(f"{file}: ok, report only: {report}")
         return
     if checked.source is not None:
         print(f"{file}: ok, from local runs in {checked.source}")

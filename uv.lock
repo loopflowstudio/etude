@@ -301,20 +301,18 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
-controller = [
-    { name = "websockets" },
-]
 server = [
     { name = "alembic" },
     { name = "cryptography" },
     { name = "pgserver", marker = "(python_full_version < '3.13' and platform_machine == 'x86_64' and sys_platform == 'linux') or (python_full_version < '3.13' and sys_platform == 'darwin')" },
     { name = "psycopg", extra = ["binary", "pool"] },
     { name = "sqlalchemy" },
+    { name = "websockets" },
 ]
 
 [package.dev-dependencies]
 dev = [
-    { name = "etude-sdk", extra = ["controller", "server"] },
+    { name = "etude-sdk", extra = ["server"] },
     { name = "mypy" },
     { name = "pytest" },
     { name = "ruff" },
@@ -332,13 +330,13 @@ requires-dist = [
     { name = "sqlalchemy", marker = "extra == 'server'", specifier = ">=2,<3" },
     { name = "typer", specifier = ">=0.27,<0.28" },
     { name = "typing-extensions", specifier = ">=4.12,<5" },
-    { name = "websockets", marker = "extra == 'controller'", specifier = ">=15,<17" },
+    { name = "websockets", marker = "extra == 'server'", specifier = ">=15,<17" },
 ]
-provides-extras = ["controller", "server"]
+provides-extras = ["server"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "etude-sdk", extras = ["controller", "server"], editable = "." },
+    { name = "etude-sdk", extras = ["server"], editable = "." },
     { name = "mypy", specifier = ">=1.15,<3" },
     { name = "pytest", specifier = ">=8,<10" },
     { name = "ruff", specifier = ">=0.11,<1" },

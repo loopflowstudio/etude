@@ -1,18 +1,18 @@
 # Running on machines
 
-This guide is for authors running experiments on this computer, SSH hosts or
-rented machines; [training](training.md) and [evaluation](evaluation.md) own
-the job functions.
+This guide is for authors running experiments locally, on owned machines joined
+behind NAT, or on rented GPUs; [training](training.md) and
+[evaluation](evaluation.md) own the job functions.
 
 ```text
-$ export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/demo
+$ export ETUDE_SERVER_URL=https://etude.example.com
+$ export ETUDE_SERVER_KEY=etudekey_...:...
 $ uv run etude check experiment.py
 $ uv run etude limit set experiment --max-usd 2
 $ uv run etude run experiment.py --gpu L4
 experiment: state from s3://YOUR_BUCKET/etude/demo: 0 training runs, 0 eval runs; $0.00 of $2.00 committed
 gpu L4
   runpod  NVIDIA L4  $0.43/hour  rentable now
-  vast    no key: VAST_API_KEY is not set
   ...
   ec2     L4         $0.8226/hour  rentable now
 renting from runpod at $0.43/hour; records in s3://YOUR_BUCKET/etude/demo
@@ -22,43 +22,47 @@ experiment/base@0  running, steps 1400, ~$0.11, machine runpod-l4-41840a01c3b1
 experiment/base@0  finished
 eval ladder: 3 new, 0 running, 0 failed, queued experiment/evals-a1b2c3d4e5f6
 ...
-report: /path/to/checkout/reports/experiment.html
 experiment: $0.31 of $2.00 committed, rented machines deleted
+report: https://etude.example.com/experiments/experiment/report
 ```
 
-`etude run` takes an experiment file from nothing to a report and stays
-attached while it does. Validate offline with `etude check` and `etude smoke`
-first; `etude launch --smoke` runs the declared tiny `smoke=` config, eval and
-report locally before launching. No smoke rents compute, though your own game
+`etude run` takes an experiment file through training, evaluation and rental
+cleanup, staying attached while it does. Validate offline with `etude check` and
+`etude smoke` first; `etude launch --smoke` runs the declared tiny `smoke=`
+config, eval and an in-memory `report()` check locally before launching. No smoke rents compute, though your own game
 code can still call paid APIs. The tiny training run uses the job's
 `max_hours` if set and has a one-hour allowance if omitted.
 
-Launching and S3/R2 bucket access work in the base `etude-sdk` install; install
-`etude-sdk[controller]` for Google Colab. S3 and EC2 use the
+The base `etude-sdk` install runs local experiments, executes jobs as workers,
+reads and syncs S3/R2 buckets, and acts as a stateless HTTP CLI against Etude
+Server. Remote and pool commands require `ETUDE_SERVER_URL` and
+`ETUDE_SERVER_KEY` pointing at an [Etude Server](tracking.md#etude-server)
+(`etude-sdk[server]`), with `etude server provisioner` holding cloud provider
+and bucket write credentials (including Google Colab). S3 and EC2 use the
 [AWS credential sources](tracking.md#storage) Etude reads; R2 uses
 `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`, plus
-`R2_API_TOKEN` for granting rented machines temporary access.
+`R2_API_TOKEN` for granting rented or storage-backed machines temporary access.
 
 ## Running an experiment
 
 `etude run FILE [--gpu NAME] [--spot] [--provider KIND] [--source SOURCE]
 [--quote] [--rent NAME] [--pool NAME] [--detach]
-[--timeout SECONDS] [--open] [--experiment NAME] [--retry-failed]
+[--timeout SECONDS] [--experiment NAME] [--retry-failed]
 [--job NAME] [--seed N] [--resume] [--until CLOCK=VALUE]` plus the
 file's own training flags.
 
 | Target | Where it runs | Needs |
 | --- | --- | --- |
-| none | this computer, in process: training (skipped for eval-only files), local eval, report | no database, key, git or network (`etude default` does not apply) |
-| `--gpu NAME` | cheapest rentable provider found in the environment | provider key, bucket keys, source, spending limit |
-| `--rent NAME` / `--pool NAME` | a configured on-demand or owned pool | existing launcher configuration |
+| none | this computer, in process: training (skipped for eval-only files) and local eval | no server, database, key, git or network (`etude default` does not apply) |
+| `--gpu NAME` | cheapest rentable provider configured on Etude Server | `ETUDE_SERVER_URL` (HTTPS origin reachable from rentals), `ETUDE_SERVER_KEY`, configured provider/storage on server, spending limit |
+| `--rent NAME` / `--pool NAME` | a configured on-demand or owned pool on Etude Server | `ETUDE_SERVER_URL` (HTTPS origin reachable from rentals for `--rent`), `ETUDE_SERVER_KEY`, configured target on server |
 
 - **Observe first.** Before probing or renting, `etude run` reads standing runs
   and stored results. If every declared run and eval match is already finished,
-  it writes the report and exits `0` with no provider call. If runs are already
+  it exits `0` with no provider call. If runs are already
   standing, it re-attaches and follows them without probing or renting.
-- **Choose a records directory for local work.** `--source DIR` puts training,
-  eval and the report in that directory. Local `run` rereads
+- **Choose a records directory for local work.** `--source DIR` puts training
+  and eval records in that directory. Local `run` rereads
   `training_jobs(state)` after each training pass, so stages that
   depend on earlier results finish in the same invocation. If one seed fails,
   the command finishes the other seeds, later stages their results unlock, and
@@ -71,18 +75,20 @@ file's own training flags.
   If a seed may still be active, wait for the previous training process to
   exit before running the command.
 - **Stream and advance.** While attached to a launched target, `etude run`
-  prints status changes (phase, steps or match tally, dollars, machine) and
-  retained job output as `ADDRESS | line`. With a selected SSH controller, each
-  poll reads statuses and new console output together. When an attempt ends
-  before its job starts, it prints the tail of the bootstrap and worker logs.
+  polls Etude Server's run and console snapshot, printing status
+  changes (phase, steps or match tally, dollars, machine) and retained job
+  output as `ADDRESS | line`. When an attempt ends before its job starts, it
+  prints the tail of the bootstrap log and any retained job output.
   After `--resume`, the stream starts with the new attempts. Use
   `etude logs --run ADDRESS` to read earlier attempts.
   Etude queues eval matches as checkpoints land (every 60 seconds during training
-  and whenever a run finishes), rewrites the report as results arrive (`--open`
-  opens it), and waits until every machine rented for its runs reads `deleted`.
-  After training ends, it waits for deletion before trying to launch a new eval pass. If the
-  pass cannot start, the command exits with the admission error. Queued work
-  waits for busy targets, rental cleanup and capacity retries. If every
+  and whenever a run finishes), sends experiment declarations to
+  [Etude Server](tracking.md#etude-server), and waits until every
+  machine rented for its runs reads `deleted`.
+  After training ends, it waits for deletion before submitting a new eval pass. If the
+  server refuses admission, the command prints the reason and exits. Queued work
+  waits for busy targets, rental cleanup and capacity retries while
+  `etude server provisioner` runs. If every
   remaining run is blocked by funding or target settings, the command prints
   why, gives an `etude cancel RUN` command for each queued run and exits `1`.
   A seed refused by the spending ceiling leaves other runs and eligible eval
@@ -106,14 +112,14 @@ file's own training flags.
   or match failed, or admission was refused; `2` unusable file or options; `75`
   stopped with work left (a local interrupt, a possibly live local run,
   `--timeout`, `--detach`, or Ctrl-C on re-attached work).
-- **Resume training.** Run the printed `etude run --resume` command on the
-  launcher that holds the run record. It retries unfinished training, then
-  streams remaining stages through eval, the report and cleanup. Use
+- **Resume training.** Run the printed `etude run --resume` command against the
+  Etude Server that holds the run record. It retries unfinished training, then
+  streams remaining stages through eval and cleanup. Use
   `--job` and `--seed` with `--resume` to select runs for the first pass.
   `--quote` previews the full experiment and cannot be combined with
   recovery options. Use `--until updates=4000` with `--resume` and one
   selected run to set its absolute target, including for a finished run. On
-  `--gpu`, Etude checks current offers when it needs a new rental.
+  `--gpu`, Etude checks cached offers on the server when it needs a new rental.
   For failed eval matches use `--retry-failed`.
 
 ## Typed jobs
@@ -123,7 +129,7 @@ returns everything that should exist by now. Launch submits only missing work.
 Later passes see new checkpoints and submit their eval matches. Supply a
 positive, finite `max_hours` on every job that can use an owned pool and
 `max_usd` on every job that can rent. Any rental provider accepts
-[dollar-only jobs](#dollar-only-jobs). `check`, `launch`, `queue`, `smoke` and
+[dollar-only jobs](#dollar-only-jobs). `check`, `launch`, `smoke` and
 launched `run` require at least one of the two limits. Training seeds make
 independent runs. Eval seeds are indices in the match generator's panel.
 
@@ -214,9 +220,9 @@ file for `etude report FILE`.
   omitted `max_hours` or `max_usd` values serialize as `null`.
   Exit status is `0` when there are no errors, `1` when the file has errors,
   and `2` when nothing was checked (unusable file, source or command-line option).
-  `launch`, `queue`, `smoke`, `train` and `eval` also exit `2` for unusable
-  experiment files. `launch`, `queue` and `smoke` exit `2` for unused file flags.
-- **Same fixes at runtime.** `launch`, `queue`, `eval` and `smoke` print the
+  `launch`, `smoke`, `train` and `eval` also exit `2` for unusable
+  experiment files. `launch` and `smoke` exit `2` for unused file flags.
+- **Same fixes at runtime.** `launch`, `eval` and `smoke` print the
   same `FILE:LINE` location and `fix:` line when they refuse a declaration.
 
 Run `uv run etude guide` for an offline summary of Etude's conventions, the
@@ -226,107 +232,118 @@ minimal experiment file and the current command list.
 ## Pools and owned machines
 
 ```sh
-uv run etude pool add lab
-uv run etude machine add mini me@mini.local --pool lab
-uv run etude launch experiment.py --pool lab
+# 1. Create the pool on Etude Server (add --storage west for durable S3/R2 outputs)
+uv run etude pool add mini --slots 1
+
+# 2. On the server host, mint a one-time join token bound to that pool
+join_token="$(uv run --extra server etude server token create --owner alice --machine mac-mini --pool mini)"
+
+# 3. On the owned host (even behind NAT; zero SSH), exchange the token once
+ETUDE_SERVER_URL=https://etude.example.com \
+  uv run etude machine join --token "$join_token" --label m4
+
+# 4. From your laptop, launch onto the pool
+uv run etude launch experiment.py --pool mini
 ```
 
-A pool contains machines you own. `--cost-usd` and `--expires-at` record a paid
-owned window when needed; expiry never deletes an owned host. An SSH host needs
-Python 3.12, uv, git and working SSH credentials. When `~/.ssh/config` leaves
-`ConnectTimeout` unset (`none`) or `ServerAliveInterval` at `0`, Etude passes
-`ConnectTimeout=30` and `ServerAliveInterval=20` on SSH calls and leaves
-`ServerAliveCountMax` to your config (OpenSSH defaults to 3, so a silent host
-drops as unreachable in about a minute). These detect a dead peer without
-capping a live command; set positive values in `~/.ssh/config` to override them:
+A pool groups machines you own. Joined hosts connect outbound over HTTPS to
+Etude Server—no SSH keys or open inbound ports are needed.
+The host needs Python 3.12, `uv`, and the base `etude-sdk` install.
 
-```text
-Host mini.local
-    ConnectTimeout 15
-    ServerAliveInterval 30
-    ServerAliveCountMax 4
-```
-
-The job uses a separate Python environment from Etude's client. `--pool lab
---rent gpu` uses available owned capacity first, then rents. Machine and rental
-facts are separate from scientific run identity.
-
-If starting a session on an owned SSH host loses its reply, Etude checks the
-host directly: an install or worker already running there is recovered and
-tracked without starting a second copy, while an unclaimed session is fenced
-and freed at once so queued work can use the machine even with no startup
-cutoff. If claiming the session fails on the host (for example, on a full
-disk), the host replies with a refusal, Etude settles the session as refused
-immediately in that SSH call without leaving the machine `stopping`, and skips
-that machine for 60 seconds so healthy machines in the same pool can take the
-work.
-Cancelling a run while its owned host is still setting up (installing,
-or fetching and restoring inputs from storage) stops that setup and frees the
-host once stopped, even if a full disk prevents writing the end marker. A
-failed or killed install also frees the host. If the host is unreachable, Etude
-waits until it can check. A launch that cannot reach an owned host fails without
-recording the run; that host stays held until it answers, and the same run can
-be launched on another pool at once.
-
-On an SSH host with bucket storage, Etude tracks the courier from input fetch
-through final upload. The host stays occupied while the courier delivers the
-last files and logs, even after the job exits. If the courier dies, including
-during the start receipt upload or a host reboot, Etude checks the host, stops
-any remaining worker, and releases the machine for queued work.
-
-After an attempt finishes on any host, Etude deletes its working trees (`src/`,
-`prepared-source/`, `prepared-inputs/` and `inputs/`) while keeping its
-outputs, logs and session journal. With bucket storage, Etude also removes an
-attempt's local `outputs/` once delivery is confirmed and deletes the session's
-`sources/`, `inputs/` and remaining attempt directories after confirmed final
-delivery, keeping only small control files; unconfirmed delivery leaves local
-files in place. On an SSH host without bucket storage, Etude removes the
-session's staged `sources/` once its attempts finish, while keeping outputs and
-logs on the host because its disk is the only copy.
+- **One-time enrollment.** `etude server token create --pool NAME` requires the
+  pool to already exist; joining never creates a pool, and a machine cannot
+  self-assign its pool. Exchanging `--token` saves `$ETUDE_HOME/machine.json`
+  (mode `0600`) with a narrow `machine`-scoped key pinned to that machine name.
+  Later starts run plain `etude machine join` with no token or
+  `ETUDE_SERVER_*` variables (see [Start join at boot](tracking.md#start-join-at-boot)).
+  To move a machine, rejoin with a fresh token issued with `--machine NAME`
+  and `--pool NEW_POOL`. This revokes the prior keys for that name.
+- **Polling, isolation and placement.** `etude machine join` polls
+  `PUT /api/machines/{name}` every 5 seconds with a saved membership, reporting its session journal and
+  receiving the work, stop and finish notes placed by `etude server provisioner`.
+  It strips all `ETUDE_SERVER_*` variables before spawning `etude worker` in an
+  isolated child process, giving each attempt only a scoped `AttemptGrant`. The
+  job uses its own Python environment, separate from Etude's. Workers still
+  run under the join account, so only schedule code you trust that account to
+  run. The scheduler
+  skips machines that are `off`, stale (more than 120 seconds without a
+  heartbeat), or lack required hardware (for example, `runtime.cuda` requires a
+  CUDA GPU). `--label` adds an inventory label. To target a group of machines,
+  put them in their own pool.
+- **Turning a pool or machine off and on.** Use `etude machine off NAME` and
+  `etude machine on NAME` (or **Off**/**On** on `/machines`) to stop a joined
+  machine from taking new work while active attempts finish. Use
+  `etude pool off NAME` and `etude pool on NAME` for the whole pool.
+- **Combining owned capacity with rentals.** `--pool lab --rent gpu` always
+  places on free joined machines in `lab` first and rents from `gpu` only when
+  no eligible owned slot is available. Machine and rental facts stay separate
+  from scientific run identity.
+- **Storage-less vs storage-backed pools.** A pool without `--storage` needs no
+  bucket credentials anywhere: live metrics, console tails and inline evaluation
+  Parquet (up to 32 MiB) stream to Etude Server, while full outputs and
+  checkpoints remain on the joined host's disk. To follow the retained job
+  console, run `etude logs --run ADDRESS --job-only --follow`. On owned hosts,
+  the join and courier logs stay on the host's disk; job console streams live to
+  Etude Server on every pool. Retries or
+  continuations that need a run folder stored only on one machine wait for that
+  machine. Pass `--storage NAME` on `pool add` to deliver checkpoints and outputs
+  to S3 or R2, just like cloud rentals. Workers with a bucket can also restore
+  saved state or fetch declared inputs from a run in another provisioner-managed
+  bucket. Changing the pool's storage or rejoining a host to a different pool
+  affects new sessions only. Earlier attempts keep their original storage, and
+  a checkpoint selected there still points to that bucket.
+- **Disk cleanup and outages.** After an attempt finishes, Etude deletes its
+  working trees (`src/`, `prepared-source/`, `prepared-inputs/` and `inputs/`)
+  while keeping its outputs, logs and session journal. With `--storage`, Etude
+  also removes local `outputs/` once bucket delivery is confirmed and cleans
+  the session directory after final delivery. Without `--storage`, outputs and
+  logs remain on the host's disk because it is the only copy. If Etude Server is
+  unreachable when a job finishes, the host keeps its session journal on disk
+  and reports the real exit on the next heartbeat once the server returns.
 
 ## Rented machines
 
-The fastest path uses `etude run --gpu NAME` with provider and bucket
-credentials in the environment:
+The fastest path uses `etude run --gpu NAME` against an Etude Server reachable
+over HTTPS from rented machines, with provider and bucket credentials configured
+on `etude server provisioner`:
 
 ```sh
-export ETUDE_STORAGE=s3://YOUR_BUCKET/etude/launch
 uv run etude run experiment.py --gpu L4 --quote
 uv run etude limit set experiment --max-usd 2
 uv run etude run experiment.py --gpu L4
 ```
 
+Cloud rentals boot into `etude machine join --ephemeral` and connect outbound
+over HTTPS to `ETUDE_SERVER_URL` to pull work and stream live progress and job
+console, while using their configured S3/R2 bucket for checkpoints, outputs and
+`bootstrap.log`. The provisioner refuses cloud acquisition without a
+non-loopback HTTPS origin. A loopback origin such as `http://127.0.0.1:8765`
+still works for local runs and same-host pools. A rental retries a temporary
+server outage until its startup deadline. If it cannot join, look for the cause
+in `etude logs --run RUN`. Web stops accepting rental heartbeats and source
+requests at the paid deadline, even if provider deletion is still pending.
+
 - **Canonical GPU names.** `--gpu` accepts `T4`, `L4`, `A10`, `3090`, `4090`,
   `5090`, `L40S`, `A100` and `H100` (matched case-insensitively, ignoring `RTX`,
   spaces and hyphens, so `rtx4090` matches `4090`).
-- **Source.** Resolved from `--source`, else `ETUDE_STORAGE`, else the sole
-  stored storage. Pass either a stored storage name or an `s3://bucket/prefix`
-  or `r2://bucket/prefix` URI. When launching with an S3 URI that has no
-  configured storage record, set `AWS_REGION` (or `AWS_DEFAULT_REGION`) to
-  the bucket's region. `ETUDE_STORAGE` applies only to `etude run --gpu`.
-  Configured targets deliver to their configured storage. Set up bucket
-  credentials as described in [tracking](tracking.md#storage).
+- **Source.** Resolved from `--source`, else the target's configured storage,
+  else the sole storage registered on Etude Server. Pass either a stored storage
+  name or an `s3://bucket/prefix` or `r2://bucket/prefix` URI. Configured
+  targets deliver to their configured storage. Reading buckets directly from
+  your laptop (`etude report --source`, `etude fetch`) uses the bucket
+  credentials in [tracking](tracking.md#storage).
 - **Provider selection.** When new work needs a machine, `etude run --gpu`
-  queries every provider that carries that GPU, has credentials set in the
-  environment, and supports spot when `--spot` is given. It prints one line per
-  provider (rate or why it was skipped) and picks the cheapest rentable now.
-  Add `--provider KIND` to pin one provider. Active work keeps its target.
-  After it finishes and its rentals are deleted, the next pass with new work
-  probes providers again. A refused create or a lost spot machine follows the
-  selected on-demand's rules. Colab bills in compute units and needs
-  `--usd-per-unit`, so use `--rent NAME`.
-- **Zero-config persistence.** `--quote` and unrentable probes write nothing to
-  the database. Before asking the winning provider to create a machine,
-  `etude run` records its storage, provider and on-demand so the launcher
-  can reconcile the request. These rows stay if creation is refused. The run
-  is recorded on admission. A new on-demand has `max_machines=1` and is named
-  `KIND-GPU[-spot]` (or `KIND-GPU[-spot]-STORAGE` when that name is taken).
-  Reusable on-demands must match the default single-GPU template with one
-  slot per machine, default startup and polling allowances, and no hourly
-  ceiling. The probe names a matching on-demand when all its machines are
-  in use.
+  reads configured providers, on-demands and cached offers from Etude Server
+  (`GET /api/status`) with zero direct cloud API calls from your laptop, prints
+  one line per matching provider, and picks the cheapest rentable now. Add
+  `--provider KIND` to pin one provider or `--spot` for spot instances. When a
+  matching provider has no on-demand for that GPU yet, Etude registers one
+  (`KIND-GPU[-spot]`, `max_machines=1`, one slot per machine) via
+  `PUT /api/ondemands/{name}`. Active work keeps its target. A refused create or
+  a lost spot machine follows the selected on-demand's rules. Colab bills in
+  compute units and needs `--usd-per-unit`, so use `--rent NAME`.
 
-| Provider | `--kind` | Launcher environment | `ondemand add --gpu` example | Spot |
+| Provider | `--kind` | Provisioner environment / secrets | `ondemand add --gpu` example | Spot |
 | --- | --- | --- | --- | --- |
 | RunPod | `runpod` | `RUNPOD_API_KEY` | `"NVIDIA L4"` | no |
 | Vast.ai | `vast` | `VAST_API_KEY` | `"RTX 4090"` | yes |
@@ -337,26 +354,27 @@ uv run etude run experiment.py --gpu L4
 
 ### Configuring a rental by hand
 
-Configure storage, provider and on-demand rows directly when you need custom
-CPU/memory/disk sizing, `--max > 1`, `--slots`, an hourly ceiling, a specific
-region or data center, CPU-only rentals, Colab, or a shared controller. Substitute
-your bucket and inject credentials into the controller's environment first:
+Configure storage, provider and on-demand rows directly on Etude Server when you
+need custom CPU/memory/disk sizing, `--max > 1`, `--slots`, an hourly ceiling, a
+specific region or data center, CPU-only rentals, or Colab. Place cloud provider
+and bucket credentials in `etude server provisioner`'s secret directory or
+environment first:
 
 ```sh
 uv run etude storage add west --bucket YOUR_BUCKET --prefix etude/launch --provider s3 --region us-west-2
 uv run etude provider set runpod --kind runpod --storage west
 uv run etude ondemand add gpu --provider runpod --gpu "NVIDIA L4" \
     --vcpus 6 --memory-gb 48 --disk-gb 40 --max 1 --max-usd-per-hour 0.80
-uv run etude availability gpu --timeout 30
+uv run etude availability gpu
 uv run etude limit set experiment --max-usd 2
 uv run etude launch experiment.py --rent gpu --quote
 uv run etude launch experiment.py --rent gpu
 ```
 
 A pool names owned capacity; an on-demand names a provider template and rental
-limits. Credentials never go in those records. R2 uses `--provider r2`.
-With `ondemand add`, each provider spells GPU names its own way, and its
-account needs some setup before the first rental; the
+limits. Credentials never go in Postgres or those records. R2 uses
+`--provider r2`. With `ondemand add`, each provider spells GPU names its own
+way, and its account needs some setup before the first rental; the
 [provider reference](dev/providers.md) has both. There is no cross-provider
 fallback.
 
@@ -402,26 +420,25 @@ Quotes rent nothing. A rental has an independent deadline guardian, but a
 provider outage can delay deletion and billing can exceed admission estimates.
 Storage charges are separate. See [limits](limits.md).
 
-`availability` reports the provider's stock signal; it reserves nothing. When
-nothing can be rented now it says why in the provider's terms: no stock, an
-account quota (`AWS quota 'All G and VT Spot Instance Requests' is 0 vCPUs;
-g6.xlarge needs 4`), or a GPU name the provider does not use, followed by the
-names it does. When
-the provider then declines to make the machine, launch fails with the
-provider's own words and records no run:
+`availability` is a read of the on-demand's cached offer stored by
+`etude server provisioner` (printed with `offer_observed_at`); it makes no
+provider call and reserves nothing. When nothing can be rented now it says why
+in the provider's terms: no stock, an account quota (`AWS quota 'All G and VT
+Spot Instance Requests' is 0 vCPUs; g6.xlarge needs 4`), or a GPU name the
+provider does not use, followed by the names it does. When the provider then
+declines to make the machine, the refusal keeps the provider's own words:
 
 ```text
-$ uv run etude launch experiment.py --rent gpu
-etude: launch 215b6457f928 for experiment/base@0: cannot launch on 'gpu': provider refused: There are no longer any instances available with the requested specifications. Please refresh and try again.; etude queue would wait
+$ uv run etude status experiment/base@0
+experiment/base@0  queued (provider refused: no capacity)
 ```
 
 Nothing was rented and nothing needs cleaning up: `etude machines --all` lists the
 refused machine as `unavailable, nothing rented DATE TIME UTC`. Default listings and
 `etude ondemands` omit it;
-it does not count toward `--max`, and the same run can be launched again at once,
-on this on-demand or another. A queued run
-keeps the reason in `etude status` and its on-demand is asked again no sooner
-than a minute later. Capacity refusals do not count toward the job's `max_attempts`.
+it does not count toward `--max`. The run stays queued with the retained
+refusal, and the provisioner tries the on-demand again no sooner than a
+minute later. Capacity refusals do not count toward the job's `max_attempts`.
 While its hours and dollars remain, the run stays queued until capacity is
 admitted or the run is cancelled. A reply that does not settle whether a machine
 was made (a timeout, a dropped connection, a provider error) is not a refusal:
@@ -498,8 +515,8 @@ keeps paying its share while the others run, so its status can show its whole
 cap spent; the total is always the machine's real bill.
 
 A new rental needs funding for at least one second at the quoted rate or a
-full reservation increment where required. Insufficient funding blocks `queue`
-before source staging. Launch and `--quote` show the same reason, for example
+full reservation increment where required. Insufficient funding blocks
+placement. `etude status` and `etude launch --quote` can show why, for example
 `max_usd 1.00 does not cover one hour at $1.52/hour (rental reserves whole hours)`.
 
 At the attempt limit, Etude checks the remaining dollars. If work stopped for
@@ -578,31 +595,35 @@ $ uv run etude limit set ppo --max-usd 50
 ppo  limited to $50.00; $0.00 committed
 $ uv run etude launch ppo.py --rent gpu
 ppo: state from s3://YOUR_BUCKET/etude/launch: 0 training runs, 0 eval runs; $0.00 of $50.00 committed
-ppo/base@0  new, running
+ppo/base@0  new, queued
 $ uv run etude continue --run ppo/base@0 --until steps=90000
-etude: experiment 'ppo' is limited to $50.00: $46.00 committed and this launch asks $6.00. Use `etude limit set ppo --max-usd D` to raise the limit
+etude: experiment_limit_exceeded: experiment 'ppo' is limited to $50.00: $46.00 committed and this launch asks $6.00. Use `etude limit set ppo --max-usd D` to raise the limit
 $ uv run etude limits
 ppo  $46.00 of $50.00 committed
-last loop: 12 seconds ago
+read at 2026-12-05 12:00:00 UTC
 $ uv run etude limit set ppo --max-usd 60
 ppo  limited to $60.00; $46.00 committed
 $ uv run etude limit unset ppo
 ppo  no spending limit
 ```
 
-`limit set` takes the experiment label. The ceiling covers every run with that
-label in one launcher database, including runs recorded before you set it.
-Clients sharing an `etude controller` share its limit. Use `etude limits` to read
-totals and the last loop time from the database. This read needs no provider
-keys or provider calls. A `~` marks an estimated total, and `in flight` shows
-the portion held by launches awaiting admission or rental reconciliation.
+`limit set` takes the experiment label. The ceiling lives in Postgres on Etude
+Server and covers every run with that label across all clients connected to the
+same server, including runs recorded before you set it. `etude limits` prints
+the totals and their read time in one HTTP request, with no provider keys or calls behind it. A `~`
+marks an estimated total. `in flight` shows the committed dollars beyond the
+spend already attributed. The experiment's Status tab on `/experiments/NAME`
+shows the stored ceiling and the same committed and in-flight totals, with spend
+attributed from the hourly ledger. See
+[Etude Server control plane](tracking.md#control-plane).
 
 An unfinished paid run commits the greater of its attributed spend and its
 job's `max_usd`. A finished run commits its attributed spend. Training,
 evaluation, retries, continuations and smoke stages all count. A resume
-reserves any increase over the run's current commitment. Owned-only launches
-ask for zero dollars. Idle time on hand-rented machines, storage, transfers
-and unlabelled runs fall outside the total.
+reserves any increase over the run's current commitment. Launches to an
+owned-only pool ask for zero dollars, even when that pool is the default.
+Idle time on hand-rented machines, storage, transfers and unlabelled runs
+fall outside the total.
 
 `run`, `status`, `machines` and `limits` show positive costs below one cent.
 A live run's estimate can fall when the scheduler learns that its attempt
@@ -614,16 +635,15 @@ recorded session end and the end of the last published billing hour. That sweep
 totals all published hours and clears `~` from `etude machines --all` and
 `etude limits`.
 
-The scheduler reserves dollars before source preparation. Admitted runs take
-over the reservation. An abandoned preparation expires after five minutes.
-If a paid create reply is lost, the launch fails even if an earlier machine
-confirmed capacity. The reservation holds until the scheduler confirms
-refusal or deletion.
+The server records the run and its commitment together, after the client
+prepares the source. The provisioner places the run on a later pass. If a paid
+create reply is lost, the run keeps its commitment while the provisioner checks
+whether the machine exists. It does not ask for the same machine twice.
 
-- `etude launch FILE` and `etude queue FILE` consider declarations in order
-  and skip each run that would exceed the limit. `etude launch FILE --quote`
+- `etude launch FILE` considers declarations in order
+  and skips each run that would exceed the limit. `etude launch FILE --quote`
   previews the same selection.
-- `--resume`, `etude continue` and Python `launch`, `queue` and `quote`
+- `--resume`, `etude continue`, and the Python functions `launch` and `quote`
   refuse the whole request. The refusal gives the limit, committed amount
   and command to raise it. It suggests retrying if settling in-flight launches
   could leave enough room. For a refused submission, `etude logs --run RUN`
@@ -636,23 +656,23 @@ freezes new commitments. `etude limit unset EXPERIMENT` restores unlimited
 admission.
 
 `etude run --gpu` requires a stored spending limit for the experiment label.
-`etude limit set` is the only command that writes a ceiling, so shell
-permission rules can restrict it. A limit across separate databases, or one
-an agent sharing the same shell cannot raise, requires a hosted service.
+`etude limit set` requires an `operator` key (`ETUDE_SERVER_KEY`), so an
+environment without one cannot raise the ceiling. See
+[Etude Server control plane](tracking.md#control-plane).
 
-## Queue, launch and wait
+## Launch and wait
 
 ```text
-$ uv run etude queue experiment.py --resume --job base --seed 0 --until updates=4000 --rent gpu
+$ uv run etude launch experiment.py --resume --job base --seed 0 --until updates=4000 --rent gpu
 experiment: state from s3://YOUR_BUCKET/etude/launch: 1 training run, 0 eval runs
 experiment/base@0  new, queued
 $ uv run etude run experiment.py --rent gpu
 ```
 
-`launch` and `queue` accept the same experiment options (`--job`, `--seed`,
-`--resume`, `--until`, `--source`, `--retry-failed`).
-They differ only in whether capacity is required right away (`launch`, plus
-`--quote`) or may wait in the queue (`queue`).
+`etude launch` records what to run and returns its addresses. The provisioner
+starts those runs when capacity is available. Use `--quote` to preview the
+first wave without submitting, or `etude wait` to wait for runs already
+submitted.
 
 `--resume` gives one selected run another attempt on the current source; select
 `--job` and `--seed` when the file declares several. `--until` requires
@@ -660,15 +680,15 @@ They differ only in whether capacity is required right away (`launch`, plus
 and submit eval matches as checkpoints arrive.
 
 On commands that can read a bucket, `--source` takes a bucket URI, a stored
-storage name or a path to a runs directory. Names use the selected launcher's
+storage name or a path to a runs directory. Names use Etude Server's
 storage records and keep their configured region. Paths are read where the
 command runs. If the same argument names a stored bucket and an existing
 path, give the bucket URI or an explicit path such as `./results`.
-On `launch`, `queue` and configured `run` targets, a bare name must identify a
+On `launch` and configured `run` targets, a bare name must identify a
 stored bucket or an existing directory. Local training and offline `check` read
 `--source` as a local directory, including bare names such as `runs`.
 
-When `--source` is omitted on `launch` or `queue`, Etude derives
+When `--source` is omitted on `launch`, Etude derives
 the target's delivery storage and lists only this experiment's prefixes (plus
 any other experiment named by a cross-experiment relative slot), avoiding a
 full scan of historical experiments in a shared bucket. Passing `--source`
@@ -677,49 +697,50 @@ explicitly lists that whole prefix so experiment-folder sources
 
 | Command | What it does |
 | --- | --- |
-| `run FILE.py` | Trains, evaluates, streams progress and writes the report (locally, with `--gpu`, or on `--rent`/`--pool`). |
+| `run FILE.py` | Trains and evaluates locally, with `--gpu`, or on `--rent`/`--pool`. Prints the server report link or an export command on completion. |
 | `check FILE.py` | Validates declarations offline and prints planned runs, matches or fixes. |
 | `guide` | Prints conventions, workflow, a minimal experiment file and all commands. |
-| `limit set EXPERIMENT --max-usd D` | Stores or changes an experiment label's spending limit (`0` freezes paid spend). |
+| `limit set EXPERIMENT --max-usd D` | Stores or changes an experiment label's spending limit on Etude Server (`0` freezes paid spend). |
 | `limit unset EXPERIMENT` | Removes a stored spending limit for an experiment label. |
-| `limits` | Reads every stored limit and its committed total from the database. |
-| `queue FILE.py` | Records intent and returns ids without waiting for a provider. |
-| `launch FILE.py` | Acquires capacity, starts what fits and queues the rest; fails with no runs recorded if none fit. |
-| `launch FILE.py --quote` | Plans without submitting or renting. |
-| `status`, `machines`, `logs` | Reads retained evidence; prints freshness/incompleteness. |
-| `wait` | Advances work until the selected runs finish and the machines rented for them are deleted. |
-| `logs --run RUN --follow --timeout SECONDS` | Collects new logs and follows them. |
-| `controller`, `controller set`, `unset`, `run`, `upgrade` | Manages the local or SSH controller, runs its scheduling loop and upgrades `launcher.sqlite`. |
-| `server run`, `server upgrade` | Serves the Postgres-backed Etude Server and applies its migrations (`$ETUDE_HOME/postgres` locally, or `ETUDE_SERVER_DATABASE_URL`). |
-| `machine join [NAME] [--token TOKEN] [--label TAG]` | Joins the Etude Server from a machine you own and sends heartbeats. `--token` exchanges a one-time join token and saves `$ETUDE_HOME/machine.json`. |
-| `cancel RUN` | Requests cancellation and cleanup. |
-| `fetch RUN FILE DIRECTORY` | Copies one file the run wrote into `DIRECTORY` and verifies its fingerprint. |
+| `limits` | Reads every stored limit and its committed total in one request to Etude Server. |
+| `launch FILE.py` | Queues runs and their source archives on Etude Server for the provisioner and returns their addresses. |
+| `launch FILE.py --quote` | Previews placement against cached offers without submitting or renting. |
+| `status`, `runs`, `machines`, `pools`, `ondemands`, `providers`, `storages`, `limits` | Reads one Etude Server snapshot and prints its read time. |
+| `logs --run RUN`, `--machine MACHINE`, `--experiment EXPERIMENT` or `--job JOB` | Reads retained logs in one request, including finished runs. Prints the snapshot time and when each stream was collected. |
+| `availability`, `usage` | Reads retained offers or transfer observations in one request and prints when the evidence was observed. |
+| `wait` | Polls Etude Server until selected runs finish and the machines rented for them read `deleted`. |
+| `logs --run RUN --follow --timeout SECONDS` | Polls Etude Server for new logs and prints them incrementally. |
+| `server run`, `server upgrade`, `server provisioner` | Serves the Postgres-backed Etude Server (zero cloud/bucket keys), applies Alembic migrations, and runs the headless scheduler/provisioner for pools and rentals (`$ETUDE_HOME/postgres` locally, or `ETUDE_SERVER_DATABASE_URL`). |
+| `machine join [NAME] [--token TOKEN] [--label TAG] [--ephemeral]` | Joins a machine to Etude Server over outbound HTTPS, polls for assigned work, and runs jobs in isolated child workers. `--token` (or `ETUDE_JOIN_TOKEN`) exchanges a one-time join token; owned hosts save `$ETUDE_HOME/machine.json`, while `--ephemeral` holds a single-session rental credential in memory and exits when the session closes. |
+| `machine off NAME`, `machine on NAME` | Stops or restores new run placement on a joined machine. |
+| `cancel RUN` | Records a cancellation request on Etude Server for the provisioner to settle. |
+| `fetch RUN FILE DIRECTORY` | Asks Etude Server where the latest attempt delivered its files, then reads and verifies the named file with your laptop's bucket credentials. |
 
-Queued work needs a scheduling loop: an attached `etude run`, `etude wait`, a
-later scheduling command, or the optional controller loop (`etude controller run`).
-An unattended queue does not run itself without one.
-`rent NAME --hours H --max-usd D` explicitly rents capacity;
-`terminate MACHINE` explicitly ends an idle rental. Both affect billing.
-Any machine `etude machines` lists as rented can be terminated, including one
-still `starting` whose provider details Etude could not read.
+Queued work—on both owned pools and cloud rentals—advances while
+`etude server provisioner` runs. `rent NAME --hours H --max-usd D` records a
+kept rental request for the provisioner to acquire. `etude terminate MACHINE`
+and the Terminate button on `/machines` both request termination of the rental
+and cancellation of its unfinished managed runs. An idle rental can be terminated while it is still `starting`,
+even if Etude could not read its provider details.
 
-When `wait` returns, each machine rented for its runs reads `deleted` in
-`etude machines`, its final logs are collected, and the on-demand's `--max` is
-free for the next launch, so `launch; wait; launch; wait` needs nothing in
-between. A machine rented by hand with `etude rent` is kept and does not hold
-`wait`. A launch issued while a machine is still finishing says which one:
-`at its machine limit (finishing: gpu-41840a01c3b1)`; `etude wait` clears it.
-`etude wait` and the controller loop check every second after a run or machine
-changes state, then back off to every 10 seconds while active state is steady,
-so a finished or cancelled run can take up to 10 seconds to notice; an idle
-controller loop caps its backoff at 4 seconds so newly queued runs start promptly.
+Use `etude wait --experiment NAME --timeout 120` to wait up to two minutes for
+the experiment's runs and machine cleanup. Omit `--timeout` to keep waiting.
+Expiry leaves the runs and rentals untouched. A machine rented by hand with
+`etude rent` is kept and does not hold `wait`. When a rental is still being
+deleted, queued runs can report
+`at its machine limit (finishing: gpu-41840a01c3b1)`.
+`etude server provisioner` polls Postgres every 5 seconds by default
+(`--poll-seconds`), and joined machines poll every 5 seconds while in a pool or
+running attempts, so cancellation and placement settle within roughly 10
+seconds. `etude wait` polls Etude Server every second after a state change and
+backs off to 10 seconds while steady.
 
-`etude wait` and `etude controller run` also refresh bills at most once an hour
-per process. One-shot commands read retained costs. Queued jobs reuse offers
-for 60 seconds. Explicit `availability`, `--quote`, `rent` and `launch` fetch
-fresh offers. If background polling receives HTTP 429, it pauses for that
-provider account for one minute. Repeated refusals double the pause
-up to 30 minutes. A successful background request resets it.
+`etude server provisioner` refreshes provider bills at most once an hour per
+process and refreshes cached offers once they are at least 60 seconds old.
+One-shot CLI reads (`status`, `availability`, `limits`, `machines`) never call a
+provider. If background polling receives HTTP 429, the provisioner pauses for
+that provider account for one minute, doubling up to 30 minutes until a request
+succeeds.
 
 ## Fetching a run's files
 
@@ -732,89 +753,82 @@ etude: run experiment/base@0 has no output 'nope.json'; it has: model.json, summ
 
 `FILE` names a file the run kept: one its latest attempt wrote to
 `ETUDE_OUTPUT_DIR`, or one in `run.out`, by its path below that folder (the
-prototype's `coin-20.json`, for example). A name in both is
-the attempt's file. Bytes are checked against the SHA256 and length the run
-recorded before the file appears in `DIRECTORY`. A wrong name lists up to 20
-of the names that exist. A storage failure is one line and exit status 1.
+prototype's `coin-20.json`, for example). A name in both is the attempt's file.
+Etude Server returns the latest attempt's location (`GET /api/outputs?run=RUN`).
+Your laptop uses its own bucket credentials to look up the named file, then
+copies it through `etude.cache`, checking its recorded SHA256 and length before
+publishing into `DIRECTORY`. Web never touches the bucket, and these laptop
+transfers do not appear in `etude usage`. In a pool without storage, `etude fetch`
+names the joined machine where the files stay. A wrong name lists up to 20 of
+the names that exist. A storage failure is one line and exit status 1.
 
 ## Inputs and continuation
 
 Declare inputs on the job rather than fetching arbitrary paths from another
-host. Fingerprints verify bytes; the producer run enables host relay.
+host. Fingerprints verify bytes. Naming the producer run lets the provisioner
+find its bucket or keep the job on the host that owns those files.
 `TrainingJob(start=checkpoint)` transfers its model; `continue --run RUN --until
 updates=4000` creates a new run carrying the parent's retained state and absolute
-coordinates. An interrupted run retries from its latest complete save.
+coordinates. Use `--source NAME` for a storage-backed run. If the parent ran
+in a pool without storage, run the command where you can read the host's
+tracked files and point `--source` at that directory (`$ETUDE_HOME/machine/track`
+on the joined host). An interrupted run retries from its latest complete save.
 
 Use `source RUN` and `runs` for retained provenance and run history.
 Run source is a git snapshot, and restarting on edited source is an explicit
 resume/continuation decision. The [source reference](dev/launcher.md#a-runs-source-in-git)
 explains recovery and retention.
 
-## The controller
+## Connecting to Etude Server
 
 ```sh
-uv run etude controller set me@mini.local
-uv run etude controller
-uv run etude controller upgrade
+export ETUDE_SERVER_URL=https://etude.example.com
+export ETUDE_SERVER_KEY=etudekey_...:...
+uv run etude status
 ```
 
-The launcher belongs to the controller role. Workers run jobs with the base
-install, and the shared Postgres server displays live results.
+All remote, pool and rental commands are stateless HTTP calls authenticated with
+`OperatorGrant` against `ETUDE_SERVER_URL`. Standalone local commands
+(`etude check`, `etude smoke`, `etude train`, `etude eval`, `etude report`,
+`etude guide`) need no server and no database. A local loopback server
+(`http://127.0.0.1:8765`) works for local runs and same-host pools; remote owned
+machines and cloud rentals require an HTTPS `ETUDE_SERVER_URL` they can reach.
 
-The optional SSH controller keeps the scheduler running independently of this
-terminal (start its standing loop on that host with `etude controller run`).
-`etude controller set ADDRESS [--startup-seconds SECONDS]` installs
-`etude-sdk[controller]` on the host and saves the selection in the existing
-`~/.etude/server` file. `etude controller` reports the selected controller, its
-`launcher.sqlite` schema status and its last loop time. `etude controller unset`
-returns to this computer, and `ETUDE_CONTROLLER_LOCAL=1` bypasses the selection
-for one command.
+When `ETUDE_SERVER_URL` is unset, remote commands fail immediately and name the
+URL and key variables to set. To run the server on your laptop, follow the
+[Etude Server setup](tracking.md#etude-server) for embedded Postgres, Web and
+the provisioner.
 
-Client calls forward to the selected controller; tracking and reports read the
-chosen directory or bucket. `etude run --rent NAME` and `--pool NAME` run
-through the selected controller with `--source` (a storage name from the
-controller, a bucket URI or a path on this computer). To rent on the controller,
-configure an on-demand and use `--rent NAME`.
-
-The controller holds the provider credentials and spending limits. Jobs receive
-only scoped grants. Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` in the
-controller's environment so launched workers push live curves, attempt status,
-console tails and evaluation blocks to the shared
-[Etude Server](tracking.md#etude-server). `run`, `launch`, `queue`, `continue`
-and `status RUN` print the `server:` link. Follow its experiment breadcrumb to
-compare runs and open the report. Use `etude machines` and `etude limits` on
-the controller for machine inventory and billing.
+The server splits its responsibilities across two processes: `etude server run`
+serves HTTP, UI and Postgres reads/writes with zero cloud or bucket credentials;
+`etude server provisioner` holds cloud/bucket secrets and runs the scheduler for
+both owned pools and rentals. `run`, `launch`, `continue` and
+`status RUN` print the `server:` link to `/runs/UID`.
 
 ## Upgrading Etude
 
-Commands that add launcher records can create a missing `launcher.sqlite`,
-including `limit set`, `storage add`, `provider set`, `ondemand add`,
-`pool add`, `machine add`, `controller run`, `launch`, `queue` and `run` with a
-launched target. Other commands that operate on existing records require an
-existing database. Inspect schema status with `etude controller` and run
-`etude controller upgrade` explicitly when installing a newer release against an
-existing database (forwarded automatically when a remote SSH controller is
-selected).
-The live machine inventory adds indexes to the launcher database, and stored
-experiment limits add a breaking migration that raises the reader floor so
-older clients sharing `launcher.sqlite` cannot admit runs past a stored limit.
-Upgrade the controller holding that database and every client that reads or
-writes it. For the upgrade from `etude server run` to `etude controller run`,
-stop the old loop before upgrading and start the new loop afterward.
-Reads never create, migrate or silently select a backup of `launcher.sqlite`,
-and ordinary opens never migrate an existing database. Mixed client/worker
-releases must meet the release's reader floor. Keep the running controller's
-version aligned with its database. The Etude Server's Postgres database is
-upgraded separately with `etude server upgrade`.
-See [upgrade and migration rules](dev/launcher.md#upgrading-etude) for active
-runs and development databases.
+```sh
+uv sync --upgrade-package etude-sdk
+uv run --extra server etude server upgrade
+```
+
+Postgres holds all launcher and server state. Package installation and database
+migration are separate actions: `etude server run` and
+`etude server provisioner` refuse to start against an unmigrated schema and
+never migrate implicitly. Run `etude server upgrade` explicitly before starting
+a new release; running workers and rental guardians keep working during an
+upgrade. See [Etude Server](dev/server.md) for deployment and migration details.
 
 ## Launching from Python
 
-Import `launch`, `queue`, `status`, `wait`, `logs`, `cancel`, `quote`, `limit`
-and `limits` from `etude.launch.client`. They use the same selected controller as
+Import `launch`, `status`, `wait`, `logs`, `cancel`, `quote`, `fetch`,
+`usage`, `standing`, `limit` and `limits` from `etude.launch.client`.
+They make the same `OperatorGrant`-signed HTTP calls to `ETUDE_SERVER_URL` as
 the CLI; `limit` and `limits` are read-only, while setting or unsetting limits
-uses `etude limit set`/`unset` or `Scheduler`.
+uses `etude limit set`/`unset` or `PUT`/`DELETE /api/limits/{experiment}`.
+`standing()` returns `()` only when `ETUDE_SERVER_URL` is unset so
+`etude.experiment.observe()` works offline; if `ETUDE_SERVER_URL` is set without
+a usable key or the server is unreachable, it raises.
 `etude.spec` defines `Job`, `RunRequest`, `Input`, `Variable`, `Until` and runtime
 preparation records. Machine configuration records live in `etude.launch.records`.
 `etude.storage.Storage` is the tracking transport; the launcher's `Storage` is
@@ -825,5 +839,5 @@ For module ownership and dependencies, use the
 
 For a bounded wait from Python, call `etude.launch.client.wait(timeout=120)`;
 it uses the same 1–10 second backoff by default (`every=None`), or pass a
-positive `every=` in seconds for a fixed polling interval. The CLI `etude wait`
-waits until its selected runs finish and their rented machines are deleted.
+positive `every=` in seconds for a fixed polling interval. The CLI accepts
+`etude wait --timeout SECONDS`.

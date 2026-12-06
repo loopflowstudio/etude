@@ -9,7 +9,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
-from pathlib import Path
 from typing import Protocol
 
 from etude.launch.errors import Refused
@@ -18,22 +17,17 @@ from etude.launch.provisioner.machines import (
     Bill,
     MachineRequest,
     Machines,
-    OwnedMachine,
     Safeguards,
     check_creation,
 )
 from etude.launch.records import (
-    BootstrapLinks,
     LogStream,
     Machine,
-    MachineTemplate,
     Offer,
     OnDemand,
     Session,
 )
 from etude.launch.schemas import Observation, Packet, Work
-from etude.launch.startup import ProcessStart
-from etude.launch.storage.disk import DirectoryJournal
 from etude.push import ServerGrantTarget
 from etude.storage_timeout import StorageUnavailable
 
@@ -86,20 +80,6 @@ class Execution(Protocol):
 
     def observe(self, session_id: str) -> Observation: ...
 
-    def held(self, run: str, key: str | None = None) -> dict[str, bytes]:
-        """What a machine without this one's storage needs of a run's folder, by key.
-
-        A retry elsewhere: `etude.carriage.restore_set`. With `key`, just that
-        recorded file and its record (`etude.carriage.recorded_file`), as a
-        job's input. Read from the storage this machine keeps records in, else
-        from its disk. Raises while neither can be reached.
-        """
-        ...
-
-    def hold(self, run: str, files: dict[str, bytes]) -> None:
-        """Put a run's folder, relayed from the machine that held it, on this one. Safe to repeat."""
-        ...
-
     def stop(self, session_id: str, attempt: str) -> None:
         """Ask one attempt to stop. Safe to repeat."""
         ...
@@ -120,10 +100,6 @@ class Execution(Protocol):
         self, session_id: str, attempt: str | None = None, *, producer: str = "job"
     ) -> LogStream: ...
 
-    def fetch(self, session_id: str, attempt: str, name: str, destination: Path) -> Path:
-        """Copy one output into the destination directory and return its path."""
-        ...
-
 
 class Journal(Protocol):
     def add(
@@ -136,13 +112,10 @@ class Journal(Protocol):
     ) -> None: ...
     def stage(self, repo: str, commit: str) -> None: ...
     def observe(self, session_id: str) -> Observation: ...
-    def held(self, run: str, key: str | None = None) -> dict[str, bytes]: ...
-    def hold(self, run: str, files: dict[str, bytes]) -> None: ...
     def stop(self, session_id: str, attempt: str) -> None: ...
     def logs(
         self, session_id: str, attempt: str | None = None, *, producer: str = "job"
     ) -> LogStream: ...
-    def fetch(self, session_id: str, attempt: str, name: str, destination: Path) -> Path: ...
     def started(self, session_id: str) -> bool: ...
     def claimed(self, session_id: str) -> bool:
         """Whether a start reached the machine, even if its worker is not running yet."""
@@ -154,47 +127,31 @@ class Journal(Protocol):
         packet: Packet,
         *,
         server_grants: dict[str, ServerGrantTarget] | None = None,
-    ) -> BootstrapLinks | None: ...
+    ) -> None: ...
     def end(self, session_id: str) -> datetime | None: ...
     def finish(self, session_id: str) -> datetime | None: ...
-
-
-class Starter(Protocol):
-    def start(
-        self,
-        machine: Allocation,
-        packet: Packet,
-        bootstrap: BootstrapLinks | None,
-        server_grants: dict[str, ServerGrantTarget] | None = None,
-    ) -> None: ...
+    def awaiting_bootstrap_log(self, session_id: str) -> bool: ...
 
 
 class Executor:
     def __init__(
-        self,
-        machines: Machines,
-        starter: Starter | None,
-        journal: Journal,
-        *,
-        control: Journal | None = None,
+        self, machines: Machines, journal: Journal, *, acquisition_refusal: str | None = None
     ) -> None:
-        self.machines, self.starter, self.journal = machines, starter, journal
-        self.control = control or journal
-
-    @property
-    def track_directory(self) -> Path | None:
-        if isinstance(self.journal, DirectoryJournal):
-            return self.journal.track_directory
-        return None
+        self.machines, self.journal = machines, journal
+        self._acquisition_refusal = acquisition_refusal
 
     def offer(self) -> Offer:
+        if self._acquisition_refusal is not None:
+            return Offer.unavailable(self._acquisition_refusal)
         return self.machines.offer()
 
     def create(
         self, packet: Packet, server_grants: dict[str, ServerGrantTarget] | None = None
     ) -> str:
+        if self._acquisition_refusal is not None:
+            raise Refused(self._acquisition_refusal)
         try:
-            bootstrap = self.journal.prepare(packet, server_grants=server_grants)
+            self.journal.prepare(packet, server_grants=server_grants)
         except StorageUnavailable as error:
             # Nothing has been asked of the provider: no machine can exist. An R2
             # storage whose keys cannot be granted fails here, before any rental.
@@ -209,27 +166,19 @@ class Executor:
                 cap_units=packet.cap_units,
                 max_units_per_hour=packet.max_units_per_hour,
                 log_seconds=packet.log_seconds,
-                bootstrap=bootstrap,
             )
         )
-        if self.machines.owned:
-            assert self.starter is not None
-            self.starter.start(machine, packet, bootstrap, None if bootstrap else server_grants)
-
         return machine.id
 
     def find(self, session_id: str) -> str | None:
         if self.machines.owned:
             # The host itself answers, even where storage is the journal.
-            return session_id if self.control.claimed(session_id) else None
+            return session_id if self.journal.claimed(session_id) else None
         return self.machines.find(session_id)
 
     def observe(self, session_id: str) -> Observation:
         seen = self.journal.observe(session_id)
         alive = seen.alive and self.machines.alive(session_id)
-        if alive and self.control is not self.journal:
-            # Until storage confirms final delivery, check the process on the host.
-            alive = self.control.observe(session_id).alive
         return seen.model_copy(update={"alive": alive})
 
     def started(self, session_id: str) -> bool:
@@ -243,19 +192,11 @@ class Executor:
 
     def end(self, session_id: str) -> datetime | None:
         if self.machines.owned:
-            ended = self.control.end(session_id)
-            # The worker can acknowledge shutdown while its courier is still uploading.
-            if (
-                ended is not None
-                and self.control is not self.journal
-                and self.journal.ended(session_id) is None
-                and self.control.observe(session_id).alive
-            ):
-                return None
-            return ended
+            return self.journal.end(session_id)
         note = self.journal.ended(session_id)
-        gone = self.machines.end(session_id)
-        return (note or gone) if gone is not None else None
+        if note is not None and self.journal.awaiting_bootstrap_log(session_id):
+            return None
+        return self.machines.end(session_id)
 
     def finish(self, session_id: str) -> datetime | None:
         return self.journal.finish(session_id)
@@ -273,13 +214,6 @@ class Executor:
     def stage(self, repo: str, commit: str) -> None:
         self.journal.stage(repo, commit)
 
-    def held(self, run: str, key: str | None = None) -> dict[str, bytes]:
-        return self.journal.held(run, key)
-
-    def hold(self, run: str, files: dict[str, bytes]) -> None:
-        # The machine's own control reaches its disk even where storage is the journal.
-        self.control.hold(run, files)
-
     def stop(self, session_id: str, attempt: str) -> None:
         self.journal.stop(session_id, attempt)
 
@@ -288,22 +222,14 @@ class Executor:
     ) -> LogStream:
         return self.journal.logs(session_id, attempt, producer=producer)
 
-    def fetch(self, session_id: str, attempt: str, name: str, destination: Path) -> Path:
-        return self.journal.fetch(session_id, attempt, name, destination)
-
-
-def local(root: Path) -> Executor:
-    return Executor(OwnedMachine(), ProcessStart(root), DirectoryJournal(root))
-
 
 @dataclass(frozen=True)
 class ProviderService:
-    """Connect to a provider and check its template before opening any connection."""
+    """Connect to machines with the provider's startup and rental rules."""
 
     connect: Callable[[Machine | OnDemand], Execution]
     safeguards: Safeguards = Safeguards()
     stock_image: bool = True
-    validate: Callable[[MachineTemplate], str | None] | None = None
     startup_seconds: int = field(kw_only=True)
 
     def __call__(self, held: Machine | OnDemand) -> Execution:

@@ -1,7 +1,7 @@
 """`etude smoke`: an experiment file's training, evaluation and report, tiny, in order, here.
 
 `smoke_file` is the whole chain, as `etude smoke` runs it and `etude launch
---smoke` and `etude queue --smoke` run it before submitting:
+--smoke` runs it before submitting:
 
 1. Train: each distinct job `training_jobs()` returns, run once with its declared tiny
    form on a throwaway local launcher (`etude.launch.smoke.smoke_train`).
@@ -31,7 +31,8 @@ from typing import Literal
 from etude.errors import EtudeError, LauncherError
 from etude.eval.records import Benchmark, Ladder, RoundRobin, TournamentDefinition
 from etude.eval.tournament import played
-from etude.experiment import observe, read_tournament_lines
+from etude.experiment import observe
+from etude.experiment_state import read_tournament_lines
 from etude.jobs import (
     EvalGroup,
     _group_key,
@@ -40,10 +41,15 @@ from etude.jobs import (
     hold_group,
 )
 from etude.launch.smoke import Smoked, show, smoke_home, smoke_train
-from etude.page import build, render, write
-from etude.reconciler.declarations import asked, read_training_jobs, require_training_options
+from etude.page import render
+from etude.reconciler.declarations import (
+    asked,
+    read_training_jobs,
+    require_training_options,
+)
 from etude.reconciler.diagnostics import causes, declaration
 from etude.reconciler.experiment import ExperimentFile, read_experiment
+from etude.reconciler.report import build_report_page
 from etude.run import RunListing
 from etude.spec import Job, RunRequest, SmokeStep
 from etude.storage import DirectoryStorage, Storage, default_root
@@ -105,7 +111,7 @@ def smoke_file(
                 done.append(step)
                 stored = stored or step.outcome == "passed"
         if "report" in steps:
-            step = _report(definition, store if stored else source, store)
+            step = _report(definition, store if stored else source)
             show(step)
             done.append(step)
     return Smoked(train=train, rest=tuple(done))
@@ -159,7 +165,9 @@ def _evaluate(
         else:
             tiny = job.model_copy(update={"tournament": _tiny_tournament(tournament)})
             runnable.append((tiny, tiny.recorded(experiment)))
-    lines = read_tournament_lines(listing, state, (recorded for _, recorded in runnable))
+    lines = read_tournament_lines(
+        listing, state, (recorded for _, recorded in runnable), read=observe
+    )
     batches: dict[str, list[Job]] = {}
     path = definition.file
     assert path is not None
@@ -236,19 +244,22 @@ def _tiny_tournament(tournament: TournamentDefinition) -> TournamentDefinition:
     return tournament.model_copy(update={"seatings": seatings})
 
 
-def _report(
-    definition: ExperimentFile, source: Storage | None, store: DirectoryStorage
-) -> SmokeStep:
-    """`report()` drawn from `source`, written beside the temporary store."""
+def _report(definition: ExperimentFile, source: Storage | None) -> SmokeStep:
+    """Validate and render the report in memory."""
     if all(each is None for each in (definition.training, definition.eval, definition.report)):
         return SmokeStep(
             step="report", name="report", outcome="skipped", detail="not an experiment file"
         )
-    if source is None:
-        return SmokeStep(step="report", name="report", outcome="not_smoked", detail="no runs")
     started = time.monotonic()
-    page = _try_step("report", "report", lambda: build(source, definition))
-    write(render(page), store.root.parent / "reports" / f"{definition.name}.html")
+    listing = (
+        None if source is None else _try_step("report", "report", lambda: RunListing.read(source))
+    )
+    # A plain train() file reads the default store, which may not hold its runs yet.
+    if listing is None or not any(
+        run.file.experiment == definition.name for run in listing.declarations
+    ):
+        return SmokeStep(step="report", name="report", outcome="not_smoked", detail="no runs")
+    _try_step("report", "report", lambda: render(build_report_page(listing, definition)))
     return SmokeStep(
         step="report", name="report", outcome="passed", seconds=time.monotonic() - started
     )

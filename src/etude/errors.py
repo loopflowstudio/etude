@@ -71,6 +71,7 @@ class EtudeError(_DiagnosticError):
     ) -> None:
         self.code = code
         self.status = status
+        self.detail = detail
         super().__init__(code if detail is None else f"{code}: {detail}", fix=fix, at=at)
 
 
@@ -82,7 +83,9 @@ class RetryRequested(Exception):
     """Fail this evaluation and leave unfinished matches eligible for the next pass."""
 
 
-def sanitize(text: str) -> str:
+def sanitize(text: str, *, secret: str | None = None) -> str:
+    if secret:
+        text = text.replace(secret, "[redacted]")
     text = re.sub(r"\b(etudekey_[0-9a-f]{32}:)[A-Za-z0-9_-]+", r"\1[redacted]", text)
     text = re.sub(r"\betude(?:enc|join)_[A-Za-z0-9_-]+", "[redacted]", text)
     for name, value in os.environ.items():

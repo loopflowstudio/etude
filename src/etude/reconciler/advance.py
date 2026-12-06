@@ -19,7 +19,8 @@ from etude.eval.pool import Terminated
 from etude.eval.records import TournamentRun, digest, find_line_experiments
 from etude.eval.result import EvalResult
 from etude.eval.tournament import Played, StoredRuns, played
-from etude.experiment import TrainingRuns, observe, read_tournament_lines
+from etude.experiment import observe
+from etude.experiment_state import TrainingRuns, read_tournament_lines, stored_state
 from etude.jobs import (
     EvalGroup,
     EvalJob,
@@ -34,10 +35,10 @@ from etude.jobs import (
 )
 from etude.launch import client
 from etude.launch.listing import show_quote
-from etude.launch.records import Standing
-from etude.launch.remote_controller import server_url
+from etude.launch.records import Standing, require_spending_limit
+from etude.launch.rental import AutomaticRental
 from etude.launch.target import LaunchTarget
-from etude.push import ServerSigner, print_server
+from etude.push import ServerSigner, configured_origin, print_server
 from etude.reconciler.declarations import (
     asked,
     capture_for_submission,
@@ -90,7 +91,6 @@ class Pass:
     submitted: tuple[str, ...]
     refused: tuple[str, ...]
     failed_training: tuple[FailedTraining, ...]
-    has_results: bool
 
     def require_eval_delivery(self) -> None:
         stopped = {run for each in self.tournaments for run in each.stopped}
@@ -129,7 +129,6 @@ def advance(
     target: LaunchTarget | None = None,
     directory: Path | str | None = None,
     retry_failed: bool = False,
-    queued: bool = False,
     quote: bool = False,
     smoke_file_first: bool = False,
     given: Sequence[str] = (),
@@ -175,6 +174,17 @@ def advance(
     )
     # A training selection or resume is a pass over those runs alone.
     evaluate = job is None and seed is None and not resume and until is None
+    # A run on a pool without storage keeps its records on its host; evaluation from
+    # elsewhere sees none of its checkpoints, so say so rather than find nothing to play.
+    elsewhere = [run.address for run in state.runs if run.ended and run.stored is None]
+    if evaluate and experiment.eval is not None and elsewhere:
+        print(
+            f"{experiment.name}: {', '.join(elsewhere)} ended without records in this source; "
+            "its checkpoints cannot be evaluated from here\n"
+            "  fix: pass --source with its host's track ($ETUDE_HOME/machine/track on a "
+            "joined host), or give its pool storage",
+            flush=True,
+        )
     new: list[RunRequest] = []
     requests: list[RunRequest] = []
     refused: list[str] = []
@@ -244,7 +254,7 @@ def advance(
         RunListing.read(source, experiments=others) if scoped and others else listing,
         state,
         tournaments,
-        include_standing=target is not None or retained is None,
+        read=observe if target is not None or retained is None else stored_state,
     )
     smoke = Smoke()
     if smoke_file_first and not quote:
@@ -330,9 +340,7 @@ def advance(
     # Hosted reports draw the wanted tournaments as captured: matches to play here
     # mean `eval_jobs(state)` now wants checkpoints an earlier capture lacked.
     if server is not None and (declare_local or groups):
-        publish_local_experiment(
-            server, experiment, state, experiment=experiment.name, tournaments=tournaments
-        )
+        publish_local_experiment(server, experiment, state, tournaments=tournaments)
     failed_here: EtudeError | None = None
     for group in groups.values():
         members = [each.spec for each in group]
@@ -384,7 +392,9 @@ def advance(
                 if decision.launched:
                     decision.state = "would launch" if decision.launched in wave else "would queue"
         else:
-            origin = server_url()
+            if isinstance(target, AutomaticRental):
+                require_spending_limit(experiment.name, limit)
+            origin = configured_origin()
             captured = (
                 capture_for_submission(
                     experiment, state, tournaments=tournaments if evaluate else None
@@ -392,7 +402,7 @@ def advance(
                 if origin
                 else None
             )
-            submitted = target.submit(planned, experiment.name, queued=queued, declaration=captured)
+            submitted = target.submit(planned, declaration=captured)
             placed: dict[str | None, Standing] = {
                 item.record.id: item for item in client.standing(experiment.name)
             }
@@ -415,7 +425,7 @@ def advance(
             or any(d.launched is not None for d in decisions)
         )
         if target is not None and has_links and not planned:
-            origin = server_url()
+            origin = configured_origin()
         for line, address in lines.values():
             print(line)
             if not quote and address is not None:
@@ -429,14 +439,7 @@ def advance(
                 print_server(uids[address], origin=origin)
     if failed_here is not None:
         raise failed_here
-    return Pass(
-        tuple(decisions),
-        submitted,
-        tuple(refused),
-        tuple(failed_training),
-        any(done.recorded for done in decisions)
-        or any(run.file.experiment == experiment.name for run in listing.declarations),
-    )
+    return Pass(tuple(decisions), submitted, tuple(refused), tuple(failed_training))
 
 
 def _play_here(

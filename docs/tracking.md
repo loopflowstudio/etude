@@ -110,7 +110,10 @@ address, pass `uid=...` to `read` or read from the specific directory or bucket.
 `etude.experiment.observe(storage, experiment)` supplies the `ExperimentState`
 used in declarations. Use `state.run(uid)` to select one repetition and
 `state.checkpoint(key, uid=uid)` when several producers recorded the same
-checkpoint key. [Evaluation](evaluation.md#querying) owns match SQL.
+checkpoint key. For a large S3 or R2 source, Etude remembers key boundaries in
+its local cache to divide later listings into parallel requests across reports,
+`read_all` and `statsdb` reads. [Evaluation](evaluation.md#querying) owns match
+SQL.
 
 ## Reports
 
@@ -135,25 +138,26 @@ def report() -> etude.Report:
 
 ```sh
 uv run etude report examples/prototype.py --open
-uv run etude report --experiment coin --open
-uv run etude report examples/prototype.py --source s3://bucket/runs
-uv run etude report examples --open
+uv run etude report --experiment coin --source s3://bucket/runs
+uv run etude push experiment examples/prototype.py
+uv run etude push experiment examples/prototype.py --name coin
 ```
 
-`etude report` writes a self-contained, printable HTML page you can archive or
-commit to git, and is how you read stored runs that predate the Etude Server or
-were missed during an outage. Omit the file path and pass `--experiment NAME` to
-build the default report for an experiment written by
-`evaluating(..., experiment=NAME)` (or any stored experiment without a
-declaration file).
-For a folder, it writes one page per experiment file and an `index.html` with
-their scores. `--watch SECONDS` rewrites on change. Pass a bucket URI with `--source` to read delivered results.
+`etude report` exports one self-contained HTML file. Pass a directory or
+bucket URI with `--source` to read stored results. For a directory source the
+file goes to `SOURCE/reports/NAME.html`. For a bucket source it goes to
+`./reports/NAME.html`. Use `--out DIR` to choose the output directory or
+`--open` to show the exported file in your browser. Pass `--experiment NAME`
+without a Python file to draw the default report for stored runs.
 
-Each build lists the source once. Training, tournaments and the evaluation database
-share that listing across the reports in the build. For a large S3 or R2 source, Etude
-remembers key boundaries in its local cache to divide later listings into
-parallel requests across reports and `statsdb` reads.
-Added, replaced and deleted records show up on the next build.
+`report()` declares the panels the [Etude Server](#etude-server) draws at
+`/experiments/NAME/report` and summarizes on `/` and `/reports`. `etude run`,
+`etude train`, `etude eval` and `etude launch` capture and push
+the declaration automatically when `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` are
+set. After editing `report()`, run `etude push experiment FILE` to update the
+hosted report without re-running training or evaluation. Experiments without a
+pushed declaration use the default report. `etude smoke FILE` validates
+`report()` and renders it in memory before spending money.
 
 The report joins training progress with eval results. `Score` names the table
 and value; add `per="opportunities"` for a sum(value)/sum(per) rate.
@@ -278,25 +282,30 @@ headers count items, and each theme uses a sequential colour scale.
 
 ## Etude Server
 
-Etude's three roles share the same workflow locally and in a team. The
-controller on your laptop or SSH host launches jobs. Workers on local or
-rented compute run jobs with the base install and push live observations.
-The shared server serves curves, consoles, checkpoint metadata and reports
-from evidence pushed to Postgres.
+Etude uses one Postgres-backed server locally and in a team. Your laptop runs
+the base `etude-sdk` install as a stateless HTTP CLI, workers run jobs on joined
+owned machines or rented compute with the base install, and Etude Server
+(`etude-sdk[server]`) runs as two processes: `etude server run` (Web/API/UI,
+zero cloud or bucket credentials) and `etude server provisioner` (headless
+scheduler for owned pools and cloud rentals).
 
 ```text
-# On the server host, install etude-sdk[server].
-# Omit ETUDE_SERVER_DATABASE_URL to use a local Postgres under ~/.etude/postgres,
+# On the server host (or locally on your laptop), install etude-sdk[server].
+# Omit ETUDE_SERVER_DATABASE_URL to use local Postgres under ~/.etude/postgres,
 # or set it to your team's Postgres URL.
 $ export ETUDE_SERVER_ENCRYPTION_KEY="$(uv run --extra server etude server encryption-key generate)"
 $ uv run --extra server etude server upgrade
 created local Postgres at /Users/alice/.etude/postgres
 $ issuer_key="$(uv run --extra server etude server key create --owner alice)"
-# Save both keys in your secret store. Give the issuer only issuer_key.
+# Save both keys in your secret store. Give the client only issuer_key.
 $ uv run --extra server etude server run
 http://127.0.0.1:8765/  (local Postgres: /Users/alice/.etude/postgres)
 
-# In another terminal, or in a remote `etude controller` environment
+# In a second shell (or container), start the scheduler/provisioner
+$ export ETUDE_SERVER_URL=http://127.0.0.1:8765
+$ uv run --extra server etude server provisioner
+
+# On your laptop
 $ export ETUDE_SERVER_URL=http://127.0.0.1:8765
 $ export ETUDE_SERVER_KEY=etudekey_...:...   # inject issuer_key from your secret store
 $ uv run etude run examples/prototype.py
@@ -331,17 +340,17 @@ checkout where you run or submit experiments. Only the processes that
 write or replay the portable bucket record need bucket credentials.
 
 Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` together wherever you run or
-launch experiments. Each issuer, such as a person or controller, signs its
-grants with its own 384-bit HMAC-SHA384 key. Run `etude server key create --owner OWNER`
-on the server host with `ETUDE_SERVER_ENCRYPTION_KEY` set (and
-`ETUDE_SERVER_DATABASE_URL` when using an external database). It prints the
-issuer key once and stores it in Postgres encrypted with AES-256-GCM. Keys
-default to the `operator` role, which can push runs, experiment declarations and
+launch experiments. Each issuer signs its grants with its own 384-bit
+HMAC-SHA384 key. Run `etude server key create --owner OWNER` on the server host
+with `ETUDE_SERVER_ENCRYPTION_KEY` set (and `ETUDE_SERVER_DATABASE_URL` when
+using an external database). It prints the issuer key once and stores it in
+Postgres encrypted with AES-256-GCM. Keys default to the `operator` role, which
+authorizes control-plane API calls, run evidence, experiment declarations and
 machine heartbeats. Pass `--role machine --machine NAME` to create a key that
-may only heartbeat `NAME`. The server returns `403` for well-formed evidence
-writes outside the key's scope. Inject the same 256-bit encryption key into
-every server replica and keep it in your secret store alongside your database
-backup procedures.
+may only heartbeat and fetch assigned sources for `NAME`. The server returns
+`403` for well-formed writes outside the key's scope. Inject the same 256-bit
+encryption key into every server and provisioner replica and keep it in your
+secret store alongside your database backup procedures.
 
 A run belongs to the owner whose key created it. To rotate an issuer key, create
 a key with the same owner, switch the issuer to it, then revoke the old key.
@@ -386,22 +395,23 @@ and prints a `server:` link:
   Local evaluations push their scores directly from the run directory to a
   loopback or remote server, with or without a bucket.
 - Launched `etude run` (`--gpu`, `--rent`, `--pool`), `etude launch`,
-  `etude queue`, `etude continue` and `etude status RUN` inherit the
-  controller's `ETUDE_SERVER_URL` (including over SSH) and print the link.
+  `etude continue` and `etude status RUN` talk to
+  `ETUDE_SERVER_URL` and print the link.
 
 `train --json` prints the link on stderr. `quote` prints no link. A declared
-run uses `EXPERIMENT/JOB@SEED` (such as `prototype/prototype@0`); a plain
-`train(config)` file uses `EXPERIMENT` (such as `prototype`). Without a
-configured server, runs write files locally or to your bucket as usual, and
-`etude report` builds offline static HTML reports—including for stored runs
-that predate the server or were missed during an outage.
+run uses `EXPERIMENT/JOB@SEED` (such as `prototype/prototype@0`), and a plain
+`train(config)` file uses `EXPERIMENT` (such as `prototype`).
 
-The link names your run by its UID, which it keeps across retries and
+`etude run` closes with a link to the experiment report on the configured
+server. Without a server, it prints an `etude report` export command, which
+also works with earlier stored runs.
+
+Each run link uses the run's UID, which it keeps across retries and
 resumes, even after moving to another bucket. Runs with the same address from
 different checkouts or records directories are separate runs on the server:
 the experiment lists each under its address with its first push time
 and machine, and each link opens its own run. A run whose link has received no
-evidence yet says so. The controller's attempt number orders launched retries
+evidence yet says so. The scheduler's attempt number orders launched retries
 even when pushes arrive out of order. For local CLI runs, the server numbers
 attempts in the order it first sees them. Once a replacement pushes, earlier
 attempts stop pushing.
@@ -409,18 +419,19 @@ attempts stop pushing.
 | Path | What you see |
 | --- | --- |
 | `/` | Experiment cards, Open before Completed, with one chart per experiment, run states and freshness |
-| `/experiments/NAME` | Run table and selected run detail on Status, with a separate Report tab |
+| `/experiments/NAME` | Run table (including queued runs), spending, Cancel controls and selected run detail on Status, with a separate Report tab |
 | `/experiments/NAME/report` | The same report pane, opened on its own |
-| `/runs/UID` | Training Overview, or an evaluation's status and link to its report |
+| `/runs/UID` | Training Overview (with Cancel control for managed runs), or an evaluation's status and link to its report |
 | `/runs/UID?tab=charts` | All training charts. The URL also selects Console, Config, Checkpoints or Files. |
 | `/reports` | Experiment states and the reports built on this server |
-| `/machines` | Joined machines and hosts running active jobs, with hardware, liveness and run links |
+| `/machines` | Joined machines, active cloud rentals and hosts running active jobs, with pool or on-demand assignment, hardware, liveness, Off/On and Terminate controls and run links |
 | `/healthz` | HTTP process health check |
 
 The breadcrumb above an experiment, run or report links back to Experiments.
 The side rail switches between Experiments, Reports and Machines and lists open
 experiments. Below 700 px it becomes a scrollable top row; printing omits it.
-Use `etude machines` and `etude limits` on the controller for rentals and spending.
+Spending limits, queued runs, joined machines and cloud rentals all live in
+Postgres and appear on `/experiments/NAME`, `/runs/UID` and `/machines`.
 
 **Experiments.** A card on `/` shows one metric, its current value or range
 (such as `0.42–0.61 nats`), its clock and any log scale. Its tag tells you
@@ -482,10 +493,9 @@ etude push experiment prototype.py
 
 Use `--name` if the experiment was run under a different name, and `--source`
 if `eval_jobs(state)` needs runs from an explicit directory or bucket.
-The command sends the report settings from your current checkout and waits for
-the server to acknowledge them. Use `--timeout SECONDS` to bound the wait.
-An SSH controller that holds the server key sends the update even when its
-loop is stopped. If delivery fails, the controller retries when its loop runs.
+The command sends the report settings from your current checkout directly to
+`POST /api/experiments` and waits for the server to acknowledge them. Use
+`--timeout SECONDS` to bound the wait.
 
 ```python
 from etude import push_experiment
@@ -495,10 +505,9 @@ experiment = push_experiment("prototype.py", timeout=30)
 
 Local `etude run`, `etude train` and `etude eval` try once from the parent before
 starting work, and again before playing new matches so the report wants the
-checkpoints they evaluate. Work continues if delivery fails. `etude launch` and `etude queue`
-save the report settings with the submission. The controller retries failed
-pushes even after jobs finish. A continuation uses the experiment's current
-settings.
+checkpoints they evaluate. Work continues if delivery fails. `etude launch` includes the report settings
+with its submission to Etude Server.
+A continuation uses the experiment's current settings.
 
 Everyone pushing to the same experiment name shares a report. The settings
 prepared most recently win, whoever sent them. Retrying an older push preserves
@@ -531,76 +540,184 @@ same attempt can refine the process exit.
   Runs send Parquet tables before their block index. If a file is
   oversized, the run logs the skipped file and leaves that block out
   of the hosted report. The complete portable record, including replay packs
-  (`blobs.zip`), model weights and `out/`, stays in your bucket or run directory.
+  (`blobs.zip`), model weights and `out/`, stays in your bucket or run directory
+  and remains readable locally with `etude.statsdb` and `etude.train.read`.
 - **Outage resilience.** During a server outage, training and bucket delivery
-  continue unaffected. A live or resumed worker catches up from local files,
-  including compacted blocks. The bucket courier retries its closing push for
-  up to 5 seconds within its remaining delivery allowance. When the controller
-  settles an attempt, it sends the recorded exit, even if the machine was lost.
-  If a machine exits before a push succeeds, use `etude push run` to
-  catch up from the retained run. Read that record offline with `etude report`.
+  continue unaffected. `etude machine join` retries heartbeats with exponential
+  backoff up to 30 seconds while `etude worker` and its local bucket courier
+  keep running, and reports the real job exit on the next heartbeat once the
+  server returns. A live or resumed worker catches up from local files,
+  including compacted blocks, and retries its closing push for up to 5 seconds
+  within its remaining delivery allowance. On an owned host, the session folder
+  remains on disk until the server returns. On a rented machine that is deleted
+  at its deadline before the server recovers, `etude server provisioner`
+  recovers each delivered exit from the bucket's attempt record
+  (`<run>/attempts/<attempt>.json`), so finished work is not lost or rented
+  again. Console written after the last accepted push is lost, but bootstrap
+  can still send its log directly to the bucket. Files over 32 MiB are skipped on
+  push and do not appear in hosted reports; read the complete retained record
+  with `etude.statsdb` and `etude.train.read`.
   Projection errors keep the last complete chart visible beside the error.
 
 See [the server architecture reference](dev/server.md) for the storage tiers,
 protocols and roadmap.
 
+### Control plane
+
+Run the server as two separate processes to manage spending limits, owned pools,
+queued runs and cloud rentals. The internet-facing web process holds no cloud
+provider or bucket credentials; a separate headless provisioner process runs the
+one scheduler for both owned pools and cloud rentals, reads secrets from files,
+and talks to cloud providers and Postgres.
+
+```text
+# Process 1 — Web/API/UI (etude-sdk[server]; zero cloud or bucket keys)
+$ export ETUDE_SERVER_DATABASE_URL="postgresql://etude@db.example/etude?sslmode=verify-full"
+$ export ETUDE_SERVER_ENCRYPTION_KEY="etudeenc_..."
+$ export ETUDE_SERVER_URL="https://etude.example.com"
+$ uv run --extra server etude server upgrade
+$ uv run --extra server etude server run
+http://127.0.0.1:8765/  (external Postgres)
+
+# Process 2 — Provisioner (separate container or shell; no HTTP port; includes Colab)
+$ export ETUDE_SERVER_DATABASE_URL="postgresql://etude@db.example/etude?sslmode=verify-full"
+$ export ETUDE_SERVER_ENCRYPTION_KEY="etudeenc_..."
+$ export ETUDE_SERVER_URL="https://etude.example.com"
+$ export ETUDE_SECRETS_DIR="/run/secrets/etude"   # e.g. RUNPOD_API_KEY, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY
+$ uv run --extra server etude server provisioner
+```
+
+`etude server provisioner` binds no HTTP listener and polls Postgres
+(`--poll-seconds` sets the interval; `--once` runs a single pass). It places
+both owned-pool and rented work (pools first, so a free owned machine is used
+before anything is rented). Set `ETUDE_SERVER_URL` to the same worker-reachable
+origin in both processes: `etude server provisioner` requires `ETUDE_SERVER_URL`
+to rent cloud machines (refusing before any provider call if unset), and cloud
+rentals connect outbound to that HTTPS origin via
+`etude machine join --ephemeral`. The provisioner reads cloud provider and bucket keys
+fresh on each client build from `<NAME>_FILE`, `$ETUDE_SECRETS_DIR/<NAME>`,
+environment variables, or the [AWS credential sources](#storage) Etude uses for
+S3 and EC2, and never stores them in Postgres. Replacing a mounted secret file
+takes effect automatically on the next pass without restarting.
+
+Operators configure pools, storages, providers, on-demands and spending limits,
+request quotes, submit runs with bounded source archives (staged in Postgres so
+laptops and `etude server run` need no bucket write keys) and inspect status
+through the `/api/*` control-plane routes authenticated by short-lived
+`OperatorGrant` tokens from an `operator` key; see the
+[control-plane API reference](dev/server.md#control-plane-api). When
+`ETUDE_SERVER_URL` is configured, the provisioner unwraps the run owner's active
+`operator` issuer key to sign worker `AttemptGrant`s. Dispatch fails if the
+run owner has no active operator key. Queued runs can use a replacement key
+issued to the same owner.
+
+What appears in the browser:
+
+- **`/experiments/NAME` (Status tab)** shows committed and in-flight spending
+  (`$3.00 of $5.00 committed ($3.00 in flight)` with a limit, or
+  `$3.00 committed ($3.00 in flight), no limit`), lists queued runs
+  before any worker pushes evidence, and provides **Cancel** while a managed
+  run is queued or active.
+- **`/runs/UID`** shows the scheduler's state for a managed run, including
+  dispatch failures before a worker starts. While the run is queued, it shows
+  why its target is waiting as of the last completed provisioner pass
+  (`Waiting · at its machine limit`); the reason clears when the wait does.
+  **Cancel** records a request for the provisioner to handle.
+- **`/machines`** lists each joined machine's pool, state (`online`, `off`,
+  `busy`, `stale`, `offline`) and **Off**/**On** controls alongside active cloud
+  rentals and their **Terminate** controls. **Terminate** requests deletion and
+  shows how many managed runs it targets for cancellation. Runs that report
+  success or failure before deletion keep their outcome. The rental stays
+  listed until the provider confirms deletion.
+- **Provisioner liveness.** When queued or active work is waiting and no
+  provisioner pass has completed in 30 seconds, `/experiments/NAME` and
+  `/machines` display a warning (`work is waiting and no pass has completed in
+  30 seconds`).
+
+Browser **Cancel**, **Terminate**, **Off** and **On** buttons check same-origin
+headers and rely on the deployment's authentication proxy or private network: on
+a shared deployment, anyone who passes the proxy can use them from the UI, while
+`/api/*` routes require an `operator` issuer key.
+
 ### Machines
 
 ```bash
-# On the controller, use the name assigned to runs on this host.
-etude machine add mini me@mini.local
+# 1. Create the pool on Etude Server (add --storage NAME for S3/R2 bucket delivery)
+uv run etude pool add mini --slots 1
 
-# On the server host, create a one-time join token (default lifetime: 1 hour).
-join_token="$(uv run --extra server etude server token create --owner alice --machine mini)"
+# 2. On the server host, create a one-time join token pinned to that pool (default lifetime: 1 hour)
+join_token="$(uv run --extra server etude server token create --owner alice --machine mini --pool mini)"
 
-# On mini, exchange the token once. It saves ~/.etude/machine.json (mode 0600),
-# prints "joined as mini" and starts heartbeating.
+# 3. On mini (behind NAT, zero SSH), exchange the token once.
+# Saves ~/.etude/machine.json (mode 0600), prints "joined as mini", and polls for work.
 ETUDE_SERVER_URL=https://etude.example.com \
-  etude machine join --token "$join_token"
+  uv run etude machine join --token "$join_token" --label m4
 
-# On every later start, no token or ETUDE_SERVER_* environment is needed.
-etude machine join
+# 4. On every later start, no token or ETUDE_SERVER_* environment is needed.
+uv run etude machine join
 ```
 
-`etude machine join` runs on the host, including when an SSH controller is
-selected. It connects over outbound HTTPS or loopback HTTP.
+`etude machine join` connects over outbound HTTPS (or loopback HTTP), polls for
+work placed on the machine by `etude server provisioner`, runs assigned jobs in
+isolated `etude worker` child processes with `ETUDE_SERVER_*` stripped, and
+streams live console, metrics and evaluation Parquet back to Etude Server.
 
 A token's `--machine NAME` pin sets the joined name. With an unpinned token,
 the host uses positional `NAME`, then `ETUDE_MACHINE`, then its hostname.
-Set `--hours` to change the one-hour lifetime or `--pool` to record a pool
-label. Postgres stores the SHA-384 digest. `etude server token list` shows
-each token's owner, pin, pool, expiry and state.
+Set `--hours` to change the one-hour lifetime and `--pool NAME` to assign the
+machine to an existing pool (`token create --pool` fails if the pool does not
+exist, and joining never creates a pool). To replace a machine's membership or
+move it to another pool, issue a fresh token with `--machine NAME` and the
+desired `--pool`. The exchange revokes prior machine keys for that name.
+Postgres stores only the token's
+SHA-384 digest. `etude server token list` shows each token's owner, pin, pool,
+expiry and state.
 
 The command chooses credentials in this order.
 
-1. With `--token`, it contacts `ETUDE_SERVER_URL` and saves the returned
-   name, origin and heartbeat-only HMAC-SHA384 key in
+1. With `--ephemeral`, it requires `ETUDE_SERVER_URL` and a single-use
+   session-scoped join token (`--token` or `ETUDE_JOIN_TOKEN`). It never reads
+   or writes `$ETUDE_HOME/machine.json` or `ETUDE_SERVER_KEY`, holds the issued
+   machine key in memory only, and exits `0` once the server closes its session
+   and final delivery finishes. Cloud rental boot uses this mode; the server
+   refuses mismatched token and flag combinations (`403`) without burning the
+   token. Rental boot retries connection failures and HTTP 5xx within its
+   startup deadline. A refused token ends enrollment immediately.
+2. With `--token` (or `ETUDE_JOIN_TOKEN`), it contacts `ETUDE_SERVER_URL` and
+   saves the returned name, origin and machine-scoped HMAC-SHA384 key in
    `$ETUDE_HOME/machine.json` (mode `0600`). A successful exchange replaces
-   the prior membership. Use a fresh token to rename a host, move servers or
-   replace a revoked key. Reusing a token returns HTTP 401.
-2. With a saved membership, it heartbeats under the joined name even when
+   the prior membership. An unpinned token can only enroll an unused name.
+   Reusing a token returns HTTP 401.
+3. With a saved membership, it polls under the joined name even when
    the shell has an operator key. After a token replay on a joined host,
    restart with plain `etude machine join`.
-3. Otherwise, set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` together. Use an
-   operator key or a machine key pinned to the heartbeat name.
+4. Otherwise, set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` together. Use an
+   operator key or a machine key pinned to the machine name.
 
-Controller-launched runs use the machine name assigned by the controller.
-Local `etude run` invocations still identify the host with `ETUDE_MACHINE` or
-the hostname; if a joined host's pinned name differs from its hostname and you
-also run local jobs there, set `ETUDE_MACHINE` for those runs so they share one
-row on `/machines`. Hosts using the same name share a row.
+Use `etude machine off NAME` and `etude machine on NAME` (or **Off**/**On** on
+`/machines`) to stop a joined machine from taking new work while letting active
+attempts finish. Local `etude run` invocations still identify the host with
+`ETUDE_MACHINE` or the hostname; if a joined host's pinned name differs from its
+hostname and you also run local jobs there, set `ETUDE_MACHINE` for those runs
+so they share one row on `/machines`.
 
-Open **Machines** to see detected CPU, memory and GPU hardware, labels,
-heartbeat age and active run links. A machine is **busy** while a run is
-active under its name. Otherwise it is **online** while heartbeats arrive,
-**stale** after 120 seconds without a heartbeat, or **offline** after a clean
-stop. Hosts with active runs and no recent heartbeat appear as **seen through its runs**.
+Open **Machines** to see detected CPU, memory and GPU hardware, pool, labels,
+heartbeat age and active run links. An owned machine is **busy** while a run is
+active under its name, **off** when marked off for new work, **online** while
+heartbeats arrive, **stale** after 120 seconds without a heartbeat, or
+**offline** after a clean stop. Rented cloud machines do not expire on the
+120-second heartbeat window; their liveness follows provider status, startup
+deadline and rental deadline. Hosts with active runs and no recent heartbeat
+appear as **seen through its runs**.
 
-`join` sends a heartbeat every 30 seconds. Repeat `--label` to add labels. It retries
-outages with exponential backoff up to 30 seconds. On `SIGINT` or `SIGTERM`
-it has 5 seconds to record the end time.
-After 14 days without a heartbeat, a machine appears only while it has active
-runs, and its next heartbeat restores its hardware and heartbeat age.
+`join` polls every 5 seconds with a saved membership (30 seconds with an
+environment key). Repeat `--label` to add labels. It retries outages
+with exponential backoff up to 30 seconds. On `SIGINT` or `SIGTERM` it has 5
+seconds to record the end time. If a job finishes while the server is
+unreachable, the host keeps its session folder on disk and reports the exit on
+the next heartbeat. After 14 days without a heartbeat, a machine appears only
+while it has active runs, and its next heartbeat restores its hardware and
+heartbeat age.
 
 #### Start join at boot
 
@@ -645,7 +762,7 @@ On Linux with systemd, save this as `/etc/systemd/system/etude-machine-join.serv
 
 ```ini
 [Unit]
-Description=Etude machine heartbeat
+Description=Etude joined machine worker
 After=network.target
 
 [Service]
@@ -663,41 +780,5 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now etude-machine-join.service
 ```
 
-### Recover a run after a server outage
-
-```bash
-# On the controller, use the bucket or local pool folder recorded for this run.
-etude push run prototype/prototype@0
-
-# For a run that wrote to an SSH host's disk, supply its retained directory.
-etude push run prototype/prototype@0 --root /path/to/run
-
-# For a standalone local run, use the directory containing its run.json.
-etude push run --root ~/.etude/track/prototype
-```
-
-Use a server key for the original run owner. For a launched run,
-the controller looks up the last attempt for that address and finds its
-files in the configured bucket or local pool folder. If you supply
-`--root`, use the location recorded for that attempt. The command checks
-that any retained `run.json` belongs to the selected run.
-
-The controller can send the recorded exit even if the run ended before
-writing `run.json`. When available, the push also sends the start time and
-console tail. The server refuses a replay of an older attempt once it has
-accepted a newer one. You can repeat the command as more files arrive. To restore
-the report settings from your current checkout, run `etude push experiment FILE`.
-
-For a standalone run, pass the directory containing `run.json`. The command
-uses the attempt saved by the local CLI or imports the run identified by
-its UID. It sends tracking files and evaluation tables. Weights and outputs
-stay in the bucket or run directory. Use `--timeout SECONDS` to bound the wait.
-
-```python
-from etude import push_run
-
-uid = push_run("prototype/prototype@0", timeout=30)
-```
-
-See the [server architecture reference](dev/server.md#push-protocol) for how
-the controller retries pushes and the server orders attempts.
+See the [server architecture reference](dev/server.md) for the dispatch
+protocol, attempt ordering and storage tiers.

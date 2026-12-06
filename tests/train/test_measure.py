@@ -15,14 +15,13 @@ import numpy as np
 import pytest
 
 from etude.block_file import block_key
-from etude.page import build
+from etude.page import build_page
 from etude.records import Clock, RunRecord
 from etude.storage import DirectoryStorage, S3Storage, Storage, run_prefix
 from etude.train.block import Columns, Series, encode
 from etude.train.manifest import Index
 from etude.train.read import buckets, read
 from etude.train.records import Time
-from tests.experiments import experiment_file
 from tests.run.storage import MeasuredStorage, MemoryBucket
 from tests.train.tracking import open_run
 
@@ -84,7 +83,7 @@ def test_chart_read_time(tmp_path: Path) -> None:
     whole = buckets(data.points("rl/metric_3", "updates"))
     charted = time.perf_counter() - started
     started = time.perf_counter()
-    build(tmp_path, experiment_file(tmp_path / "experiments", "measure"))
+    build_page("measure", None, DirectoryStorage(tmp_path))
     reported = time.perf_counter() - started
     print(
         f"\n{data.rows:,} rows of {METRICS} metrics ({size / 1e6:.0f} MB), "
@@ -160,7 +159,7 @@ def test_store_measurement(tmp_path: Path, rows: int, backend: str) -> None:
     )
     before_bytes, before_requests = measured.bytes, measured.requests
     started = time.perf_counter()
-    report = build(measured, experiment_file(tmp_path / "experiments", "measure"))
+    report = build_page("measure", None, measured)
     reported = time.perf_counter() - started
     report_bytes, report_requests = (
         measured.bytes - before_bytes,

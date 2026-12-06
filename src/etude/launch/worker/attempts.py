@@ -11,7 +11,7 @@ Installed separately from the job environment. Run as
     stop/<attempt>               appears when the attempt should stop
     finish                       appears when no more work will come: end once it is done
     work/<attempt>.json          work added to a kept session after it started
-    sources/<commit>.tar         the source each piece of work runs, placed by its service
+    sources/<name>.tar           the commit archive each piece of work runs
     attempts/<attempt>/claim     start time; created once, so code starts at most once
     attempts/<attempt>/log       everything the job printed
     attempts/<attempt>/outputs/  what the job wrote to ETUDE_OUTPUT_DIR
@@ -206,9 +206,9 @@ def _lay_out(session: Path, home: Path, work: Work) -> tuple[dict[str, str], dic
     ):
         if value is not None:
             environment[name] = value
-    if work.commit is not None:
+    if (archive := work.source_name) is not None:
         # Whoever made the session put the commit's archive beside it.
-        with tarfile.open(session / "sources" / f"{work.commit}.tar") as tar:
+        with tarfile.open(session / "sources" / f"{archive}.tar") as tar:
             tar.extractall(source, filter="data")
     if work.config is not None:
         (home / "config").write_text(work.config)
@@ -278,7 +278,7 @@ def input_path(session: Path, shared: Path, given: Input) -> Path:
 
     The cache's read-only copy, which the courier holds for the session; else
     content too large for the cache, staged beside the session; else this
-    machine's folder for the input's run, its own or relayed to it.
+    machine's folder for the input's run.
     """
     content = Content(sha256=given.sha256, size_bytes=given.size_bytes)
     held = Cache().held(content)
@@ -643,9 +643,9 @@ class AttemptJournal:
         with stream:
             # Snapshot the end so a noisy producer cannot monopolize publication.
             end = os.fstat(stream.fileno()).st_size
-            if end - self._tail.position > LIMIT:
-                self._tail = ConsoleTail(end - LIMIT)
             tail = self._tail
+            if end - tail.position > LIMIT:
+                tail.skip_to(end - LIMIT)
             stream.seek(tail.position)
             while tail.position < end:
                 chunk = stream.read(min(end - tail.position, 65536))

@@ -2,22 +2,16 @@
 
 from __future__ import annotations
 
-import subprocess
-import tempfile
 import threading
 import time
-from collections.abc import Iterator
 from datetime import UTC, datetime
 from hashlib import sha256
-from importlib.metadata import distribution
-from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 import pytest
 
-from etude.cli import main
+from etude.launch.schemas import MachineHeartbeat, MachineReply
 from etude.page import Page
 from etude.push import (
     AttemptContext,
@@ -25,13 +19,13 @@ from etude.push import (
     AttemptObservation,
     ConsoleObservation,
     IssuerKey,
-    MachineGrant,
     MachineHardware,
-    MachineHeartbeat,
     MachineJoinRequest,
     ServerGrantTarget,
+    ServerSigner,
     Telemetry,
     post_file,
+    put_heartbeat,
 )
 from etude.records import RunCounters, RunOutcome, RunRecord
 from etude.report import BradleyTerry, Leaderboard, Report
@@ -41,59 +35,17 @@ from etude.server.public_api import PublicExperimentsResponse, PublicLeaderboard
 from etude.server.reports import render_report
 from etude.server.store import ServerStore
 from etude.train.report import Training
+from tests.postgres import fresh_database
 
 _KEY = IssuerKey.generate()
 
 
 @pytest.fixture
-def postgres(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
-    binaries = Path(str(distribution("pgserver").locate_file("pgserver/pginstall/bin")))
-    data = tmp_path / "postgres"
-    subprocess.run(
-        [
-            binaries / "initdb",
-            "-D",
-            data,
-            "-U",
-            "etude",
-            "-A",
-            "trust",
-            "--no-locale",
-            "--encoding=UTF8",
-        ],
-        check=True,
-        capture_output=True,
-    )
-    with tempfile.TemporaryDirectory(dir="/tmp") as socket_dir:
-        subprocess.run(
-            [
-                binaries / "pg_ctl",
-                "-D",
-                data,
-                "-l",
-                tmp_path / "sql.log",
-                "-o",
-                f"-k {socket_dir} -c listen_addresses=''",
-                "-w",
-                "start",
-            ],
-            check=True,
-            capture_output=True,
-        )
-        try:
-            url = "postgresql://etude@/postgres?" + urlencode({"host": socket_dir})
-            monkeypatch.setenv("ETUDE_SERVER_DATABASE_URL", url)
-            monkeypatch.delenv("ETUDE_SERVER_URL", raising=False)
-            monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", generate_encryption_key())
-            assert main(["server", "upgrade"]) == 0
-            create_key(url, _KEY, owner="researcher")
-            yield url
-        finally:
-            subprocess.run(
-                [binaries / "pg_ctl", "-D", data, "-m", "immediate", "-w", "stop"],
-                check=True,
-                capture_output=True,
-            )
+def postgres(monkeypatch: pytest.MonkeyPatch) -> str:
+    monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", generate_encryption_key())
+    url = fresh_database()
+    create_key(url, _KEY, owner="researcher")
+    return url
 
 
 def _attempt_token(origin: str, *, run: str, uid: str) -> str:
@@ -184,30 +136,25 @@ def _seed_run_and_machine(store: ServerStore, origin: str, postgres_url: str) ->
         join_token,
         MachineJoinRequest(name="secret-gpu-box-01"),
     )
-    machine_key = IssuerKey.parse(membership.key)
-    machine_grant = MachineGrant(
-        v=1,
-        kid=machine_key.kid,
-        origin=origin,
-        iat=int(time.time()),
-        exp=int(time.time()) + 120,
-        name=membership.name,
-    )
-    store.record_heartbeat(
-        machine_grant,
-        MachineHeartbeat(
-            labels=("h100",),
-            hardware=MachineHardware(cpus=32, memory_gb=256.0),
-            telemetry=Telemetry(
-                cpu_load_1m=2.5,
-                memory_used_mb=65536.0,
-                memory_total_mb=262144.0,
-                gpu_util_percent=84.0,
-                gpu_memory_used_mb=18432.0,
-                gpu_memory_total_mb=81920.0,
-            ),
+    heartbeat = MachineHeartbeat(
+        labels=("h100",),
+        hardware=MachineHardware(cpus=32, memory_gb=256.0),
+        telemetry=Telemetry(
+            cpu_load_1m=2.5,
+            memory_used_mb=65536.0,
+            memory_total_mb=262144.0,
+            gpu_util_percent=84.0,
+            gpu_memory_used_mb=18432.0,
+            gpu_memory_total_mb=81920.0,
         ),
     )
+    reply = put_heartbeat(
+        ServerSigner(origin, IssuerKey.parse(membership.key)),
+        membership.name,
+        heartbeat.model_dump_json().encode(),
+        seconds=5,
+    )
+    assert MachineReply.model_validate_json(reply) == MachineReply()
     return experiment, run_uid
 
 
@@ -245,6 +192,13 @@ def test_public_mode_hides_ops_console_and_refuses_report_rebuilds(
             assert status == 404
             status, _, _ = _fetch(f"{origin}/machines/status")
             assert status == 404
+            path = "/api/logs"
+            signed = ServerSigner(origin, _KEY).operator_grant("GET", path, b"")
+            status, headers, _ = _fetch(
+                origin + path, headers={"Authorization": f"Bearer {signed}"}
+            )
+            assert status == 404
+            assert headers["cache-control"] == "no-store"
 
             status, headers, home_html = _fetch(f"{origin}/")
             assert status == 200
@@ -264,6 +218,15 @@ def test_public_mode_hides_ops_console_and_refuses_report_rebuilds(
             assert "SECRET_CONSOLE_LINE" not in run_html
             assert "secret-gpu-box-01" not in run_html
             assert "?tab=console" not in run_html
+            assert f'action="/runs/{run_uid}/cancel"' not in run_html
+
+            status, _, body = _fetch(
+                f"{origin}/runs/{run_uid}/cancel",
+                method="POST",
+                headers={"Origin": origin, "Sec-Fetch-Site": "same-origin"},
+            )
+            assert status == 403
+            assert body == "server_public_read_only"
 
             status, _, exp_html = _fetch(f"{origin}/experiments/{experiment}")
             assert status == 200
@@ -306,7 +269,6 @@ def test_public_mode_hides_ops_console_and_refuses_report_rebuilds(
             # 6. Insert a pre-built report containing a Leaderboard panel into Postgres cache.
             page = Page(
                 experiment=experiment,
-                file=f"{experiment}.py",
                 source="server",
                 origin=None,
                 notes=(),
@@ -383,6 +345,7 @@ def test_public_mode_hides_ops_console_and_refuses_report_rebuilds(
             assert status == 200
             assert "public, max-age=30" in headers["cache-control"]
             assert 'id="refresh-report"' not in report_html
+            assert 'id="refresh-status"' not in report_html
             assert "manabot-v4" in report_html
             assert report_calls == 0
 

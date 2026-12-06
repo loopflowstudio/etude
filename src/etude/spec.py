@@ -108,10 +108,8 @@ class Input(Record):
     Either an object in the bucket of the machine's storage, or, with `run`, a
     file of that run's folder (`key` relative to it, such as
     `checkpoints/steps-100.pt`). The worker fetches a bucket object through its
-    storage access. A run's file comes from the bucket where the run's folder
-    was carried, else from this machine's folder for that run, relayed by the
-    scheduler from the machine that last ran it. Bytes that do not match are
-    refused before the job starts.
+    storage access. A run's file comes from the producer's bucket or from its
+    folder on the worker. Bytes that do not match are refused before the job starts.
     """
 
     name: str  # where the job finds it: ETUDE_INPUTS_DIR/NAME
@@ -119,14 +117,14 @@ class Input(Record):
     key: str = Field(min_length=1)
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     size_bytes: int = Field(ge=0)
-    run: str | None = None  # the launcher run whose machine can relay the file
-    uri: str | None = None  # unsigned source locator; delivery may relay it elsewhere
+    run: str | None = None  # producer, for finding its bucket or placing on its host
+    uri: str | None = None  # unsigned source locator
 
     @field_validator("name")
     @classmethod
     def _plain(cls, name: str) -> str:
         if not within(name):
-            raise ValueError(f"input name {name!r} must be a portable relative path")
+            raise ValueError("input name must be a portable relative path")
         return name
 
     @model_validator(mode="after")
@@ -134,9 +132,7 @@ class Input(Record):
         if self.out is not None and not within(self.out):
             raise ValueError("an input destination must be within the run's out")
         if self.run is not None and not within(self.key):
-            raise ValueError(
-                f"input key {self.key!r} must be a path within run {self.run}'s folder"
-            )
+            raise ValueError("input key must be a path within its run's folder")
         return self
 
 
@@ -164,7 +160,7 @@ class Preparation(Record):
     def _within_source(cls, paths: tuple[str, ...]) -> tuple[str, ...]:
         for path in paths:
             if path.startswith("/") or {"", ".", ".."} & set(path.rstrip("/").split("/")):
-                raise ValueError(f"prepare path {path!r} must be a path within the source")
+                raise ValueError("prepare paths must be within the source")
         return paths
 
     @field_validator("python")
@@ -173,7 +169,7 @@ class Preparation(Record):
         if python is not None and (
             python.startswith("/") or {"", ".", ".."} & set(python.split("/"))
         ):
-            raise ValueError(f"prepared python {python!r} must be a path within the directory")
+            raise ValueError("prepared python must be a path within the directory")
         return python
 
 
@@ -321,7 +317,7 @@ class Job(Record):
         if self.prepare is not None:
             unknown = set(self.prepare.inputs) - {given.name for given in self.inputs}
             if unknown:
-                raise ValueError(f"prepare reads inputs the job is not given: {sorted(unknown)}")
+                raise ValueError("prepare reads inputs the job is not given")
         prepared = self.prepare is not None and self.prepare.python is not None
         if self.runtime is not None and (self.runtime.python is None) != prepared:
             raise ValueError(

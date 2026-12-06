@@ -132,6 +132,7 @@ class LambdaAPI:
             raise ProviderUnavailable(
                 f"Lambda {path.partition('?')[0]} returned HTTP {reply.status}"
             ) from None
+        key = self._headers["Authorization"].removeprefix("Bearer ")
         if (
             isinstance(body, Launch)
             and 400 <= reply.status < 500
@@ -141,8 +142,8 @@ class LambdaAPI:
                 "global/quota-exceeded",
             }
         ):
-            raise Refused(f"Lambda {error.code}: {sanitize(error.message)[:300]}")
-        raise ProviderRejected(reply.status, sanitize(error.code))
+            raise Refused(f"Lambda {error.code}: {sanitize(error.message, secret=key)[:300]}")
+        raise ProviderRejected(reply.status, sanitize(error.code, secret=key))
 
     def _read[T: Record](self, model: type[T], path: str, body: Record | None = None) -> T:
         try:

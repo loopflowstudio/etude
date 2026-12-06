@@ -14,7 +14,10 @@ from etude.eval.records import Code, Environment, Match, Scenario, Scenarios
 from etude.eval.result import Row
 from etude.eval.tournament import evaluating, scores
 from etude.jobs import EvalJob
-from etude.page import Page
+from etude.page import render
+from etude.reconciler.experiment import read_experiment
+from etude.reconciler.report import build_report_page
+from etude.storage import DirectoryStorage
 from tests.eval.games import play
 
 
@@ -209,11 +212,8 @@ def test_cli_plays_scenarios_beside_ordinary_games_and_reuses_deliveries(
             solved / 6 for solved in (1, 3, 3, 6)
         ]
 
-    out = tmp_path / "reports"
-    assert main(["report", *args, "--out", str(out)]) == 0
-    html = (out / f"{file.stem}.html").read_text()
-    payload = html.split('id="data">', 1)[1].split("</script>", 1)[0]
-    page = Page.model_validate_json(payload, extra="ignore")
+    page = build_report_page(DirectoryStorage(source), read_experiment(file))
+    html = render(page)
     assert tuple(p.kind for p in page.report.evals) == ("curve", "curve", "scorecard")
     assert 'id="scorecard-items"' in html
     cards = page.scorecards

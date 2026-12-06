@@ -69,7 +69,6 @@ if TYPE_CHECKING:
     from etude.publish import publish_checkpoint
     from etude.reconciler.declarations import push_experiment
     from etude.records import Record
-    from etude.recovery import push_run
     from etude.report import BradleyTerry, Leaderboard, Report, Score
     from etude.spec import Until
     from etude.stopping import Stopped
@@ -142,7 +141,6 @@ __all__ = (
     "plan_ladder",
     "publish_checkpoint",
     "push_experiment",
-    "push_run",
     "restore",
     "statsdb",
     "track",
@@ -215,7 +213,6 @@ _EXPORTS = {
     "plan_ladder": "etude.eval.ladder",
     "publish_checkpoint": "etude.publish",
     "push_experiment": "etude.reconciler.declarations",
-    "push_run": "etude.recovery",
     "restore": "etude.eval.records",
     "statsdb": "etude.eval.query",
     "track": "etude.train.tracking",

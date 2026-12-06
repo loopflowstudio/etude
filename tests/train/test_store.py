@@ -16,7 +16,9 @@ from etude.block_file import block_key, tail_key
 from etude.cache import Artifact, Cache, Content, ContentMismatch
 from etude.carriage import publication
 from etude.errors import EtudeError
-from etude.page import Pages, build
+from etude.page import build_page
+from etude.reconciler.experiment import read_experiment
+from etude.reconciler.report import build_report_page
 from etude.records import Clock, RunWriter
 from etude.run import RunFiles, RunListing, StorageDestination, runs, sync
 from etude.s3 import Bucket, open_bucket
@@ -43,7 +45,8 @@ def test_reports_fetch_each_runs_metadata_once(tmp_path: Path) -> None:
         with open_run(experiment="e", run=name, clocks=[], directory=tmp_path):
             pass
     measured = MeasuredStorage(DirectoryStorage(tmp_path))
-    assert len(build(measured, experiment_file(tmp_path / "experiments", "e")).training.runs) == 2
+    page = build_page("e", None, measured)
+    assert len(page.training.runs) == 2
     # One declaration, one attempt and one state per run, from one publication of
     # the source. An empty run needs no metric reads.
     assert measured.requests == 6
@@ -68,8 +71,7 @@ def test_seed_band_reuses_the_run_traces_to_find_its_span(tmp_path: Path) -> Non
         write_block(root, block_key(2, 0, 0, writer), block.columns(writer, 0))
 
     measured = MeasuredStorage(DirectoryStorage(tmp_path))
-    file = experiment_file(tmp_path / "experiments", "e")
-    training = build(measured, file).training
+    training = build_page("e", None, measured).training
     assert [trace.mean for trace in training.series["step"]["loss"]] == [[0, 2], [2, 6]]
     (band,) = training.bands["step"]["loss"]
     assert band.mean == [1, 2, 6] and band.runs == [2, 1, 1]
@@ -822,7 +824,9 @@ def test_a_run_split_across_machine_folders_reads_as_one(tmp_path: Path) -> None
     assert read(tmp_path, "e", "r").rows == 24
 
 
-def test_watched_reports_read_each_bucket_file_once_per_computer(tmp_path: Path) -> None:
+def test_report_projection_reads_each_training_bucket_file_once_per_computer(
+    tmp_path: Path,
+) -> None:
     local = tmp_path / "local"
     with open_run(
         experiment="e",
@@ -832,23 +836,15 @@ def test_watched_reports_read_each_bucket_file_once_per_computer(tmp_path: Path)
     ) as run:
         for step in range(5000):
             run.log({"loss": 1 / (step + 1), "reward": float(step)}, step=step)
-    client = MemoryBucket("etude-watched")
+    client = MemoryBucket("etude-report")
     assert sync(local, storages=[S3Storage(client.bucket)]) == {}
     written = client.stored()
-    # `etude report --watch` builds the page every few seconds.
-    file = experiment_file(tmp_path / "experiments", "e")
-    first = build(S3Storage(client.bucket), file)
+    first = build_page("e", None, S3Storage(client.bucket))
     assert 0 < client.bytes <= written
     read_once = client.bytes
     requests_once = client.requests
     for _ in range(5):
-        assert build(S3Storage(client.bucket), file) == first
-    assert client.bytes == read_once
-    assert client.requests == requests_once
-    # Kept between builds, a page is checked by publication alone while nothing changes.
-    pages = Pages(S3Storage(client.bucket))
-    for _ in range(3):
-        assert pages.build(file) == first
+        assert build_page("e", None, S3Storage(client.bucket)) == first
     assert client.bytes == read_once
     assert client.requests == requests_once
 
@@ -1053,7 +1049,7 @@ def report():
                   ml=(Series(title="Wanted", keys=("wanted",)),))
 """,
     )
-    page = build(measured, file)
+    page = build_report_page(measured, read_experiment(file))
     assert page.training.metrics == ("wanted", "time/train")
     assert page.training.runs[0].at["step"] == 1002
 
@@ -1090,14 +1086,14 @@ def report():
     local = DirectoryStorage(root.parent)
     for key in local.keys(""):
         bucket.put(key, local.get(key))
-    first = build(S3Storage(client.bucket, cache=cache), file)
+    first = build_report_page(S3Storage(client.bucket, cache=cache), read_experiment(file))
     assert first.training.metrics == ("wanted",)
     blocks = [key for key in client.read if key.endswith(".blk")]
     # One read of each block, whole; every array the charts need comes from the cache.
     assert len(blocks) == 4
     assert all(client.read[key] == len(local.get(key)) for key in blocks)
     read_once = client.bytes
-    assert build(S3Storage(client.bucket, cache=cache), file) == first
+    assert build_report_page(S3Storage(client.bucket, cache=cache), read_experiment(file)) == first
     assert client.bytes == read_once
     assert client.list_pages == 2  # one page per render on a small source
 
@@ -1131,7 +1127,6 @@ def test_placing_a_checkpoint_verifies_and_reuses_its_bytes(
 
 
 def test_report_lists_current_versions_across_stale_bucket_splits(tmp_path: Path) -> None:
-    file = experiment_file(tmp_path / "experiments", "exp")
     local = DirectoryStorage(tmp_path / "runs")
     with open_run(experiment="exp", run="historical", clocks=[], directory=local.root):
         pass
@@ -1144,14 +1139,14 @@ def test_report_lists_current_versions_across_stale_bucket_splits(tmp_path: Path
     for i in range(40):
         for j in range(26):
             bucket.put(f"exp/eval-{i:02d}/artifacts/b-{j:02d}", b"first")
-    first = build(bucket, file)
+    first = build_page("exp", None, bucket)
     assert [run.name for run in first.training.runs] == ["historical"]
     inventory = bucket.versions("")
     assert len(inventory) == 1040 + len(local.keys(""))
     (boundary,) = bucket._split_points(sorted(inventory))
 
     before = client.list_pages
-    assert build(bucket, file) == first
+    assert build_page("exp", None, bucket) == first
     assert client.list_pages - before == 2
 
     bucket.delete(boundary)
@@ -1173,10 +1168,13 @@ def test_report_lists_current_versions_across_stale_bucket_splits(tmp_path: Path
     )
     assert bucket.versions("", split_points=(boundary, boundary + "-new")) == expected
     before = client.list_pages
-    assert {run.name for run in build(bucket, file).training.runs} == {"historical", "later"}
+    assert {run.name for run in build_page("exp", None, bucket).training.runs} == {
+        "historical",
+        "later",
+    }
     assert client.list_pages - before == 2
 
-    # A fresh S3Storage sharing the cache (as Pages or statsdb opens) reuses the same hints.
+    # A fresh S3Storage sharing the cache (as reports or statsdb open) reuses the same hints.
     other = S3Storage(client.bucket, "jobs/exp", cache=Cache(tmp_path / "cache"))
     before = client.list_pages
     assert other.versions("") == expected

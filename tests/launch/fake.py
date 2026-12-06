@@ -8,36 +8,68 @@ The session ends at its deadline whether or not anyone looks.
 from __future__ import annotations
 
 import hashlib
+import threading
 import time
+from base64 import b64encode
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
-from etude.launch.database import Database, launcher_file, upgrade
+import psycopg
+
+from etude.launch.commands import ProviderKind
 from etude.launch.errors import Refused
 from etude.launch.executor import ProviderService
 from etude.launch.logs import snapshot_stream
-from etude.launch.provisioner.machines import Allocation, Bill, Safeguards
+from etude.launch.provisioner.machines import Allocation, Bill, JoinBootstrap, Safeguards
 from etude.launch.records import (
     GPU,
+    ExperimentCeiling,
+    ExperimentLimit,
     Image,
     LogStream,
+    Machine,
     MachineTemplate,
     Offer,
     OnDemand,
     Output,
+    Pool,
     Provider,
     Session,
     Storage,
 )
-from etude.launch.scheduler.loop import Scheduler
-from etude.launch.schemas import Observation, Packet, Progress, Work
-from etude.push import ServerGrantTarget
-from etude.records import Outcome
+from etude.launch.scheduler.loop import Scheduler, StageSources
+from etude.launch.schemas import (
+    OUTBOX_PATH,
+    ControlQuote,
+    LaunchOrder,
+    Observation,
+    Outbox,
+    Packet,
+    Progress,
+    QuoteRequest,
+    SessionReport,
+    Work,
+    read_progress,
+)
+from etude.launch.source import freeze, source_archive
+from etude.launch.storage.bucket import BucketStorage
+from etude.launch.storage.files import write
+from etude.launch.worker import courier
+from etude.push import ExperimentCapture, ServerGrantTarget
+from etude.records import Outcome, RunRecord
+from etude.s3 import Bucket
+from etude.server.control import PostgresLauncherStore, SpendingRefused
+from etude.server.journal import PostgresJournal, open_outbox
+from etude.server.keys import EncryptionKeyring, generate_encryption_key
+from etude.server.provisioner import _stage
+from etude.spec import Job, RunRequest, expand_runs
+from etude.transport import Send
+from tests.postgres import fresh_database
 
 L4 = MachineTemplate(
     provider="fake",
@@ -57,6 +89,103 @@ class Clock:
 
     def advance(self, seconds: float) -> None:
         self.now += timedelta(seconds=seconds)
+
+
+def _order(
+    runs: Job | RunRequest | Sequence[Job | RunRequest], pool: str | None, rent: str | None
+) -> QuoteRequest:
+    requests = expand_runs(runs)
+    experiments = {label for run in requests if (label := run.job.experiment) is not None}
+    (experiment,) = experiments or {"fixture"}
+    return QuoteRequest(
+        experiment=experiment,
+        pool=pool,
+        rent=rent,
+        runs=tuple(
+            run
+            if run.job.experiment
+            else run.model_copy(
+                update={"job": run.job.model_copy(update={"experiment": experiment})}
+            )
+            for run in requests
+        ),
+    )
+
+
+def launch_order(
+    runs: Job | RunRequest | Sequence[Job | RunRequest],
+    pool: str | None = None,
+    *,
+    rent: str | None = None,
+    declaration: ExperimentCapture | None = None,
+) -> LaunchOrder:
+    order = _order(runs, pool, rent)
+    frozen = tuple(freeze(run) for run in order.runs)
+    sources = {(run.job.repo, run.job.revision) for run in frozen if run.job.repo is not None}
+    archive = None
+    if sources:
+        ((repo, revision),) = sources
+        assert revision is not None
+        archive = b64encode(source_archive(repo, revision)).decode()
+    return LaunchOrder(
+        experiment=order.experiment,
+        pool=pool,
+        rent=rent,
+        runs=frozen,
+        source_archive=archive,
+        declaration=declaration,
+    )
+
+
+def submit(
+    scheduler: Scheduler,
+    runs: Job | RunRequest | Sequence[Job | RunRequest],
+    pool: str | None = None,
+    *,
+    rent: str | None = None,
+    declaration: ExperimentCapture | None = None,
+    place: bool = False,
+) -> tuple[str, ...]:
+    store = scheduler._store
+    assert isinstance(store, PostgresLauncherStore)
+    reply = store.submit_request(launch_order(runs, pool, rent=rent, declaration=declaration))
+    if isinstance(reply, SpendingRefused):
+        raise reply
+    if place:
+        scheduler.tick()
+    return tuple(run.address for run in reply.runs)
+
+
+def quote_runs(
+    scheduler: Scheduler,
+    runs: Sequence[RunRequest],
+    pool: str | None = None,
+    *,
+    rent: str | None = None,
+) -> ControlQuote:
+    store = scheduler._store
+    assert isinstance(store, PostgresLauncherStore)
+    scheduler.refresh_offers(store.offers_due, store.record_ondemand_offer)
+    return store.quote_request(_order(runs, pool, rent), scheduler.now())
+
+
+def set_ceiling(scheduler: Scheduler, experiment: str, max_usd: Decimal) -> ExperimentLimit:
+    store = scheduler._store
+    assert isinstance(store, PostgresLauncherStore)
+    now = scheduler.now()
+    store.set_limit(ExperimentCeiling(experiment=experiment, max_usd=max_usd, set_at=now))
+    (limit,) = store.measured_limits(now, experiment).limits
+    return limit
+
+
+def stage_archives(store: PostgresLauncherStore, bucket: Callable[[str], Bucket]) -> StageSources:
+    """Keep the real source-upload receipt path, with an in-memory bucket transport."""
+
+    def stage(name: str, runs: Sequence[RunRecord]) -> None:
+        with patch("etude.server.provisioner.open_bucket", return_value=bucket(name)):
+            _stage(store, name, runs)
+
+    return stage
 
 
 def claimed_session(id: str, provider_id: str, at: datetime) -> Session:
@@ -86,10 +215,6 @@ class FakeSession:
     def work(self) -> list[tuple[Work, datetime]]:
         """Every piece of work with the time it arrived."""
         return [(work, self.created_at) for work in self.packet.work] + self.added
-
-
-def output_bytes(attempt: str) -> bytes:
-    return f"weights after {attempt}".encode()
 
 
 class FakeService:
@@ -182,12 +307,6 @@ class FakeService:
         held = self.sessions[session_id]
         return Observation(alive=self._alive(held), progress=self._progress(held))
 
-    def held(self, run: str, key: str | None = None) -> dict[str, bytes]:
-        return {}  # nothing of any run's folder is kept
-
-    def hold(self, run: str, files: dict[str, bytes]) -> None:
-        pass
-
     def stop(self, session_id: str, attempt: str) -> None:
         self._call("bucket")
         self.sessions[session_id].stops.setdefault(attempt, self.clock())
@@ -219,13 +338,6 @@ class FakeService:
         closed = held is not None and not self._alive(held)
         raw = f"log of {attempt}\n".encode() if attempt else b"startup\n"
         return snapshot_stream(session_id, attempt, producer, raw, closed)
-
-    def fetch(self, session_id: str, attempt: str, name: str, destination: Path) -> Path:
-        self._call("bucket")
-        destination.mkdir(parents=True, exist_ok=True)
-        copy = destination / name
-        copy.write_bytes(output_bytes(attempt))
-        return copy
 
     def _ended_at(self, session: FakeSession) -> datetime:
         """When the session stopped: killed, out of work, or at its deadline."""
@@ -304,7 +416,7 @@ class FakeService:
                 outputs=(),
                 exit_code=1,
             )
-        data = output_bytes(work.attempt)
+        data = f"weights after {work.attempt}".encode()
         clocks = {} if work.until is None else {work.until.clock: work.until.value}
         output = Output(
             name="weights.pt", sha256=hashlib.sha256(data).hexdigest(), size_bytes=len(data)
@@ -326,16 +438,26 @@ class Bench:
     clock: Clock
     service: FakeService
     scheduler: Scheduler
-    store: Database
+    store: PostgresLauncherStore
+    url: str
 
     def run(self, seconds: float) -> None:
         """Let time pass and let the launcher look once."""
         self.clock.advance(seconds)
         self.scheduler.tick()
 
+    def join(
+        self,
+        name: str,
+        pool: str | None = None,
+        *,
+        cost_usd: Decimal = Decimal(0),
+        expires_at: datetime | None = None,
+    ) -> None:
+        join(self.store, name, pool, cost_usd=cost_usd, expires_at=expires_at)
+
 
 def bench(
-    tmp_path: Path,
     *,
     max_machines: int = 4,
     usd_per_hour: str = "0.59",
@@ -345,17 +467,19 @@ def bench(
 ) -> Bench:
     clock = Clock()
     service = FakeService(clock, usd_per_hour)
-    store = open_database(launcher_file(tmp_path))
+    url = fresh_database()
+    store = open_store(url, clock=clock)
     free = FakeService(clock, "0")
+    kind: ProviderKind = "lium" if reservation_hours else "runpod"
     scheduler = Scheduler(
         store,
         {
-            "runpod": ProviderService(
+            kind: ProviderService(
                 lambda held: service,
                 Safeguards(reservation_hours=reservation_hours),
                 startup_seconds=startup_seconds,
             ),
-            "ssh": lambda held: free,
+            "joined": lambda held: free,
         },
         clock=clock,
         sleep=clock.advance,
@@ -363,22 +487,147 @@ def bench(
     scheduler.add_storage(
         Storage(name="test", bucket="bucket", prefix="prefix", provider="s3", region="us-west-2")
     )
-    scheduler.set_provider(Provider(name="fake", kind="runpod", registry="", storage="test"))
-    scheduler.add_ondemand(OnDemand(name="l4", template=L4, max_machines=max_machines, slots=slots))
-    return Bench(clock, service, scheduler, store)
+    scheduler.set_provider(Provider(name="fake", kind=kind, registry="", storage="test"))
+    scheduler.add_ondemand(
+        OnDemand(
+            name="l4",
+            template=L4,
+            max_machines=max_machines,
+            slots=slots,
+            startup_seconds=startup_seconds or None,
+        )
+    )
+    return Bench(clock, service, scheduler, store, url)
 
 
-def open_database(path: Path) -> Database:
-    """Initialize a controlled empty fixture explicitly; existing files only validate."""
-    if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(dir=path.parent) as temporary:
-            home = Path(temporary)
-            upgrade(home, development=True)
-            store = Database(launcher_file(home))
-            # Most scheduler fixtures declare their own inventory.
-            store._db.execute("DELETE FROM machines WHERE name='local'")
-            store._db.execute("DELETE FROM pools WHERE name='local'")
-            store.close()
-            launcher_file(home).replace(path)
-    return Database(path)
+def open_store(
+    url: str | None = None, *, clock: Callable[[], datetime] = lambda: datetime.now(UTC)
+) -> PostgresLauncherStore:
+    """The launcher store over `url`, or over a fresh empty database."""
+    return PostgresLauncherStore(
+        psycopg.connect(url or fresh_database(), autocommit=True), owner="fixture", clock=clock
+    )
+
+
+def join(
+    store: PostgresLauncherStore,
+    name: str,
+    pool: str | None = None,
+    *,
+    cost_usd: Decimal = Decimal(0),
+    expires_at: datetime | None = None,
+) -> None:
+    """Enroll a machine as `etude machine join` would and heartbeat once, just now.
+
+    Without a pool, the machine gets a pool of its own name.
+    """
+    if pool is None:
+        store.add_pool(Pool(name=name))
+    held = pool or name
+    store.add_machine(
+        Machine(
+            name=name,
+            pool=held,
+            kind="joined",
+            storage=store.pool(held).storage,  # a joined machine reads its pool's
+            cost_usd=cost_usd,
+            expires_at=expires_at,
+        )
+    )
+    store._db.execute("UPDATE machines SET seen_at=now() WHERE name=%s", (name,))
+
+
+def fixture_join(session: str, expires_at: datetime) -> JoinBootstrap:
+    """A boot environment for tests that never enroll the machine."""
+    return JoinBootstrap(origin="https://etude.example.invalid", token=f"etudejoin_{session}")
+
+
+def fixture_journal(store: PostgresLauncherStore, storage: BucketStorage) -> PostgresJournal:
+    keyring = EncryptionKeyring(generate_encryption_key())
+    return PostgresJournal(store._db, lambda: keyring, storage, owned=False)
+
+
+def dispatch(journal: PostgresJournal, session: str) -> Outbox:
+    machine, sealed, closed = journal._outbox_row(session)
+    assert sealed is not None and not closed
+    return open_outbox(journal._keyring(), session, machine, sealed)
+
+
+def report_session(db: psycopg.Connection, session: str, report: SessionReport) -> None:
+    db.execute(
+        "UPDATE sessions SET report=%s, reported_at=now() WHERE id=%s",
+        (report.model_dump_json(), session),
+    )
+
+
+def drive_courier(journal: PostgresJournal, root: Path, env: dict[str, str], send: Send) -> None:
+    """Relay retained reports in provider fixtures that do not start Web."""
+    session = env["ETUDE_SESSION"]
+    home = root / "sessions" / session
+    path = home / OUTBOX_PATH
+    path.parent.mkdir(parents=True)
+    with psycopg.connect(journal._db.info.dsn, autocommit=True) as db:
+
+        def report(ended: bool) -> None:
+            attempts = home / "attempts"
+            observation = Observation(
+                alive=not ended,
+                progress=tuple(
+                    read_progress(p, require_delivered=True) for p in sorted(attempts.iterdir())
+                )
+                if attempts.exists()
+                else (),
+            )
+            report_session(
+                db,
+                session,
+                SessionReport(
+                    observation=observation,
+                    started=(home / "pid").exists(),
+                    ended_at=datetime.now(UTC) if ended else None,
+                ),
+            )
+
+        def outbox() -> bytes:
+            row = db.execute(
+                "SELECT machine,outbox FROM sessions WHERE id=%s", (session,)
+            ).fetchone()
+            assert row is not None
+            return (
+                open_outbox(journal._keyring(), session, row[0], row[1]).model_dump_json().encode()
+            )
+
+        first = outbox()
+        path.write_bytes(first)
+        errors: list[Exception] = []
+
+        def run() -> None:
+            try:
+                courier.run(home, send, 0.05)
+            except Exception as error:
+                errors.append(error)
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        try:
+            while worker.is_alive():
+                current = outbox()
+                if current != first:
+                    write(path, current.decode())
+                    first = current
+                report(False)
+                worker.join(0.05)
+        finally:
+            if worker.is_alive():
+                pending = Outbox.model_validate_json(first)
+                (home / "stop").mkdir(exist_ok=True)
+                for work in (*pending.packet.work, *pending.work):
+                    (home / "stop" / work.attempt).touch()
+                (home / "finish").touch()
+                worker.join(5)
+        if errors:
+            raise errors[0]
+        url = env["ETUDE_BOOTSTRAP_LOG_URL"]
+        ended = datetime.now(UTC)
+        send("PUT", url, f"{ended.isoformat()} bootstrap: [producer closed]\n".encode(), {})
+        report(True)

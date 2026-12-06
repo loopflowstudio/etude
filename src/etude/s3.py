@@ -229,18 +229,23 @@ _IAM_LITERALS = str.maketrans({"*": "${*}", "?": "${?}", "$": "${$}"})
 
 
 def open_bucket(
-    name: str, provider: BucketProvider, *, region: str | None = None, send: Send = send_http
+    name: str,
+    provider: BucketProvider,
+    *,
+    region: str | None = None,
+    send: Send = send_http,
+    read: Callable[[str], str | None] = os.environ.get,
 ) -> Bucket:
     """Open tracking or launcher storage without contacting the provider."""
     if provider == "r2":
-        account = _require_r2_environment("R2_ACCOUNT_ID")
+        account = _require_r2_environment("R2_ACCOUNT_ID", read)
         if not _DNS_LABEL.fullmatch(account):
             raise EtudeError("invalid_r2_account_id", 422)
         if len(name) < 3 or not _DNS_LABEL.fullmatch(name):
             raise EtudeError("invalid_r2_bucket_name", 422)
         keys = checked_keys(
-            _require_r2_environment("R2_ACCESS_KEY_ID"),
-            _require_r2_environment("R2_SECRET_ACCESS_KEY"),
+            _require_r2_environment("R2_ACCESS_KEY_ID", read),
+            _require_r2_environment("R2_SECRET_ACCESS_KEY", read),
             None,
         )
         return Bucket(
@@ -249,13 +254,13 @@ def open_bucket(
             keys,
             send,
             account=account,
-            token=os.environ.get("R2_API_TOKEN"),
+            token=read("R2_API_TOKEN"),
             provider=provider,
         )
     for variable in ("AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL"):
         if os.environ.get(variable):
             raise EtudeError("custom_s3_endpoint_unsupported", 422, detail=variable)
-    return Bucket(name, aws_region(region), Credentials(), send)
+    return Bucket(name, aws_region(region), Credentials(read), send)
 
 
 def open_granted(access: BucketAccess, send: Send = send_http) -> Bucket:
@@ -270,8 +275,8 @@ def open_granted(access: BucketAccess, send: Send = send_http) -> Bucket:
     )
 
 
-def _require_r2_environment(name: str) -> str:
-    value = os.environ.get(name)
+def _require_r2_environment(name: str, read: Callable[[str], str | None]) -> str:
+    value = read(name)
     if not value:
         raise EtudeError(f"r2_requires_{name.lower()}", 422, detail=f"{name} is not set")
     return value
@@ -741,16 +746,11 @@ def post(form: PostForm, key: str, body: bytes, send: Send = send_http) -> None:
 
 def read(url: str, send: Send = send_http) -> bytes | None:
     """Follow a reading link. None when storage says the object does not exist."""
-    found = read_version(url, None, send)
-    return None if found is None else found.body
-
-
-def read_version(url: str, kept: Fetched | None, send: Send = send_http) -> Fetched | None:
-    """Follow a reading link for the object's current version; `kept` when unchanged."""
     try:
-        reply = _retry("GET", lambda: send("GET", url, None, _unless(kept)), once=False)
+        reply = _retry("GET", lambda: send("GET", url, None, {}), once=False)
     except TimeoutError:
         raise StorageUnavailable("GET by link: storage request timed out") from None
     except OSError:
         raise StorageUnavailable("GET by link: no reply") from None
-    return _version(reply, kept, "GET by link")
+    found = _version(reply, None, "GET by link")
+    return None if found is None else found.body

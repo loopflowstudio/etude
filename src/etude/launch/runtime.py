@@ -15,9 +15,14 @@ from etude.spec import Record, Runtime
 
 PROBE = """import importlib.metadata,json,sys
 names=json.loads(sys.argv[1])
-versions={name:importlib.metadata.version(name) for name in names}
+versions={}
+for name in names:
+    try:
+        versions[name]=importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        pass
 cuda=None
-if sys.argv[2]=='cuda':
+if sys.argv[2]=='cuda' and len(versions)==len(names):
     import torch
     cuda=torch.version.cuda
 print(json.dumps(dict(python=sys.executable,version=sys.version.split()[0],prefix=sys.prefix,
@@ -58,10 +63,11 @@ def select_runtime(runtime: Runtime, body: bytes, environment: dict[str, str]) -
             f"Python mismatch: expected {runtime.python_version}, found {info.version}"
         )
     for name, version in runtime.packages.items():
-        if info.packages.get(name) != version:
-            raise ValueError(
-                f"{name} mismatch: expected {version}, found {info.packages.get(name)}"
-            )
+        installed = info.packages.get(name)
+        if installed is None:
+            raise ValueError(f"{name} is not installed (expected {version})")
+        if installed != version:
+            raise ValueError(f"{name} mismatch: expected {version}, found {installed}")
     if runtime.cuda is not None and info.cuda != runtime.cuda:
         raise ValueError(f"CUDA build mismatch: expected {runtime.cuda}, found {info.cuda}")
     environment["ETUDE_PYTHON"] = info.python

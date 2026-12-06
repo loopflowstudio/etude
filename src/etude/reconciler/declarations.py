@@ -8,7 +8,6 @@ RunRequests preserve their ids; Jobs expand to full experiment/job@seed addresse
 from __future__ import annotations
 
 import inspect
-import os
 import shlex
 import sys
 import typing
@@ -29,7 +28,6 @@ from etude.experiment_declaration import ExperimentDeclaration
 from etude.experiment_file import git_checkout
 from etude.identity import run_address
 from etude.jobs import EvalJob, ExperimentState, TrainingJob, TrainingRunSummary, evaluation_group
-from etude.launch.remote_controller import PythonClient, selected
 from etude.push import ExperimentCapture, ServerSigner, post_experiment
 from etude.reconciler.diagnostics import declaration
 from etude.reconciler.experiment import (
@@ -154,7 +152,6 @@ def _training_command(
         "provider",
         "detach",
         "timeout",
-        "open",
         "source",
         "retry_failed",
         "smoke",
@@ -321,14 +318,13 @@ def asked(function: EvalFunction, state: ExperimentState, *, local: bool = False
     return jobs
 
 
-def capture_experiment(
+def declare_experiment(
     definition: ExperimentFile,
     state: ExperimentState | None,
     *,
-    experiment: str,
     tournaments: Sequence[TournamentRun] | None = None,
-) -> ExperimentCapture:
-    """Capture the panels and wanted tournaments in the submitting checkout."""
+) -> ExperimentDeclaration:
+    """Validate the panels and wanted tournaments in the authored experiment."""
     declared_at = datetime.now(UTC)
     report = declared_report(definition)
     if tournaments is None:
@@ -338,12 +334,12 @@ def capture_experiment(
             else ()
         )
     return ExperimentDeclaration(
-        experiment=experiment,
+        experiment=definition.name,
         declared_at=declared_at,
         report=report,
         origin=f"{definition.file.name}:report" if definition.file and report is not None else None,
         tournaments=tuple(each.as_tournament() for each in tournaments),
-    ).capture()
+    )
 
 
 def capture_for_submission(
@@ -354,9 +350,7 @@ def capture_for_submission(
 ) -> ExperimentCapture | None:
     """An invalid display declaration cannot stop a job submission."""
     try:
-        return capture_experiment(
-            definition, state, experiment=definition.name, tournaments=tournaments
-        )
+        return declare_experiment(definition, state, tournaments=tournaments).capture()
     except (Exception, SystemExit) as error:
         _declaration_failed(definition, error)
         return None
@@ -367,15 +361,14 @@ def publish_local_experiment(
     definition: ExperimentFile,
     state: ExperimentState | None,
     *,
-    experiment: str,
     tournaments: Sequence[TournamentRun] | None = None,
 ) -> None:
     """Give the parent one bounded chance to publish before running local work."""
     try:
-        body = capture_experiment(definition, state, experiment=experiment, tournaments=tournaments)
+        body = declare_experiment(definition, state, tournaments=tournaments).capture()
         post_experiment(signer, body, seconds=1.0)
     except (Exception, SystemExit) as error:
-        _declaration_failed(definition, error, experiment=experiment)
+        _declaration_failed(definition, error)
 
 
 def push_experiment(
@@ -385,39 +378,25 @@ def push_experiment(
     source: Path | str | None = None,
     timeout: float | None = None,
 ) -> str:
-    """Capture the experiment here and return its name after the server acknowledges it.
-
-    With no local issuer key, a selected SSH controller signs and sends the capture.
-    """
-    controller = selected()
-    signer = (
-        ServerSigner.configured()
-        if controller is None or "ETUDE_SERVER_KEY" in os.environ
-        else None
-    )
-    if signer is None and controller is None:
+    """Capture the experiment here and return its name after the server acknowledges it."""
+    signer = ServerSigner.configured()
+    if signer is None:
         raise LauncherError("set ETUDE_SERVER_URL and ETUDE_SERVER_KEY to push an experiment")
     with limit_time(timeout):
         definition = read_experiment(Path(file).resolve(), experiment=name)
         state = (
             observe(open_source(source), definition.name, retained=()) if definition.eval else None
         )
-        body = capture_experiment(definition, state, experiment=definition.name)
-        if signer is not None:
-            post_experiment(signer, body, seconds=None)
-            return body.experiment
-        assert controller is not None
-        return PythonClient(controller).push_experiment(body)
+        body = declare_experiment(definition, state).capture()
+        post_experiment(signer, body, seconds=None)
+        return body.experiment
 
 
-def _declaration_failed(
-    definition: ExperimentFile, error: BaseException, *, experiment: str | None = None
-) -> None:
+def _declaration_failed(definition: ExperimentFile, error: BaseException) -> None:
     file = display_path(definition.file) if definition.file is not None else "FILE"
     args = ["etude", "push", "experiment", str(file)]
-    label = experiment or definition.name
-    if definition.file is not None and label != definition.file.stem:
-        args += ["--name", label]
+    if definition.file is not None and definition.name != definition.file.stem:
+        args += ["--name", definition.name]
     retry = shlex.join(args)
     print(
         f"Etude Server: could not push experiment declaration: {explain(error).splitlines()[0]}. "

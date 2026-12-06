@@ -392,26 +392,9 @@ test("union curves keep jobs separate", () => {
   assert.equal(m.JOBS[0].label, "Large model");
   assert.equal(m.usesSelection, false);
   data.scores = [{unit: "games"}];
-  const [large] = context.headline(data, m, [{score: 0, selection: 2}]);
-  assert.equal(large.job.name, "large");
-  assert.equal(large.latest.y, 0.625);
-  assert.equal(large.against, "all opponents");
   data.report.evals.push({kind: "curve"});
   data.panel_selections.push({selection: null, control: true});
   assert.equal(context.model(data).usesSelection, true);
-});
-
-test("the index headline uses the primary curve and its first named anchor", () => {
-  const anchor = name => ({name, placed: false, config: "{}", at: {}});
-  const data = page([player("u150", "learner", 150), anchor("Z"), anchor("alpha")],
-    [[0, 1, 0.25], [0, 2, 0.75], [0, null, 0.5]]);
-  data.scores = [{table: "scores", value: "won"}];
-  data.report.evals = [{kind: "curve"}];
-  const [head] = context.headline(data, context.model(data), [{score: 0, selection: 0}]);
-  assert.equal(head.against, "alpha");
-  assert.equal(head.latest.y, 0.75);
-  data.report.evals = [{kind: "anchors"}];
-  assert.equal(context.headline(data, context.model(data), [])[0].latest, null);
 });
 
 function scenarioPage() {
@@ -632,33 +615,6 @@ test("scenario Curves can show anchors before any checkpoint score", () => {
   view.click("evals", "Off");
   assert.match(view.controls("evals"), /Anchor lines/);
   assert.match(view.text, /Nothing recorded/);
-});
-
-test("the index uses compact comparison cells for a Scorecard headline", () => {
-  const d = scenarioPage();
-  d.report.evals = [d.report.evals[1]];
-  d.panel_selections.pop();
-  d.scorecards = {views: [], matches: [], items: {}};
-  const headlines = [{selection: 0, score: 0, subjects: [0, 3]}];
-  const [small, large] = context.headline(d, context.model(d), headlines);
-  assert.equal(small.latest.y, 0.5);
-  assert.equal(small.against, null);
-  assert.equal(small.info.table, "tactics");
-  assert.equal(large.latest, null);
-  assert.ok(context.headline(d, context.model(d), [{...headlines[0], subjects: []}]).every(h => h.latest == null));
-
-  d.notes = []; d.environments = []; d.latest_result_ms = 1000;
-  d.training.runs.forEach(r => { r.started = 0; r.writers = []; r.state = "finished"; });
-  const {browser, document} = chartBrowser();
-  document.getElementById("data").textContent = JSON.stringify({
-    entries: [{experiment: "tactics", file: "tactics.py", page: d, headlines}],
-    generated_ms: 1000, source: "runs",
-  });
-  const script = fs.readFileSync("src/etude/page_assets/index.html", "utf8").split("<script>\n")[1].split("</script>")[0];
-  vm.runInContext(script, browser);
-  const score = descendants(document.getElementById("rows")).find(e => e.className === "score");
-  assert.match(score.textContent, /^tactics\.solved\s+Small net.*0\.50/s);
-  assert.doesNotMatch(score.textContent, /vs/);
 });
 
 test("job labels retain learner-line counts and baseline identity", () => {
@@ -1131,10 +1087,12 @@ test("a visible run updates dates in place and reloads only when its content cha
     replaceWith: next => { visibleNav = next; }, scrollTo() {},
   };
   let visibleNav = nav;
+  let submit, show;
   const document = {
     hidden: false,
     querySelector: () => observation,
     getElementById: id => ({"experiment-rail": visibleNav, "run-observation": observation, "status-error": error})[id],
+    addEventListener: (name, handler) => { if (name === "submit") submit = handler; },
     // Supply the fragment the browser would parse from the successful response.
     createElement: () => ({content: {firstElementChild: next}}),
   };
@@ -1147,6 +1105,7 @@ test("a visible run updates dates in place and reloads only when its content cha
   let tick, requests = [], navigations = 0, status = 503;
   const browser = vm.createContext({
     document,
+    window: {addEventListener: (name, handler) => { if (name === "pageshow") show = handler; }},
     URLSearchParams, location: {pathname: url, search: "?tab=charts", reload: () => navigations++},
     fetch: async path => {
       requests.push(path);
@@ -1178,6 +1137,17 @@ test("a visible run updates dates in place and reloads only when its content cha
     assert.deepEqual(Object.fromEntries(poll.searchParams), {tab: "charts", observe: "1"});
   }
   document.hidden = false;
+  const button = {disabled: false};
+  const control = {target: {matches: selector => selector === "form.control"}, submitter: button};
+  submit(control);
+  assert.equal(button.disabled, true);
+  let prevented = false;
+  submit({...control, preventDefault: () => { prevented = true; }});
+  assert.equal(prevented, true);
+  await tick();
+  assert.equal(requests.length, 2);
+  show();
+  assert.equal(button.disabled, false);
   await tick();
   assert.equal(navigations, 1);
   assert.equal(tick, undefined); // A slow navigation must finish before another check.
@@ -1211,6 +1181,7 @@ test("card observations update freshness and replace only the chart whose versio
   let visible = initial, tick, redraws = 0, reloads = 0, served = next;
   const error = {}, requests = [];
   const document = {
+    addEventListener() {},
     querySelector: () => visible,
     getElementById: id => id === initial.id ? visible : id === "status-error" ? error : null,
     createElement: () => ({content: {firstElementChild: served}}),

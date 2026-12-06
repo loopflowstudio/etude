@@ -3,7 +3,7 @@
 from alembic import op
 
 revision = "machine_telemetry"
-down_revision = "role_scoped_keys_and_join_tokens"
+down_revision = "ephemeral_rental_join"
 
 
 def upgrade() -> None:

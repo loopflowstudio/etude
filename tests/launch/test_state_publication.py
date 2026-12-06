@@ -3,6 +3,7 @@
 import json
 from collections import Counter
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 from typing import IO
 
@@ -12,7 +13,7 @@ from etude.aws import Keys
 from etude.carriage import Publication, publication, put_back, restore_set
 from etude.launch.records import Storage as Place
 from etude.launch.schemas import Work
-from etude.launch.storage.bucket import BucketJournal
+from etude.launch.storage.bucket import BucketStorage
 from etude.out import MEMBERSHIP
 from etude.records import Clock, RunCounters, RunOutcome, RunRecord, RunWriter
 from etude.run import RunFiles, StorageDestination, prune
@@ -40,8 +41,8 @@ def _save(root: Path, number: int, *, name: str | None = None) -> Path:
     return folder
 
 
-def _journal(storage: Writes) -> BucketJournal:
-    return BucketJournal(
+def _journal(storage: Writes) -> BucketStorage:
+    return BucketStorage(
         Place(name="east", bucket="b", prefix="etude", provider="s3", region="us-east-1"),
         Bucket("b", "us-east-1", Keys(access_key="AKIA", secret_key="secret"), storage),
     )
@@ -141,12 +142,8 @@ def test_interrupted_delivery_recovers_one_whole_save(
     monkeypatch.setattr(folder, "write", interrupt)
     with pytest.raises(StorageUnavailable, match="interrupted"):
         courier._track("run1", done=False)
-    held = _journal(storage).held("run1")
-    pointer = json.loads(held["out/state/current.json"])["save"]
     expected = 2 if interruption == "membership" else 1
-    assert pointer == f"save-{expected:08d}"
-    assert held[f"out/state/{pointer}/optimizer"] == str(expected).encode()
-    assert not any(f"save-{3 - expected:08d}" in key for key in held)
+    pointer = f"save-{expected:08d}"
     work = Work(
         attempt="a2",
         command="true",
@@ -163,6 +160,7 @@ def test_interrupted_delivery_recovers_one_whole_save(
     fresh, _, restored = machine(tmp_path / "fresh", storage)
     links = _journal(storage)._restore([work], datetime.now(UTC) + timedelta(hours=1))
     fresh.restore(links, [work])
+    assert json.loads((restored / "out/state/current.json").read_bytes())["save"] == pointer
     assert (restored / f"out/state/{pointer}/optimizer").read_bytes() == str(expected).encode()
     assert not any(
         path.name == f"save-{3 - expected:08d}" for path in (restored / "out/state").iterdir()
@@ -170,9 +168,7 @@ def test_interrupted_delivery_recovers_one_whole_save(
     assert second.exists()  # failed publication retains local recovery state
     monkeypatch.setattr(folder, "write", write)
     courier._track("run1", done=False)
-    assert (
-        json.loads(_journal(storage).held("run1")["out/state/current.json"])["save"] == second.name
-    )
+    assert json.loads(storage.objects["etude/run1/out/state/current.json"])["save"] == second.name
     assert storage.writes["etude/run1/out/state/save-00000002/model"] == 1
 
 
@@ -195,9 +191,8 @@ def test_a_pointer_changed_during_upload_waits_for_the_next_pass(
 
     monkeypatch.setattr(folder, "write", advance)
     courier._track("run1", done=False)
-    held = _journal(storage).held("run1")
-    assert json.loads(held["out/state/current.json"])["save"] == first.name
-    assert held[f"out/state/{first.name}/optimizer"] == b"1"
+    assert json.loads(storage.objects["etude/run1/out/state/current.json"])["save"] == first.name
+    assert storage.objects[f"etude/run1/out/state/{first.name}/optimizer"] == b"1"
     assert first.exists()
     courier._track("run1", done=False)
     assert first.exists()
@@ -257,7 +252,7 @@ def test_server_retires_remote_saves_under_an_upload_only_grant(tmp_path: Path) 
     journal = _journal(storage)
     before = sum(storage.writes.values())
     asked = len(storage.asked)
-    journal._clear_state("session", "run1")
+    journal.prune_state("run1", sha256(storage.objects["etude/run1/out.json"]).hexdigest())
     assert Counter(method for method, _ in storage.asked[asked:]) == {"GET": 3, "DELETE": 3}
     assert old not in storage.objects
     assert storage.objects[current] == b"unchanged model"
@@ -265,13 +260,13 @@ def test_server_retires_remote_saves_under_an_upload_only_grant(tmp_path: Path) 
     assert storage.objects[unrelated] == b"checkpoint"
     assert sum(storage.writes.values()) == before
     asked = len(storage.asked)
-    journal._clear_state("session", "run1")
-    assert Counter(method for method, _ in storage.asked[asked:]) == {"GET": 1}
+    journal.prune_state("run1", sha256(storage.objects["etude/run1/out.json"]).hexdigest())
+    assert not storage.asked[asked:]
     assert sum(storage.writes.values()) == before
-    assert json.loads(journal.held("run1")["out/state/current.json"])["save"] == second.name
+    assert json.loads(storage.objects["etude/run1/out/state/current.json"])["save"] == second.name
 
 
-def test_a_folder_checkpoint_is_delivered_once_and_relayed_member_by_member(tmp_path: Path) -> None:
+def test_a_folder_checkpoint_is_delivered_once_before_its_record(tmp_path: Path) -> None:
     storage = Writes()
     courier, _, root = machine(tmp_path, storage, run="tiny/run1")
     with open_run(
@@ -297,12 +292,7 @@ def test_a_folder_checkpoint_is_delivered_once_and_relayed_member_by_member(tmp_
         key = "etude/tiny/run1/" + checkpoint.file + "/" + member
         assert storage.writes[key] == 1
         assert written.index(key) < written.index("etude/tiny/run1/" + record)
-        relayed = _journal(storage).held("tiny/run1", checkpoint.file + "/" + member)
-        target = tmp_path / "relay" / member.replace("/", "_")
-        put_back(target, relayed)
-        assert (target / checkpoint.file / member).read_bytes() == (
-            checkpoint.path / member
-        ).read_bytes()
+        assert storage.objects[key] == (checkpoint.path / member).read_bytes()
 
 
 def test_host_relay_keeps_the_group_outcome_that_preceded_its_listing(
@@ -392,7 +382,7 @@ def test_group_end_follows_both_members_and_a_fresh_machine_restores_them(
     if delivered:
         for member in members:
             assert (restored / member / "blocks/one/scores.parquet").read_bytes() == b"scores"
-    assert restore_set(restored) == restore_set(root) == journal.held(address)
+    assert restore_set(restored) == restore_set(root)
     writes = storage.writes.copy()
     fresh._track(address, done=False)
     assert storage.writes == writes

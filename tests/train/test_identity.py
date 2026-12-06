@@ -8,13 +8,13 @@ from shutil import copytree
 import pytest
 from pydantic import ValidationError
 
-from etude.experiment import observe, state_of
-from etude.page import Pages
+from etude.experiment import observe
+from etude.experiment_state import state_of
+from etude.page import build_page
 from etude.records import Clock, Continuation, RunRecord, SourceKey
 from etude.run import runs, sync
 from etude.storage import DirectoryStorage
 from etude.train.read import read, read_all
-from tests.experiments import experiment_file
 from tests.run.storage import MeasuredStorage
 from tests.train.tracking import open_run
 
@@ -67,7 +67,6 @@ def test_copies_of_a_historical_flat_run_still_join_once(tmp_path: Path) -> None
 
 def test_report_refresh_tracks_same_named_runs_in_each_experiment(tmp_path: Path) -> None:
     source = tmp_path / "runs"
-    files = tmp_path / "experiments"
     for experiment in ("one", "two"):
         with open_run(
             experiment=experiment,
@@ -76,20 +75,15 @@ def test_report_refresh_tracks_same_named_runs_in_each_experiment(tmp_path: Path
             directory=source / experiment,
         ):
             pass
-        experiment_file(
-            files,
-            experiment,
-            "def report():\n    from etude.report import Report\n    return Report()\n",
-        )
-    pages = Pages(source)
 
     def rows() -> dict[str, list[int]]:
         """Each experiment's page: the rows of every run it draws."""
-        built = pages.build_each(files)
         return {
-            name.stem: [run.rows for run in page.training.runs]
-            for name, page in built.items()
-            if not isinstance(page, str)
+            experiment: [
+                run.rows
+                for run in build_page(experiment, None, DirectoryStorage(source)).training.runs
+            ]
+            for experiment in ("one", "two")
         }
 
     assert rows() == {"one": [0], "two": [0]}
@@ -255,6 +249,17 @@ def test_default_filled_stored_run_json_still_decodes() -> None:
     assert record.config_json == '{ "lr": 0.1 }'
     assert record.submission is None
     assert record.name == "r"
+
+
+def test_retained_submission_reads_without_its_obsolete_queued_flag() -> None:
+    body = {
+        "id": "pilot/r",
+        "experiment": "pilot",
+        "submission": {"spec": {"command": "train"}, "rent": "gpu", "queued": True},
+    }
+    record = RunRecord.model_validate(body)
+    assert record.launch.rent == "gpu"
+    assert "queued" not in record.launch.model_dump()
 
 
 @pytest.mark.parametrize(

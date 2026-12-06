@@ -15,16 +15,20 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from etude.aws import Keys
-from etude.cli import main
-from etude.launch.database import upgrade
 from etude.launch.errors import Refused
+from etude.launch.listing import show_availability
 from etude.launch.provisioner.machines import MachineRequest
 from etude.launch.provisioner.providers.ec2.api import EC2API
 from etude.launch.provisioner.providers.ec2.machines import EC2Machines
 from etude.launch.provisioner.providers.host import fetch_boot, user_data
-from etude.launch.records import BootstrapLinks, MachineTemplate
+from etude.launch.records import MachineTemplate, OnDemand, Provider
+from etude.launch.records import Storage as Place
+from etude.launch.scheduler.loop import Scheduler
 from etude.s3 import Bucket
+from etude.server.keys import EncryptionKeyring, generate_encryption_key
+from etude.server.provisioner import rental_services
 from etude.transport import HTTPReply
+from tests.launch.fake import fixture_join, open_store
 from tests.launch.test_runpod_machines import Storage, signed_url_expiry
 
 
@@ -154,48 +158,41 @@ def test_availability_quotes_a_gpu_and_explains_quota_without_creating(
     monkeypatch.setenv("AWS_PROFILE", "lab")
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(profile))
     monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "config"))
-    upgrade(tmp_path, development=True)
     region = Region()
-    monkeypatch.setattr("etude.launch.client.send_http", region)
-    assert (
-        main(
-            [
-                "storage",
-                "add",
-                "west",
-                "--bucket",
-                "test",
-                "--prefix",
-                "etude",
-                "--provider",
-                "s3",
-                "--region",
-                "us-west-2",
-            ]
-        )
-        == 0
+    store = open_store()
+    scheduler = Scheduler(
+        store,
+        rental_services(
+            store,
+            store._db,
+            lambda: EncryptionKeyring(generate_encryption_key()),
+            origin="https://etude.example.invalid",
+            read=os.environ.get,
+            send=region,
+        ),
     )
-    assert main(["provider", "set", "aws", "--kind", "ec2", "--storage", "west"]) == 0
-    assert main(["ondemand", "add", "l4", "--gpu", "L4", "--provider", "aws", "--max", "1"]) == 0
-    assert main(["availability", "l4"]) == 0
+    scheduler.add_storage(
+        Place(name="west", bucket="test", prefix="etude", provider="s3", region="us-west-2")
+    )
+    scheduler.set_provider(Provider(name="aws", kind="ec2", registry="", storage="west"))
+    l4 = MachineTemplate(provider="aws", gpu="L4")
+    scheduler.add_ondemand(OnDemand(name="l4", template=l4, max_machines=1))
+    show_availability(scheduler.availability("l4"))
     assert "g6.xlarge: L4 with at least 4 vCPUs, 16 GB at $0.8226/hour" in capsys.readouterr().out
     assert region.calls == {"DescribeInstanceTypes": 1, "GetProducts": 3, "GetServiceQuota": 1}
     region.quota = 0
-    assert main(["availability", "l4"]) == 0
+    show_availability(scheduler.availability("l4"))
     line = capsys.readouterr().out
     assert "none available: AWS quota 'Running On-Demand G and VT instances' is 0 vCPUs" in line
     assert "not rentable now" in line
     assert region.calls["RunInstances"] == 0
-    assert (
-        main(["ondemand", "add", "interruptible", "--gpu", "L4", "--provider", "aws", "--spot"])
-        == 0
-    )
-    assert "L4 on aws, spot" in capsys.readouterr().out
-    assert main(["availability", "interruptible"]) == 0
+    spot = l4.model_copy(update={"spot": True})
+    scheduler.add_ondemand(OnDemand(name="interruptible", template=spot))
+    show_availability(scheduler.availability("interruptible"))
     assert "All G and VT Spot Instance Requests' is 0 vCPUs" in capsys.readouterr().out
     region.quota = 4
     region.calls.clear()
-    assert main(["availability", "interruptible"]) == 0
+    show_availability(scheduler.availability("interruptible"))
     assert "$0.5678/hour, spot" in capsys.readouterr().out
     assert region.calls == {
         "DescribeInstanceTypes": 1,
@@ -225,17 +222,24 @@ def test_retry_recovers_one_rental_and_waits_for_guest_shutdown(
     region, storage = Region(), Storage()
     keys = Keys(access_key="fixture", secret_key="fixture")
     api = EC2API(keys, "us-west-2", region)
-    bucket = Bucket("test", "us-west-2", keys, storage)
+    # All three signed URLs must fit in the 16 KiB provider payload even with
+    # a long STS session token.
+    session_token = base64.b64encode(hashlib.shake_256(b"session token").digest(1450)).decode()
+    bucket = Bucket(
+        "test",
+        "us-west-2",
+        Keys(access_key="fixture", secret_key="fixture", session_token=session_token),
+        storage,
+    )
     if spot_price:
         region.spot_price = spot_price
     template = MachineTemplate(provider="aws", gpu="L4", spot=spot_price is not None)
-    machine = EC2Machines(template, api, None, bucket, "test")
+    machine = EC2Machines(template, api, None, bucket, "test", issue_join=fixture_join)
     request = MachineRequest(
         session="one",
         deadline=datetime.now(UTC) + timedelta(hours=1),
         startup_deadline=datetime.now(UTC) + timedelta(minutes=10),
         cap_usd=Decimal("1"),
-        bootstrap=BootstrapLinks(url="read", log_url="log", worker_log_url="worker"),
     )
     allocation = machine.create(request)
     assert allocation.id == "i-l4"
@@ -254,8 +258,17 @@ def test_retry_recovers_one_rental_and_waits_for_guest_shutdown(
     assert signed_url_expiry(url) == request.startup_deadline.replace(microsecond=0)
     boot = storage.objects[urlsplit(url).path.lstrip("/")]
     assert b"--gpus all" in boot and b"providers.watchdog" in boot
+    join = fixture_join(request.session, request.startup_deadline)
+    if any(join.token.encode() in body for body in storage.objects.values()):
+        pytest.fail("EC2 retained a raw join token in the bucket")
+    for name in ("ETUDE_JOIN_TOKEN", "ETUDE_PACKAGE_URL", "ETUDE_BOOTSTRAP_LOG_URL"):
+        assert f"export {name}=" in region.boot
+        assert f"export {name}=".encode() not in boot
+        assert f"--env {name}".encode() in boot
+    assert f"export ETUDE_JOIN_TOKEN={shlex.quote(join.token)}" in region.boot
+    assert "export ETUDE_GUARDIAN=" not in region.boot
     package = next(
-        line for line in boot.decode().splitlines() if line.startswith("export ETUDE_PACKAGE_URL=")
+        line for line in region.boot.splitlines() if line.startswith("export ETUDE_PACKAGE_URL=")
     )
     package_url = shlex.split(package)[-1].partition("=")[2]
     assert request.deadline is not None
@@ -263,7 +276,7 @@ def test_retry_recovers_one_rental_and_waits_for_guest_shutdown(
     # A process crash between EC2 accepting the launch and receipt publication
     # leaves only the intent and the tagged instance.
     del storage.objects["test/sessions/one/receipt.json"]
-    recovered = EC2Machines(template, api, None, bucket, "test")
+    recovered = EC2Machines(template, api, None, bucket, "test", issue_join=fixture_join)
     assert recovered.create(request) == allocation
     assert region.calls["RunInstances"] == 2
     assert recovered.alive("one")
@@ -292,6 +305,7 @@ def test_empty_inventory_after_launch(
         None,
         Bucket("test", "us-west-2", keys, storage),
         "test",
+        issue_join=fixture_join,
     )
     region.launched -= timedelta(minutes=receipt_minutes or 60)
     machines.create(
@@ -299,7 +313,6 @@ def test_empty_inventory_after_launch(
             session="one",
             deadline=datetime.now(UTC) + timedelta(hours=1),
             cap_usd=Decimal("1"),
-            bootstrap=BootstrapLinks(url="read", log_url="log", worker_log_url="worker"),
         )
     )
     if receipt_minutes is None:
@@ -326,15 +339,14 @@ def test_spot_asks_each_zone_its_bid_covers_after_a_capacity_refusal() -> None:
         session="one",
         deadline=datetime.now(UTC) + timedelta(hours=1),
         cap_usd=Decimal("1"),
-        bootstrap=BootstrapLinks(url="read", log_url="log", worker_log_url="worker"),
     )
     region.full = {"us-west-2b", "us-west-2c"}
     with pytest.raises(Refused, match=r"no us-west-2c \(asked us-west-2b, us-west-2c\)"):
-        EC2Machines(template, api, None, bucket, "test").create(request)
+        EC2Machines(template, api, None, bucket, "test", issue_join=fixture_join).create(request)
     assert region.calls["RunInstances"] == 2 and not region.launches
     region.full = {"us-west-2b"}
     region.calls.clear()
-    machine = EC2Machines(template, api, None, bucket, "other")
+    machine = EC2Machines(template, api, None, bucket, "other", issue_join=fixture_join)
     assert machine.create(request).id == "i-l4"
     (launch,) = [parse_qs(body.decode()) for body in region.launches.values()]
     assert launch["Placement.AvailabilityZone"] == ["us-west-2c"]
@@ -352,12 +364,12 @@ def test_missing_host_image_refuses_before_acquisition() -> None:
         None,
         Bucket("test", "us-west-2", keys, Storage()),
         "test",
+        issue_join=fixture_join,
     )
     request = MachineRequest(
         session="one",
         deadline=datetime.now(UTC) + timedelta(hours=1),
         cap_usd=Decimal("1"),
-        bootstrap=BootstrapLinks(url="read", log_url="log", worker_log_url="worker"),
     )
     with pytest.raises(Refused, match="ParameterNotFound"):
         machine.create(request)
@@ -376,6 +388,7 @@ def test_startup_window_ending_during_preparation_leaves_no_boot_object(
         None,
         Bucket("test", "us-west-2", keys, storage),
         "test",
+        issue_join=fixture_join,
     )
     start = datetime.now(UTC)
     cutoff = start + timedelta(seconds=60)
@@ -398,7 +411,6 @@ def test_startup_window_ending_during_preparation_leaves_no_boot_object(
         deadline=start + timedelta(hours=1),
         startup_deadline=cutoff,
         cap_usd=Decimal("1"),
-        bootstrap=BootstrapLinks(url="read", log_url="log", worker_log_url="worker"),
     )
     with pytest.raises(Refused, match="EC2 create window expired"):
         machine.create(request)

@@ -1,9 +1,6 @@
-"""The `etude` command: launcher and tracking commands, and an experiment's report.
+"""Register Etude's command groups and route commands to their Python operations.
 
-Each half registers its own commands (`etude.launch.cli`, `etude.train.cli`);
-this module joins them, adds `etude report` (`etude.page`), which draws
-training and evaluation together, sends launcher commands to a chosen
-controller, and turns expected failures into one line on stderr.
+Remote commands use Etude Server. Expected failures print one line on stderr.
 """
 
 from __future__ import annotations
@@ -200,65 +197,6 @@ def _reject_max_usd(file: Path | None, args: Sequence[str]) -> None:
         )
 
 
-def _submit(
-    ctx: typer.Context,
-    file: Path | None,
-    pool: str | None,
-    rent: str | None,
-    help: bool,
-    *,
-    queued: bool,
-    smoke: bool,
-    quote: bool = False,
-    experiment: str | None = None,
-    resume: bool = False,
-    job: str | None = None,
-    seed: int | None = None,
-    until: str | None = None,
-    source: str | None = None,
-    retry_failed: bool = False,
-) -> None:
-    _reject_max_usd(file, ctx.args)
-    file = _training_file(ctx, file, help)
-    # Entry points load only the command being run.
-    from etude.launch.target import ConfiguredTarget
-    from etude.reconciler.advance import advance
-    from etude.reconciler.declarations import require_training_options
-    from etude.reconciler.experiment import read_experiment, require_jobs
-    from etude.reconciler.source import open_source
-    from etude.spec import Until
-
-    definition = read_experiment(file, experiment=experiment)
-    require_training_options(ctx.args, definition)
-    require_jobs(definition)
-    if until is not None and not resume:
-        raise LauncherError("--until needs --resume")
-    if resume and quote:
-        raise LauncherError("--resume cannot be combined with --quote")
-    target = ConfiguredTarget(pool=pool, rent=rent)
-    storage = open_source(source, target=target)
-    try:
-        result = advance(
-            definition,
-            source=storage,
-            target=target,
-            queued=queued,
-            quote=quote,
-            smoke_file_first=smoke,
-            given=ctx.args,
-            job=job,
-            seed=seed,
-            resume=resume,
-            until=None if until is None else Until.parse(until),
-            retry_failed=retry_failed,
-            scoped=source is None,
-        )
-        if not quote:
-            result.require_eval_delivery()
-    except KeyboardInterrupt:
-        return
-
-
 FileArgument = Annotated[
     Path | None,
     typer.Argument(help="a Python experiment file defining training_jobs() or eval_jobs(state)"),
@@ -277,7 +215,6 @@ SmokeOption = Annotated[
         help="smoke the file here first, as etude smoke does, and submit nothing if it fails"
     ),
 ]
-# `launch` and `queue` take the same experiment options.
 JobOption = Annotated[str | None, typer.Option(help="select a declared job")]
 SeedOption = Annotated[int | None, typer.Option(help="select a declared seed")]
 ResumeOption = Annotated[bool, typer.Option(help="resume the selected run on current source")]
@@ -313,10 +250,9 @@ def run_experiment(
     retry_failed: RetryFailedOption = False,
     detach: Annotated[bool, typer.Option(help="submit the first pass and exit")] = False,
     timeout: Annotated[float | None, typer.Option(help="stop waiting after SECONDS")] = None,
-    open_: Annotated[bool, typer.Option("--open", help="show the report in the browser")] = False,
     help: FileHelp = False,
 ) -> None:
-    """Train, evaluate and write the report here or on another machine."""
+    """Train and evaluate here or on another machine."""
     _reject_max_usd(file, ctx.args)
     file = _training_file(ctx, file, help)
     # Entry points load only the command being run.
@@ -337,7 +273,6 @@ def run_experiment(
             source=source,
             detach=detach,
             timeout=timeout,
-            open_=open_,
             retry_failed=retry_failed,
             gpu=gpu,
             spot=spot,
@@ -351,7 +286,7 @@ def run_experiment(
     context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
     add_help_option=False,
 )
-@kind(Kind.wait)
+@kind(Kind.ask)
 def launch(
     ctx: typer.Context,
     file: FileArgument = None,
@@ -370,63 +305,45 @@ def launch(
     source: SourceOption = None,
     retry_failed: RetryFailedOption = False,
 ) -> None:
-    """Queue a file's runs and get the machines to start them now, or fail and queue nothing."""
-    _submit(
-        ctx,
-        file,
-        pool,
-        rent,
-        help,
-        queued=False,
-        smoke=smoke,
-        quote=quote,
-        experiment=experiment,
-        job=job,
-        seed=seed,
-        resume=resume,
-        until=until,
-        source=source,
-        retry_failed=retry_failed,
-    )
+    """Queue a file's runs for the provisioner and return without waiting for capacity."""
+    _reject_max_usd(file, ctx.args)
+    file = _training_file(ctx, file, help)
+    # Entry points load only the command being run.
+    from etude.launch.target import ConfiguredTarget
+    from etude.reconciler.advance import advance
+    from etude.reconciler.declarations import require_training_options
+    from etude.reconciler.experiment import read_experiment, require_jobs
+    from etude.reconciler.source import open_source
+    from etude.spec import Until
 
-
-@app.command(
-    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
-    add_help_option=False,
-)
-@kind(Kind.ask)
-def queue(
-    ctx: typer.Context,
-    file: FileArgument = None,
-    pool: PoolOption = None,
-    rent: RentOption = None,
-    smoke: SmokeOption = False,
-    help: FileHelp = False,
-    experiment: ExperimentOption = None,
-    job: JobOption = None,
-    seed: SeedOption = None,
-    resume: ResumeOption = False,
-    until: UntilOption = None,
-    source: SourceOption = None,
-    retry_failed: RetryFailedOption = False,
-) -> None:
-    """Add a file's runs to the queue. They start when a machine has room or can be rented."""
-    _submit(
-        ctx,
-        file,
-        pool,
-        rent,
-        help,
-        queued=True,
-        smoke=smoke,
-        experiment=experiment,
-        job=job,
-        seed=seed,
-        resume=resume,
-        until=until,
-        source=source,
-        retry_failed=retry_failed,
-    )
+    definition = read_experiment(file, experiment=experiment)
+    require_training_options(ctx.args, definition)
+    require_jobs(definition)
+    if until is not None and not resume:
+        raise LauncherError("--until needs --resume")
+    if resume and quote:
+        raise LauncherError("--resume cannot be combined with --quote")
+    target = ConfiguredTarget(pool=pool, rent=rent)
+    storage = open_source(source, target=target)
+    try:
+        result = advance(
+            definition,
+            source=storage,
+            target=target,
+            quote=quote,
+            smoke_file_first=smoke,
+            given=ctx.args,
+            job=job,
+            seed=seed,
+            resume=resume,
+            until=None if until is None else Until.parse(until),
+            retry_failed=retry_failed,
+            scoped=source is None,
+        )
+        if not quote:
+            result.require_eval_delivery()
+    except KeyboardInterrupt:
+        return
 
 
 @app.command(
@@ -524,6 +441,26 @@ def server_run(
         serve(server)
 
 
+@server_app.command("provisioner")
+@kind(Kind.wait)
+def server_provisioner(
+    database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
+    poll_seconds: Annotated[float, typer.Option(help="seconds between completed passes")] = 5,
+    once: Annotated[bool, typer.Option(help="complete one pass and exit")] = False,
+) -> None:
+    """Advance hosted launches and rentals."""
+    # This command loads the optional server dependencies.
+    try:
+        from etude.server.provisioner import run_provisioner
+    except ModuleNotFoundError as error:
+        raise ValueError("install etude-sdk[server] to run the Etude Provisioner") from error
+
+    try:
+        run_provisioner(database_url, poll_seconds=poll_seconds, once=once)
+    except KeyboardInterrupt:
+        raise typer.Exit(130) from None
+
+
 @server_app.command("upgrade")
 @kind(Kind.wait)
 def server_upgrade(
@@ -542,7 +479,7 @@ def server_upgrade(
         print(f"created local Postgres at {database.path}")
 
 
-push_app = launch_cli._app(help="Send an experiment declaration or recover one run's evidence.")
+push_app = launch_cli._app(help="Send an experiment declaration to Etude Server.")
 app.add_typer(push_app, name="push")
 
 ladder_app = launch_cli._app(help="Inspect open-invite ladder standings from retained runs.")
@@ -639,24 +576,6 @@ def push_experiment(
     print(f"{experiment}  pushed")
 
 
-@push_app.command("run")
-@kind(Kind.wait)
-def push_run(
-    run: Annotated[
-        str | None, typer.Argument(help="run address in this controller's database")
-    ] = None,
-    root: Annotated[str | None, typer.Option(help="one run's directory or bucket URI")] = None,
-    timeout: Annotated[float | None, typer.Option(min=0, help="wait allowance in seconds")] = None,
-) -> None:
-    """Recover one run's retained evidence from this controller or storage."""
-    # Entry points load only the command being run.
-    from etude.push import configured_origin, print_server
-    from etude.recovery import push_run as send
-
-    uid = send(run, root=root, timeout=timeout)
-    print_server(uid, origin=configured_origin())
-
-
 encryption_key_app = launch_cli._app(help="Generate or rotate the server's encryption key.")
 server_app.add_typer(encryption_key_app, name="encryption-key")
 
@@ -676,12 +595,13 @@ def encryption_key_generate() -> None:
 def encryption_key_rewrap(
     database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
 ) -> None:
-    """Re-encrypt active issuer keys with the first configured encryption key."""
+    """Re-encrypt active issuer keys and open outboxes with the first configured key."""
     # Entry points load only the command being run.
     from etude.server.keys import rewrap_keys
 
     count = rewrap_keys(database_url)
     print(f"Rewrapped {count} active issuer {'key' if count == 1 else 'keys'}.")
+    print("Rewrapped open session outboxes.")
 
 
 key_app = launch_cli._app(help="Create, revoke or list issuer keys.")
@@ -783,89 +703,47 @@ def token_list(
 @app.command()
 @kind(Kind.wait)
 def report(
-    path: Annotated[
-        Path | None,
-        typer.Argument(
-            help="an experiment's Python file, named for the experiment, or a folder: every "
-            "experiment file in it, with an index; omit when --experiment names a stored experiment"
-        ),
-    ] = None,
-    experiment: Annotated[
-        str | None, typer.Option(help="override the file’s experiment name, or report by name")
-    ] = None,
+    file: Annotated[Path | None, typer.Argument(help="the experiment's Python file")] = None,
+    experiment: ExperimentOption = None,
     source: SourceOption = None,
-    out: Annotated[
-        Path | None,
-        typer.Option(
-            help="the folder to write to; default: SOURCE/reports, or ./reports for a bucket"
-        ),
-    ] = None,
+    out: Annotated[Path | None, typer.Option(help="the directory to write the report to")] = None,
     open_: Annotated[bool, typer.Option("--open", help="show it in the browser")] = False,
-    watch: Annotated[
-        float | None,
-        typer.Option(
-            min=0.1,
-            help="rewrite it every SECONDS, and reload the open page",
-        ),
-    ] = None,
 ) -> None:
-    """Draw an experiment's evals, perf and ML details as one HTML page, from its runs' files.
-
-    The page follows the file's report(), or the default report without one. Given a folder,
-    it draws every experiment file in it (a .py file defining eval_jobs(state) or report()) and an
-    index of them all: their runs, latest checkpoints and scores, and evaluation progress.
-    """
-    # The report reads runs and, once the experiment has eval runs or eval_jobs(), evaluations.
-    import time
+    """Export one HTML report from FILE, or the default report with --experiment NAME."""
+    # Entry points load only the command being run.
     import webbrowser
+    from tempfile import TemporaryDirectory
 
-    from etude.page import Page, Pages, index, render, render_index, target, write
+    from etude.page import build_page, render
     from etude.reconciler.source import open_source
+    from etude.storage import DirectoryStorage
 
-    if path is None and experiment is None:
-        raise typer.BadParameter("give PATH or --experiment NAME")
-    if experiment is not None and path is not None and path.is_dir():
-        raise ValueError("--experiment needs one Python file or no path")
+    if file is None and experiment is None:
+        raise typer.BadParameter("give FILE or --experiment NAME")
     storage = open_source(source)
-    shown: object = None
-    pages = Pages(storage)
-    try:
-        while True:
-            current: Page | dict[Path, Page | str] | None
-            if path is not None and path.is_dir():
-                current = pages.build_each(path)
-            else:
-                try:
-                    current = pages.build(path, experiment=experiment)
-                except ValueError:
-                    if watch is None:
-                        raise
-                    current = None  # Watching waits for the experiment's first run.
-            if current is not None and current != shown:
-                if isinstance(current, Page):
-                    written = write(
-                        render(current, refresh=watch), target(storage, current.experiment, out)
-                    )
-                else:
-                    if "index" in {file.stem for file in current}:
-                        raise EtudeError("experiment_named_index", 409)
-                    for file, built in current.items():
-                        if isinstance(built, Page):
-                            write(render(built, refresh=watch), target(storage, file.stem, out))
-                    found = index(storage, current)
-                    written = write(
-                        render_index(found, refresh=watch), target(storage, "index", out)
-                    )
-                if shown is None:
-                    print(written, flush=True)
-                    if open_:
-                        webbrowser.open(written.resolve().as_uri())
-                shown = current
-            if watch is None:
-                break
-            time.sleep(watch)
-    except KeyboardInterrupt:
-        pass
+    if file is not None:
+        # Only a file needs the authored declaration reader.
+        from etude.reconciler.experiment import read_experiment
+        from etude.reconciler.report import build_report_page
+
+        page = build_report_page(storage, read_experiment(file, experiment=experiment))
+    else:
+        assert experiment is not None
+        page = build_page(experiment, None, storage)
+    directory = out or (
+        storage.root / "reports" if isinstance(storage, DirectoryStorage) else Path("reports")
+    )
+    written = directory.absolute() / f"{page.experiment}.html"
+    html = render(page)
+    written.parent.mkdir(parents=True, exist_ok=True)
+    # Concurrent exports can replace the same report. Publish a complete file each time.
+    with TemporaryDirectory(dir=written.parent) as staging:
+        ready = Path(staging) / written.name
+        ready.write_text(html, encoding="utf-8")
+        ready.replace(written)
+    print(written, flush=True)
+    if open_:
+        webbrowser.open(written.resolve().as_uri())
 
 
 @app.command("eval")
@@ -970,9 +848,8 @@ def continue_run(
     source: Annotated[
         str | None,
         typer.Option(
-            help="where the parents' tracked folders are: a bucket URI, stored storage name or "
-            "runs directory; default: where runs are written on this computer, else the "
-            "machine that last ran the parent"
+            help="where to read the parent's tracked run: a bucket URI, stored storage name or "
+            "runs directory; defaults to this computer's tracking directory"
         ),
     ] = None,
     ordinal: Annotated[
@@ -992,45 +869,32 @@ def continue_run(
 ) -> None:
     """Go past a run's target from its out. This makes a new run with a parent."""
     # Continuation joins the launcher's runs with tracking's checkpoints.
-    import tempfile
-    from contextlib import ExitStack
-
-    from etude.carriage import put_back
     from etude.identity import run_address
     from etude.jobs import continue_from, continued_config
+    from etude.launch.client import server
     from etude.launch.listing import show_runs
     from etude.push import configured_origin
     from etude.reconciler.source import open_source
     from etude.run import RunListing
-    from etude.storage import DirectoryStorage
 
-    scheduler = launch_cli.default()
+    launcher = server()
     try:
-        parent = scheduler.record(run_address(run, experiment))
-    except LauncherError as error:
-        raise LauncherError(f"{error}; a changed config needs a new --experiment") from error
-    name = parent.id.rsplit("/", 1)[-1]
-    listing = RunListing.read(open_source(source), run=name)
-    with ExitStack() as relay:
-        if source is None and not any(
-            item.file.id == parent.id
-            and (parent.uid is None or item.file.uid in (None, parent.uid))
-            for item in listing.declarations
-        ):
-            # A parent on another owned host can supply its own records.
-            if files := scheduler.held(parent.id):
-                relayed = relay.enter_context(tempfile.TemporaryDirectory())
-                put_back(Path(relayed) / parent.id, files)
-                listing = RunListing.read(DirectoryStorage(relayed), run=name)
-        request = continue_from(
-            parent,
-            until,
-            source=listing,
-            ordinal=ordinal,
-            config=None if config is None else continued_config(parent, config),
-        )
-    (child,) = scheduler.queue(request, parent.launch.pool, rent=parent.launch.rent)
-    show_runs(scheduler, [child], origin=configured_origin())
+        (found,) = launcher.standing(runs=(run_address(run, experiment),))
+    except EtudeError as error:
+        if error.code != "run_not_found":
+            raise
+        raise LauncherError(str(error), fix="a changed config needs a new --experiment") from error
+    parent = found.record
+    listing = RunListing.read(open_source(source), run=parent.id.rsplit("/", 1)[-1])
+    request = continue_from(
+        parent,
+        until,
+        source=listing,
+        ordinal=ordinal,
+        config=None if config is None else continued_config(parent, config),
+    )
+    children = launcher.launch(request, parent.launch.pool, rent=parent.launch.rent)
+    show_runs(launcher.standing(runs=children), origin=configured_origin())
 
 
 @publish_app.command("checkpoint")
@@ -1077,49 +941,12 @@ app.command()(kind(Kind.wait)(checkpoints))
 app.command()(kind(Kind.wait)(sync))
 
 
-_EXPERIMENT_COMMANDS = ("check", "launch", "queue", "run", "smoke", "train", "eval")
-
-# Commands that stay here when a controller is selected. Some submit through
-# the controller themselves.
-_HERE = (
-    *_EXPERIMENT_COMMANDS,
-    "guide",
-    "server",
-    "source",
-    "fetch",
-    "ladder",
-    "entrant",
-    "publish",
-    "worker",
-    "logs",
-    "report",
-    "status",
-    "checkpoints",
-    "sync",
-    "convert-eval",
-    "delete-eval-files",
-)
+_EXPERIMENT_COMMANDS = ("check", "launch", "run", "smoke", "train", "eval")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     try:
-        if (
-            argv
-            and argv[0] not in _HERE
-            and argv[:2] not in (["push", "experiment"], ["machine", "join"])
-            and not {"--help", "-h"} & set(argv)
-        ):
-            # Entry points import only the command being run (AGENTS.md).
-            from etude.launch import remote_controller
-
-            if argv == ["--controller-request"]:
-                return remote_controller.receive(launch_cli.default)
-            local = argv[:2] in (["controller", "set"], ["controller", "unset"])
-            if not local and (address := remote_controller.selected()):
-                if argv == ["controller"]:
-                    print(f"controller: {address}", flush=True)
-                return remote_controller.forward(address, argv)
         result = app(args=argv, prog_name="etude", standalone_mode=False)
         return result if isinstance(result, int) else 0
     except typer.Exit as error:

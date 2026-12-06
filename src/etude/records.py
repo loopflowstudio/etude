@@ -156,10 +156,10 @@ class RunSubmission(Record):
     cancel_requested_at: datetime | None = None
     version: int = 1
     autorun: bool = False
-    queued: bool = False
     resume_after: int = 0
     params: dict[str, Param] = Field(default_factory=dict)
     source: SourcePosition | None = None
+    archive: Content | None = Field(default=None, exclude_if=lambda archive: archive is None)
     smoke: Smoke = Smoke()
 
 
@@ -230,6 +230,11 @@ class RunRecord(Record):
         submitted = {key: data.pop(key) for key in RunSubmission.model_fields if key in data}
         if submitted.get("spec") is not None:
             data["submission"] = submitted
+        elif isinstance(submission := data.get("submission"), dict) and "queued" in submission:
+            # Previously serialized submissions included the old placement flag.
+            data["submission"] = {
+                key: value for key, value in submission.items() if key != "queued"
+            }
         return data
 
     @model_validator(mode="after")

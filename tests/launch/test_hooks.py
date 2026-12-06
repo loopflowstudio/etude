@@ -7,11 +7,12 @@ from pathlib import Path
 
 import pytest
 
+from etude.launch import client
 from etude.launch.schemas import Finished, Packet, Work
 from etude.launch.worker.attempts import _attempt
 from etude.spec import Job, job_id
 from tests.launch.counting import job_text
-from tests.launch.test_worker_attempts import local
+from tests.served import served
 
 
 @pytest.mark.parametrize(
@@ -25,6 +26,7 @@ from tests.launch.test_worker_attempts import local
 )
 def test_phases_keep_original_failure_and_never_replay_user_errors(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     setup: str | None,
     command: str,
     cleanup: str,
@@ -32,12 +34,14 @@ def test_phases_keep_original_failure_and_never_replay_user_errors(
     code: int,
     trained: bool,
 ) -> None:
-    scheduler = local(tmp_path)
-    (run,) = scheduler.launch(Job(setup=setup, command=command, cleanup=cleanup, max_hours=0.01))
-    status = scheduler.wait(run, every=0.05, timeout=10)[0]
-    text = job_text(scheduler.logs(refresh=True, run=run))
+    with served(tmp_path, monkeypatch) as app:
+        (run,) = client.launch(
+            Job(experiment="hooks", setup=setup, command=command, cleanup=cleanup, max_hours=0.01)
+        )
+        (status,) = client.wait(run, every=0.05, timeout=10)
+        text = job_text(client.logs(run=run))
+        attempts = app.scheduler.attempts(run)
     assert status.outcome == outcome
-    attempts = scheduler.attempts(run)
     assert len(attempts) == 1 and attempts[0].exit_code == code
     assert ("trained\n" in text) == trained
     assert "phase cleanup: started" in text
@@ -45,42 +49,52 @@ def test_phases_keep_original_failure_and_never_replay_user_errors(
         assert text.index("phase setup:") < text.index("phase cleanup:")
 
 
-def test_cancellation_runs_cleanup_without_restarting_setup(tmp_path: Path) -> None:
-    scheduler = local(tmp_path)
+def test_cancellation_runs_cleanup_without_restarting_setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     ready = tmp_path / "ready"
-    (run,) = scheduler.launch(
-        Job(
-            setup="echo prepared",
-            command=f'touch "{ready}"; sleep 30',
-            cleanup='echo cleaned > "$ETUDE_OUTPUT_DIR/cleanup.txt"',
-            max_hours=0.01,
+    with served(tmp_path, monkeypatch) as app:
+        (run,) = client.launch(
+            Job(
+                experiment="hooks",
+                setup="echo prepared",
+                command=f'touch "{ready}"; sleep 30',
+                cleanup='echo cleaned > "$ETUDE_OUTPUT_DIR/cleanup.txt"',
+                max_hours=0.01,
+            )
         )
-    )
-    for _ in range(200):
-        if ready.exists():
-            break
-        time.sleep(0.02)
-    assert ready.exists()
-    scheduler.cancel(run)
-    status = scheduler.wait(run, every=0.05, timeout=10)[0]
+        for _ in range(200):
+            if ready.exists():
+                break
+            time.sleep(0.02)
+        assert ready.exists()
+        client.cancel(run)
+        (status,) = client.wait(run, every=0.05, timeout=10)
+        (attempt,) = app.scheduler.attempts(run)
+        text = job_text(client.logs(run=run))
     assert status.outcome == "cancelled"
-    assert scheduler.fetch(run, "cleanup.txt", tmp_path / "out").read_text() == "cleaned\n"
-    assert job_text(scheduler.logs(refresh=True, run=run)).count("prepared\n") == 1
+    # Storage-less pools retain files on their joined host.
+    outputs = tmp_path / "machine/sessions" / attempt.session / "attempts" / attempt.id / "outputs"
+    assert (outputs / "cleanup.txt").read_text() == "cleaned\n"
+    assert text.count("prepared\n") == 1
 
 
-def test_cleanup_can_follow_job_limit_but_cannot_run_unbounded(tmp_path: Path) -> None:
-    scheduler = local(tmp_path)
-    (run,) = scheduler.launch(
-        Job(
-            command="sleep 30",
-            cleanup="echo cleanup-began; sleep 30; echo too-late",
-            cleanup_seconds=0.2,
-            max_hours=1 / 3600,
+def test_cleanup_can_follow_job_limit_but_cannot_run_unbounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with served(tmp_path, monkeypatch):
+        (run,) = client.launch(
+            Job(
+                experiment="hooks",
+                command="sleep 30",
+                cleanup="echo cleanup-began; sleep 30; echo too-late",
+                cleanup_seconds=0.2,
+                max_hours=1 / 3600,
+            )
         )
-    )
-    status = scheduler.wait(run, every=0.05, timeout=10)[0]
+        (status,) = client.wait(run, every=0.05, timeout=10)
+        text = job_text(client.logs(run=run))
     assert status.outcome == "out_of_time"
-    text = job_text(scheduler.logs(refresh=True, run=run))
     assert "cleanup-began\n" in text and "too-late" not in text
     assert "phase cleanup: deadline" in text
 

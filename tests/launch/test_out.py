@@ -15,19 +15,17 @@ from etude.carriage import put_back, restore_set
 from etude.errors import LauncherError
 from etude.jobs import continue_from
 from etude.launch.records import Storage as Place
-from etude.launch.schemas import Delivery, Inbox, Work
-from etude.launch.storage.bucket import BucketJournal
+from etude.launch.schemas import Outbox, Packet, StorageDelivery, Work
+from etude.launch.storage.bucket import BucketStorage
 from etude.launch.worker.courier import Courier
 from etude.out import MEMBERSHIP, OutFile, OutFiles
-from etude.records import Clock
+from etude.records import Clock, RunRecord, RunSubmission
 from etude.s3 import Bucket
 from etude.spec import Input, Job
-from etude.storage import DirectoryStorage
 from etude.storage_timeout import StorageUnavailable
 from etude.train.read import read
 from etude.transport import HTTPReply
 from tests.launch.test_runpod_machines import BucketObjects, Observed, Storage, machine
-from tests.launch.test_worker_attempts import local
 from tests.run.storage import MeasuredStorage
 from tests.train.tracking import open_run
 
@@ -87,7 +85,7 @@ def test_courier_hashes_mutable_out_and_restores_every_file_once(
     sent = [key for method, key in storage.asked if method in ("PUT", "POST") and "/out/" in key]
     assert sent.count("etude/run1/out/state") == 2
     assert sent.count("etude/run1/out/weights/model.json") == 1
-    journal = BucketJournal(
+    journal = BucketStorage(
         Place(name="east", bucket="b", prefix="etude", provider="s3", region="us-east-1"),
         Bucket("b", "us-east-1", Keys(access_key="AKIA", secret_key="secret"), storage),
     )
@@ -139,9 +137,6 @@ def test_courier_hashes_mutable_out_and_restores_every_file_once(
         for method, key in storage.asked[before:]
         if method in ("PUT", "POST") and "/run1/out/" in key
     ]
-    # Relaying from storage to an owned host carries the same complete directory.
-    held = journal.held("run1")
-    assert held["out/state"] == b"save two" and held["out/weights/model.json"] == b"weights"
     # A replaced machine's last flush after the listing is a newer whole file.
     storage.objects["etude/run1/out/state"] = b"save three, flushed on teardown"
     late, _, late_root = machine(tmp_path / "late", storage)
@@ -185,7 +180,7 @@ def test_a_retry_on_the_same_machine_restores_out_only_when_its_folder_is_gone(
     ) as run:
         (run.out / "state").write_bytes(b"update 12")
     courier.carry_out()
-    journal = BucketJournal(
+    journal = BucketStorage(
         Place(name="east", bucket="b", prefix="etude", provider="s3", region="us-east-1"),
         Bucket("b", "us-east-1", Keys(access_key="AKIA", secret_key="secret"), storage),
     )
@@ -222,10 +217,7 @@ def test_deleted_files_stay_absent_after_restart_recovery_and_continuation(
     storage = Writes()
     storage.grants = grants
     courier, _, root = machine(tmp_path / "first", storage)
-    scheduler = local(tmp_path / "client")
-    (parent,) = scheduler.queue(Job(command="train", max_hours=1), "local")
-    # The fixture's courier grant names run1; use its tracked run with this job.
-    record = scheduler.record(parent).model_copy(update={"id": "run1"})
+    record = RunRecord(id="run1", submission=RunSubmission(spec=Job(command="train", max_hours=1)))
     monkeypatch.setenv("ETUDE_OUT", str(root / "out"))
     monkeypatch.setenv("ETUDE_RUN", "run1")
     monkeypatch.setenv("ETUDE_ATTEMPT", "a1")
@@ -246,21 +238,14 @@ def test_deleted_files_stay_absent_after_restart_recovery_and_continuation(
     # Restart with no in-memory sent cache, after the recipe's ordinary unlink.
     bucket = Bucket("b", "us-east-1", Keys(access_key="AKIA", secret_key="secret"), storage)
     until = datetime.now(UTC) + timedelta(hours=1)
-    courier = Courier(
-        courier._home,
-        bucket.grant("etude/sessions/r/out/", until, "r"),
-        "unused",
-        storage,
-        {"run1": bucket.grant("etude/run1/", until, "run1")},
-        courier._home / "worker.log",
-    )
+    courier = Courier(courier._home, {"run1": bucket.grant("etude/run1/", until, "run1")}, storage)
     courier.carry_out()
     courier.carry_out()
     member = "etude/run1/" + MEMBERSHIP
     assert OutFiles.model_validate_json(storage.objects[member]).files == ()
     assert storage.objects["etude/run1/out/final.pt"] == b"immutable weights"
     assert storage.writes[member] == 2
-    journal = BucketJournal(
+    journal = BucketStorage(
         Place(name="east", bucket="b", prefix="etude", provider="s3", region="us-east-1"), bucket
     )
     work = Work(
@@ -287,20 +272,6 @@ def test_deleted_files_stay_absent_after_restart_recovery_and_continuation(
     reads = [key.partition("?")[0] for method, key in storage.asked[before:] if method == "GET"]
     assert reads == [member, "etude/run1/checkpoints/updates-2.json", "etude/run1/run.json"]
     assert list((restored / "out").iterdir()) == []
-    before = len(storage.asked)
-    held = journal.held("run1")
-    reads = [key.partition("?")[0] for method, key in storage.asked[before:] if method == "GET"]
-    assert len(reads) == 4  # one publication, the checkpoint record, declaration and membership
-    relayed = tmp_path / "relay/run1"
-    (relayed / "out").mkdir(parents=True)
-    (relayed / "out/stale").write_bytes(b"old host state")
-    put_back(relayed, held)
-    assert not (relayed / "out/stale").exists()
-    source = MeasuredStorage(DirectoryStorage(relayed.parent))
-    with pytest.raises(LauncherError, match="latest checkpoint's out file was removed"):
-        continue_from(record, "updates=4", source=source)
-    assert source.listings == 1
-    assert not any("/out/" in key for key in source.got)
     source = MeasuredStorage(BucketObjects(storage, "b"))
     with pytest.raises(LauncherError, match="latest checkpoint's out file was removed"):
         continue_from(record, "updates=4", source=source)
@@ -311,8 +282,6 @@ def test_deleted_files_stay_absent_after_restart_recovery_and_continuation(
     assert [given.key for given in child.job.inputs] == ["out/final.pt"]
     assert member not in source.got and source.listings == 1
     assert not any("/out/" in key for key in source.got)
-    # Explicit checkpoint selection still retrieves the immutable object.
-    assert journal.held("run1", "out/final.pt")["out/final.pt"] == b"immutable weights"
     # Recreating the same mutable bytes is visible again; a fresh host does not
     # mistake its retained storage object for membership.
     (root / "out/state").write_bytes(b"saved")
@@ -371,10 +340,11 @@ def test_continuation_initial_state_is_stored_before_its_first_claim(
     )
     bucket = Bucket("b", "us-east-1", Keys(access_key="AKIA", secret_key="secret"), storage)
     until = datetime.now(UTC) + timedelta(hours=1)
-    courier._inbox_url = bucket.get_url("inbox", until)
     access = bucket.grant("etude/run1/", until, "run1")
-    storage.objects["inbox"] = (
-        Inbox(work=(Delivery(work=work, access=access),)).model_dump_json().encode()
+    outbox = Outbox(
+        packet=Packet(session=courier._home.name, deadline=None, work=()),
+        work=(work,),
+        storage=StorageDelivery(runs={work.run: access}),
     )
     (courier._home / "work").mkdir()
     initialize = courier.initialize_out
@@ -389,11 +359,11 @@ def test_continuation_initial_state_is_stored_before_its_first_claim(
 
     monkeypatch.setattr(courier, "initialize_out", initialize_out)
     with pytest.raises(StorageUnavailable, match="reply lost"):
-        courier.bring_in()
+        courier.apply(outbox)
     executable = courier._home / "work/a1.json"
     assert not executable.exists()
-    # The unchanged inbox must be applied again after a failed delivery pass.
-    courier.bring_in()
+    # The unchanged outbox must be applied again after a failed delivery pass.
+    courier.apply(outbox)
     assert Work.model_validate_json(executable.read_bytes()) == work
     assert not (attempt / "claim").exists()
     assert storage.objects["etude/run1/out/state"] == body
@@ -432,11 +402,26 @@ def test_failed_membership_delivery_keeps_the_previous_membership_until_replayed
     )
     # Recovery still uses current bytes and publication lengths. A machine lost
     # between data and membership delivery can restore the newer save.
-    journal = BucketJournal(
+    journal = BucketStorage(
         Place(name="east", bucket="b", prefix="etude", provider="s3", region="us-east-1"),
         Bucket("b", "us-east-1", Keys(access_key="AKIA", secret_key="secret"), storage),
     )
-    assert journal.held("run1")["out/old"] == (b"new" if same_key else b"old")
+    work = Work(
+        attempt="a2",
+        command="true",
+        limit_seconds=30,
+        limit_kind="out_of_time",
+        seed=None,
+        until=None,
+        config=None,
+        repo=None,
+        commit=None,
+        run="run1",
+        resumes=True,
+    )
+    fresh, _, restored = machine(tmp_path / "fresh", storage)
+    fresh.restore(journal._restore([work], datetime.now(UTC) + timedelta(hours=1)), [work])
+    assert (restored / "out/old").read_bytes() == (b"new" if same_key else b"old")
     monkeypatch.setattr(folder, "write_bytes", write)
     courier._track("run1", done=False)
     assert OutFiles.model_validate_json(storage.objects["etude/run1/out.json"]).files == (

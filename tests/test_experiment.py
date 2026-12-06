@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import time
+from collections.abc import Iterator
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -23,12 +24,12 @@ from etude.eval.match import environment
 from etude.eval.query import statsdb
 from etude.eval.records import Benchmark, CheckpointSlot, Code, Seating, checkpoint_player
 from etude.eval.tournament import evaluating, scores
-from etude.experiment import observe, state_of
+from etude.experiment import observe
+from etude.experiment_state import state_of
 from etude.jobs import EvalJob, ExperimentState, OutMembers, _hold, evaluation_group
-from etude.launch.records import Standing, Status
+from etude.launch.records import Phase, Pool, Standing, Status
 from etude.launch.target import ConfiguredTarget
 from etude.out import MEMBERSHIP, OutFile, OutFiles
-from etude.push import ExperimentCapture
 from etude.reconciler.advance import advance
 from etude.reconciler.experiment import ExperimentFile, read_experiment, require_jobs
 from etude.reconciler.local import _place_inputs
@@ -55,7 +56,9 @@ from tests.eval.games import (
     play_no_rows,
 )
 from tests.experiments import authored
+from tests.launch.fake import Bench, bench
 from tests.run.storage import MeasuredStorage
+from tests.served import operating, served
 from tests.train.tracking import open_run
 
 WORLD = environment("duel", config={"world": "w6"})
@@ -233,7 +236,9 @@ def design(tmp_path: Path) -> ExperimentFile:
             tournament=arena(ArenaConfig(seatings=(anchors, *pairs))),
             play=play,
             checkpoints=rated,
+            repo=None,
             max_hours=0.1,
+            max_usd=Decimal(1),
         )
 
     return ExperimentFile(name="ppo", eval=eval_)
@@ -449,65 +454,35 @@ def test_an_experiment_file_defines_eval(tmp_path: Path) -> None:
         require_jobs(read)
 
 
-class _Launcher:
-    """The launcher's two calls a pass makes, recorded instead of renting anything."""
+@pytest.fixture
+def backend(monkeypatch: pytest.MonkeyPatch) -> Iterator[Bench]:
+    b = bench()
+    b.service.seconds = 1
+    b.scheduler.add_pool(Pool(name="occupied"))
+    b.scheduler.set_default(rent="l4")
+    with operating(b.url, monkeypatch):
+        yield b
 
-    def __init__(self) -> None:
-        self.launched: list[RunRequest] = []
-        self.outcome: Outcome | None = None
-        self.queued = False
 
-    def launch(
-        self,
-        runs: list[RunRequest],
-        pool: str | None = None,
-        *,
-        rent: str | None = None,
-        declaration: ExperimentCapture | None = None,
-    ) -> tuple[str, ...]:
-        self.launched.extend(runs)
-        return tuple(str(run.id) for run in runs)
-
-    def queue(
-        self,
-        runs: list[RunRequest],
-        pool: str | None = None,
-        *,
-        rent: str | None = None,
-        declaration: ExperimentCapture | None = None,
-    ) -> tuple[str, ...]:
-        self.queued = True
-        self.launched.extend(runs)
-        return tuple(str(run.id) for run in runs)
-
-    def standing(self, experiment: str, *, local: bool = False) -> tuple[Standing, ...]:
-        return tuple(
-            Standing(
-                record=RunRecord(
-                    id=str(run.id),
-                    experiment=experiment,
-                    job="eval",
-                    seed=run.seed,
-                    submission=RunSubmission(spec=run.job, pool="local"),
-                ),
-                status=self.status(str(run.id)),
-            )
-            for run in self.launched
-            if run.job.experiment == experiment
-        )
-
-    def status(self, run: str) -> Status:
-        done = self.outcome is not None
-        return Status(
-            run=run, phase="done" if done else "queued" if self.queued else "running", reason=None,
-            outcome=self.outcome, cause=None, until=None, clocks={}, usd=Decimal(0), attempts=1,
-            rental_ended=None,
-        )  # fmt: skip
+def _standing(
+    request: RunRequest, *, phase: Phase = "running", outcome: Outcome | None = None
+) -> Standing:
+    assert request.id is not None and request.job.experiment is not None
+    return Standing(
+        record=RunRecord(
+            id=request.id, experiment=request.job.experiment, job_name=request.job.name,
+            seed=request.seed, submission=RunSubmission(spec=request.job, pool="local"),
+        ),
+        status=Status(
+            run=request.id, phase=phase, reason=None, outcome=outcome, cause=None, until=None,
+            clocks={}, usd=Decimal(0), attempts=1, rental_ended=None,
+        ),
+    )  # fmt: skip
 
 
 @pytest.mark.parametrize("phase", ["running", "queued", "failed"])
 def test_saved_stop_keeps_the_launchers_continuation_state(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str
+    tmp_path: Path, phase: Literal["running", "queued", "failed"]
 ) -> None:
     bucket = DirectoryStorage(tmp_path / "bucket")
     training = trainer(bucket, tmp_path)
@@ -515,127 +490,136 @@ def test_saved_stop_keeps_the_launchers_continuation_state(
     (stopped,) = observe(bucket, "ppo").runs
     assert stopped.state == "stopped"
     assert stopped.status is None
-    launcher = _Launcher()
-    launcher.launched.append(
+    standing = _standing(
         RunRequest(
             id=f"ppo/{stopped.name}",
             job=Job(name=stopped.launch, experiment="ppo", command="true"),
-        )
+        ),
+        phase="done" if phase == "failed" else phase,
+        outcome="failed" if phase == "failed" else None,
     )
-    launcher.queued = phase == "queued"
-    launcher.outcome = "failed" if phase == "failed" else None
-    monkeypatch.setattr(client, "standing", launcher.standing)
-    (continued,) = observe(bucket, "ppo").runs
+    (continued,) = observe(bucket, "ppo", retained=(standing,)).runs
     assert continued.state == phase
-    assert continued.status == launcher.status(f"ppo/{stopped.name}")
+    assert continued.status == standing.status
     assert continued.last_write == stopped.last_write
 
 
 def test_a_launched_pass_ships_its_checkpoints_and_is_not_launched_twice(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, backend: Bench, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    launcher = _Launcher()
-    monkeypatch.setattr(client, "launch", launcher.launch)
-    monkeypatch.setattr(client, "standing", launcher.standing)
     bucket = DirectoryStorage(tmp_path / "bucket")
     eval_ = design(tmp_path)
     local = tmp_path / "evaluator"
-    training = trainer(bucket, tmp_path)
-    save(training, bucket, tmp_path, range(1, 5))
+    with trainer(bucket, tmp_path) as training:
+        save(training, bucket, tmp_path, range(1, 5))
 
-    (first,) = advance(
-        eval_, source=bucket, target=ConfiguredTarget(rent="cpu8"), directory=local
-    ).tournaments
-    (run,) = launcher.launched
-    assert first.launched == run.id and first.new == 3 * len(DEALS)
-    # Checkpoints 2 and 4 reach the machine as files of the training run, by digest.
-    assert sorted(i.key for i in run.job.inputs) == [
-        "checkpoints/updates-200.pt", "checkpoints/updates-400.pt"
-    ]  # fmt: skip
-    assert {i.run for i in run.job.inputs} == {"ppo/ppo-1"}
+        (first,) = advance(
+            eval_, source=bucket, target=ConfiguredTarget(rent="l4"), directory=local
+        ).tournaments
+        (run,) = backend.scheduler.runs()
+        assert first.launched == run.id and first.new == 3 * len(DEALS)
+        # Checkpoints 2 and 4 reach the machine as files of the training run, by digest.
+        assert sorted(i.key for i in run.launch.spec.inputs) == [
+            "checkpoints/updates-200.pt", "checkpoints/updates-400.pt"
+        ]  # fmt: skip
+        assert {i.run for i in run.launch.spec.inputs} == {"ppo/ppo-1"}
 
-    # While it runs, a pass neither launches it again nor its matches.
-    (again,) = advance(
-        eval_, source=bucket, target=ConfiguredTarget(rent="cpu8"), directory=local
-    ).tournaments
-    assert (again.new, again.running, again.launched) == (0, 3 * len(DEALS), None)
-    assert len(launcher.launched) == 1
+        backend.scheduler.tick()
+        backend.run(0.5)
+        (attempt,) = backend.scheduler.attempts(run.id)
+        assert client.status(run.id).phase == "running"
 
-    # The machine: inputs in their folder, the eval run delivered to the bucket.
-    inputs = tmp_path / "machine" / "inputs"
-    inputs.mkdir(parents=True)
-    trained = tmp_path / "bucket"
-    for given in run.job.inputs:
-        (source,) = trained.glob(f"**/ppo-1/{given.key}")
-        shutil.copy(source, inputs / given.name)
-    monkeypatch.setenv("ETUDE_INPUTS_DIR", str(inputs))
-    monkeypatch.setenv("ETUDE_RUN", str(run.id))
-    monkeypatch.setenv("ETUDE_TRACK_DIR", str(tmp_path / "machine" / "track"))
-    spec = evaluation_group(run.job)
-    _hold(spec)
-    shutil.copytree(tmp_path / "machine" / "track", tmp_path / "bucket" / "delivered")
-    db = statsdb("ppo", bucket)
-    uris = {urlparse(u).path for (u,) in db.sql("select uri from players where uri is not null")
-            .fetchall()}  # fmt: skip
-    assert any(u.startswith(str(inputs)) for u in uris)
+        # While it runs, a pass neither launches it again nor its matches.
+        (again,) = advance(
+            eval_, source=bucket, target=ConfiguredTarget(rent="l4"), directory=local
+        ).tournaments
+        assert (again.new, again.running, again.launched) == (0, 3 * len(DEALS), None)
+        assert len(client.standing("ppo")) == 1
 
-    launcher.outcome = "succeeded"
-    (done,) = advance(
-        eval_, source=bucket, target=ConfiguredTarget(rent="cpu8"), directory=local
-    ).tournaments
-    assert (done.new, done.launched) == (0, None)
+        # The machine: inputs in their folder, the eval run delivered to the bucket.
+        inputs = tmp_path / "machine" / "inputs"
+        inputs.mkdir(parents=True)
+        trained = tmp_path / "bucket"
+        for given in run.launch.spec.inputs:
+            (source,) = trained.glob(f"**/ppo-1/{given.key}")
+            shutil.copy(source, inputs / given.name)
+        track = tmp_path / "machine" / "track"
+        with monkeypatch.context() as worker:
+            worker.setenv("ETUDE_INPUTS_DIR", str(inputs))
+            worker.setenv("ETUDE_RUN_ADDRESS", run.id)
+            worker.setenv("ETUDE_RUN", run.id.rsplit("/", 1)[-1])
+            assert run.uid is not None
+            worker.setenv("ETUDE_RUN_UID", run.uid)
+            worker.setenv("ETUDE_ATTEMPT", attempt.id)
+            worker.setenv("ETUDE_OUT", str(track / run.id / "out"))
+            worker.setenv("ETUDE_TRACK_DIR", str(track))
+            worker.delenv("ETUDE_SERVER_KEY")
+            worker.delenv("ETUDE_SERVER_URL")
+            _hold(evaluation_group(run.launch.spec))
+        shutil.copytree(tmp_path / "machine" / "track", tmp_path / "bucket" / "delivered")
+        with statsdb("ppo", bucket) as db:
+            uris = {urlparse(u).path for (u,) in db.sql("select uri from players where uri is not null")
+                    .fetchall()}  # fmt: skip
+        assert any(u.startswith(str(inputs)) for u in uris)
 
-    # A failed launched pass stops the next one instead of spending again.
-    save(training, bucket, tmp_path, range(5, 7))
-    advance(eval_, source=bucket, target=ConfiguredTarget(rent="cpu8"), directory=local)
-    launcher.outcome = "failed"
-    with pytest.raises(EtudeError, match="launched_pass_failed"):
-        advance(
-            eval_, source=bucket, target=ConfiguredTarget(rent="cpu8"), directory=local
-        ).require_eval_delivery()
+        backend.run(2)
+        (done,) = advance(
+            eval_, source=bucket, target=ConfiguredTarget(rent="l4"), directory=local
+        ).tournaments
+        assert (done.new, done.launched) == (0, None)
+
+        # A failed launched pass stops the next one instead of spending again.
+        save(training, bucket, tmp_path, range(5, 7))
+        advance(eval_, source=bucket, target=ConfiguredTarget(rent="l4"), directory=local)
+        backend.service.outcome = lambda work: "failed"
+        backend.scheduler.tick()
+        backend.run(2)
+        with pytest.raises(EtudeError, match="launched_pass_failed"):
+            advance(
+                eval_, source=bucket, target=ConfiguredTarget(rent="l4"), directory=local
+            ).require_eval_delivery()
 
 
 def test_a_failed_launched_pass_stops_only_a_pass_wanting_its_matches(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, backend: Bench
 ) -> None:
-    launcher = _Launcher()
-    monkeypatch.setattr(client, "launch", launcher.launch)
-    monkeypatch.setattr(client, "standing", launcher.standing)
     bucket = DirectoryStorage(tmp_path / "bucket")
     local = tmp_path / "evaluator"
     (local / "experiments").mkdir(parents=True)
-    launcher.outcome = "failed"
+    backend.service.outcome = lambda work: "failed"
     eval_ = design(tmp_path)
-    training = trainer(bucket, tmp_path)
-    save(training, bucket, tmp_path, range(1, 5))
+    with trainer(bucket, tmp_path) as training:
+        save(training, bucket, tmp_path, range(1, 5))
 
-    (first,) = advance(
-        eval_, source=bucket, target=ConfiguredTarget(rent="cpu8"), directory=local
-    ).tournaments
-    assert first.launched is not None
+        (first,) = advance(
+            eval_, source=bucket, target=ConfiguredTarget(rent="l4"), directory=local
+        ).tournaments
+        assert first.launched is not None
 
-    # Now that pass failed too, and what it was given is still wanted.
-    with pytest.raises(EtudeError, match="launched_pass_failed"):
-        advance(
-            eval_, source=bucket, target=ConfiguredTarget(rent="cpu8"), directory=local
-        ).require_eval_delivery()
-    (again,) = advance(
-        eval_,
-        source=bucket,
-        target=ConfiguredTarget(rent="cpu8"),
-        directory=local,
-        retry_failed=True,
-    ).tournaments
-    assert again.launched == f"{first.launched}-2"
-    assert [str(run.id) for run in launcher.launched] == [first.launched, again.launched]
+        backend.scheduler.tick()
+        backend.run(2)
+        # The failed pass still owns the matches it was given.
+        with pytest.raises(EtudeError, match="launched_pass_failed"):
+            advance(
+                eval_, source=bucket, target=ConfiguredTarget(rent="l4"), directory=local
+            ).require_eval_delivery()
+        (again,) = advance(
+            eval_,
+            source=bucket,
+            target=ConfiguredTarget(rent="l4"),
+            directory=local,
+            retry_failed=True,
+        ).tournaments
+        assert again.launched == f"{first.launched}-2"
+        assert [item.record.id for item in client.standing("ppo")] == [
+            first.launched,
+            again.launched,
+        ]
 
 
 def test_queued_passes_retain_every_job_while_capacity_is_unavailable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, backend: Bench
 ) -> None:
-    launcher = _Launcher()
-    monkeypatch.setattr(client, "queue", launcher.queue)
-    monkeypatch.setattr(client, "standing", launcher.standing)
     bucket = DirectoryStorage(tmp_path / "bucket")
     training = trainer(bucket, tmp_path)
     save(training, bucket, tmp_path, range(1, 3))
@@ -648,7 +632,7 @@ def test_queued_passes_retain_every_job_while_capacity_is_unavailable(
 
     def choose(state: ExperimentState) -> list[Job]:
         return [
-            EvalJob(tournament=benchmark, play=play, checkpoints=[cp], max_hours=0.1)
+            EvalJob(tournament=benchmark, play=play, checkpoints=[cp], repo=None, max_hours=0.1)
             for cp in state.run("ppo-1").checkpoints
         ]
 
@@ -659,19 +643,18 @@ def test_queued_passes_retain_every_job_while_capacity_is_unavailable(
         source=bucket,
         target=ConfiguredTarget(pool="occupied"),
         directory=local,
-        queued=True,
     ).tournaments
     assert len(first) == 2 and all(p.launched is not None for p in first)
-    assert all(launcher.status(str(run.id)).phase == "queued" for run in launcher.launched)
+    (allocation,) = client.standing("ppo")
+    assert allocation.status.phase == "queued"
     again = advance(
         experiment,
         source=bucket,
         target=ConfiguredTarget(pool="occupied"),
         directory=local,
-        queued=True,
     ).tournaments
     assert all((p.running, p.launched) == (len(DEALS), None) for p in again)
-    assert len(launcher.launched) == 1
+    assert len(client.standing("ppo")) == 1
     training.finish(timeout=30)
 
 
@@ -712,26 +695,29 @@ def test_a_checkpoint_carries_the_wall_time_its_record_stored(tmp_path: Path) ->
     run.finish(timeout=30)
 
 
-def test_a_run_the_launcher_lost_has_ended_at_its_last_stored_checkpoint(tmp_path: Path) -> None:
+def test_a_run_the_launcher_lost_has_ended_at_its_last_stored_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     bucket = DirectoryStorage(tmp_path / "bucket")
-    import etude.launch.client as client  # noqa: PLC0415 - as the passes above import it
 
-    client.launch(
-        RunRequest(id="ppo-1", job=Job(command="exit 3", max_hours=0.1, experiment="ppo")), "local"
-    )
-    record = client.default().record("ppo/ppo-1")
-    run = trainer(bucket, tmp_path, uid=record.uid)
-    save(run, bucket, tmp_path, range(1, 3))
-    # The writer never stored an end. Its files alone still describe an open run.
-    assert state_of(read_all(bucket), "ppo", retained=()).run("ppo-1").state == "running"
-    (closed,) = client.wait("ppo/ppo-1", timeout=60)
-    assert closed.outcome == "failed"
-    state = observe(bucket, "ppo")
-    assert state.run("ppo-1").state == "failed"
-    (line,) = state.lines
-    # So `Final` seats its last stored checkpoint instead of waiting for good.
-    assert line.ended and authored(line.checkpoints[-1].at) == {"updates": 200}
-    run.finish(timeout=30)
+    with served(tmp_path, monkeypatch) as live:
+        client.launch(
+            RunRequest(id="ppo-1", job=Job(command="exit 3", max_hours=0.1, experiment="ppo")),
+            "local",
+        )
+        record = live.scheduler._store.run("ppo/ppo-1")
+        run = trainer(bucket, tmp_path, uid=record.uid)
+        save(run, bucket, tmp_path, range(1, 3))
+        # The writer never stored an end. Its files alone still describe an open run.
+        assert state_of(read_all(bucket), "ppo", retained=()).run("ppo-1").state == "running"
+        (closed,) = client.wait("ppo/ppo-1", timeout=60)
+        assert closed.outcome == "failed"
+        state = observe(bucket, "ppo")
+        assert state.run("ppo-1").state == "failed"
+        (line,) = state.lines
+        # So `Final` seats its last stored checkpoint instead of waiting for good.
+        assert line.ended and authored(line.checkpoints[-1].at) == {"updates": 200}
+        run.finish(timeout=30)
 
 
 def test_a_checkpoint_serialized_before_wall_time_still_loads(tmp_path: Path) -> None:
@@ -798,7 +784,7 @@ def test_relative_seats_fill_in_as_their_jobs_save_and_the_report_says_what_is_m
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Imported here: the page is the report's, and only this test draws one.
-    from etude.page import build  # noqa: PLC0415
+    from etude.reconciler.report import build_report_page  # noqa: PLC0415
     from etude.report import Matches  # noqa: PLC0415
 
     monkeypatch.setenv("ETUDE_HOME", str(tmp_path / "home"))
@@ -833,7 +819,7 @@ def test_relative_seats_fill_in_as_their_jobs_save_and_the_report_says_what_is_m
     def drawn(seating: str) -> dict[float, float | Why | None]:
         """Large's points on the seating's curve: each one's score, or why it has none:
         whether a checkpoint may still appear, the job looked in and the updates looked at."""
-        page = build(bucket, file)
+        page = build_report_page(bucket, read_experiment(file))
         chosen = page.selections.index(Matches(seating=seating))
         return {
             p.at["updates"]: p.value
@@ -869,7 +855,7 @@ def test_relative_seats_fill_in_as_their_jobs_save_and_the_report_says_what_is_m
     # 200 also sits in 400's match, as its earlier partner; its point counts only the
     # match held for it: one condition, its seat's two games.
     assert [(p.matches, p.rows) for p in half_points] == [(1, 2), (1, 2)]
-    page = build(bucket, file)
+    page = build_report_page(bucket, read_experiment(file))
     (at_200,) = [
         p for p in page.points
         if p.selection == page.selections.index(Matches(seating="half-training"))
@@ -881,29 +867,29 @@ def test_relative_seats_fill_in_as_their_jobs_save_and_the_report_says_what_is_m
 
 
 def test_a_failed_eval_holds_only_its_matches_within_the_same_tournament(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, backend: Bench
 ) -> None:
-    launcher = _Launcher()
-    monkeypatch.setattr(client, "launch", launcher.launch)
-    monkeypatch.setattr(client, "standing", launcher.standing)
     bucket = DirectoryStorage(tmp_path / "bucket")
     experiment = design(tmp_path)
     training = trainer(bucket, tmp_path)
     try:
         save(training, bucket, tmp_path, range(1, 3))
         advance(experiment, source=bucket, target=ConfiguredTarget())
-        (first,) = launcher.launched
+        (first,) = backend.scheduler.runs()
         first_keys = {
-            match.key for match in evaluation_group(first.job).evaluations[0].matches or ()
+            match.key for match in evaluation_group(first.launch.spec).evaluations[0].matches or ()
         }
-        launcher.outcome = "failed"
+        backend.service.outcome = lambda work: "failed"
+        backend.scheduler.tick()
+        backend.run(2)
         save(training, bucket, tmp_path, range(3, 5))
         with pytest.raises(EtudeError, match="launched_pass_failed"):
             advance(experiment, source=bucket, target=ConfiguredTarget()).require_eval_delivery()
-        assert len(launcher.launched) == 2
+        records = backend.scheduler.runs(done=True)
+        (following,) = [item for item in records if item.id != first.id]
         new_keys = {
             match.key
-            for match in evaluation_group(launcher.launched[1].job).evaluations[0].matches or ()
+            for match in evaluation_group(following.launch.spec).evaluations[0].matches or ()
         }
         assert new_keys and new_keys.isdisjoint(first_keys)
         assert len(new_keys) == 2 * len(DEALS)
@@ -914,7 +900,9 @@ def test_a_failed_eval_holds_only_its_matches_within_the_same_tournament(
 @pytest.mark.parametrize("phase", ["absent", "running", "queued", "failed", "succeeded"])
 @pytest.mark.parametrize("outcome", ["stopped", "finished", "failed"])
 def test_saved_eval_outcomes_keep_the_launchers_continuation_state(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str, outcome: str
+    tmp_path: Path,
+    phase: Literal["absent", "running", "queued", "failed", "succeeded"],
+    outcome: str,
 ) -> None:
     bucket = DirectoryStorage(tmp_path / "bucket")
     tournament = Benchmark(name="ladder", environment=WORLD)
@@ -934,25 +922,26 @@ def test_saved_eval_outcomes_keep_the_launchers_continuation_state(
             raise Stopped()
         if outcome == "failed":
             raise ValueError("evaluation failed")
-    launcher = _Launcher()
-    if phase != "absent":
-        launcher.launched.append(
-            RunRequest(
-                id="ppo/ladder",
-                job=EvalJob(tournament=tournament, play=play, repo=None, max_hours=1).lower(
-                    ExperimentState(experiment="ppo")
+    standing = (
+        ()
+        if phase == "absent"
+        else (
+            _standing(
+                RunRequest(
+                    id="ppo/ladder",
+                    job=EvalJob(tournament=tournament, play=play, repo=None, max_hours=1).lower(
+                        ExperimentState(experiment="ppo")
+                    ),
                 ),
-            )
+                phase=phase if phase in {"running", "queued"} else "done",
+                outcome=phase if phase in {"failed", "succeeded"} else None,
+            ),
         )
-    launcher.queued = phase == "queued"
-    launcher.outcome = (
-        "failed" if phase == "failed" else "succeeded" if phase == "succeeded" else None
     )
-    monkeypatch.setattr(client, "standing", launcher.standing)
-    (run,) = observe(bucket, "ppo").eval_runs
+    (run,) = observe(bucket, "ppo", retained=standing).eval_runs
     assert run.name == "ladder"
     assert run.last_write is not None
-    assert run.status == (None if phase == "absent" else launcher.status("ppo/ladder"))
+    assert run.status == (standing[0].status if standing else None)
     assert run.state == (
         phase if outcome == "stopped" and phase not in {"absent", "succeeded"} else outcome
     )
@@ -960,44 +949,52 @@ def test_saved_eval_outcomes_keep_the_launchers_continuation_state(
 
 @pytest.mark.parametrize("retained", [False, True], ids=["absent", "done"])
 def test_stopped_eval_undelivered_matches_are_new_on_the_next_pass(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retained: bool
+    tmp_path: Path, backend: Bench, monkeypatch: pytest.MonkeyPatch, retained: bool
 ) -> None:
-    launcher = _Launcher()
-    monkeypatch.setattr(client, "launch", launcher.launch)
-    monkeypatch.setattr(client, "queue", launcher.queue)
-    monkeypatch.setattr(client, "standing", launcher.standing)
     bucket = DirectoryStorage(tmp_path / "bucket")
     experiment = design(tmp_path)
     training = trainer(bucket, tmp_path)
     try:
         save(training, bucket, tmp_path, range(1, 3))
         advance(experiment, source=bucket, target=ConfiguredTarget())
-        (first,) = launcher.launched
-        spec = evaluation_group(first.job).evaluations[0]
+        (first,) = backend.scheduler.runs()
+        spec = evaluation_group(first.launch.spec).evaluations[0]
+        backend.scheduler.tick()
+        (attempt,) = backend.scheduler.attempts(first.id)
+        local = tmp_path / "eval"
         with (
+            monkeypatch.context() as worker,
             pytest.raises(Stopped),
-            evaluating(
+        ):
+            assert first.uid is not None
+            worker.setenv("ETUDE_RUN", first.id.removeprefix("ppo/"))
+            worker.setenv("ETUDE_RUN_UID", first.uid)
+            worker.setenv("ETUDE_ATTEMPT", attempt.id)
+            worker.setenv("ETUDE_OUT", str(local / first.id / "out"))
+            with evaluating(
                 spec.definition,
                 experiment="ppo",
                 run=str(first.id).removeprefix("ppo/"),
-                directory=tmp_path / "eval",
+                directory=local,
                 storages=[bucket],
-            ),
-        ):
-            raise Stopped()
-        if retained:
-            launcher.outcome = "succeeded"
-        else:
-            launcher.launched.clear()
-        (stopped,) = observe(bucket, "ppo").eval_runs
+            ):
+                raise Stopped()
+        backend.run(2)
+        standings = None if retained else ()
+        (stopped,) = observe(bucket, "ppo", retained=standings).eval_runs
         assert stopped.state == "stopped"
         (decision,) = advance(
-            experiment, source=bucket, target=ConfiguredTarget(), queued=True
+            experiment, source=bucket, target=ConfiguredTarget(), retained=standings
         ).tournaments
         assert decision.new == len(spec.matches or ()) > 0
         assert decision.running == decision.failed == 0
         assert decision.launched != first.id
-        assert evaluation_group(launcher.launched[-1].job).evaluations[0].matches == spec.matches
+        assert (
+            evaluation_group(backend.scheduler._store.run(str(decision.launched)).launch.spec)
+            .evaluations[0]
+            .matches
+            == spec.matches
+        )
     finally:
         training.finish(timeout=30)
 
@@ -1006,8 +1003,7 @@ def test_stopped_eval_undelivered_matches_are_new_on_the_next_pass(
 @pytest.mark.parametrize("outcome", ["stopped", "finished", "failed"])
 def test_launcher_phase_preserves_compact_training_addresses_and_terminal_outcomes(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    phase: str,
+    phase: Literal["queued", "running", "failed", "succeeded"],
     outcome: Literal["stopped", "finished", "failed"],
 ) -> None:
     bucket = DirectoryStorage(tmp_path / "bucket")
@@ -1020,24 +1016,20 @@ def test_launcher_phase_preserves_compact_training_addresses_and_terminal_outcom
         storages=[bucket],
     )
     training.finish(outcome, timeout=30)
-    launcher = _Launcher()
-    launcher.launched.append(
+    standing = _standing(
         RunRequest(
             id="ppo/base@0",
             seed=0,
             job=Job(name="base", experiment="ppo", command="true"),
-        )
+        ),
+        phase=phase if phase in {"queued", "running"} else "done",
+        outcome=phase if phase in {"failed", "succeeded"} else None,
     )
-    launcher.queued = phase == "queued"
-    launcher.outcome = (
-        "failed" if phase == "failed" else "succeeded" if phase == "succeeded" else None
-    )
-    monkeypatch.setattr(client, "standing", launcher.standing)
-    state = observe(bucket, "ppo")
+    state = observe(bucket, "ppo", retained=(standing,))
     (run,) = state.runs
     assert state.run("ppo/base@0") is state.run("ppo@0") is run
     assert run.name == "ppo@0"
-    assert run.status == launcher.status("ppo/base@0")
+    assert run.status == standing.status
     assert run.state == (phase if outcome == "stopped" and phase != "succeeded" else outcome)
 
 
@@ -1085,13 +1077,10 @@ def test_continuation_and_parent_keep_their_addresses_through_delivery(
             weights = writer.out / "weights.pt"
             weights.write_text(name)
             writer.checkpoint(weights, updates=updates)
-    launcher = _Launcher()
-    launcher.launched.append(RunRequest(id=parent, seed=0, job=job))
-    launcher.outcome = "succeeded"
-    (finished,) = launcher.standing("ppo")
-    launcher.launched = [RunRequest(id=child, seed=0, job=_continue_job(job, "base@0", 150))]
-    launcher.queued, launcher.outcome = True, None
-    (queued,) = launcher.standing("ppo")
+    finished = _standing(RunRequest(id=parent, seed=0, job=job), phase="done", outcome="succeeded")
+    queued = _standing(
+        RunRequest(id=child, seed=0, job=_continue_job(job, "base@0", 150)), phase="queued"
+    )
     files = read_all(source)
     for standing in ((queued, finished), (finished, queued)):
         state = state_of(files, "ppo", retained=standing)
@@ -1120,16 +1109,18 @@ def test_queued_chain_follows_a_compact_parent_and_keeps_a_same_seed_repeat_sepa
     source = DirectoryStorage(tmp_path)
     declaration = RunRecord(id="ppo@0", experiment="ppo", job_name="base", seed=0)
     source.put("ppo@0/run.json", declaration.model_dump_json().encode())
-    launcher = _Launcher()
-    launcher.queued = True
     job = Job(name="base", experiment="ppo", command="true")
-    launcher.launched = [
+    requests = [
         RunRequest(id="ppo/last", seed=0, job=_continue_job(job, "middle", 200)),
         RunRequest(id="ppo/middle", seed=0, job=_continue_job(job, "base@0", 150)),
         RunRequest(id="ppo/repeat", seed=0, job=job),
         RunRequest(id="ppo/base@0", seed=0, job=job),
     ]
-    state = state_of(read_all(source), "ppo", retained=launcher.standing("ppo"))
+    state = state_of(
+        read_all(source),
+        "ppo",
+        retained=tuple(_standing(request, phase="queued") for request in requests),
+    )
     assert state.run("middle").parent_address == "ppo@0"
     assert state.run("last").parent_address == "ppo/middle"
     assert state.run("middle").line == state.run("last").line == "ppo@0"
@@ -1170,12 +1161,11 @@ def test_only_one_unclaimed_training_root_can_supply_a_declared_alias(
             clocks=(Clock(name="steps", kind="step", meaning="training steps"),),
         )
         source.put(f"ppo/{name}/run.json", record.model_dump_json().encode())
-    launcher = _Launcher()
-    launcher.launched = [
+    submissions = [
         RunRequest(id=f"ppo/{name}", seed=0, job=Job(name="base", experiment="ppo", command="true"))
         for name in requests
     ]
-    files, retained = read_all(source), launcher.standing("ppo")
+    files, retained = read_all(source), tuple(_standing(request) for request in submissions)
     for standing in (retained, retained[::-1]):
         state = state_of(files, "ppo", retained=standing)
         assert {
@@ -1191,18 +1181,17 @@ def test_compact_and_qualified_address_claims_survive_the_same_local_name(tmp_pa
         compact + "/run.json",
         RunRecord(id=compact, experiment="ppo", job_name="ppo", seed=0).model_dump_json().encode(),
     )
-    launcher = _Launcher()
-    launcher.queued = True
-    launcher.launched = [
+    requests = [
         RunRequest(id=address, seed=0, job=Job(name="ppo", experiment="ppo", command="true"))
         for address in (compact, qualified)
     ]
-    launcher.launched.append(
-        RunRequest(
-            id="ppo/child", seed=0, job=_continue_job(launcher.launched[0].job, "ppo@0", 150)
-        )
+    requests.append(
+        RunRequest(id="ppo/child", seed=0, job=_continue_job(requests[0].job, "ppo@0", 150))
     )
-    files, retained = read_all(source), launcher.standing("ppo")
+    files, retained = (
+        read_all(source),
+        tuple(_standing(request, phase="queued") for request in requests),
+    )
     for standing in (retained, retained[::-1]):
         state = state_of(files, "ppo", retained=standing)
         assert {run.address for run in state.runs} == {compact, qualified, "ppo/child"}
@@ -1214,37 +1203,33 @@ def test_compact_and_qualified_address_claims_survive_the_same_local_name(tmp_pa
 
 @pytest.mark.parametrize("phase", ["queued", "running"])
 def test_unstored_summaries_use_local_names_and_accept_both_lookup_spellings(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str
+    tmp_path: Path, phase: Literal["queued", "running"]
 ) -> None:
-    launcher = _Launcher()
-    launcher.launched.extend(
-        [
-            RunRequest(
-                id="ppo/base@0",
-                seed=0,
-                job=Job(name="base", experiment="ppo", command="true"),
-            ),
-            RunRequest(
-                id="ppo/ladder-123",
-                job=EvalJob(
-                    tournament=Benchmark(name="ladder", environment=WORLD),
-                    play=play,
-                    repo=None,
-                    max_hours=1,
-                ).lower(ExperimentState(experiment="ppo")),
-            ),
-        ]
-    )
-    launcher.queued = phase == "queued"
-    monkeypatch.setattr(client, "standing", launcher.standing)
-    state = observe(DirectoryStorage(tmp_path / "bucket"), "ppo")
+    requests = [
+        RunRequest(
+            id="ppo/base@0",
+            seed=0,
+            job=Job(name="base", experiment="ppo", command="true"),
+        ),
+        RunRequest(
+            id="ppo/ladder-123",
+            job=EvalJob(
+                tournament=Benchmark(name="ladder", environment=WORLD),
+                play=play,
+                repo=None,
+                max_hours=1,
+            ).lower(ExperimentState(experiment="ppo")),
+        ),
+    ]
+    retained = tuple(_standing(request, phase=phase) for request in requests)
+    state = observe(DirectoryStorage(tmp_path / "bucket"), "ppo", retained=retained)
     run = state.run("ppo/base@0")
     assert state.run("base@0") == run
     assert (run.name, run.line, run.state) == ("base@0", "base@0", phase)
     (evaluation,) = state.eval_runs
     assert (evaluation.name, evaluation.state) == ("ladder-123", phase)
     for summary, address in ((run, "ppo/base@0"), (evaluation, "ppo/ladder-123")):
-        assert summary.status == launcher.status(address)
+        assert summary.status and summary.status.run == address
         assert summary.last_write is None
 
 
@@ -1296,13 +1281,13 @@ def test_storage_with_opaque_versions_reports_an_unknown_write_time(tmp_path: Pa
     assert run.state == "running" and run.last_write is None
 
 
-def test_successful_training_launch_without_run_files_is_finished(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    launcher = _Launcher()
-    launcher.launched.append(
-        RunRequest(id="lab/command", job=Job(name="command", experiment="lab", command="true"))
+def test_successful_training_launch_without_run_files_is_finished(tmp_path: Path) -> None:
+    standing = _standing(
+        RunRequest(id="lab/command", job=Job(name="command", experiment="lab", command="true")),
+        phase="done",
+        outcome="succeeded",
     )
-    launcher.outcome = "succeeded"
-    monkeypatch.setattr(client, "standing", launcher.standing)
-    assert observe(DirectoryStorage(tmp_path), "lab").run("command").state == "finished"
+    assert (
+        observe(DirectoryStorage(tmp_path), "lab", retained=(standing,)).run("command").state
+        == "finished"
+    )

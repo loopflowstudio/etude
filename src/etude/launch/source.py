@@ -11,8 +11,9 @@ import os
 import re
 import subprocess
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -20,8 +21,9 @@ from uuid import uuid4
 from etude.errors import LauncherError
 from etude.home import home
 from etude.identity import run_address
-from etude.records import RunRecord
-from etude.spec import RunRequest, SourcePosition
+from etude.launch.records import Target
+from etude.records import RunRecord, RunSubmission
+from etude.spec import RunRequest, SourcePosition, job_id
 
 _COMMIT = re.compile(r"^[A-Za-z0-9._-]+$")
 
@@ -226,9 +228,21 @@ def _publish(
     return source
 
 
+def _address(run: RunRequest) -> str:
+    return run_address(run.id or uuid4().hex[:12], run.job.experiment)
+
+
+def address_runs(runs: Sequence[RunRequest]) -> tuple[RunRequest, ...]:
+    """Assign each request its full address before quoting or claiming the batch."""
+    addressed = tuple(run.model_copy(update={"id": _address(run)}) for run in runs)
+    if len({run.id for run in addressed}) != len(addressed):
+        raise LauncherError("a launch cannot request the same run ID twice")
+    return addressed
+
+
 def freeze(run: RunRequest) -> RunRequest:
     """Freeze at the submitting client; a server receives this same identity."""
-    id = run_address(run.id or uuid4().hex[:12], run.job.experiment)
+    id = _address(run)
     if run.id is not None and (run.job.repo is None or run.source is not None):
         if run.job.repo is not None and (
             run.job.revision is None
@@ -253,6 +267,47 @@ def freeze(run: RunRequest) -> RunRequest:
     else:
         job = job.model_copy(update={"revision": job.revision or "HEAD"})
     return run.model_copy(update={"job": job, "source": source, "id": id})
+
+
+def submitted_run(run: RunRequest, target: Target, now: datetime) -> RunRecord:
+    """Assign a birth UID to a prepared new run without reading its source."""
+    assert run.id is not None
+    return RunRecord(
+        id=run.id,
+        uid=uuid4().hex,
+        experiment=run.job.experiment or "",
+        submission=RunSubmission(
+            source=run.source,
+            spec=run.job,
+            pool=target.pool,
+            rent=target.rent,
+            created_at=now,
+            autorun=True,
+            params=run.params,
+            smoke=run.smoke,
+        ),
+        job=job_id(run.job),
+        seed=run.seed,
+    )
+
+
+def resubmitted_run(prior: RunRecord, run: RunRequest, target: Target) -> RunRecord:
+    """Take up an existing run with a prepared request; its UID and history stay."""
+    return prior.model_copy(
+        update={
+            "submission": prior.launch.model_copy(
+                update={
+                    "spec": run.job,
+                    "source": run.source,
+                    "pool": target.pool,
+                    "rent": target.rent,
+                    "cancel_requested_at": None,
+                    "params": dict(run.params),
+                    "smoke": run.smoke,
+                }
+            )
+        }
+    )
 
 
 def line(source: SourcePosition | None, commit: str) -> str:

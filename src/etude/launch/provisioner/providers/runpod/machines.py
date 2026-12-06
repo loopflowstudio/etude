@@ -11,18 +11,26 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 from etude.deadline import limit_time
-from etude.errors import LauncherError
 from etude.launch.errors import ProviderUnavailable, Refused
 from etude.launch.provisioner.machines import (
     Allocation,
     Bill,
+    JoinIssuer,
     MachineRequest,
     Safeguards,
     check_creation,
 )
 from etude.launch.provisioner.providers.runpod.api import PodFact, PodIdentity, RunPodAPI
 from etude.launch.provisioner.providers.startup import Startup
-from etude.launch.records import GPU, Hardware, MachineTemplate, Offer, Provider, Session
+from etude.launch.records import (
+    GPU,
+    Hardware,
+    MachineTemplate,
+    Offer,
+    Provider,
+    RentalTerms,
+    Session,
+)
 from etude.launch.records import STOCK_IMAGE as DEFAULT_IMAGE
 from etude.s3 import Bucket
 
@@ -31,7 +39,7 @@ _LEDGER_LAG = timedelta(hours=6)
 
 class RunPodMachines:
     safeguards = Safeguards(machine_timer=True)
-    startup_seconds = 900
+    startup_seconds = RentalTerms.for_provider("runpod").startup_seconds
     owned = False
 
     def __init__(
@@ -41,10 +49,12 @@ class RunPodMachines:
         api: RunPodAPI,
         bucket: Bucket,
         prefix: str,
+        *,
+        issue_join: JoinIssuer,
     ) -> None:
         self._provider, self._template, self._api = provider, template, api
         self._bucket, self._prefix = bucket, prefix
-        self._startup = Startup(bucket, prefix, guardian="runpod.pod")
+        self._startup = Startup(bucket, prefix, issue_join=issue_join, guardian="runpod.pod")
 
     def offer(self) -> Offer:
         template = self._template
@@ -93,8 +103,6 @@ class RunPodMachines:
                 f" {template.data_center or 'any data center'}"
             )
         assert hardware is not None  # RunPod prices only hardware it names
-        if request.bootstrap is None:
-            raise LauncherError("a rented machine needs a storage bootstrap link")
         image = template.image or DEFAULT_IMAGE
         boot = self._startup.prepare(request, image)
         creation_deadline = request.rental_startup_deadline

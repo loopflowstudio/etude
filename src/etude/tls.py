@@ -9,6 +9,11 @@ import urllib.request
 from functools import cache
 from http.client import HTTPResponse
 from typing import IO, cast
+from urllib.parse import urlsplit
+
+
+def loopback(url: str) -> bool:
+    return urlsplit(url).hostname in ("localhost", "127.0.0.1", "::1")
 
 
 def describe_tls_error(error: ssl.SSLError) -> str:
