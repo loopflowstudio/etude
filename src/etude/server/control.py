@@ -1,4 +1,4 @@
-"""Postgres launcher persistence and the database operations behind the operator API.
+"""Postgres launcher persistence and the database operations behind the control-plane API.
 
 Allocation and evidence share a run UID. Launcher attempts own the allocation
 lifecycle, while pushed attempts retain worker evidence under that same UID.

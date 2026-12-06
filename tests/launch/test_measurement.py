@@ -23,7 +23,7 @@ from etude.launch.commands import Kind
 from etude.launch.provisioner.providers.runpod.http import PodHTTP
 from etude.launch.schemas import Packet
 from etude.launch.usage import Transfer
-from etude.push import operator_request
+from etude.push import control_request
 from etude.s3 import Bucket
 from etude.spec import Job
 from etude.transport import HTTPReply
@@ -470,9 +470,9 @@ def test_wait_rides_out_an_unreachable_server(
         def unreachable(*args: object, **kwargs: object) -> dict[str, object]:
             for error in outage:
                 raise error
-            return operator_request(*args, **kwargs)  # type: ignore[arg-type]
+            return control_request(*args, **kwargs)  # type: ignore[arg-type]
 
-        monkeypatch.setattr(client_module, "operator_request", unreachable)
+        monkeypatch.setattr(client_module, "control_request", unreachable)
         monkeypatch.setattr(client_module, "time", SimpleNamespace(sleep=lambda seconds: None))
         (status,) = client.wait(run)
     assert status.done

@@ -238,24 +238,24 @@ class ExperimentGrant(_Grant):
     sha256: Digest
 
 
-type OperatorMethod = Literal["GET", "POST", "PUT", "DELETE"]
+type ControlMethod = Literal["GET", "POST", "PUT", "DELETE"]
 
 _ENCODED = r"(?:[A-Za-z0-9._~!$&'()*+,;=:@/-]|%[0-9A-F]{2})"
 
 
-def _operator_path(path: str) -> str:
+def _control_path(path: str) -> str:
     # The grant signs the exact request target, so a read's filters are part of what it allows.
     if not re.fullmatch(rf"/api/{_ENCODED}+(?:\?(?:{_ENCODED}|\?)*)?", path):
         raise ValueError("expected an encoded API path and query without a fragment")
     return path
 
 
-class OperatorGrant(_Grant):
+class ControlGrant(_Grant):
     """Short-lived authority for one exact control-plane request."""
 
     _max_seconds = _PUSH_GRANT_SECONDS
-    method: OperatorMethod
-    path: Annotated[str, AfterValidator(_operator_path)]
+    method: ControlMethod
+    path: Annotated[str, AfterValidator(_control_path)]
     sha256: Digest
 
 
@@ -350,9 +350,9 @@ class ServerSigner:
             raise LauncherError("set ETUDE_SERVER_URL and ETUDE_SERVER_KEY together")
         return None
 
-    def operator_grant(self, method: OperatorMethod, path: str, body: bytes = b"") -> str:
+    def control_grant(self, method: ControlMethod, path: str, body: bytes = b"") -> str:
         now = int(time.time())
-        return OperatorGrant(
+        return ControlGrant(
             v=1,
             kid=self.key.kid,
             origin=self.origin,
@@ -635,9 +635,9 @@ def _join_exchange(origin: str, token: str, request: MachineJoinRequest) -> Mach
         raise LauncherError(f"Etude Server refused machine join (HTTP {response.status})")
 
 
-def operator_request(
+def control_request(
     signer: ServerSigner,
-    method: OperatorMethod,
+    method: ControlMethod,
     path: str,
     *,
     body: Mapping[str, object] | Record | None = None,
@@ -661,7 +661,7 @@ def operator_request(
     }.get(path)
     if limit is not None and len(data) > limit:
         raise EtudeError("payload_too_large", 413)
-    token = signer.operator_grant(method, path, data)
+    token = signer.control_grant(method, path, data)
 
     def exchange() -> dict[str, object]:
         with _response(
@@ -684,7 +684,7 @@ def operator_request(
                     return result
             except ValueError:
                 pass
-            raise LauncherError("Etude Server returned an invalid operator response")
+            raise LauncherError("Etude Server returned an invalid control-plane response")
 
     with limit_time(seconds):
         return call(exchange)
@@ -760,7 +760,7 @@ def _exchange(
 
 @contextmanager
 def _response(
-    method: OperatorMethod,
+    method: ControlMethod,
     origin: str,
     token: str,
     route: str,

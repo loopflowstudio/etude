@@ -41,12 +41,12 @@ from etude.push import (
     CLOCK_SKEW_SECONDS,
     AttemptGrant,
     AttemptObservation,
+    ControlGrant,
     ExperimentGrant,
     IssuerKey,
     MachineCredential,
     MachineGrant,
     MachineJoinRequest,
-    OperatorGrant,
     evaluation_table,
     member_folder,
     split_run_key,
@@ -582,7 +582,7 @@ class ServerStore:
 
     @contextmanager
     def control(
-        self, *, grant: OperatorGrant | None, read: bool = False, admin: bool = False
+        self, *, grant: ControlGrant | None, read: bool = False, admin: bool = False
     ) -> Iterator[PostgresLauncherStore]:
         """Keep one transaction for a signed call or an origin-checked browser ask."""
         with self.pool.connection(timeout=remaining()) as db:

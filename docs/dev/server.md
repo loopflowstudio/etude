@@ -368,6 +368,7 @@ All control-plane HTTP routes live on `etude server run` and require a bearer
 uses `v=1`, HMAC-SHA384, a 60-second maximum lifetime, origin pinning, and binds
 `method` (`GET`, `POST`, `PUT`, `DELETE`), canonical `path` (including any
 `?query` string) and the SHA256 digest of the exact request body bytes.
+The signed JSON contains those claims and no Python type name.
 `etude.push` provides `ControlGrant`, `ServerSigner.control_grant()` and
 `control_request()` (enforcing TLS 1.3 for HTTPS and refusing redirects).
 Missing or malformed headers return `401 missing_server_grant` or
