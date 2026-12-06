@@ -105,6 +105,7 @@ from etude.server.journal import PostgresJournal
 from etude.server.keys import (
     configured_encryption_keyring,
     create_join_token,
+    create_key,
     create_rental_join_token,
     generate_encryption_key,
     outbox_context,
@@ -319,8 +320,8 @@ def test_machines_page_joins_inventory_and_active_runs(postgres: str, tmp_path: 
         assert "s ago</time>" in returned and "/runs/" not in returned
 
 
-def test_machines_upgrade_preserves_existing_evidence_and_key(
-    postgres_database: str, monkeypatch: pytest.MonkeyPatch
+def test_machines_upgrade_preserves_existing_evidence_and_revokes_old_keys(
+    postgres_database: str,
 ) -> None:
     engine = create_engine(make_url(postgres_database).set(drivername="postgresql+psycopg"))
     try:
@@ -353,21 +354,13 @@ def test_machines_upgrade_preserves_existing_evidence_and_key(
         assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (head(),)
         assert db.execute("SELECT uid, experiment FROM runs").fetchall() == [("one", "lab")]
         assert db.execute(
-            "SELECT key_id,owner,role,machine_name,wrapped_key FROM issuer_keys"
-        ).fetchall() == [(KEY.kid, owner, "operator", None, wrapped)]
+            "SELECT key_id,owner,role,machine_name,wrapped_key,revoked_at IS NOT NULL FROM issuer_keys"
+        ).fetchall() == [(KEY.kid, owner, "admin", None, wrapped, True)]
         assert db.execute("SELECT name FROM machines").fetchall() == [("mini",)]
 
-    new = generate_encryption_key()
-    monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", f"{new},{old}")
     with live_server(postgres_database) as url:
         token = _claims(url).sign(KEY)
-        assert _post(url, token, "run.json", _DECLARATION.encode()) == 200
-        assert main(["server", "encryption-key", "rewrap"]) == 0
-        assert _post(url, token, "run.json", _DECLARATION.encode()) == 200
-
-    monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", new)
-    with live_server(postgres_database) as url:
-        assert _post(url, _claims(url).sign(KEY), "run.json", _DECLARATION.encode()) == 200
+        assert _post(url, token, "run.json", _DECLARATION.encode()) == 401
 
 
 def test_machine_upsert_replaces_the_heartbeat_and_recovers_after_deletion(
@@ -494,6 +487,8 @@ def test_machine_key_only_accepts_heartbeats_for_its_pin(
     assert main(["server", "key", "list"]) == 0
     listed = capsys.readouterr().out
     assert f"{key.kid}  alice  machine  mini  active" in listed and key.text() not in listed
+    member = IssuerKey.generate()
+    create_key(postgres, member, owner="bob")
 
     now = datetime.now(UTC)
     heartbeat = MachineHeartbeat(hardware=HARDWARE).model_dump_json().encode()
@@ -516,11 +511,38 @@ def test_machine_key_only_accepts_heartbeats_for_its_pin(
     pinned = _grant("mini", key=key).sign(key)
     other = _grant("other", key=key).sign(key)
     with live_server(postgres, audience=_ORIGIN) as url:
+        assert _put(
+            url, "mini", _grant("mini").sign(KEY), heartbeat, length=str(len(heartbeat))
+        ) == (
+            200,
+            _IDLE,
+        )
         assert _put(url, "mini", pinned, heartbeat, length=str(len(heartbeat))) == (200, _IDLE)
+        assert _put(
+            url,
+            "mini",
+            _grant("mini", key=member).sign(member),
+            heartbeat,
+            length=str(len(heartbeat)),
+        ) == (403, "server_key_role_refused")
         assert _put(url, "other", other, heartbeat, length=str(len(heartbeat))) == (
             403,
             "server_machine_scope_refused",
         )
+        # A missing archive distinguishes passing authorization from role refusal.
+        route = "/api/machines/mini/sources/" + "a" * 64
+        host = urlsplit(url)
+        assert host.hostname is not None
+        for issuer, refusal in (
+            (KEY, "HTTP 404, source_not_found"),
+            (key, "HTTP 404, source_not_found"),
+            (member, "HTTP 403, server_key_role_refused"),
+        ):
+            token = _grant("mini", key=issuer).sign(issuer)
+            with closing(HTTPConnection(host.hostname, host.port, timeout=5)) as client:
+                client.request("GET", route, headers={"Authorization": "Bearer " + token})
+                with client.getresponse() as response:
+                    assert f"HTTP {response.status}, {response.read().decode()}" == refusal
 
         grant = _claims(_ORIGIN, key=key).sign(key)
         assert _post(url, grant, "run.json", _DECLARATION.encode()) == 403

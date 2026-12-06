@@ -52,16 +52,11 @@ from etude.push import (
 )
 from etude.server.billing import billing_hours
 from etude.server.control import PostgresLauncherStore
-from etude.server.keys import (
-    Issuer,
-    _insert_issuer,
-    configured_encryption_keyring,
-    create_key,
-    revoke_key,
-)
+from etude.server.keys import configured_encryption_keyring, create_key, revoke_key, run_issuer
 from etude.server.schema import _migrations, head
 from etude.server.secrets import read_secret
 from etude.spec import Job, RunRequest
+from tests.launch.counting import query_plan
 from tests.launch.fake import L4, Clock, FakeService, submit
 from tests.postgres import fresh_database
 from tests.served import live_server
@@ -140,6 +135,11 @@ def test_control_plane_upgrade_preserves_slice_two_rows(postgres_database: str) 
             (b"key",),
         )
         db.execute(
+            """INSERT INTO issuer_keys(key_id,owner,role,machine_name,wrapped_key)
+               VALUES ('worker','alice','attempt',NULL,%s),('host','hosts','machine','mini',%s)""",
+            (b"key", b"key"),
+        )
+        db.execute(
             "INSERT INTO join_tokens(token_hash,owner,pool,expires_at) VALUES (%s,'alice','lab',now())",
             ("sha384:" + "a" * 96,),
         )
@@ -154,8 +154,13 @@ def test_control_plane_upgrade_preserves_slice_two_rows(postgres_database: str) 
         assert db.execute("SELECT run_uid,number,attempt_id FROM attempts").fetchall() == [
             ("run", 1, "attempt")
         ]
-        assert db.execute("SELECT key_id,owner,wrapped_key FROM issuer_keys").fetchall() == [
-            ("issuer", "alice", b"key")
+        assert db.execute(
+            """SELECT key_id,owner,role,wrapped_key,revoked_at IS NOT NULL
+               FROM issuer_keys ORDER BY key_id"""
+        ).fetchall() == [
+            ("host", "hosts", "machine", b"key", True),
+            ("issuer", "alice", "admin", b"key", True),
+            ("worker", "alice", "member", b"key", True),
         ]
         assert db.execute("SELECT owner,pool FROM join_tokens").fetchall() == [("alice", "lab")]
         assert db.execute("SELECT name,labels,kind,off FROM machines").fetchall() == [
@@ -461,34 +466,38 @@ def _browser_ask(
             return response.status, response.getheader("Location"), response.read().decode()
 
 
-def test_operator_grants_bind_each_request_and_require_an_active_operator(
+def test_operator_grants_bind_each_request_and_enforce_roles(
     postgres_database: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert main(["server", "upgrade"]) == 0
-    operator, machine, attempt, revoked = (IssuerKey.generate() for _ in range(4))
-    create_key(postgres_database, operator, owner="alice")
+    admin, machine, member, revoked = (IssuerKey.generate() for _ in range(4))
+    create_key(postgres_database, admin, owner="alice", role="admin")
     create_key(postgres_database, machine, owner="hosts", role="machine", machine_name="mini")
+    create_key(postgres_database, member, owner="bob")
     create_key(postgres_database, revoked, owner="former")
     revoke_key(postgres_database, revoked.kid)
-    with psycopg.connect(postgres_database) as db:
-        _insert_issuer(
-            db,
-            Issuer(key=attempt, owner="worker", role="attempt", machine_name=None),
-            configured_encryption_keyring(postgres_database),
-        )
-    routes: tuple[tuple[OperatorMethod, str], ...] = (
+    reads: tuple[tuple[OperatorMethod, str], ...] = (
         ("GET", "/api/status"),
         ("GET", "/api/runs?experiment=demo"),
-        ("GET", "/api/logs?run=demo"),
+        ("GET", "/api/logs?experiment=demo"),
         ("GET", "/api/usage"),
         ("GET", "/api/limits"),
-        ("PUT", "/api/default"),
-        ("DELETE", "/api/limits/demo"),
+        ("GET", "/api/machines"),
+    )
+    asks: tuple[tuple[OperatorMethod, str], ...] = (
         ("POST", "/api/quote"),
         ("POST", "/api/launch"),
+        ("POST", "/api/observation"),
         ("POST", "/api/runs/demo%2Ftrain%400/cancel"),
+        ("GET", "/api/outputs?run=demo"),
+    )
+    admin_routes: tuple[tuple[OperatorMethod, str], ...] = (
+        ("PUT", "/api/default"),
+        ("DELETE", "/api/limits/demo"),
         ("POST", "/api/machines/mini/terminate"),
         ("POST", "/api/machines/mini/off"),
+        ("POST", "/api/machines/mini/on"),
+        ("POST", "/api/ondemands/gpu/rent"),
         ("PUT", "/api/pools/mini"),
         ("PUT", "/api/storages/primary"),
         ("PUT", "/api/providers/cloud"),
@@ -504,15 +513,19 @@ def test_operator_grants_bind_each_request_and_require_an_active_operator(
             401,
             {"code": "invalid_server_grant"},
         )
-        for key in (machine, attempt):
+        for key in (admin, member):
+            for method, route in reads:
+                token = ServerSigner(origin, key).operator_grant(method, route)
+                assert _operator_http(origin, method, route, token)[0] == 200
+        for key, routes in ((machine, reads + asks + admin_routes), (member, admin_routes)):
             for method, route in routes:
-                body = b"{}" if method == "PUT" or route in {"/api/quote", "/api/launch"} else b""
+                body = b"{}" if method == "PUT" else b""
                 token = ServerSigner(origin, key).operator_grant(method, route, body)
                 assert _operator_http(origin, method, route, token, body) == (
                     403,
                     {"code": "server_key_role_refused"},
                 )
-        signer = ServerSigner(origin, operator)
+        signer = ServerSigner(origin, admin)
         route = "/api/quote"
         mismatches: tuple[tuple[OperatorMethod, str, bytes], ...] = (
             ("PUT", route, b"{}"),
@@ -525,19 +538,19 @@ def test_operator_grants_bind_each_request_and_require_an_active_operator(
                 403,
                 {"code": "server_grant_refused"},
             )
-        token = ServerSigner("https://other.example", operator).operator_grant("GET", "/api/status")
+        token = ServerSigner("https://other.example", admin).operator_grant("GET", "/api/status")
         assert _operator_http(origin, "GET", "/api/status", token) == (
             403,
             {"code": "server_grant_refused"},
         )
-        token = ServerSigner("http://127.0.0.1", operator).operator_grant("GET", "/api/status")
+        token = ServerSigner("http://127.0.0.1", admin).operator_grant("GET", "/api/status")
         assert _operator_http(origin, "GET", "/api/status", token) == (
             403,
             {"code": "server_grant_refused"},
         )
         expired = OperatorGrant(
             v=1,
-            kid=operator.kid,
+            kid=admin.kid,
             origin=origin,
             method="GET",
             path="/api/status",
@@ -545,7 +558,7 @@ def test_operator_grants_bind_each_request_and_require_an_active_operator(
             iat=0,
             exp=60,
         )
-        assert _operator_http(origin, "GET", "/api/status", expired.sign(operator)) == (
+        assert _operator_http(origin, "GET", "/api/status", expired.sign(admin)) == (
             403,
             {"code": "server_grant_refused"},
         )
@@ -557,9 +570,9 @@ def test_operator_grants_bind_each_request_and_require_an_active_operator(
         monkeypatch.setattr(push, "MAX_LAUNCH_REQUEST_BYTES", 8)
         with pytest.raises(EtudeError, match="payload_too_large"):
             operator_request(signer, "POST", "/api/launch", body={"source_archive": "AAAA"})
-        for key in (revoked, operator):
-            if key is operator:
-                revoke_key(postgres_database, operator.kid)
+        for key in (revoked, admin):
+            if key is admin:
+                revoke_key(postgres_database, admin.kid)
             token = ServerSigner(origin, key).operator_grant("GET", "/api/status")
             assert _operator_http(origin, "GET", "/api/status", token) == (
                 401,
@@ -567,12 +580,56 @@ def test_operator_grants_bind_each_request_and_require_an_active_operator(
             )
 
 
+def test_member_can_only_cancel_or_resume_runs_owned_by_their_key(postgres_database: str) -> None:
+    assert main(["server", "upgrade"]) == 0
+    admin, member = IssuerKey.generate(), IssuerKey.generate()
+    create_key(postgres_database, admin, owner="alice", role="admin")
+    create_key(postgres_database, member, owner="bob")
+    with live_server(postgres_database) as origin:
+        alice, bob = ServerSigner(origin, admin), ServerSigner(origin, member)
+        operator_request(alice, "PUT", "/api/pools/owned", body={"slots": 1})
+        job = Job(command="train", max_hours=1, experiment="demo")
+
+        def order(seed: int, *, resume: bool = False) -> dict[str, object]:
+            run = RunRequest(job=job, id=f"train@{seed}", seed=seed, resume=resume)
+            return {"experiment": "demo", "pool": "owned", "runs": [run.model_dump(mode="json")]}
+
+        alice_cancel = "/api/runs/demo%2Ftrain%400/cancel"
+        bob_cancel = "/api/runs/demo%2Ftrain%401/cancel"
+        operator_request(alice, "POST", "/api/launch", body=order(0))
+        operator_request(bob, "POST", "/api/launch", body=order(1))
+        with pytest.raises(EtudeError, match="run_not_started") as outputs:
+            operator_request(bob, "GET", "/api/outputs?run=demo%2Ftrain%401")
+        assert outputs.value.status == 409
+        with pytest.raises(EtudeError, match="run_owner_mismatch") as cancel:
+            operator_request(bob, "POST", alice_cancel)
+        with pytest.raises(EtudeError, match="run_owner_mismatch") as resume:
+            operator_request(bob, "POST", "/api/launch", body=order(0, resume=True))
+        assert cancel.value.status == resume.value.status == 403
+
+        operator_request(bob, "POST", bob_cancel)
+        admitted = LaunchAdmission.model_validate(
+            operator_request(bob, "POST", "/api/launch", body=order(1, resume=True))
+        )
+        assert admitted.runs[0].state == "queued"
+        operator_request(alice, "POST", bob_cancel)
+        with psycopg.connect(postgres_database) as db:
+            uid = admitted.runs[0].uid
+            keyring = configured_encryption_keyring(postgres_database)
+            assert run_issuer(db, keyring, uid) == member
+            plan = query_plan(PostgresLauncherStore(db), lambda: run_issuer(db, keyring, uid))
+            assert any("Index Scan using active_user_keys_by_owner" in node for node in plan)
+            assert db.execute(
+                "SELECT id,cancel_requested_at IS NOT NULL FROM launcher_runs ORDER BY id"
+            ).fetchall() == [("demo/train@0", False), ("demo/train@1", True)]
+
+
 def test_operator_quotes_and_admits_under_the_shared_ceiling(
     postgres_database: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert main(["server", "upgrade"]) == 0
     key = IssuerKey.generate()
-    create_key(postgres_database, key, owner="alice")
+    create_key(postgres_database, key, owner="alice", role="admin")
     with (
         psycopg.connect(postgres_database, autocommit=True) as db,
         live_server(postgres_database) as origin,

@@ -373,10 +373,12 @@ class PostgresLauncherStore(LauncherStore):
         db: Connection[TupleRow],
         *,
         owner: str | None = None,
+        own_runs_only: bool = False,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._db = db
         self._owner = owner
+        self._own_runs_only = own_runs_only
         self._clock = clock
         self._locks: dict[str, tuple[str, Callable[[], datetime]]] = {}
 
@@ -1021,6 +1023,11 @@ class PostgresLauncherStore(LauncherStore):
                 state="admitted",
             )
             self._check_addresses(launch.requests, now)
+            if self._own_runs_only:
+                for run, request in zip(prepared.records, launch.requests, strict=True):
+                    if request.resume_version is not None:
+                        assert run.uid is not None
+                        self._require_own_run(run.uid)
             if order.require_ceiling:
                 require_spending_limit(order.experiment, self.limit(order.experiment))
             try:
@@ -1103,6 +1110,7 @@ class PostgresLauncherStore(LauncherStore):
         ).fetchone()
         if row is None:
             raise EtudeError("run_not_found", 404)
+        self._require_own_run(uid)
         if row[0] is None:
             raise EtudeError("run_not_managed", 409)
         self._db.execute(
@@ -1110,6 +1118,16 @@ class PostgresLauncherStore(LauncherStore):
                 WHERE r.id=%s AND r.cancel_requested_at IS NULL AND {_UNFINISHED}""",
             (at, row[0], *RETRY_CAUSES),
         )
+
+    def _require_own_run(self, uid: str) -> None:
+        if (
+            self._own_runs_only
+            and self._db.execute(
+                "SELECT FROM runs WHERE uid=%s AND owner=%s", (uid, self._owner)
+            ).fetchone()
+            is None
+        ):
+            raise EtudeError("run_owner_mismatch", 403, detail="use a key for this run's owner")
 
     def control_status(self, at: datetime) -> ControlStatus:
         runs = self._records(

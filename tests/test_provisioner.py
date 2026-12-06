@@ -85,7 +85,7 @@ def test_queued_run_explains_a_missing_secret_and_quotes_only_read_cached_offers
     clock = Clock()
     clock.now = datetime.now(UTC)
     key = IssuerKey.generate()
-    create_key(postgres_database, key, owner="alice")
+    create_key(postgres_database, key, owner="alice", role="admin")
     secret = tmp_path / "provider-key"
     monkeypatch.setenv("RUNPOD_API_KEY_FILE", str(secret))
     cloud = FakeService(clock)
@@ -177,7 +177,7 @@ def test_hosted_machine_limit_wait_clears_when_the_first_run_finishes(
     reach = ProviderService(lambda demand: cloud, Safeguards(), startup_seconds=0)
     monkeypatch.setattr(provisioner, "rental_services", lambda *a, **kw: {"runpod": reach})
     key = IssuerKey.generate()
-    create_key(postgres_database, key, owner="alice")
+    create_key(postgres_database, key, owner="alice", role="admin")
     with (
         live_server(postgres_database) as origin,
         psycopg.connect(postgres_database, autocommit=True) as db,
@@ -285,7 +285,7 @@ def test_provisioner_refuses_a_loopback_origin_before_contacting_cloud(
     monkeypatch.setattr(provisioner, "open_bucket", lambda *args, **kwargs: bucket)
     monkeypatch.setenv("RUNPOD_API_KEY", "fixture-account-key")
     key = IssuerKey.generate()
-    create_key(postgres_database, key, owner="alice")
+    create_key(postgres_database, key, owner="alice", role="admin")
     with live_server(postgres_database) as origin:
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
         signer = ServerSigner(origin, key)
@@ -317,7 +317,7 @@ def test_ephemeral_rental_boots_through_machine_join_and_exits_cleanly(
     monkeypatch.setattr(provisioner, "RunPodAPI", lambda key: RunPodAPI(key, provider))
     monkeypatch.setenv("RUNPOD_API_KEY", "fixture-account-key")
     key = IssuerKey.generate()
-    create_key(postgres_database, key, owner="alice")
+    create_key(postgres_database, key, owner="alice", role="admin")
     final_log = threading.Event()
     release_log = threading.Event()
 
@@ -567,7 +567,7 @@ def test_dead_rental_recovers_its_delivered_exit_without_polling_bucket_receipts
     monkeypatch.setattr(provisioner, "open_bucket", lambda *args, **kwargs: bucket)
     monkeypatch.setenv("RUNPOD_API_KEY", "fixture-account-key")
     key = IssuerKey.generate()
-    create_key(postgres_database, key, owner="alice")
+    create_key(postgres_database, key, owner="alice", role="admin")
     with (
         live_server(postgres_database) as origin,
         psycopg.connect(postgres_database, autocommit=True) as db,
@@ -654,7 +654,8 @@ def test_provisioner_delivers_source_retries_and_settles_browser_requests(
         Keys(access_key="fixture", secret_key="fixture", session_token="fixture-session"),
         request,
     )
-    key = IssuerKey.generate()
+    admin, key = IssuerKey.generate(), IssuerKey.generate()
+    create_key(postgres_database, admin, owner="alice", role="admin")
     create_key(postgres_database, key, owner="alice")
     decoy = IssuerKey.generate()
     create_key(postgres_database, decoy, owner="bob")
@@ -734,7 +735,7 @@ def test_provisioner_delivers_source_retries_and_settles_browser_requests(
     ):
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
         signer = ServerSigner(origin, key)
-        _configure(signer)
+        _configure(ServerSigner(origin, admin))
         with pytest.raises(EtudeError, match="no cached offer for on-demand 'gpu' yet"):
             operator_request(signer, "POST", "/api/quote", body=_order())
         store = PostgresLauncherStore(db)
@@ -855,7 +856,7 @@ def test_terminate_cancels_running_rental_attempts(
     reach = ProviderService(lambda demand: cloud, Safeguards(), startup_seconds=0)
     monkeypatch.setattr(provisioner, "rental_services", lambda *a, **kw: {"runpod": reach})
     key = IssuerKey.generate()
-    create_key(postgres_database, key, owner="alice")
+    create_key(postgres_database, key, owner="alice", role="admin")
     with (
         live_server(postgres_database) as origin,
         psycopg.connect(postgres_database, autocommit=True) as db,
@@ -944,7 +945,7 @@ def test_provisioner_settles_refused_dispatch_without_renting(
 ) -> None:
     assert main(["server", "upgrade"]) == 0
     key = IssuerKey.generate()
-    create_key(postgres_database, key, owner="alice")
+    create_key(postgres_database, key, owner="alice", role="admin")
     create_key(postgres_database, IssuerKey.generate(), owner="bob")
     cloud = FakeService(Clock())
 
@@ -984,7 +985,7 @@ def test_provisioner_settles_refused_dispatch_without_renting(
             assert f">{attempt.outcome}</span>" in page
             assert f'action="{run_path}/cancel"' not in page
         if revoke:
-            reason = "run owner has no active operator key"
+            reason = "run owner has no active admin or member key"
             assert any(reason in d.message for d in store.diagnostics())
             page = _get(origin + run_path + "?tab=console")
             assert reason in page

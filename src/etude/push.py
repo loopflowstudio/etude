@@ -746,7 +746,7 @@ def _exchange(
         if response.status == 403 and code == "server_key_role_refused":
             raise EvidenceRefused(
                 f"Etude Server refused {route} (HTTP 403, {code}). "
-                "ETUDE_SERVER_KEY is a machine key; push runs with an operator key"
+                "ETUDE_SERVER_KEY cannot push runs. Use a member or admin key."
             )
         if response.status in (403, 409, 413, 422):
             suffix = f", {code}" if re.fullmatch(r"[a-z][a-z0-9_]*", code) else ""
