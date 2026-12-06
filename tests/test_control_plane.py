@@ -1237,12 +1237,13 @@ def test_control_api_quotes_and_admits_under_the_shared_ceiling(
                 f"Waiting for {expected}" in page
                 for expected in ("retained console.", "an attempt observation.", "sealed metrics.")
             ), path
+        assert run.uid is not None
         public_pages = Pages(Snapshot(db), public=True)
         for tab in ("overview", "charts"):
-            page = public_pages.run(run.uid, tab=tab)
-            assert page is not None and "Cancelled before starting." in page
-            assert "Waiting for sealed metrics." not in page
-            assert "?tab=console" not in page
+            public_html = public_pages.run(run.uid, tab=tab)
+            assert public_html is not None and "Cancelled before starting." in public_html
+            assert "Waiting for sealed metrics." not in public_html
+            assert "?tab=console" not in public_html
         assert "no pass has completed" not in _get(origin + "/machines")
         assert secret.encode() not in _dump_postgres(postgres_database)
 
