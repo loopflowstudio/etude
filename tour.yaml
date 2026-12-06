@@ -1,0 +1,59 @@
+at: f148b6b5e5d89cafefeb5c487717d32d4494e44c
+first:
+  - path: release/UNRELEASED.md
+    why: User-facing summary of all five additions
+  - path: docs/evaluation.md
+    why: Author guide for Entrant, Ladder, and publish_checkpoint
+  - path: docs/dev/server.md
+    why: Public read-only server mode and outbound telemetry notes
+  - path: src/etude/eval/records.py
+    why: Entrant, PinnedArtifact, Ladder, Panel, Qualifying, Pairing models
+  - path: src/etude/eval/artifacts.py
+    why: Commit-pinned hf:// and storage staging into etude.cache
+  - path: src/etude/eval/sandbox.py
+    why: Isolated UvRuntime/ContainerRuntime runner and EntrantChannel RPC
+  - path: src/etude/eval/ladder.py
+    why: Bradley-Terry Elo, adaptive pairing, qualifying, and drain_ladder
+  - path: src/etude/report.py
+    why: BradleyTerry and Leaderboard report panel records
+  - path: src/etude/page.py
+    why: Leaderboard evaluation computation for report pages
+  - path: src/etude/page_assets/page.html
+    why: Static HTML rendering of leaderboard standings
+  - path: src/etude/server/public_api.py
+    why: Read-only JSON views from committed Postgres snapshots
+  - path: src/etude/server/http.py
+    why: Public mode caching, 403 rebuild refusal, public JSON routes
+  - path: src/etude/server/pages.py
+    why: Hiding /machines, hostnames, and console tails in public mode
+  - path: src/etude/server/reports.py
+    why: Refresh control stripping and embedded page JSON extraction
+  - path: src/etude/server/store.py
+    why: Cached report lookup and telemetry persistence on heartbeats
+  - path: src/etude/server/migrations/versions/machine_telemetry.py
+    why: Additive nullable telemetry jsonb column on machines
+  - path: src/etude/hardware.py
+    why: Stdlib-only CPU/RAM/GPU utilization sampler
+  - path: src/etude/push.py
+    why: Telemetry model on MachineHeartbeat and AttemptStatus
+  - path: src/etude/join.py
+    why: Attaching live telemetry to outbound machine heartbeats
+  - path: src/etude/server/machines.py
+    why: Rendering live utilization on private /machines
+  - path: src/etude/publish.py
+    why: TLS-1.3 Hugging Face Hub (regular/LFS) and bucket checkpoint publishing
+  - path: src/etude/cli.py
+    why: ladder, entrant, publish checkpoint, and server --public commands
+  - path: tests/eval/test_entrant.py
+    why: Entrant identity, hf:// staging, and sandbox isolation tests
+  - path: tests/eval/test_ladder.py
+    why: Bradley-Terry ratings, adaptive pairing, and drain_ladder tests
+  - path: tests/test_public_server.py
+    why: Real-Postgres tests for --public isolation, caching, and JSON API
+  - path: tests/test_publish.py
+    why: Offline regular/LFS HF publish round-trip and telemetry tests
+hide:
+  - path: src/etude/__init__.py
+    why: Mechanical lazy re-exports of new public symbols
+  - path: tests/test_public.py
+    why: Public API surface inventory mirror

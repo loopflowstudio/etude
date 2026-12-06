@@ -1,0 +1,3164 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Open Etude: Open-Invite Tournaments, Leaderboards &amp;amp; Public Research Labs</title>
+<style>
+/* Default review page theme tokens (light and dark).
+ * Override per repository in `.lf/theme.css` (CSS custom properties only). */
+:root {
+  --lf-bg: #faf8f5;
+  --lf-surface: #fffdf9;
+  --lf-surface-muted: #f3eee7;
+  --lf-surface-element: #ece6dd;
+  --lf-border: #e6dfd6;
+  --lf-border-strong: #d6ccc0;
+  --lf-text: #2a2624;
+  --lf-text-secondary: #5f5752;
+  --lf-text-tertiary: #65605d;
+  --lf-accent: #722f37;
+  --lf-accent-hover: #5e2630;
+  --lf-accent-text: #faf8f5;
+  --lf-working-ink: #2f629f;
+  --lf-working-fill: #d5dde6;
+  --lf-warning-ink: #7f5a19;
+  --lf-warning-fill: #e4dccd;
+  --lf-failure-ink: #a64038;
+  --lf-failure-fill: #ecd9d5;
+  --lf-success-ink: #386c48;
+  --lf-success-fill: #d7dfd6;
+  --lf-highlight: rgba(114, 47, 55, 0.14);
+  --lf-highlight-active: rgba(114, 47, 55, 0.28);
+  --lf-highlight-line: rgba(114, 47, 55, 0.45);
+  --lf-shadow: 0 8px 26px rgba(42, 38, 36, 0.14);
+  --lf-shadow-sm: 0 3px 12px rgba(42, 38, 36, 0.08);
+  --lf-bubble-bg: #24201e;
+  --lf-bubble-text: #faf8f5;
+  --lf-bubble-border: #3a3430;
+  --lf-font-serif: "Old Standard TT", Georgia, "Times New Roman", serif;
+  --lf-font-sans: "Atkinson Hyperlegible Next", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --lf-font-mono: "Spline Sans Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --lf-bg: #181615;
+    --lf-surface: #201d1b;
+    --lf-surface-muted: #282422;
+    --lf-surface-element: #312c29;
+    --lf-border: #38322e;
+    --lf-border-strong: #4a423d;
+    --lf-text: #efeae4;
+    --lf-text-secondary: #b9afa6;
+    --lf-text-tertiary: #8f857d;
+    --lf-accent: #c96b76;
+    --lf-accent-hover: #d8838d;
+    --lf-accent-text: #181615;
+    --lf-working-ink: #7eb2f0;
+    --lf-working-fill: #203147;
+    --lf-warning-ink: #e0b25c;
+    --lf-warning-fill: #3d311c;
+    --lf-failure-ink: #e67c73;
+    --lf-failure-fill: #452422;
+    --lf-success-ink: #7cc490;
+    --lf-success-fill: #213828;
+    --lf-highlight: rgba(201, 107, 118, 0.22);
+    --lf-highlight-active: rgba(201, 107, 118, 0.38);
+    --lf-highlight-line: rgba(201, 107, 118, 0.65);
+    --lf-shadow: 0 10px 30px rgba(0, 0, 0, 0.44);
+    --lf-shadow-sm: 0 4px 14px rgba(0, 0, 0, 0.30);
+    --lf-bubble-bg: #efeae4;
+    --lf-bubble-text: #181615;
+    --lf-bubble-border: #d6ccc0;
+  }
+}
+
+/* Base layout and component styles for compiled Loopflow review pages. */
+*, *::before, *::after { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--lf-bg);
+  color: var(--lf-text);
+  font-family: var(--lf-font-sans);
+  font-size: 15px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+
+main.lf-page {
+  max-width: 860px;
+  margin: 0 auto;
+  padding: 44px 24px max(168px, var(--lf-dock-room, 0px));
+}
+
+h1 {
+  font-family: var(--lf-font-serif);
+  font-size: 32px;
+  font-weight: 400;
+  line-height: 1.15;
+  letter-spacing: -0.03em;
+  font-variant-ligatures: no-common-ligatures;
+  margin: 0 0 12px;
+}
+
+h2 {
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.3;
+  margin: 32px 0 12px;
+  padding-top: 16px;
+  border-top: 1px solid var(--lf-border);
+}
+
+h3 {
+  font-size: 15px;
+  font-weight: 600;
+  margin: 20px 0 8px;
+}
+
+p { margin: 0 0 12px; }
+ul, ol { margin: 0 0 12px; padding-left: 22px; }
+li { margin-bottom: 4px; }
+
+code, pre {
+  font-family: var(--lf-font-mono);
+  font-size: 12.5px;
+}
+
+code {
+  background: var(--lf-surface-muted);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
+pre {
+  background: var(--lf-surface);
+  border: 1px solid var(--lf-border);
+  border-radius: 8px;
+  padding: 12px 14px;
+  overflow-x: auto;
+  margin: 12px 0;
+}
+
+pre code {
+  background: none;
+  padding: 0;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 12px 0 16px;
+  font-size: 14px;
+}
+
+th, td {
+  text-align: left;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--lf-border);
+  vertical-align: top;
+}
+
+th {
+  color: var(--lf-text-secondary);
+  font-weight: 600;
+  font-size: 12.5px;
+}
+
+/* Meta bar & server status banner */
+.lf-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  color: var(--lf-text-secondary);
+  font-size: 12.5px;
+  margin-bottom: 24px;
+}
+
+.lf-meta code { font-size: 12px; }
+
+.lf-banner {
+  background: var(--lf-warning-fill);
+  color: var(--lf-warning-ink);
+  border: 1px solid var(--lf-border-strong);
+  border-radius: 8px;
+  padding: 10px 14px;
+  margin-bottom: 16px;
+  font-size: 13.5px;
+}
+
+/* Diff and File blocks */
+.lf-codeblock {
+  border: 1px solid var(--lf-border);
+  border-radius: 8px;
+  background: var(--lf-surface);
+  margin: 14px 0;
+  overflow: hidden;
+}
+
+.lf-codeblock-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 12px;
+  background: var(--lf-surface-muted);
+  border-bottom: 1px solid var(--lf-border);
+  font-size: 12.5px;
+}
+
+.lf-codeblock-path {
+  font-family: var(--lf-font-mono);
+  color: var(--lf-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lf-codeblock-scroll { overflow-x: auto; }
+
+.lf-code-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0;
+  font-family: var(--lf-font-mono);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.lf-code-table td {
+  border: 0;
+  padding: 0 8px;
+  white-space: pre;
+}
+
+.lf-code-table td.lf-ln {
+  width: 1%;
+  min-width: 38px;
+  text-align: right;
+  color: var(--lf-text-tertiary);
+  user-select: none;
+  border-right: 1px solid var(--lf-border);
+  font-variant-numeric: tabular-nums;
+  position: relative;
+}
+
+.lf-code-table tr.lf-code-row td.lf-ln { cursor: pointer; }
+
+.lf-code-table tr.lf-code-row td.lf-ln-old,
+.lf-code-table tr.lf-code-row td.lf-ln-single {
+  min-width: 52px;
+  padding-left: 24px;
+}
+
+.lf-code-table .lf-gutter-plus {
+  position: absolute;
+  left: 3px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 17px;
+  height: 17px;
+  padding: 0;
+  border-radius: 4px;
+  border: none;
+  background: var(--lf-accent);
+  color: var(--lf-accent-text);
+  font-family: var(--lf-font-sans);
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transition: opacity 0.1s ease;
+}
+
+.lf-code-table tr.lf-code-row:hover .lf-gutter-plus,
+.lf-code-table .lf-gutter-plus:focus-visible {
+  opacity: 1;
+}
+
+/* A noted row keeps its diff tint; only the gutter carries the note. */
+.lf-code-table tr.lf-code-row.lf-row-has-note td.lf-ln { background: var(--lf-highlight-active); }
+
+.lf-code-table tr.lf-code-row.lf-row-has-note td.lf-ln:first-child {
+  box-shadow: inset 3px 0 0 var(--lf-accent);
+}
+
+.lf-code-table tr.lf-code-row.lf-row-selecting td { background: var(--lf-working-fill); }
+
+.lf-code-table td.lf-sign {
+  width: 18px;
+  text-align: center;
+  user-select: none;
+  padding: 0 2px;
+}
+
+.lf-code-table tr.lf-add { background: var(--lf-success-fill); }
+.lf-code-table tr.lf-add td.lf-sign { color: var(--lf-success-ink); }
+.lf-code-table tr.lf-del { background: var(--lf-failure-fill); }
+.lf-code-table tr.lf-del td.lf-sign { color: var(--lf-failure-ink); }
+.lf-code-table tr.lf-hunk td {
+  background: var(--lf-surface-muted);
+  color: var(--lf-text-secondary);
+  padding: 3px 10px;
+}
+
+.lf-code-table tr.lf-line-note td {
+  white-space: normal;
+  font-family: var(--lf-font-sans);
+  font-size: 13px;
+  background: var(--lf-surface-element);
+  color: var(--lf-text);
+  padding: 6px 12px;
+  border-top: 1px solid var(--lf-border);
+  border-bottom: 1px solid var(--lf-border);
+}
+
+.lf-codeblock.lf-notes-hidden tr.lf-line-note { display: none; }
+
+/* Builtin components */
+.lf-decision {
+  border: 1px solid var(--lf-border);
+  border-radius: 8px;
+  background: var(--lf-surface);
+  padding: 14px 16px;
+  margin: 14px 0;
+}
+
+.lf-decision-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.lf-decision-title {
+  font-weight: 600;
+  font-size: 15px;
+}
+
+.lf-decision-rec {
+  font-size: 12px;
+  color: var(--lf-text-secondary);
+}
+
+.lf-before-after {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 12px;
+  margin: 14px 0;
+}
+
+.lf-before-after-pane {
+  border: 1px solid var(--lf-border);
+  border-radius: 8px;
+  background: var(--lf-surface);
+  padding: 12px 14px;
+}
+
+.lf-before-after-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--lf-text-secondary);
+  margin-bottom: 8px;
+}
+
+/* Controls: choices, questions, direct actions */
+[data-choice], [data-multiselect] {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+/* Draw `data-label` as a heading only when the control has no selectable prompt child;
+   a decision card shows its title instead. */
+:is([data-choice], [data-multiselect], [data-question])[data-label]:not(:has(> p, > label, > h3, > h4, > legend))::before {
+  content: attr(data-label);
+  display: block;
+  flex-basis: 100%;
+  margin: 10px 0 2px;
+  font-weight: 600;
+}
+
+:is([data-choice], [data-multiselect]) > :is(p, label, h3, h4, legend) {
+  flex-basis: 100%;
+  margin: 10px 0 2px;
+}
+
+.lf-decision [data-choice][data-label]::before { content: none; }
+
+button {
+  appearance: none;
+  font-family: var(--lf-font-sans);
+  font-size: 13px;
+  line-height: 1.2;
+  padding: 6px 11px;
+  border-radius: 4px;
+  border: 1px solid var(--lf-border-strong);
+  background: var(--lf-surface);
+  color: var(--lf-text);
+  cursor: pointer;
+}
+
+button:hover { background: var(--lf-surface-muted); }
+
+button.is-selected,
+button[aria-pressed="true"],
+button.lf-btn-accent {
+  background: var(--lf-accent);
+  border-color: var(--lf-accent);
+  color: var(--lf-accent-text);
+}
+
+button.lf-btn-accent:hover {
+  background: var(--lf-accent-hover);
+  border-color: var(--lf-accent-hover);
+}
+
+button.lf-btn-quiet {
+  font-size: 12px;
+  padding: 3px 8px;
+  border-color: var(--lf-border);
+  color: var(--lf-text-secondary);
+}
+
+button.lf-btn-quiet.is-selected,
+button.lf-btn-quiet[aria-pressed="true"] {
+  background: var(--lf-accent);
+  border-color: var(--lf-accent);
+  color: var(--lf-accent-text);
+}
+
+[data-question] { margin: 14px 0; }
+
+[data-question] textarea, [data-question] input[type="text"] {
+  width: 100%;
+  min-height: 60px;
+  padding: 8px 10px;
+  border: 1px solid var(--lf-border-strong);
+  border-radius: 4px;
+  background: var(--lf-surface);
+  color: var(--lf-text);
+  font-family: var(--lf-font-sans);
+  font-size: 14px;
+  resize: vertical;
+}
+
+/* Direct action confirmation & receipt */
+.lf-action-confirm,
+.lf-action-receipt,
+.lf-action-error {
+  display: inline-flex;
+  align-items: center;
+  font-size: 13px;
+  border-radius: 4px;
+}
+
+.lf-action-confirm,
+.lf-action-error {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.lf-action-confirm {
+  padding: 6px 10px;
+  border: 1px solid var(--lf-border-strong);
+  border-radius: 6px;
+  background: var(--lf-surface-muted);
+}
+
+.lf-action-summary {
+  font-family: var(--lf-font-mono);
+  font-size: 12px;
+  color: var(--lf-text-secondary);
+}
+
+.lf-action-receipt {
+  gap: 6px;
+  padding: 5px 10px;
+  background: var(--lf-success-fill);
+  color: var(--lf-success-ink);
+  font-weight: 600;
+}
+
+.lf-action-error {
+  padding: 5px 10px;
+  background: var(--lf-failure-fill);
+  color: var(--lf-failure-ink);
+}
+
+/* Warm-underlined cross-element note highlights */
+.lf-hl {
+  background: var(--lf-highlight);
+  border-bottom: 2px solid var(--lf-highlight-line, var(--lf-accent));
+  border-radius: 2px;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.lf-hl:hover { background: var(--lf-highlight-active, var(--lf-highlight)); }
+
+.lf-pulse-ring {
+  outline: 2px solid var(--lf-accent);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+/* Notion-style floating selection bubble */
+.lf-float-pill {
+  position: fixed;
+  z-index: 960;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px 4px;
+  border-radius: 8px;
+  background: var(--lf-bubble-bg, var(--lf-text));
+  color: var(--lf-bubble-text, var(--lf-bg));
+  border: 1px solid var(--lf-bubble-border, var(--lf-border-strong));
+  box-shadow: var(--lf-shadow, 0 8px 26px rgba(0, 0, 0, 0.2));
+  font-size: 12px;
+}
+
+.lf-float-pill button {
+  background: transparent;
+  border: none;
+  color: var(--lf-bubble-text, var(--lf-bg));
+  padding: 4px 8px;
+  border-radius: 5px;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.lf-float-pill button:hover { background: rgba(128, 128, 128, 0.24); }
+
+.lf-float-pill-sep {
+  width: 1px;
+  height: 14px;
+  background: rgba(128, 128, 128, 0.35);
+}
+
+/* Floating comment composer & hover cards */
+.lf-float-composer,
+.lf-hover-card {
+  position: fixed;
+  background: var(--lf-surface);
+  border: 1px solid var(--lf-border-strong);
+  box-shadow: var(--lf-shadow, 0 8px 26px rgba(0, 0, 0, 0.18));
+  font-size: 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.lf-float-composer {
+  z-index: 970;
+  width: min(320px, calc(100vw - 16px));
+  padding: 10px;
+  border-radius: 9px;
+}
+
+.lf-hover-card {
+  z-index: 950;
+  width: min(290px, calc(100vw - 16px));
+  padding: 10px 12px;
+  border-radius: 8px;
+}
+
+.lf-anchor-quote {
+  font-size: 11.5px;
+  color: var(--lf-text-secondary);
+  border-left: 2px solid var(--lf-border-strong);
+  padding-left: 7px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lf-card-body {
+  color: var(--lf-text);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.lf-card-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.lf-float-composer textarea,
+.lf-sidebar-item textarea {
+  width: 100%;
+  min-height: 56px;
+  padding: 6px 8px;
+  border: 1px solid var(--lf-border-strong);
+  border-radius: 5px;
+  background: var(--lf-bg);
+  color: var(--lf-text);
+  font-family: var(--lf-font-sans);
+  font-size: 13px;
+  resize: vertical;
+}
+
+.lf-sidebar-item textarea { background: var(--lf-surface); }
+
+/* Top-right Comments toggle + collapsible slide-over sidebar */
+.lf-comments-toggle {
+  position: fixed;
+  top: 12px;
+  right: 16px;
+  z-index: 920;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--lf-border-strong);
+  background: var(--lf-surface);
+  color: var(--lf-text);
+  font-size: 12.5px;
+  font-weight: 500;
+  box-shadow: var(--lf-shadow-sm, 0 3px 12px rgba(0, 0, 0, 0.08));
+}
+
+.lf-comments-toggle.has-notes { border-color: var(--lf-accent); }
+
+.lf-comments-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--lf-accent);
+  color: var(--lf-accent-text);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.lf-comments-count[hidden] { display: none; }
+
+.lf-sidebar {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(340px, 92vw);
+  z-index: 940;
+  background: var(--lf-surface);
+  border-left: 1px solid var(--lf-border-strong);
+  box-shadow: var(--lf-shadow, 0 8px 26px rgba(0, 0, 0, 0.18));
+  display: flex;
+  flex-direction: column;
+  transform: translateX(104%);
+  transition: transform 0.18s ease;
+}
+
+.lf-sidebar.is-open { transform: translateX(0); }
+
+.lf-sidebar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--lf-border);
+  font-weight: 600;
+  font-size: 13.5px;
+}
+
+.lf-sidebar-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.lf-sidebar-empty {
+  font-size: 13px;
+  color: var(--lf-text-tertiary);
+  padding: 6px 2px;
+}
+
+.lf-sidebar-item {
+  padding: 9px 11px;
+  border: 1px solid var(--lf-border);
+  border-radius: 7px;
+  background: var(--lf-bg);
+  font-size: 13px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lf-sidebar-item:hover { border-color: var(--lf-accent); }
+
+/* Fixed T3 Code-style attached-chip composer dock (hidden in Loopflow Desktop) */
+.lf-dock {
+  position: fixed;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  z-index: 1000;
+  width: min(820px, calc(100vw - 24px));
+  padding: 9px 12px;
+  background: var(--lf-surface);
+  border: 1px solid var(--lf-border-strong);
+  border-radius: 11px;
+  box-shadow: var(--lf-shadow, 0 8px 28px rgba(0, 0, 0, 0.16));
+  font-size: 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.lf-dock-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  max-height: 92px;
+  overflow-y: auto;
+}
+
+.lf-dock[hidden],
+.lf-dock-chips[hidden] { display: none; }
+
+.lf-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 3px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--lf-border-strong);
+  background: var(--lf-bg);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.lf-chip:hover { border-color: var(--lf-accent); }
+
+.lf-chip-tag {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--lf-surface-element);
+  color: var(--lf-text-secondary);
+  flex-shrink: 0;
+}
+
+.lf-chip-tag.tag-note { background: var(--lf-highlight); color: var(--lf-accent); }
+.lf-chip-tag.tag-lines { background: var(--lf-working-fill); color: var(--lf-working-ink); }
+.lf-chip-tag.tag-choice { background: var(--lf-success-fill); color: var(--lf-success-ink); }
+.lf-chip-tag.tag-answer { background: var(--lf-warning-fill); color: var(--lf-warning-ink); }
+.lf-chip-tag.tag-run { background: var(--lf-failure-fill); color: var(--lf-failure-ink); }
+
+.lf-chip-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 240px;
+}
+
+.lf-chip-x {
+  border: none;
+  background: transparent;
+  padding: 0 2px;
+  font-size: 13px;
+  line-height: 1;
+  color: var(--lf-text-tertiary);
+}
+
+.lf-chip-x:hover {
+  background: transparent;
+  color: var(--lf-failure-ink);
+}
+
+.lf-dock-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.lf-dock-input {
+  flex: 1 1 220px;
+  min-width: 0;
+  padding: 6px 10px;
+  border: 1px solid var(--lf-border-strong);
+  border-radius: 6px;
+  background: var(--lf-bg);
+  color: var(--lf-text);
+  font-family: var(--lf-font-sans);
+  font-size: 13.5px;
+}
+
+.lf-dock-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.lf-dock-actions button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.lf-dock-preview {
+  padding: 7px 9px;
+  border-radius: 6px;
+  background: var(--lf-bg);
+  border: 1px solid var(--lf-border);
+  font-family: var(--lf-font-mono);
+  font-size: 11.5px;
+  color: var(--lf-text-secondary);
+  word-break: break-word;
+  max-height: 84px;
+  overflow-y: auto;
+}
+
+.lf-dock-status {
+  font-size: 12.5px;
+  color: var(--lf-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lf-dock-status.is-error { color: var(--lf-failure-ink); }
+.lf-dock-status.is-ok { color: var(--lf-success-ink); }
+
+</style>
+</head>
+<body>
+<main class="lf-page">
+<h1>Open Etude: Open-Invite Tournaments, Leaderboards &amp; Public Research Labs</h1>
+
+<p><strong>Goal.</strong> Turn Etude into a <strong>Marin-style open research lab</strong> and <strong>ARC-AGI-style verified tournament platform</strong> backed by <strong>CoGames-style BYO-model submissions</strong> over Academy's <code>managym.policy</code> contract. Anyone can inspect live training curves, ablation reports, downloadable checkpoints, and read-only bot-vs-bot replays at ~$10/mo serving cost, and anyone can package their own code + weights to compete in team-funded tournaments.</p>
+
+<p>This page walks through the exact <strong>data structures and APIs</strong> involved, marks proposed additions apart from existing Etude code, and breaks down the <strong>5 open design choices</strong> so you can pick the version you want to build.</p>
+
+<h2>1. System overview: how the pieces connect</h2>
+
+<pre><code>Author machine (any framework)               Team compute (Controller + Workers)
+  entrant.toml + code + HF weights             etude worker (owns managym.Env, seeds, replay)
+        │                                        ├── isolated entrant A (--network=none)
+        ├─ local: etude entrant check            └── isolated entrant B (--network=none)
+        │   (public panel + BLAKE3 replay)              │
+        └─ submit manifest (PR / CLI)                   ├─ sealed Parquet + replays ──▶ Cloudflare R2 ($0 egress)
+                        │                               ├─ milestone checkpoints ─────▶ Hugging Face Hub ($0 egress)
+                        ▼                               └─ grant-signed evidence ─────▶ Etude Server (Postgres)
+              Submission (pending_review)                                                        │
+              [team approves compute]                                          Cloudflare CDN (public GET cache)
+                        │                                                                        │
+                        └─ Qualifying gate ─▶ Admitted ─▶ Ladder pool ──────────────────▶ Public Lab + manabot.gg</code></pre>
+
+<table>
+<thead>
+<tr><th>Inspiration</th><th>What we take</th><th>Where it lives</th></tr>
+</thead>
+<tbody>
+<tr><td><strong>Marin</strong></td><td>All scientific artifacts public (curves, failed ablations, checkpoints, replays); compute &amp; writes strictly team-only; heavy weights on Hugging Face ($0 egress), static/cached web views</td><td><code>etude.server</code> (<code>--public</code> mode), <code>etude.publish</code>, Cloudflare R2 + HF Hub</td></tr>
+<tr><td><strong>ARC-AGI</strong></td><td>Host-funded verification compute with caps; three panel tiers (<code>public</code> dev, <code>semi_private</code> standing ladder, blind <code>private</code> finals); <strong>strength × efficiency</strong> Pareto axis</td><td><code>Ladder</code>, <code>Qualifying</code>, <code>Panel</code>, <code>Leaderboard</code> in <code>etude.eval</code> &amp; <code>etude.report</code></td></tr>
+<tr><td><strong>CoGames (pre-LLM) + Academy</strong></td><td>Self-contained policy bundles (code + lockfile/image + weights), local <code>--dry-run</code> against the exact harness, and <code>managym.policy.Policy</code> remoted across a process/container boundary</td><td><code>Entrant</code>, <code>EntrantChannel</code> (<code>etude.eval.sandbox</code>), and <code>managym.policy_wire</code></td></tr>
+</tbody>
+</table>
+
+<h2>2. Existing Etude vs. Proposed Data Structures</h2>
+
+<p>Today Etude models closed, single-checkout evaluations: every player is loaded inside the experiment's own Python process, and tournaments are either a checkpoint-tracking <code>Benchmark</code> or a finite all-pairs <code>RoundRobin</code>.</p>
+
+<div class="lf-codeblock" data-path="src/etude/eval/records.py"><div class="lf-codeblock-header"><span class="lf-codeblock-path">src/etude/eval/records.py:429-433</span></div><div class="lf-codeblock-scroll"><table class="lf-code-table"><tbody>
+<tr class="lf-code-row" data-line="429"><td class="lf-ln lf-ln-single">429</td><td># What takes a seat: a checkpoint playing some way, or code.</td></tr>
+<tr class="lf-code-row" data-line="430"><td class="lf-ln lf-ln-single">430</td><td>type Player = Annotated[</td></tr>
+<tr class="lf-code-row" data-line="431"><td class="lf-ln lf-ln-single">431</td><td>    CheckpointPlayer | Code | Composition, Field(discriminator=&quot;kind&quot;), BeforeValidator(_player)</td></tr>
+<tr class="lf-code-row" data-line="432"><td class="lf-ln lf-ln-single">432</td><td>]</td></tr>
+<tr class="lf-code-row" data-line="433"><td class="lf-ln lf-ln-single">433</td><td></td></tr>
+</tbody></table></div></div>
+
+<div class="lf-codeblock" data-path="src/etude/eval/records.py"><div class="lf-codeblock-header"><span class="lf-codeblock-path">src/etude/eval/records.py:1573-1627</span></div><div class="lf-codeblock-scroll"><table class="lf-code-table"><tbody>
+<tr class="lf-code-row" data-line="1573"><td class="lf-ln lf-ln-single">1573</td><td>class RoundRobin(Record, Generic[_SeatingConfig]):</td></tr>
+<tr class="lf-code-row" data-line="1574"><td class="lf-ln lf-ln-single">1574</td><td>    &quot;&quot;&quot;Generate indexed matches for every unordered pair of entrants under one config.</td></tr>
+<tr class="lf-code-row" data-line="1575"><td class="lf-ln lf-ln-single">1575</td><td></td></tr>
+<tr class="lf-code-row" data-line="1576"><td class="lf-ln lf-ln-single">1576</td><td>    Its entrants are every player any of its eval runs entered. Seat swaps</td></tr>
+<tr class="lf-code-row" data-line="1577"><td class="lf-ln lf-ln-single">1577</td><td>    belong inside the author&#39;s match.</td></tr>
+<tr class="lf-code-row" data-line="1578"><td class="lf-ln lf-ln-single">1578</td><td>    &quot;&quot;&quot;</td></tr>
+<tr class="lf-code-row" data-line="1579"><td class="lf-ln lf-ln-single">1579</td><td></td></tr>
+<tr class="lf-code-row" data-line="1580"><td class="lf-ln lf-ln-single">1580</td><td>    kind: ClassVar[Literal[&quot;round_robin&quot;]] = &quot;round_robin&quot;</td></tr>
+<tr class="lf-code-row" data-line="1581"><td class="lf-ln lf-ln-single">1581</td><td>    name: str = Field(min_length=1, max_length=200)</td></tr>
+<tr class="lf-code-row" data-line="1582"><td class="lf-ln lf-ln-single">1582</td><td>    environment: Environment</td></tr>
+<tr class="lf-code-row" data-line="1583"><td class="lf-ln lf-ln-single">1583</td><td>    rollups: tuple[Rollup, ...] = Field(default=(), exclude_if=lambda rollups: not rollups)</td></tr>
+<tr class="lf-code-row" data-line="1584"><td class="lf-ln lf-ln-single">1584</td><td>    # Mapping lets a JSON literal type-check as a config.</td></tr>
+<tr class="lf-code-row" data-line="1585"><td class="lf-ln lf-ln-single">1585</td><td>    model_config = ConfigDict(validate_by_name=True, serialize_by_alias=True)</td></tr>
+<tr class="lf-code-row" data-line="1586"><td class="lf-ln lf-ln-single">1586</td><td>    config: SerializeAsAny[_SeatingConfig] | None = Field(</td></tr>
+<tr class="lf-code-row" data-line="1587"><td class="lf-ln lf-ln-single">1587</td><td>        default=None, exclude_if=lambda value: value is None</td></tr>
+<tr class="lf-code-row" data-line="1588"><td class="lf-ln lf-ln-single">1588</td><td>    )</td></tr>
+<tr class="lf-code-row" data-line="1589"><td class="lf-ln lf-ln-single">1589</td><td>    base_seed: int = Field(default=0, exclude_if=lambda value: value == 0)</td></tr>
+<tr class="lf-code-row" data-line="1590"><td class="lf-ln lf-ln-single">1590</td><td>    # Released config panels stay decodable, including their original schedule/keys.</td></tr>
+<tr class="lf-code-row" data-line="1591"><td class="lf-ln lf-ln-single">1591</td><td>    configs: tuple[SerializeAsAny[_SeatingConfig], ...] = Field(</td></tr>
+<tr class="lf-code-row" data-line="1592"><td class="lf-ln lf-ln-single">1592</td><td>        default=(),</td></tr>
+<tr class="lf-code-row" data-line="1593"><td class="lf-ln lf-ln-single">1593</td><td>        exclude_if=lambda value: not value,</td></tr>
+<tr class="lf-code-row" data-line="1594"><td class="lf-ln lf-ln-single">1594</td><td>        validation_alias=AliasChoices(&quot;configs&quot;, &quot;conditions&quot;),</td></tr>
+<tr class="lf-code-row" data-line="1595"><td class="lf-ln lf-ln-single">1595</td><td>        serialization_alias=&quot;conditions&quot;,</td></tr>
+<tr class="lf-code-row" data-line="1596"><td class="lf-ln lf-ln-single">1596</td><td>    )</td></tr>
+<tr class="lf-code-row" data-line="1597"><td class="lf-ln lf-ln-single">1597</td><td></td></tr>
+<tr class="lf-code-row" data-line="1598"><td class="lf-ln lf-ln-single">1598</td><td>    @model_validator(mode=&quot;before&quot;)</td></tr>
+<tr class="lf-code-row" data-line="1599"><td class="lf-ln lf-ln-single">1599</td><td>    @classmethod</td></tr>
+<tr class="lf-code-row" data-line="1600"><td class="lf-ln lf-ln-single">1600</td><td>    def _config_name(cls, data: object) -&gt; object:</td></tr>
+<tr class="lf-code-row" data-line="1601"><td class="lf-ln lf-ln-single">1601</td><td>        return _panel_config(data)</td></tr>
+<tr class="lf-code-row" data-line="1602"><td class="lf-ln lf-ln-single">1602</td><td></td></tr>
+<tr class="lf-code-row" data-line="1603"><td class="lf-ln lf-ln-single">1603</td><td>    games: int = Field(ge=1)</td></tr>
+<tr class="lf-code-row" data-line="1604"><td class="lf-ln lf-ln-single">1604</td><td></td></tr>
+<tr class="lf-code-row" data-line="1605"><td class="lf-ln lf-ln-single">1605</td><td>    def matches(self, entrants: Iterable[Player]) -&gt; list[Match]:</td></tr>
+<tr class="lf-code-row" data-line="1606"><td class="lf-ln lf-ln-single">1606</td><td>        &quot;&quot;&quot;Each pair&#39;s indexed panel in key order; later same-key entrants replace earlier ones.&quot;&quot;&quot;</td></tr>
+<tr class="lf-code-row" data-line="1607"><td class="lf-ln lf-ln-single">1607</td><td>        ordered = sorted({each.key: each for each in entrants}.items())</td></tr>
+<tr class="lf-code-row" data-line="1608"><td class="lf-ln lf-ln-single">1608</td><td>        if self.config is not None:</td></tr>
+<tr class="lf-code-row" data-line="1609"><td class="lf-ln lf-ln-single">1609</td><td>            return [</td></tr>
+<tr class="lf-code-row" data-line="1610"><td class="lf-ln lf-ln-single">1610</td><td>                Match(</td></tr>
+<tr class="lf-code-row" data-line="1611"><td class="lf-ln lf-ln-single">1611</td><td>                    players=(a, b),</td></tr>
+<tr class="lf-code-row" data-line="1612"><td class="lf-ln lf-ln-single">1612</td><td>                    config=as_config(self.config),</td></tr>
+<tr class="lf-code-row" data-line="1613"><td class="lf-ln lf-ln-single">1613</td><td>                    index=index,</td></tr>
+<tr class="lf-code-row" data-line="1614"><td class="lf-ln lf-ln-single">1614</td><td>                    base_seed=self.base_seed,</td></tr>
+<tr class="lf-code-row" data-line="1615"><td class="lf-ln lf-ln-single">1615</td><td>                )</td></tr>
+<tr class="lf-code-row" data-line="1616"><td class="lf-ln lf-ln-single">1616</td><td>                for (_, a), (_, b) in combinations(ordered, 2)</td></tr>
+<tr class="lf-code-row" data-line="1617"><td class="lf-ln lf-ln-single">1617</td><td>                for index in range(self.games)</td></tr>
+<tr class="lf-code-row" data-line="1618"><td class="lf-ln lf-ln-single">1618</td><td>            ]</td></tr>
+<tr class="lf-code-row" data-line="1619"><td class="lf-ln lf-ln-single">1619</td><td>        return [</td></tr>
+<tr class="lf-code-row" data-line="1620"><td class="lf-ln lf-ln-single">1620</td><td>            Match(players=(a, b), config=as_config(given), games=self.games, index=None)</td></tr>
+<tr class="lf-code-row" data-line="1621"><td class="lf-ln lf-ln-single">1621</td><td>            for (_, a), (_, b) in combinations(ordered, 2)</td></tr>
+<tr class="lf-code-row" data-line="1622"><td class="lf-ln lf-ln-single">1622</td><td>            for given in self.configs</td></tr>
+<tr class="lf-code-row" data-line="1623"><td class="lf-ln lf-ln-single">1623</td><td>        ]</td></tr>
+<tr class="lf-code-row" data-line="1624"><td class="lf-ln lf-ln-single">1624</td><td></td></tr>
+<tr class="lf-code-row" data-line="1625"><td class="lf-ln lf-ln-single">1625</td><td></td></tr>
+<tr class="lf-code-row" data-line="1626"><td class="lf-ln lf-ln-single">1626</td><td>type TournamentDefinition = Benchmark | RoundRobin</td></tr>
+<tr class="lf-code-row" data-line="1627"><td class="lf-ln lf-ln-single">1627</td><td>type TournamentKind = Literal[&quot;benchmark&quot;, &quot;round_robin&quot;]</td></tr>
+</tbody></table></div></div>
+
+<div class="lf-codeblock" data-path="src/etude/report.py"><div class="lf-codeblock-header"><span class="lf-codeblock-path">src/etude/report.py:254-259</span></div><div class="lf-codeblock-scroll"><table class="lf-code-table"><tbody>
+<tr class="lf-code-row" data-line="254"><td class="lf-ln lf-ln-single">254</td><td>type EvalPanel = Annotated[</td></tr>
+<tr class="lf-code-row" data-line="255"><td class="lf-ln lf-ln-single">255</td><td>    Curve | Matrix | Scorecard | Ranking | Crosstable | Anchors, Field(discriminator=&quot;kind&quot;)</td></tr>
+<tr class="lf-code-row" data-line="256"><td class="lf-ln lf-ln-single">256</td><td>]</td></tr>
+<tr class="lf-code-row" data-line="257"><td class="lf-ln lf-ln-single">257</td><td>type MetricPanel = Annotated[</td></tr>
+<tr class="lf-code-row" data-line="258"><td class="lf-ln lf-ln-single">258</td><td>    Series | Counters | Flame | Pace | Elapsed | Attempts, Field(discriminator=&quot;kind&quot;)</td></tr>
+<tr class="lf-code-row" data-line="259"><td class="lf-ln lf-ln-single">259</td><td>]</td></tr>
+</tbody></table></div></div>
+
+<h3>Proposed A: External <code>Entrant</code> (new <code>Player</code> variant in <code>etude.eval.records</code>)</h3>
+
+<p>A first-class competitor whose code, dependencies, and weights live outside the tournament's checkout. Notice that <code>Entrant.key</code> hashes <strong>execution identity only</strong> (runtime digest + sorted artifact SHA-256s + config + compute class) — moving weights from R2 to Hugging Face or editing a description never invalidates prior matches.</p>
+
+<pre><code># Proposed — src/etude/eval/records.py
+class PinnedArtifact(Record):
+    """Immutable external file staged read-only at /entrant/artifacts/&lt;name&gt;."""
+    name: str
+    uri: str                                  # hf://owner/repo@rev/file, r2://..., s3://..., https://...
+    sha256: Digest
+    bytes: int = Field(ge=0)
+
+class UvRuntime(Record):
+    """Reproducible Python entrant (isolated uv venv or built OCI image)."""
+    kind: Literal["uv"] = "uv"
+    source: str                               # git URL or archive URI
+    revision: str                             # full git commit SHA or archive SHA-256
+    entrypoint: str                           # e.g. "jace.policy:build"
+    lock_sha256: Digest
+    python: str = "3.12"
+
+class ContainerRuntime(Record):
+    """Universal OCI image entrant (Rust, C++, JAX, custom CUDA)."""
+    kind: Literal["container"] = "container"
+    image: str
+    digest: Digest                            # immutable sha256:... image digest
+    command: tuple[str, ...] = ()
+
+type EntrantRuntime = Annotated[UvRuntime | ContainerRuntime, Field(discriminator="kind")]
+
+class EntrantMetadata(Record):
+    """Display provenance; excluded from player.key."""
+    repo: str | None = None
+    license: str | None = None
+    description: str | None = None
+    submitted_at: datetime | None = None
+
+class Entrant(Record):
+    kind: ClassVar[Literal["entrant"]] = "entrant"
+    author: Name                              # e.g. "ryansaxe", "jack-heart"
+    name: Name                                # e.g. "jace", "manabot-w384"
+    version: Name                             # immutable tag, e.g. "v4"
+    runtime: EntrantRuntime
+    artifacts: tuple[PinnedArtifact, ...] = ()
+    config: Config = {}
+    compute_class: Name                       # e.g. "raw-gpu", "search-5s", "cpu-scripted"
+    metadata: EntrantMetadata = EntrantMetadata()
+
+# Extended Player union:
+type Player = Annotated[
+    CheckpointPlayer | Code | Composition | Entrant,
+    Field(discriminator="kind"),
+    BeforeValidator(_player),
+]</code></pre>
+
+<h3>Proposed B: Open-Invite <code>Ladder</code> (new <code>TournamentDefinition</code> in <code>etude.eval.records</code>)</h3>
+
+<p>Reuses Etude's existing <code>EvalRun</code>, sealed Parquet <code>Block</code>s, and match-key deduplication — adding four semantics that <code>RoundRobin</code> doesn't have: a <code>Qualifying</code> gate, ARC-AGI visibility-tiered <code>Panel</code>s, budget-bounded <code>AdaptivePairing</code>, and compute-class divisions.</p>
+
+<pre><code># Proposed — src/etude/eval/records.py
+class ResourceLimits(Record):
+    max_wall_seconds: float | None = None
+    max_decision_seconds: float | None = None
+    max_memory_mb: int | None = None
+    max_vram_mb: int | None = None
+    network: Literal["none"] = "none"
+
+class Qualifying(Record):
+    """Cheap admission check run before spending rated pool compute."""
+    opponents: tuple[Player, ...]
+    config: Config = {}
+    base_seed: int = 0
+    games: int = Field(ge=1)
+    limits: ResourceLimits
+    min_score: float | None = None
+    max_usd: Decimal | None = None
+
+class Panel(Record):
+    """Public dev set, semi-private standing ladder, or blind private finals."""
+    name: Name                                # "public", "standing", "finals"
+    visibility: Literal["public", "semi_private", "private"]
+    config: Config | None = None              # omitted in public declarations when held out
+    config_sha256: Digest                     # cryptographic commitment to held-out deals &amp; seed
+    base_seed: int | None = None
+    games_per_pair: int = Field(ge=1)
+    publish_replays: int = 0                  # max showcase replays per pair (0 on private)
+
+class RoundRobinPairing(Record):
+    kind: Literal["round_robin"] = "round_robin"
+
+class AdaptivePairing(Record):
+    """Anchor-first, then highest-information overlapping-CI pairs within budget."""
+    kind: Literal["adaptive"] = "adaptive"
+    anchor_games: int = Field(ge=1)
+    target_ci_width: float = Field(gt=0)      # Elo half-width stop target
+    max_opponents: int = Field(ge=1)
+    min_games_per_pair: int = Field(ge=1)
+    per_entrant_max_usd: Decimal | None = None
+
+type PairingPolicy = Annotated[RoundRobinPairing | AdaptivePairing, Field(discriminator="kind")]
+
+class Ladder(Record):
+    kind: ClassVar[Literal["ladder"]] = "ladder"
+    name: str = Field(min_length=1, max_length=200)
+    environment: Environment
+    rollups: tuple[Rollup, ...] = ()
+    anchors: tuple[Player, ...]               # e.g. heuristic-v4 + baseline checkpoints
+    anchor_origin: tuple[str, float]          # e.g. ("heuristic-v4", 1000.0)
+    qualifying: Qualifying
+    panels: tuple[Panel, ...]
+    pairing: PairingPolicy = RoundRobinPairing()
+    divisions: tuple[Name, ...] = ()</code></pre>
+
+<h3>Proposed C: <code>Submission</code>, <code>Leaderboard</code> &amp; <code>EntrantChannel</code></h3>
+
+<pre><code># Proposed — submission lifecycle (etude.eval.ladder / Postgres)
+type SubmissionStatus = Literal[
+    "pending_review", "qualifying", "admitted", "rejected", "withdrawn"
+]
+
+class AdmissionReceipt(Record):
+    submission_id: str
+    passed: bool
+    eval_run_uid: str
+    score: float | None = None
+    p95_decision_ms: float | None = None
+    peak_memory_mb: int | None = None
+    replay_verified: bool
+    reason: str | None = None
+    finished_at: datetime
+
+class Submission(Record):
+    id: str
+    ladder: str
+    entrant: Entrant
+    submitted_by: str
+    submitted_at: datetime
+    status: SubmissionStatus
+    receipt: AdmissionReceipt | None = None
+
+# Proposed — Leaderboard report panel (src/etude/report.py)
+class BradleyTerry(Record):
+    kind: Literal["bradley_terry"] = "bradley_terry"
+    anchor: str
+    origin: float = 1000.0
+    scale: float = 400.0
+    seat_aware: bool = True
+    bootstrap_replicates: int = 1000
+    seed: int = 0
+
+class Leaderboard(Record):
+    kind: Literal["leaderboard"] = "leaderboard"
+    tournament: str
+    title: str = "Leaderboard"
+    panel: Name = "standing"
+    rating: BradleyTerry
+    efficiency_column: TableIdentifier | None = None   # ARC-AGI axis, e.g. "mean_decision_ms"
+    efficiency_label: str = "ms / decision"
+    group_by_author: bool = True
+    replay_blob: str | None = None
+    replay_viewer_url: str | None = None               # e.g. "https://manabot.gg/replay/{digest}"
+
+# Proposed — game-agnostic isolated runner bridge (src/etude/eval/sandbox.py)
+class EntrantChannel(Protocol):
+    entrant: Entrant
+    def request(self, payload: bytes, *, timeout: float | None = None) -&gt; bytes: ...
+    def stats(self) -&gt; EntrantUsage: ...</code></pre>
+
+<p>In <code>managym</code>, a companion <code>managym.policy_wire</code> module rides on top of <code>EntrantChannel</code> with 7 tiny framed messages: <code>hello</code>, <code>admit</code>, <code>load</code>, <code>observe</code>, <code>choose</code>, <strong><code>choose_batch</code></strong> (so 64-slot GPU evals stay batched across container boundaries), and <code>close</code>. Python authors implement ordinary <code>managym.policy.Policy</code> and run via <code>managym serve-policy</code>; Rust/C++ authors can speak the wire protocol directly.</p>
+
+<h3>Proposed CLI surface (explicit read / ask / wait)</h3>
+
+<table>
+<thead>
+<tr><th>Command</th><th>Kind</th><th>Who runs it</th><th>What it does</th></tr>
+</thead>
+<tbody>
+<tr><td><code>etude entrant check FILE --ladder NAME</code></td><td>wait (local)</td><td>Anyone</td><td>Runs entrant in isolated runtime on the <code>public</code> panel, checks replay parity &amp; latency, emits pinned manifest</td></tr>
+<tr><td><code>etude enter FILE --ladder NAME</code></td><td>ask</td><td>Anyone</td><td>Submits pinned entrant manifest (PR or server queue) as <code>pending_review</code></td></tr>
+<tr><td><code>etude ladder submissions NAME</code></td><td>read</td><td>Anyone</td><td>Lists submissions, qualifying receipts, and statuses</td></tr>
+<tr><td><code>etude ladder admit SUBMISSION_ID</code></td><td>ask</td><td>Team only</td><td>Approves funded compute for Qualifying → Standing</td></tr>
+<tr><td><code>etude ladder run FILE --ladder NAME</code></td><td>wait</td><td>Team only</td><td>Executes Qualifying + Adaptive/RoundRobin matches on owned/rented compute</td></tr>
+<tr><td><code>etude publish checkpoint REF --to hf://...</code></td><td>wait</td><td>Team only</td><td>Exports clean weights + provenance to Hugging Face Hub or public R2</td></tr>
+<tr><td><code>etude server run --public</code></td><td>daemon</td><td>Team only</td><td>Serves CDN-cacheable public lab &amp; <code>/ladders/&lt;name&gt;</code>; gates <code>/machines</code>, raw console, and <code>POST</code> rebuilds</td></tr>
+</tbody>
+</table>
+
+<hr>
+
+<h2>3. The 5 Open Choices</h2>
+
+<p>Click your preferred option on each decision below (or reply in the terminal with e.g. <code>1a, 2c, 3a, 4a, 5a</code>).</p>
+
+<h3>Choice 1 — Runtime isolation in Slice 1</h3>
+
+<p><strong>What changes in code:</strong> Whether <code>etude.eval.sandbox.open_entrants()</code> implements both a local <code>uv</code>-venv subprocess backend (for <code>UvRuntime</code>) and an OCI container backend (for <code>ContainerRuntime</code>), or compiles everything — including <code>UvRuntime</code> — into an OCI image and requires Docker/Podman for every run.</p>
+
+<div class="lf-before-after">
+  <div class="lf-before-after-pane">
+    <div class="lf-before-after-label">Before</div>
+    
+<h4>1a. Both <code>UvRuntime</code> (venv subprocess) and <code>ContainerRuntime</code> (OCI)</h4>
+<p><strong>APIs &amp; behavior:</strong> <code>UvRuntime</code> creates a cached isolated venv via <code>uv sync --locked</code> and spawns <code>managym serve-policy</code> over a Unix socket; <code>ContainerRuntime</code> runs <code>docker/podman run --network=none --read-only</code> over the exact same Unix socket and <code>EntrantChannel</code>.</p>
+<p><strong>Why choose this:</strong></p>
+<ul>
+<li>Zero Docker friction on macOS Apple Silicon (MLX!), Colab, and RunPod pods (many rented GPU pods can't run nested Docker).</li>
+<li>Season 0 (you + Ryan) works immediately on your Mac and rented L4s while still proving full process/dependency isolation and <code>choose_batch</code> RPC.</li>
+<li>When strangers submit untrusted code, the <code>Ladder</code>'s <code>Qualifying</code> simply requires <code>ContainerRuntime</code> (or runs a host build step that wraps <code>UvRuntime</code> into an OCI image on a Linux build host).</li>
+</ul>
+<p><strong>Trade-off:</strong> Two runtime launchers to test in <code>sandbox.py</code> (both share the same <code>EntrantChannel</code> and wire tests), and <code>UvRuntime</code> subprocesses only isolate dependencies, not hostile OS syscalls.</p>
+
+  </div>
+  <div class="lf-before-after-pane">
+    <div class="lf-before-after-label">After</div>
+    
+<h4>1b. OCI containers required for all external entrants from day one</h4>
+<p><strong>APIs &amp; behavior:</strong> Even <code>UvRuntime</code> is built into a deterministic OCI image (<code>docker build</code> from a generated template) before execution; <code>open_entrants()</code> only has one runtime backend (<code>docker/podman</code>).</p>
+<p><strong>Why choose this:</strong></p>
+<ul>
+<li>Single execution path from day one — zero behavioral drift between trusted Season 0 runs and untrusted public submissions.</li>
+<li>Strict OS/filesystem/network/cgroup enforcement (`--network=none`, `--memory`, `--gpus`) on every entrant, including your own local <code>etude entrant check</code>.</li>
+<li>Cleanly handles arbitrary system libraries (Rust toolchains, custom CUDA kernels) without host leaks.</li>
+</ul>
+<p><strong>Trade-off:</strong> Requires Docker/Podman everywhere <code>etude entrant check</code> or <code>etude ladder run</code> executes — breaks native Apple Silicon MLX inside Linux containers and rules out non-privileged rented pods (like Colab or standard RunPod containers without DinD).</p>
+
+  </div>
+</div>
+
+
+<div data-choice="q1" data-label="1. Runtime isolation in Slice 1">
+  <button data-value="1a">1a — Both UvRuntime (isolated venv) + ContainerRuntime (OCI) (Recommended)</button>
+  <button data-value="1b">1b — OCI containers required for every external entrant</button>
+</div>
+
+<h3>Choice 2 — Public submission intake (after you + Ryan)</h3>
+
+<p><strong>What changes in code:</strong> How an external author's <code>Entrant</code> record becomes a <code>Submission</code> and enters team-funded Qualifying. All three options share the exact same frozen <code>Entrant</code> and <code>Submission</code> schemas.</p>
+
+<div class="lf-before-after">
+  <div class="lf-before-after-pane">
+    <div class="lf-before-after-label">Before</div>
+    
+<h4>2a. GitHub PR-first (Marin style)</h4>
+<p><strong>Flow:</strong> Author runs <code>etude entrant check ./entrant.toml</code> → gets a pinned <code>entrants/ryansaxe-jace-v4.json</code> → opens a PR on the public tournament repo. Reviewing &amp; merging the PR <em>is</em> <code>admit</code>; the tournament experiment file simply reads <code>entrants/*.json</code>.</p>
+<p><strong>Why choose this:</strong></p>
+<ul>
+<li>Zero user accounts, OAuth, spam moderation, or upload servers to build or secure.</li>
+<li>Every submission automatically gets public discussion, git history, license check, and code review right on the PR — exactly how Marin manages experiments via GitHub issues/PRs.</li>
+<li>Trivial to launch with the essay: literally an <code>entrants/</code> folder in git.</li>
+</ul>
+<p><strong>Trade-off:</strong> Slightly more friction for non-GitHub-power-users than a one-line <code>etude enter</code> CLI, and status transitions live in git + server rather than one live Postgres queue.</p>
+
+  </div>
+  <div class="lf-before-after-pane">
+    <div class="lf-before-after-label">After</div>
+    
+<h4>2b. CLI + GitHub OAuth (CoGames style) · or 2c. Both</h4>
+<p><strong>Flow (2b):</strong> <code>etude login</code> (GitHub OAuth) → <code>etude enter ./entrant.toml --ladder tla-limited-s0</code> posts a <code>Submission</code> to Etude Server's Postgres table; team runs <code>etude ladder admit &lt;id&gt;</code> (or sets a per-week auto-admit budget).</p>
+<p><strong>Why choose 2b:</strong></p>
+<ul>
+<li>Dream CoGames DX: <code>check</code> → <code>enter</code> → watch live status on the web leaderboard without touching git PRs.</li>
+<li>Clean Postgres state machine (<code>pending_review → qualifying → admitted/rejected</code>) with automatic rate limits and receipts in one place.</li>
+</ul>
+<p><strong>Why choose 2c (Both):</strong></p>
+<ul>
+<li>Because both produce the exact same <code>Submission</code> JSON record, you launch immediately with <strong>2a (PR manifests)</strong> and add <code>POST /api/submissions</code> + <code>etude enter</code> in Slice 4 without throwing anything away.</li>
+</ul>
+
+  </div>
+</div>
+
+
+<div data-choice="q2" data-label="2. Public submission intake">
+  <button data-value="2a">2a — GitHub PR-first only (Marin style)</button>
+  <button data-value="2b">2b — CLI + GitHub OAuth queue on Etude Server (CoGames style)</button>
+  <button data-value="2c">2c — Both: PR manifests first, CLI queue over the same Submission record in Slice 4 (Recommended)</button>
+</div>
+
+<h3>Choice 3 — Where the public lab &amp; leaderboard live</h3>
+
+<p><strong>What changes in code:</strong> Whether Etude Server itself gains a hardened <code>--public</code> read-only mode behind Cloudflare CDN, or Etude exports static HTML/JSON/replay artifacts to R2 / Cloudflare Pages (or both).</p>
+
+<div class="lf-before-after">
+  <div class="lf-before-after-pane">
+    <div class="lf-before-after-label">Before</div>
+    
+<h4>3a. Public Etude Server (<code>lab.manabot.gg</code>) behind Cloudflare CDN</h4>
+<p><strong>APIs &amp; behavior:</strong> <code>etude server run --public</code> splits routes: public cached <code>GET</code>s for <code>/</code>, <code>/experiments/*</code>, <code>/runs/*</code> (curves + checkpoints, no raw console tails), <code>/ladders/*</code>, and <code>/ladders/*.json</code>; authenticated team-only routes for <code>/machines</code>, raw console, <code>POST</code> rebuilds, and <code>/api/*</code>. <code>manabot.gg</code> links to <code>lab.manabot.gg</code> or fetches its cached leaderboard JSON.</p>
+<p><strong>Why choose this:</strong></p>
+<ul>
+<li><strong>True live Marin lab:</strong> Anyone can watch a training run or tournament fill in live as blocks seal, with zero export cron or stale site rebuilds.</li>
+<li>Every Etude user (not just Manabot!) gets open-lab publishing out of the box with one flag.</li>
+<li>Behind Cloudflare CDN (<code>max-age=30, stale-while-revalidate=300</code>; <code>immutable</code> on replays), a single $5–15/mo server survives HN traffic easily because anonymous requests never run DuckDB.</li>
+</ul>
+<p><strong>Trade-off:</strong> You run a small always-on server + Postgres, and must carefully enforce the public vs. operator boundary in <code>etude.server.http</code> (tested by a dedicated security test suite).</p>
+
+  </div>
+  <div class="lf-before-after-pane">
+    <div class="lf-before-after-label">After</div>
+    
+<h4>3b. Static export (<code>etude export-site</code>) to R2 / Cloudflare Pages</h4>
+<p><strong>APIs &amp; behavior:</strong> An explicit command renders the experiment reports, leaderboard HTML/JSON, and replay blobs into a static directory synced to R2 / Cloudflare Pages. Etude Server stays private behind WorkOS/Tailscale for team use only.</p>
+<p><strong>Why choose this:</strong></p>
+<ul>
+<li><strong>Literal $0/mo origin and zero attack surface:</strong> No public Postgres, no public Python HTTP server, impossible to DoS, impossible to accidentally leak an operator route.</li>
+<li>Drop-in styling match with <code>manabot.gg</code>'s WUBRG/Velvet aesthetic.</li>
+</ul>
+<p><strong>Trade-off:</strong> Not live while a run is mid-flight unless a worker/CI re-exports periodically; requires maintaining a second static publishing pipeline alongside Etude Server's live pages.</p>
+
+  </div>
+</div>
+
+
+<div data-choice="q3" data-label="3. Public lab &amp; leaderboard hosting">
+  <button data-value="3a">3a — Public Etude Server (--public behind Cloudflare CDN) + JSON API for manabot.gg (Recommended)</button>
+  <button data-value="3b">3b — Static export only (R2 / Cloudflare Pages); keep Etude Server private</button>
+  <button data-value="3c">3c — Both: --public Etude Server for live lab + export-site for static Season snapshots</button>
+</div>
+
+<h3>Choice 4 — Hugging Face Hub integration scope</h3>
+
+<p><strong>What changes in code:</strong> Whether <code>etude.cache</code> adds an <code>hf://owner/repo@rev/path</code> read transport (zero boto3, plain HTTPS + SHA-256 verification) and whether Etude also ships <code>etude publish checkpoint --to hf://...</code> to mirror your milestones.</p>
+
+<div class="lf-before-after">
+  <div class="lf-before-after-pane">
+    <div class="lf-before-after-label">Before</div>
+    
+<h4>4a. Read (<code>hf://</code>) + Publish (<code>etude publish</code> to HF Hub)</h4>
+<p><strong>APIs &amp; behavior:</strong> <code data-no-check>PinnedArtifact(uri="hf://ryansaxe/jace@a1b2c3d/policy.safetensors", ...)</code> resolves natively through <code>etude.cache</code> (pinned to commit SHA + content SHA-256). And <code>etude publish checkpoint</code> uploads your clean milestone <code>.safetensors</code> + provenance card to <code>huggingface.co/manabot</code> and records the HF URL beside the run's R2 locator.</p>
+<p><strong>Why choose this:</strong></p>
+<ul>
+<li><strong>Zero egress &amp; zero storage bills</strong> for public downloads of your checkpoints and datasets — identical to Marin's <code>marin-community</code> HF org.</li>
+<li><strong>Distribution &amp; credibility:</strong> ML researchers already browse Hugging Face, cite HF repos, and pull weights with <code>hf_hub_download</code>.</li>
+<li>External authors (Ryan, Discord community) host their own weights on their own HF repos and hand Etude an immutable <code>hf://...@commit</code> URI.</li>
+</ul>
+<p><strong>Trade-off:</strong> Small extra publishing step/client (or optional <code>huggingface-hub</code> dependency) for milestone releases, and two places weights can live (R2 for raw live runs, HF for published milestones).</p>
+
+  </div>
+  <div class="lf-before-after-pane">
+    <div class="lf-before-after-label">After</div>
+    
+<h4>4b. Read-only <code>hf://</code> for external entrants; keep your checkpoints on public R2 CDN</h4>
+<p><strong>APIs &amp; behavior:</strong> <code>etude.cache</code> still reads <code>hf://</code> so external entrants can host weights on Hugging Face, while your own checkpoints stay in one place — public zero-egress Cloudflare R2 (<code>policies.manabot.gg</code> / <code>runs.manabot.gg</code>).</p>
+<p><strong>Why choose this:</strong></p>
+<ul>
+<li><strong>One source of truth:</strong> Zero syncing between R2 and HF Hub; every checkpoint Etude writes is immediately downloadable from R2 at $0 egress (~$0.75/mo per 1,000 checkpoints).</li>
+<li>Zero third-party platform dependency for your own runs (no HF rate limits or token management).</li>
+</ul>
+<p><strong>Trade-off:</strong> Misses Hugging Face's built-in discovery/model-card ecosystem unless you occasionally upload flagship models manually.</p>
+
+  </div>
+</div>
+
+
+<div data-choice="q4" data-label="4. Hugging Face Hub scope">
+  <button data-value="4a">4a — Read hf:// natively + etude publish to HF Hub for milestones (Recommended)</button>
+  <button data-value="4b">4b — Read hf:// for external entrants only; keep our own checkpoints on R2 CDN</button>
+</div>
+
+<h3>Choice 5 — First build slice</h3>
+
+<p><strong>What changes in order of delivery:</strong> Both paths lead to the same end state; this chooses what proves value first.</p>
+
+<div class="lf-before-after">
+  <div class="lf-before-after-pane">
+    <div class="lf-before-after-label">Before</div>
+    
+<h4>5a. Keystone first — Slice 1 (<code>Entrant</code> + <code>EntrantChannel</code> + <code>managym.policy_wire</code>)</h4>
+<p><strong>First real milestone:</strong> Your <code>manabot</code> checkpoint and Ryan's <code>jace</code> (each in its own isolated runtime) play crossed paired deals inside one Etude eval run with batched GPU inference and 100% BLAKE3 replay verification.</p>
+<p><strong>Why choose this:</strong></p>
+<ul>
+<li>De-risks the hardest technical boundary first — cross-process/container batching latency, artifact staging, and fault isolation.</li>
+<li>Gives you <em>real</em> Season 0 Manabot-vs-Jace match data immediately, so when you build the <code>Ladder</code> &amp; <code>Leaderboard</code> UI in Slices 2–3 you're rendering real multi-author matches instead of synthetic fixtures.</li>
+</ul>
+<p><strong>Trade-off:</strong> Public web pages and the <code>Leaderboard</code> view arrive in Slices 2–3 rather than first.</p>
+
+  </div>
+  <div class="lf-before-after-pane">
+    <div class="lf-before-after-label">After</div>
+    
+<h4>5b. Public lab &amp; leaderboard first — Slices 2–3 (<code>Ladder</code> + <code>Leaderboard</code> + <code>--public</code> Server)</h4>
+<p><strong>First real milestone:</strong> A live public <code>lab.manabot.gg</code> showing your existing training runs, reports, and a <code>Ladder</code>/<code>Leaderboard</code> over your own checkpoints + <code>heuristic-v4</code> + static Academy replays — ready to link from the launch essay right away — followed immediately by Slice 1 for external <code>Entrant</code>s like <code>jace</code>.</p>
+<p><strong>Why choose this:</strong></p>
+<ul>
+<li>Unblocks publishing the launch essay with a real live Marin-style open lab and clickable replays sooner.</li>
+<li>Lets you nail the Bradley-Terry Elo, efficiency frontier chart, and public/team server boundary before adding sandboxed execution.</li>
+</ul>
+<p><strong>Trade-off:</strong> Season 0 launches with internal checkpoints first until Slice 1 lands to bring Ryan's <code>jace</code> onto the board.</p>
+
+  </div>
+</div>
+
+
+<div data-choice="q5" data-label="5. First build slice">
+  <button data-value="5a">5a — Keystone first: Entrant + isolated EntrantChannel + managym.policy_wire (Recommended)</button>
+  <button data-value="5b">5b — Public lab &amp; Leaderboard first: Ladder + Leaderboard + --public Etude Server</button>
+</div>
+
+<hr>
+
+<h2>4. Any tweaks or other ideas?</h2>
+
+<div data-question="notes" data-label="Additional direction or constraints">
+  <p>Anything you want to add, cut, or reshape in the data structures, naming, or serving model?</p>
+  <textarea rows="4" placeholder="e.g. naming preferences (Ladder vs League vs Season), compute budgets, Replay viewer details..."></textarea>
+</div>
+</main>
+<script type="application/json" id="lf-page">{"work":{"kind":"session","session":"session_ffe0f644e581460d93ee3c7b753877c3"},"directory":"/Users/jack/src/etude.magic-open-tournaments","base":"3085cdb4cf06a4403b172b3e9f54f46c56f540f8","head":"3085cdb4","path":".lf/scratch/open-tournaments.html","build_id":"a74e2a2723559131","protocol":{"revision":15,"min_revision":10}}</script>
+<script>
+(function () {
+  "use strict";
+
+  const stampEl = document.getElementById("lf-page");
+  if (!stampEl) return;
+  let stamp;
+  try {
+    stamp = JSON.parse(stampEl.textContent || "{}");
+  } catch (_) {
+    return;
+  }
+
+  const pagePath = String(stamp.path || ".lf/scratch/page.html");
+  const buildId = String(stamp.build_id || "0");
+  const work = stamp.work || { kind: "repository" };
+  const directory = String(stamp.directory || "");
+  const protocol =
+    stamp.protocol && typeof stamp.protocol === "object" ? stamp.protocol : null;
+  const protocolRevision = Number(protocol && protocol.revision);
+  const protocolMinRevision = Number(protocol && protocol.min_revision);
+  const storageKey = "lf-page:" + pagePath + ":" + buildId;
+  const mainEl =
+    document.querySelector("main.lf-page") || document.querySelector("main") || document.body;
+
+  const desktopHandler =
+    window.webkit &&
+    window.webkit.messageHandlers &&
+    window.webkit.messageHandlers.loopflow;
+
+  let hostMode = desktopHandler ? "desktop" : "clipboard";
+  let socket = null;
+  let nextReqId = 1;
+  const pending = new Map();
+  const cancelledAction = Symbol("cancelled action");
+  let serverDisconnected = false;
+  let sendingReply = false;
+
+  // Draft & receipt state.
+  // Notes (prose & diff/file lines), choices, multiselects, questions, offline actions,
+  // and optional browser overall direction enter the reply queue.
+  // Executed direct `data-lf` receipts stay separate and only ride as a suffix on ⌘↩.
+  function emptyState() {
+    return {
+      notes: [],
+      choices: {},
+      multiselects: {},
+      questions: {},
+      offlineActions: [],
+      overall: "",
+      receipts: [],
+    };
+  }
+
+  let state = emptyState();
+
+  function oneLine(text) {
+    return String(text || "")
+      .replace(/[\r\n\t\x00-\x1f]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function buttonValue(btn) {
+    return btn.getAttribute("data-value") || oneLine(btn.textContent);
+  }
+
+  function resultTaskId(result) {
+    return result && ((result.task && result.task.identifier) || result.identifier);
+  }
+
+  function errorMessage(err) {
+    return String(err && err.message ? err.message : err);
+  }
+
+  function el(tag, opts, ...children) {
+    const node = document.createElement(tag);
+    if (typeof opts === "string") {
+      if (opts) node.className = opts;
+    } else if (opts) {
+      for (const [k, v] of Object.entries(opts)) {
+        if (v == null || v === false) continue;
+        if (k === "cls") node.className = v;
+        else if (k === "text") node.textContent = v;
+        else if (k === "on") {
+          for (const [ev, fn] of Object.entries(v)) node.addEventListener(ev, fn);
+        } else if (k === "attrs") {
+          for (const [ak, av] of Object.entries(v)) node.setAttribute(ak, av);
+        } else {
+          node[k] = v;
+        }
+      }
+    }
+    for (const child of children) {
+      if (child != null && child !== false) node.append(child);
+    }
+    return node;
+  }
+
+  function makeButton(label, onClick, className) {
+    return el("button", { type: "button", cls: className || "", text: label, on: { click: onClick } });
+  }
+
+  function setPressed(btn, active) {
+    btn.classList.toggle("is-selected", active);
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+  }
+
+  function focusEnd(ta) {
+    ta.focus();
+    ta.setSelectionRange(ta.value.length, ta.value.length);
+  }
+
+  function clearSelection() {
+    try {
+      window.getSelection().removeAllRanges();
+    } catch (_) {}
+  }
+
+  function randomId() {
+    if (window.crypto && typeof window.crypto.randomUUID === "function") {
+      return window.crypto.randomUUID();
+    }
+    return "lf-" + Math.random().toString(16).slice(2) + "-" + Date.now().toString(16);
+  }
+
+  function shortPath(path) {
+    const parts = String(path || "").split("/");
+    return parts[parts.length - 1] || path;
+  }
+
+  function truncate(text, max) {
+    const s = oneLine(text);
+    return s.length > max ? s.slice(0, max - 1) + "…" : s;
+  }
+
+  function nearestSection(node) {
+    let cur = node && node.nodeType === 1 ? node : node && node.parentElement;
+    while (cur && cur !== document.body) {
+      let prev = cur.previousElementSibling;
+      while (prev) {
+        if (/^H[1-4]$/.test(prev.tagName)) return oneLine(prev.textContent);
+        prev = prev.previousElementSibling;
+      }
+      cur = cur.parentElement;
+    }
+    const h1 = document.querySelector("h1");
+    return h1 ? oneLine(h1.textContent) : "Top";
+  }
+
+  function formatLineSpan(note) {
+    const start = Number(note.lineStart);
+    const end = Number(note.lineEnd || note.lineStart);
+    const span = start === end ? String(start) : start + "–" + end;
+    return note.side === "old" ? "old:" + span : span;
+  }
+
+  function formatLineAnchor(note) {
+    return oneLine(note.path) + ":" + formatLineSpan(note);
+  }
+
+  function formatNoteAnchorLabel(note) {
+    if (note.kind === "line") return formatLineAnchor(note);
+    return "§ " + oneLine(note.section) + ' · "' + truncate(note.quote, 46) + '"';
+  }
+
+  function pulseElement(target) {
+    if (!target) return;
+    try {
+      target.scrollIntoView({ behavior: "smooth", block: "center" });
+    } catch (_) {}
+    target.classList.add("lf-pulse-ring");
+    setTimeout(() => target.classList.remove("lf-pulse-ring"), 950);
+  }
+
+  function rowsForLineNote(note) {
+    const matched = [];
+    const attr = note.side === "old" ? "data-old-line" : "data-line";
+    const start = Number(note.lineStart);
+    const end = Number(note.lineEnd || note.lineStart);
+    for (const block of mainEl.querySelectorAll(".lf-codeblock[data-path]")) {
+      if (block.getAttribute("data-path") !== note.path) continue;
+      block.querySelectorAll("tr.lf-code-row[" + attr + "]").forEach((tr) => {
+        const ln = Number(tr.getAttribute(attr));
+        if (ln >= start && ln <= end) matched.push(tr);
+      });
+    }
+    return matched;
+  }
+
+  function noteAnchorElement(note) {
+    if (note.kind === "line") return rowsForLineNote(note)[0] || null;
+    return mainEl.querySelector('.lf-hl[data-lf-note-id="' + CSS.escape(note.id) + '"]');
+  }
+
+  function notesInDocumentOrder() {
+    if (state.notes.length <= 1) return state.notes.slice();
+    return state.notes
+      .map((note, idx) => ({ note, idx, el: noteAnchorElement(note) }))
+      .sort((a, b) => {
+        if (a.el && b.el && a.el !== b.el) {
+          const pos = a.el.compareDocumentPosition(b.el);
+          if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
+          if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
+        }
+        if (a.el !== b.el) return a.el ? -1 : 1;
+        return a.idx - b.idx;
+      })
+      .map((entry) => entry.note);
+  }
+
+  function deleteNote(id) {
+    state.notes = state.notes.filter((n) => n.id !== id);
+    if (sidebarEditingId === id) sidebarEditingId = null;
+    hideHoverCard();
+    refresh(true);
+  }
+
+  function editNote(id, text) {
+    state.notes = state.notes.map((note) => note.id === id ? { ...note, text } : note);
+    sidebarEditingId = null;
+    refresh(true);
+  }
+
+  function queueEntries() {
+    const entries = [];
+    for (const note of notesInDocumentOrder()) {
+      const text = oneLine(note.text);
+      const jump = () => pulseElement(noteAnchorElement(note));
+      const remove = () => deleteNote(note.id);
+      if (note.kind === "line") {
+        const anchor = formatLineAnchor(note);
+        entries.push({
+          tag: "lines",
+          summary: shortPath(note.path) + ":" + formatLineSpan(note) + " — " + text,
+          title: anchor + " — " + text,
+          ref: "`" + pagePath + "` § " + anchor + " — " + text,
+          jump,
+          remove,
+        });
+      } else {
+        const section = oneLine(note.section);
+        const quote = oneLine(note.quote);
+        entries.push({
+          tag: "note",
+          summary: '"' + truncate(quote, 26) + '" — ' + text,
+          title: section + ' › "' + quote + '" — ' + text,
+          ref: "`" + pagePath + "` § " + section + ' › "' + quote + '" ' + text,
+          jump,
+          remove,
+        });
+      }
+    }
+
+    function pushControl(tag, attr, key, label, val, remove) {
+      const summary = label + ": " + val;
+      entries.push({
+        tag,
+        summary,
+        title: summary,
+        ref: "`" + pagePath + "` § " + summary,
+        jump: () => pulseElement(document.querySelector("[" + attr + '="' + CSS.escape(key) + '"]')),
+        remove: () => {
+          remove();
+          refresh(true);
+        },
+      });
+    }
+
+    for (const [group, entry] of Object.entries(state.choices)) {
+      if (!entry || !entry.value) continue;
+      pushControl(
+        "choice",
+        "data-choice",
+        group,
+        oneLine(entry.label || group),
+        oneLine(entry.value),
+        () => delete state.choices[group]
+      );
+    }
+    for (const [group, entry] of Object.entries(state.multiselects)) {
+      if (!entry || !Array.isArray(entry.values) || entry.values.length === 0) continue;
+      pushControl(
+        "choice",
+        "data-multiselect",
+        group,
+        oneLine(entry.label || group),
+        entry.values.map(oneLine).join(", "),
+        () => delete state.multiselects[group]
+      );
+    }
+    for (const [qid, entry] of Object.entries(state.questions)) {
+      const ans = entry && oneLine(entry.answer);
+      if (!ans) continue;
+      pushControl(
+        "answer",
+        "data-question",
+        qid,
+        oneLine(entry.label || qid),
+        ans,
+        () => delete state.questions[qid]
+      );
+    }
+    for (const act of state.offlineActions) {
+      const summary = oneLine(act.summary);
+      entries.push({
+        tag: "run",
+        summary,
+        title: "Run: " + summary,
+        ref: "`" + pagePath + "` Run: " + summary,
+        jump: () => {
+          const found = actions.find((a) => a.key === act.key);
+          if (found) pulseElement(found.slot);
+        },
+        remove: () => {
+          state.offlineActions = state.offlineActions.filter((a) => a.id !== act.id);
+          refresh(true);
+        },
+      });
+    }
+    return entries;
+  }
+
+  function queueItems(entries) {
+    const items = (entries || queueEntries()).map((e) => e.ref);
+    const overall = oneLine(state.overall);
+    if (!desktopHandler && overall) {
+      items.push("`" + pagePath + "` Overall: " + overall);
+    }
+    return items;
+  }
+
+  function formatReplyMessage(items) {
+    if (!items.length) return "";
+    let message = items.map((ref, idx) => "(" + (idx + 1) + ") " + oneLine(ref)).join(" ");
+    const unreported = state.receipts.filter((r) => !r.reported);
+    if (unreported.length > 0) {
+      const ran = unreported
+        .map((r) => oneLine(r.kind + (r.summary ? " → " + r.summary : "")))
+        .join("; ");
+      message += " [already ran: " + ran + "]";
+    }
+    return oneLine(message);
+  }
+
+  function saveState() {
+    if (desktopHandler) {
+      try {
+        desktopHandler.postMessage({
+          type: "sync",
+          build_id: buildId,
+          state,
+          items: queueItems(),
+        });
+      } catch (_) {}
+      return;
+    }
+    try {
+      window.localStorage.setItem(storageKey, JSON.stringify(state));
+    } catch (_) {}
+  }
+
+  function loadBrowserState() {
+    if (desktopHandler) return;
+    try {
+      const raw = window.localStorage.getItem(storageKey);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") applyState(parsed);
+    } catch (_) {}
+  }
+
+  // `persist` marks an edit: the last send's sentence no longer describes the queue.
+  function refresh(persist) {
+    if (persist) setStatus("", "");
+    syncControlsFromState();
+    renderHighlights();
+    renderSidebar();
+    if (persist) saveState();
+    renderDock();
+  }
+
+  function applyState(loaded) {
+    if (!loaded || typeof loaded !== "object") {
+      state = emptyState();
+    } else {
+      state = {
+        notes: Array.isArray(loaded.notes) ? loaded.notes : [],
+        choices: loaded.choices && typeof loaded.choices === "object" ? loaded.choices : {},
+        multiselects:
+          loaded.multiselects && typeof loaded.multiselects === "object" ? loaded.multiselects : {},
+        questions: loaded.questions && typeof loaded.questions === "object" ? loaded.questions : {},
+        offlineActions: Array.isArray(loaded.offlineActions) ? loaded.offlineActions : [],
+        overall: typeof loaded.overall === "string" ? loaded.overall : "",
+        receipts: Array.isArray(loaded.receipts) ? loaded.receipts : [],
+      };
+    }
+    refresh(false);
+  }
+
+  // Desktop calls this with `null` after `ReviewComments.insert(into:)` sends the page's items;
+  // Swift has already updated its stored page state, so don't echo a redundant `sync` back.
+  window.__lfDesktopApplyState = function (loaded) {
+    if (loaded) applyState(loaded);
+    else clearDrafts({ markReported: true, persist: false });
+  };
+
+  // --- Loopback WebSocket carrier ---
+
+  function loopbackWsUrl() {
+    if (window.location.protocol !== "http:" || window.location.hostname !== "127.0.0.1") return null;
+    const parts = window.location.pathname.split("/").filter(Boolean);
+    if (parts.length < 3 || parts[1] !== "f" || !/^[A-Za-z0-9_-]{43}$/.test(parts[0])) return null;
+    return "ws://" + window.location.host + "/" + parts[0] + "/machine";
+  }
+
+  function markDisconnected(reason) {
+    hostMode = "clipboard";
+    serverDisconnected = true;
+    showBanner(reason || "Loopflow server disconnected — run lf page open " + pagePath);
+    renderDock();
+  }
+
+  function connectLoopback() {
+    if (desktopHandler) return;
+    const url = loopbackWsUrl();
+    if (!url) return;
+    if (!Number.isInteger(protocolRevision) || !Number.isInteger(protocolMinRevision)) {
+      markDisconnected("Review page is missing server protocol version — rebuild with lf page build");
+      return;
+    }
+    let ws;
+    try {
+      ws = new WebSocket(url);
+    } catch (_) {
+      markDisconnected("");
+      return;
+    }
+    let handshakeError = "";
+    let closingForUnload = false;
+    ws.addEventListener("open", () => {
+      ws.send(
+        JSON.stringify({
+          type: "hello",
+          revision: protocolRevision,
+          min_revision: protocolMinRevision,
+          client: { kind: "page", platform: "browser", name: "review-page", version: "1" },
+        })
+      );
+    });
+    ws.addEventListener("message", (event) => {
+      let msg;
+      try {
+        msg = JSON.parse(event.data);
+      } catch (_) {
+        return;
+      }
+      if (msg.type === "welcome") {
+        socket = ws;
+        hostMode = "loopback";
+        serverDisconnected = false;
+        hideBanner();
+        renderDock();
+        return;
+      }
+      if (msg.type === "error" && !msg.id) {
+        handshakeError = msg.message || msg.code || "Loopflow server rejected connection";
+        showBanner(handshakeError);
+        return;
+      }
+      if ((msg.type === "response" || msg.type === "error") && msg.id && pending.has(msg.id)) {
+        const entry = pending.get(msg.id);
+        pending.delete(msg.id);
+        if (msg.type === "response") entry.resolve(msg.result);
+        else entry.reject(new Error(msg.message || msg.code || "Server error"));
+      }
+    });
+    ws.addEventListener("close", () => {
+      if (socket === ws) socket = null;
+      for (const [, entry] of pending) entry.reject(new Error("Connection closed"));
+      pending.clear();
+      if (!closingForUnload) markDisconnected(handshakeError);
+    });
+    window.addEventListener("pagehide", () => {
+      closingForUnload = true;
+      try {
+        ws.close();
+      } catch (_) {}
+    });
+  }
+
+  function sendOperation(operation, requestId) {
+    if (desktopHandler) {
+      try {
+        return Promise.resolve(
+          desktopHandler.postMessage({
+            type: "operation",
+            operation,
+            request_id: requestId || null,
+          })
+        ).then((result) => {
+          if (result && result.error) throw new Error(result.error);
+          if (result && result.cancelled) return cancelledAction;
+          return result && result.result !== undefined ? result.result : result;
+        });
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    }
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error("Loopflow server is not connected"));
+    }
+    return new Promise((resolve, reject) => {
+      const id = "req-" + nextReqId++;
+      pending.set(id, { resolve, reject });
+      try {
+        socket.send(JSON.stringify({
+          type: "request",
+          id,
+          operation,
+          select: null,
+          sender: null,
+          request_id: requestId || null,
+        }));
+      } catch (error) {
+        pending.delete(id);
+        reject(error);
+      }
+    });
+  }
+
+  // --- Banner ---
+
+  let bannerEl = null;
+  function showBanner(text) {
+    if (!bannerEl) {
+      bannerEl = el("div", "lf-banner");
+      mainEl.insertBefore(bannerEl, mainEl.firstChild);
+    }
+    bannerEl.textContent = text;
+    bannerEl.hidden = false;
+  }
+
+  function hideBanner() {
+    if (bannerEl) bannerEl.hidden = true;
+  }
+
+  // --- Controls & direct `data-lf` actions ---
+
+  // Each `data-lf` button and the element now standing in its place.
+  const actions = [];
+
+  function showInSlot(action, node) {
+    if (action.slot !== node) action.slot.replaceWith(node);
+    action.slot = node;
+  }
+
+  function wireControls() {
+    document.querySelectorAll("[data-notes-toggle]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const block = btn.closest(".lf-codeblock");
+        if (!block) return;
+        const hidden = block.classList.toggle("lf-notes-hidden");
+        btn.textContent = hidden ? "Show line notes" : "Hide line notes";
+      });
+    });
+
+    document.querySelectorAll("[data-choice]").forEach((groupEl) => {
+      const group = groupEl.getAttribute("data-choice");
+      const label = groupEl.getAttribute("data-label") || group;
+      groupEl.querySelectorAll("button").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const value = buttonValue(btn);
+          if (state.choices[group] && state.choices[group].value === value) {
+            delete state.choices[group];
+          } else {
+            state.choices[group] = { label, value };
+          }
+          refresh(true);
+        });
+      });
+    });
+
+    document.querySelectorAll("[data-multiselect]").forEach((groupEl) => {
+      const group = groupEl.getAttribute("data-multiselect");
+      const label = groupEl.getAttribute("data-label") || group;
+      groupEl.querySelectorAll("button").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const value = buttonValue(btn);
+          const current = (state.multiselects[group] && state.multiselects[group].values) || [];
+          const next = current.includes(value)
+            ? current.filter((v) => v !== value)
+            : current.concat([value]);
+          if (next.length === 0) delete state.multiselects[group];
+          else state.multiselects[group] = { label, values: next };
+          refresh(true);
+        });
+      });
+    });
+
+    document.querySelectorAll("[data-question]").forEach((box) => {
+      const qid = box.getAttribute("data-question");
+      const label = box.getAttribute("data-label") || qid;
+      let input = box.querySelector("textarea, input");
+      if (!input) {
+        input = el("textarea", { rows: 2 });
+        box.append(input);
+      }
+      input.addEventListener("input", () => {
+        const answer = input.value;
+        if (!oneLine(answer)) delete state.questions[qid];
+        else state.questions[qid] = { label, answer };
+        setStatus("", "");
+        saveState();
+        renderDock();
+      });
+    });
+
+    document.querySelectorAll("[data-lf]").forEach((btn, idx) => {
+      let template;
+      try {
+        template = JSON.parse(btn.getAttribute("data-lf") || "{}");
+      } catch (_) {
+        return;
+      }
+      const action = {
+        key: btn.getAttribute("data-lf-id") || "action-" + idx,
+        btn,
+        template,
+        slot: btn,
+      };
+      actions.push(action);
+      btn.addEventListener("click", (event) => {
+        if (event.isTrusted) openActionConfirm(action);
+      });
+    });
+  }
+
+  // Receipts and offline-queued actions outlive reloads; an action with neither shows its button.
+  function syncActionsFromState() {
+    for (const action of actions) {
+      const receipt = state.receipts.find((r) => r.key === action.key);
+      const offline = state.offlineActions.find((a) => a.key === action.key);
+      if (receipt) {
+        showInSlot(action, el("span", { cls: "lf-action-receipt", text: receipt.text || receipt.summary }));
+      } else if (offline) {
+        showInSlot(action, el("span", { cls: "lf-action-summary", text: "Offline — added to reply" }));
+      } else if (
+        action.slot.classList.contains("lf-action-receipt") ||
+        action.slot.classList.contains("lf-action-summary")
+      ) {
+        showInSlot(action, action.btn);
+      }
+    }
+  }
+
+  function syncControlsFromState() {
+    syncActionsFromState();
+    document.querySelectorAll("[data-choice]").forEach((groupEl) => {
+      const selected =
+        state.choices[groupEl.getAttribute("data-choice")] &&
+        state.choices[groupEl.getAttribute("data-choice")].value;
+      groupEl.querySelectorAll("button").forEach((btn) => setPressed(btn, selected === buttonValue(btn)));
+    });
+    document.querySelectorAll("[data-multiselect]").forEach((groupEl) => {
+      const entry = state.multiselects[groupEl.getAttribute("data-multiselect")];
+      const values = (entry && entry.values) || [];
+      groupEl.querySelectorAll("button").forEach((btn) => setPressed(btn, values.includes(buttonValue(btn))));
+    });
+    document.querySelectorAll("[data-question]").forEach((box) => {
+      let input = box.querySelector("textarea, input");
+      if (!input) {
+        input = el("textarea", { rows: 2 });
+        box.append(input);
+      }
+      const entry = state.questions[box.getAttribute("data-question")];
+      const saved = entry ? entry.answer : "";
+      if (input.value !== saved) input.value = saved;
+    });
+  }
+
+  function summarizeOperation(op) {
+    const parts = [op.kind || "operation"];
+    for (const [k, v] of Object.entries(op)) {
+      if (k === "kind" || k === "directory" || k === "request_id" || v === null || v === false || v === "") {
+        continue;
+      }
+      if (Array.isArray(v) && v.length === 0) continue;
+      parts.push(k + "=" + (typeof v === "string" ? v : JSON.stringify(v)));
+    }
+    return parts.join(" ");
+  }
+
+  function materializeOperation(template, requestId) {
+    const copy = JSON.parse(JSON.stringify(template));
+    if (copy.request_id === "__LF_REQUEST_ID__") copy.request_id = requestId;
+    return copy;
+  }
+
+  function formatReceipt(kind, result) {
+    if (result && typeof result === "object") {
+      const taskId = resultTaskId(result);
+      if (kind === "task.create" && taskId) return "Filed " + taskId;
+      if (result.delivery && result.delivery.sentence) return result.delivery.sentence;
+      if (taskId) return kind + " → " + taskId;
+      if (result.sentence) return result.sentence;
+    }
+    return "Ran " + kind;
+  }
+
+  function openActionConfirm(action) {
+    const template = action.template;
+    if (hostMode === "clipboard") {
+      state.offlineActions.push({ id: randomId(), key: action.key, summary: summarizeOperation(template) });
+      refresh(true);
+      return;
+    }
+
+    const requestId = randomId();
+    if (desktopHandler) execute();
+    else {
+      showInSlot(action, el(
+        "span",
+        "lf-action-confirm",
+        el("span", { cls: "lf-action-summary", text: summarizeOperation(template) }),
+        makeButton("Run", execute, "lf-btn-accent"),
+        makeButton("Cancel", () => showInSlot(action, action.btn))
+      ));
+    }
+
+    function execute(event) {
+      if (event && !event.isTrusted) return;
+      showInSlot(action, el("span", { cls: "lf-action-confirm", text: "Running…" }));
+      const op = materializeOperation(template, requestId);
+      sendOperation(op, requestId).then(
+        (result) => {
+          if (result === cancelledAction) {
+            showInSlot(action, action.btn);
+            return;
+          }
+          const text = formatReceipt(op.kind, result);
+          state.receipts.push({ key: action.key, kind: op.kind, summary: resultTaskId(result) || text, text });
+          refresh(true);
+        },
+        (err) => {
+          showInSlot(
+            action,
+            el("span", "lf-action-error", el("span", { text: errorMessage(err) }), makeButton("Retry", execute))
+          );
+        }
+      );
+    }
+  }
+
+  // --- Cross-element prose highlight anchoring ---
+
+  const EXCLUDED_TEXT_SELECTOR =
+    "button, textarea, input, script, style, .lf-gutter-plus, .lf-ln, .lf-sign, " +
+    ".lf-float-pill, .lf-float-composer, .lf-hover-card, .lf-sidebar, .lf-dock, " +
+    ".lf-comments-toggle, .lf-banner, .lf-action-confirm, .lf-action-receipt, .lf-action-error";
+
+  const BLOCK_TAGS = new Set([
+    "P", "DIV", "LI", "TR", "TD", "TH", "H1", "H2", "H3", "H4", "H5", "H6",
+    "PRE", "BLOCKQUOTE", "SECTION", "ARTICLE", "ASIDE", "HEADER", "FOOTER", "DT", "DD",
+  ]);
+
+  function nearestBlock(node) {
+    let cur = node && node.nodeType === 1 ? node : node && node.parentElement;
+    while (cur && cur !== mainEl) {
+      if (BLOCK_TAGS.has(cur.tagName)) return cur;
+      cur = cur.parentElement;
+    }
+    return mainEl;
+  }
+
+  function isExcludedTextNode(node) {
+    const parent = node.parentElement;
+    return (
+      !parent ||
+      Boolean(parent.closest(EXCLUDED_TEXT_SELECTOR)) ||
+      Boolean(parent.closest("[hidden]")) ||
+      Boolean(parent.closest(".lf-notes-hidden .lf-line-note"))
+    );
+  }
+
+  function buildNormalizedIndex(root) {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let flat = "";
+    const positions = [];
+    let lastWasSpace = true;
+    let lastBlock = null;
+    let node;
+    while ((node = walker.nextNode())) {
+      if (!node.nodeValue || isExcludedTextNode(node)) continue;
+      const block = nearestBlock(node);
+      if (lastBlock && block !== lastBlock && !lastWasSpace) {
+        flat += " ";
+        positions.push(null);
+        lastWasSpace = true;
+      }
+      lastBlock = block;
+      const val = node.nodeValue;
+      for (let i = 0; i < val.length; i++) {
+        const ch = val[i];
+        if (/\s/.test(ch)) {
+          if (!lastWasSpace) {
+            flat += " ";
+            positions.push({ node, offset: i });
+            lastWasSpace = true;
+          }
+        } else {
+          flat += ch;
+          positions.push({ node, offset: i });
+          lastWasSpace = false;
+        }
+      }
+    }
+    if (flat.endsWith(" ")) {
+      flat = flat.slice(0, -1);
+      positions.pop();
+    }
+    return { flat, positions };
+  }
+
+  function findOccurrenceForRange(range, needle) {
+    if (!needle) return 0;
+    const index = buildNormalizedIndex(mainEl);
+    let rangeFlatPos = -1;
+    for (let i = 0; i < index.positions.length; i++) {
+      const p = index.positions[i];
+      if (!p) continue;
+      try {
+        if (range.comparePoint(p.node, p.offset) === 0) {
+          rangeFlatPos = i;
+          break;
+        }
+      } catch (_) {}
+    }
+    if (rangeFlatPos < 0) return 0;
+    let count = 0;
+    let from = 0;
+    while (from < rangeFlatPos) {
+      const hit = index.flat.indexOf(needle, from);
+      if (hit < 0 || hit >= rangeFlatPos) break;
+      count++;
+      from = hit + 1;
+    }
+    return count;
+  }
+
+  function findNormalizedRange(needle, occurrence) {
+    if (!needle) return null;
+    const index = buildNormalizedIndex(mainEl);
+    let hit = -1;
+    let from = 0;
+    const targetOcc = Math.max(0, Number(occurrence) || 0);
+    for (let occ = 0; occ <= targetOcc; occ++) {
+      const next = index.flat.indexOf(needle, from);
+      if (next < 0) break;
+      hit = next;
+      from = next + 1;
+    }
+    if (hit < 0) return null;
+    let s = hit;
+    let e = hit + needle.length - 1;
+    while (s <= e && !index.positions[s]) s++;
+    while (e >= s && !index.positions[e]) e--;
+    if (s > e || !index.positions[s] || !index.positions[e]) return null;
+    try {
+      const range = document.createRange();
+      range.setStart(index.positions[s].node, index.positions[s].offset);
+      range.setEnd(index.positions[e].node, index.positions[e].offset + 1);
+      return range;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function wrapRange(range, noteId) {
+    const walker = document.createTreeWalker(mainEl, NodeFilter.SHOW_TEXT);
+    const hits = [];
+    let node;
+    while ((node = walker.nextNode())) {
+      if (!node.nodeValue || isExcludedTextNode(node)) continue;
+      try {
+        if (!range.intersectsNode(node)) continue;
+      } catch (_) {
+        continue;
+      }
+      const start = node === range.startContainer ? range.startOffset : 0;
+      const end = node === range.endContainer ? range.endOffset : node.nodeValue.length;
+      if (end > start && node.nodeValue.slice(start, end).trim()) {
+        hits.push({ node, start, end });
+      }
+    }
+    for (let i = hits.length - 1; i >= 0; i--) {
+      const { node: tn, start, end } = hits[i];
+      const text = tn.nodeValue;
+      const frag = document.createDocumentFragment();
+      if (start > 0) frag.append(text.slice(0, start));
+      frag.append(el("span", { cls: "lf-hl", text: text.slice(start, end), attrs: { "data-lf-note-id": noteId } }));
+      if (end < text.length) frag.append(text.slice(end));
+      if (tn.parentNode) tn.parentNode.replaceChild(frag, tn);
+    }
+  }
+
+  function unwrapAllHighlights() {
+    const spans = Array.from(mainEl.querySelectorAll("span.lf-hl[data-lf-note-id]"));
+    const parents = new Set();
+    for (let i = spans.length - 1; i >= 0; i--) {
+      const span = spans[i];
+      const parent = span.parentNode;
+      if (!parent) continue;
+      parents.add(parent);
+      while (span.firstChild) parent.insertBefore(span.firstChild, span);
+      parent.removeChild(span);
+    }
+    for (const parent of parents) {
+      if (parent.isConnected) parent.normalize();
+    }
+  }
+
+  let lastHighlightSig = "";
+
+  function renderHighlights() {
+    const sig = JSON.stringify(
+      state.notes.map((n) =>
+        n.kind === "line"
+          ? [n.id, "line", n.path, n.side, n.lineStart, n.lineEnd]
+          : [n.id, "prose", n.match || n.quote, n.occurrence || 0]
+      )
+    );
+    if (sig === lastHighlightSig) return;
+    lastHighlightSig = sig;
+
+    unwrapAllHighlights();
+    mainEl.querySelectorAll("tr.lf-code-row.lf-row-has-note").forEach((tr) => {
+      tr.classList.remove("lf-row-has-note");
+      tr.removeAttribute("data-lf-line-note-ids");
+    });
+
+    for (const note of state.notes) {
+      if (note.kind === "line") {
+        for (const tr of rowsForLineNote(note)) {
+          tr.classList.add("lf-row-has-note");
+          const existing = tr.getAttribute("data-lf-line-note-ids");
+          const list = existing ? existing.split(",") : [];
+          if (!list.includes(note.id)) list.push(note.id);
+          tr.setAttribute("data-lf-line-note-ids", list.join(","));
+        }
+      } else {
+        const range = findNormalizedRange(oneLine(note.match || note.quote), note.occurrence || 0);
+        if (range) wrapRange(range, note.id);
+      }
+    }
+  }
+
+  // --- Floating selection pill, composer, and hover cards (1c) ---
+
+  let floatPill = null;
+  let floatComposer = null;
+  let pendingSelection = null; // { range, rect, section, quote, match }
+  let hoverCardEl = null;
+  let hoverHideTimer = null;
+
+  function dismissFloatPill() {
+    if (floatPill) {
+      floatPill.remove();
+      floatPill = null;
+    }
+  }
+
+  function clearPendingSelection() {
+    pendingSelection = null;
+    dismissFloatPill();
+  }
+
+  function dismissFloatComposer() {
+    if (floatComposer) {
+      floatComposer.remove();
+      floatComposer = null;
+    }
+    mainEl.querySelectorAll("tr.lf-code-row.lf-row-selecting").forEach((tr) => {
+      tr.classList.remove("lf-row-selecting");
+    });
+  }
+
+  function dismissFloats() {
+    dismissFloatPill();
+    dismissFloatComposer();
+  }
+
+  function hideHoverCard() {
+    clearTimeout(hoverHideTimer);
+    if (hoverCardEl) {
+      hoverCardEl.remove();
+      hoverCardEl = null;
+    }
+  }
+
+  function clampFixedBox(box, rect, preferAbove) {
+    const w = box.offsetWidth;
+    const h = box.offsetHeight;
+    const dockAllowance = desktopHandler ? 12 : 96;
+    let top;
+    if (preferAbove) {
+      top = rect.top - h - 8;
+      if (top < 8) top = Math.min(window.innerHeight - h - dockAllowance, rect.bottom + 8);
+    } else {
+      top = rect.bottom + 8;
+      if (top + h > window.innerHeight - dockAllowance) {
+        top = Math.max(8, rect.top - h - 8);
+      }
+    }
+    top = Math.max(8, Math.min(window.innerHeight - h - 8, top));
+    const centered = preferAbove ? rect.left + rect.width / 2 - w / 2 : rect.left;
+    const left = Math.max(8, Math.min(window.innerWidth - w - 8, centered));
+    box.style.top = top + "px";
+    box.style.left = left + "px";
+  }
+
+  function buildNoteEditor({ initialText, placeholder, rows, onSave, onCancel, stopProp }) {
+    const ta = el("textarea", { rows: rows || 2, placeholder, value: initialText || "" });
+    const commit = () => {
+      const val = oneLine(ta.value);
+      if (val) onSave(val);
+    };
+    ta.addEventListener("keydown", (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+        e.preventDefault();
+        e.stopPropagation();
+        commit();
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        onCancel();
+      }
+    });
+    const wrap = (fn) => (e) => {
+      if (stopProp) e.stopPropagation();
+      fn();
+    };
+    const actionsEl = el(
+      "div",
+      "lf-card-actions",
+      makeButton("Cancel", wrap(onCancel), "lf-btn-quiet"),
+      makeButton("Save ⌘↩", wrap(commit), "lf-btn-accent")
+    );
+    return { ta, actionsEl };
+  }
+
+  function showFloatPill(rect, buttons) {
+    dismissFloatPill();
+    floatPill = el("div", "lf-float-pill");
+    buttons.forEach((b, idx) => {
+      if (idx > 0) floatPill.append(el("span", "lf-float-pill-sep"));
+      floatPill.append(
+        el("button", {
+          type: "button",
+          text: b.label,
+          on: {
+            mousedown: (e) => e.preventDefault(),
+            click: () => {
+              dismissFloatPill();
+              b.onClick();
+            },
+          },
+        })
+      );
+    });
+    document.body.append(floatPill);
+    clampFixedBox(floatPill, rect, true);
+  }
+
+  function saveProseNote(selInfo, text) {
+    const needle = selInfo.match;
+    state.notes.push({
+      id: randomId(),
+      kind: "prose",
+      section: selInfo.section,
+      quote: selInfo.quote.slice(0, 140),
+      match: needle,
+      occurrence: findOccurrenceForRange(selInfo.range, needle),
+      text: oneLine(text),
+    });
+    pendingSelection = null;
+    clearSelection();
+    refresh(true);
+  }
+
+  function openProseComposer(selInfo) {
+    openFloatingComposer(selInfo.rect, {
+      anchorLabel: formatNoteAnchorLabel({ kind: "prose", section: selInfo.section, quote: selInfo.quote }),
+      onSave: (val) => saveProseNote(selInfo, val),
+    });
+  }
+
+  function openFloatingComposer(rect, opts) {
+    dismissFloats();
+    hideHoverCard();
+
+    if (opts.selectedRows) {
+      for (const tr of opts.selectedRows) tr.classList.add("lf-row-selecting");
+    }
+
+    const { ta, actionsEl } = buildNoteEditor({
+      initialText: opts.initialText,
+      placeholder: opts.placeholder || "Add comment… (⌘↩ to save)",
+      onSave: (val) => {
+        dismissFloatComposer();
+        opts.onSave(val);
+      },
+      onCancel: dismissFloatComposer,
+    });
+
+    floatComposer = el(
+      "div",
+      "lf-float-composer",
+      el("div", { cls: "lf-anchor-quote", text: opts.anchorLabel }),
+      ta,
+      actionsEl
+    );
+    document.body.append(floatComposer);
+    clampFixedBox(floatComposer, rect, false);
+    focusEnd(ta);
+  }
+
+  function showHoverCard(targetEl, note) {
+    if (floatComposer) return;
+    hideHoverCard();
+
+    const editBtn = makeButton("Edit", () => {
+      const r = targetEl.getBoundingClientRect();
+      hideHoverCard();
+      openFloatingComposer(r, {
+        anchorLabel: formatNoteAnchorLabel(note),
+        initialText: note.text,
+        onSave: (val) => editNote(note.id, val),
+      });
+    }, "lf-btn-quiet");
+
+    hoverCardEl = el(
+      "div",
+      {
+        cls: "lf-hover-card",
+        on: {
+          mouseenter: () => clearTimeout(hoverHideTimer),
+          mouseleave: () => {
+            hoverHideTimer = setTimeout(hideHoverCard, 200);
+          },
+        },
+      },
+      el("div", { cls: "lf-anchor-quote", text: formatNoteAnchorLabel(note) }),
+      el("div", { cls: "lf-card-body", text: note.text }),
+      el("div", "lf-card-actions", editBtn, makeButton("Delete", () => deleteNote(note.id), "lf-btn-quiet"))
+    );
+    document.body.append(hoverCardEl);
+    clampFixedBox(hoverCardEl, targetEl.getBoundingClientRect(), false);
+  }
+
+  function wireSelectionNotes() {
+    document.addEventListener("mouseup", (event) => {
+      if (
+        event.target.closest(
+          ".lf-float-pill, .lf-float-composer, .lf-hover-card, .lf-sidebar, .lf-dock, .lf-comments-toggle, button, textarea, input, .lf-action-confirm, td.lf-ln"
+        )
+      ) {
+        return;
+      }
+
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed) return clearPendingSelection();
+      const quote = oneLine(sel.toString());
+      if (!quote) return clearPendingSelection();
+
+      const range = sel.getRangeAt(0).cloneRange();
+      const containerEl =
+        range.commonAncestorContainer.nodeType === 1
+          ? range.commonAncestorContainer
+          : range.commonAncestorContainer.parentElement;
+      if (!containerEl || !mainEl.contains(containerEl)) return clearPendingSelection();
+
+      const selInfo = {
+        range,
+        rect: range.getBoundingClientRect(),
+        section: nearestSection(containerEl),
+        quote: quote.slice(0, 140),
+        match: quote.slice(0, 240),
+      };
+      pendingSelection = selInfo;
+
+      showFloatPill(selInfo.rect, [
+        { label: "Comment (c)", onClick: () => openProseComposer(selInfo) },
+        { label: "Flag", onClick: () => saveProseNote(selInfo, "Flagged for follow-up") },
+        {
+          label: "Copy",
+          onClick: () => {
+            copyText(quote).catch(() => {});
+            pendingSelection = null;
+            clearSelection();
+          },
+        },
+      ]);
+    });
+
+    document.addEventListener("mousedown", (event) => {
+      if (
+        floatComposer &&
+        !floatComposer.contains(event.target) &&
+        !event.target.closest(".lf-float-pill, .lf-gutter-plus, td.lf-ln")
+      ) {
+        dismissFloatComposer();
+      }
+    });
+
+    mainEl.addEventListener("mouseover", (event) => {
+      const hl = event.target.closest(".lf-hl[data-lf-note-id]");
+      if (hl) {
+        const note = state.notes.find((n) => n.id === hl.getAttribute("data-lf-note-id"));
+        if (note) showHoverCard(hl, note);
+        return;
+      }
+      const lnCell = event.target.closest("tr.lf-code-row.lf-row-has-note td.lf-ln");
+      if (lnCell) {
+        const tr = lnCell.closest("tr.lf-code-row");
+        const firstId = (tr.getAttribute("data-lf-line-note-ids") || "").split(",")[0];
+        const note = firstId ? state.notes.find((n) => n.id === firstId) : null;
+        if (note) showHoverCard(lnCell, note);
+      }
+    });
+
+    mainEl.addEventListener("mouseout", (event) => {
+      if (event.target.closest(".lf-hl[data-lf-note-id], tr.lf-code-row.lf-row-has-note td.lf-ln")) {
+        hoverHideTimer = setTimeout(hideHoverCard, 220);
+      }
+    });
+
+    mainEl.addEventListener("click", (event) => {
+      const hl = event.target.closest(".lf-hl[data-lf-note-id]");
+      if (!hl) return;
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed) return;
+      openSidebar(hl.getAttribute("data-lf-note-id"));
+    });
+  }
+
+  // --- Diff & file gutter `+` and Shift+click line ranges (2a) ---
+
+  let lastGutterAnchor = null; // { block, newLine, oldLine }
+
+  function rowLineInfo(tr) {
+    const n = tr.getAttribute("data-line");
+    const o = tr.getAttribute("data-old-line");
+    const newLine = n !== null && n !== "" ? Number(n) : null;
+    const oldLine = o !== null && o !== "" ? Number(o) : null;
+    return newLine !== null || oldLine !== null ? { newLine, oldLine } : null;
+  }
+
+  function wireCodeBlocks() {
+    mainEl.querySelectorAll(".lf-codeblock[data-path]").forEach((block) => {
+      const path = block.getAttribute("data-path") || "";
+      if (!path) return;
+
+      block.querySelectorAll("tr.lf-code-row").forEach((tr) => {
+        const info = rowLineInfo(tr);
+        if (!info) return;
+        const firstLn = tr.querySelector("td.lf-ln");
+        if (!firstLn || firstLn.querySelector(".lf-gutter-plus")) return;
+        const label = info.newLine !== null ? "line " + info.newLine : "old line " + info.oldLine;
+        firstLn.insertBefore(
+          el("button", {
+            type: "button",
+            cls: "lf-gutter-plus",
+            text: "+",
+            title: "Comment on " + label + " (Shift+click for range)",
+            attrs: { "aria-label": "Comment on " + path + " " + label },
+          }),
+          firstLn.firstChild
+        );
+      });
+
+      block.addEventListener("mousedown", (event) => {
+        if (event.shiftKey && event.target.closest("td.lf-ln")) event.preventDefault();
+      });
+
+      block.addEventListener("click", (event) => {
+        const trigger = event.target.closest(".lf-gutter-plus, td.lf-ln");
+        if (!trigger) return;
+        const tr = trigger.closest("tr.lf-code-row");
+        const info = tr && rowLineInfo(tr);
+        if (!info) return;
+        event.preventDefault();
+        dismissFloatPill();
+        hideHoverCard();
+
+        let rangeSide = info.newLine !== null ? "new" : "old";
+        let lineStart = info.newLine !== null ? info.newLine : info.oldLine;
+        let lineEnd = lineStart;
+
+        if (event.shiftKey && lastGutterAnchor && lastGutterAnchor.block === block) {
+          if (lastGutterAnchor.newLine !== null && info.newLine !== null) {
+            rangeSide = "new";
+            lineStart = Math.min(lastGutterAnchor.newLine, info.newLine);
+            lineEnd = Math.max(lastGutterAnchor.newLine, info.newLine);
+          } else if (lastGutterAnchor.oldLine !== null && info.oldLine !== null) {
+            rangeSide = "old";
+            lineStart = Math.min(lastGutterAnchor.oldLine, info.oldLine);
+            lineEnd = Math.max(lastGutterAnchor.oldLine, info.oldLine);
+          }
+        }
+        lastGutterAnchor = { block, newLine: info.newLine, oldLine: info.oldLine };
+
+        const previewNote = { kind: "line", path, side: rangeSide, lineStart, lineEnd };
+        const selectedRows = rowsForLineNote(previewNote);
+        // Span the whole range so a composer that flips above it never covers it.
+        const firstRect = (selectedRows[0] || tr).getBoundingClientRect();
+        const anchorRow = selectedRows[selectedRows.length - 1] || tr;
+        const rowRect = anchorRow.getBoundingClientRect();
+        const codeCell = anchorRow.lastElementChild;
+        const codeLeft = codeCell ? codeCell.getBoundingClientRect().left : rowRect.left + 110;
+        const composerRect = {
+          top: firstRect.top,
+          bottom: rowRect.bottom,
+          left: codeLeft + 12,
+          right: rowRect.right,
+          width: Math.max(0, rowRect.right - codeLeft - 12),
+        };
+
+        openFloatingComposer(composerRect, {
+          anchorLabel: formatLineAnchor(previewNote),
+          placeholder:
+            lineStart === lineEnd
+              ? "Add comment… (Shift+click another line for range, ⌘↩ to save)"
+              : "Add comment… (⌘↩ to save)",
+          selectedRows: selectedRows.length ? selectedRows : [tr],
+          onSave: (val) => {
+            state.notes.push({
+              id: randomId(),
+              kind: "line",
+              path,
+              side: rangeSide,
+              lineStart,
+              lineEnd,
+              text: val,
+            });
+            refresh(true);
+          },
+        });
+      });
+    });
+  }
+
+  // --- Collapsible slide-over Comments sidebar (1c) ---
+
+  let commentsToggleBtn = null;
+  let commentsCountEl = null;
+  let sidebarEl = null;
+  let sidebarTitleEl = null;
+  let sidebarListEl = null;
+  let sidebarOpen = false;
+  let sidebarEditingId = null;
+
+  function closeSidebar() {
+    sidebarOpen = false;
+    sidebarEditingId = null;
+    renderSidebar();
+  }
+
+  function ensureSidebar() {
+    if (sidebarEl) return;
+
+    commentsCountEl = el("span", { cls: "lf-comments-count", hidden: true });
+    commentsToggleBtn = el(
+      "button",
+      {
+        type: "button",
+        cls: "lf-comments-toggle",
+        on: {
+          click: () => {
+            sidebarOpen = !sidebarOpen;
+            renderSidebar();
+          },
+        },
+      },
+      el("span", { text: "Comments" }),
+      commentsCountEl
+    );
+
+    sidebarTitleEl = el("span");
+    sidebarListEl = el("div", "lf-sidebar-list");
+    sidebarEl = el(
+      "aside",
+      { cls: "lf-sidebar", attrs: { "aria-label": "Comments sidebar" } },
+      el("div", "lf-sidebar-head", sidebarTitleEl, makeButton("Close", closeSidebar, "lf-btn-quiet")),
+      sidebarListEl
+    );
+    document.body.append(commentsToggleBtn, sidebarEl);
+  }
+
+  function openSidebar(focusNoteId) {
+    ensureSidebar();
+    sidebarOpen = true;
+    renderSidebar();
+    if (focusNoteId && sidebarListEl) {
+      const card = sidebarListEl.querySelector('[data-lf-sidebar-note="' + CSS.escape(focusNoteId) + '"]');
+      if (card) pulseElement(card);
+    }
+  }
+
+  function renderSidebar() {
+    ensureSidebar();
+    const ordered = notesInDocumentOrder();
+    const count = ordered.length;
+
+    commentsCountEl.textContent = String(count);
+    commentsCountEl.hidden = count === 0;
+    commentsToggleBtn.classList.toggle("has-notes", count > 0);
+    commentsToggleBtn.setAttribute("aria-expanded", sidebarOpen ? "true" : "false");
+
+    sidebarEl.classList.toggle("is-open", sidebarOpen);
+    sidebarTitleEl.textContent = count > 0 ? "Comments (" + count + ")" : "Comments";
+
+    sidebarListEl.innerHTML = "";
+    if (!count) {
+      sidebarListEl.append(
+        el("div", {
+          cls: "lf-sidebar-empty",
+          text: "No comments yet. Drag across text or click + on a code line to leave one.",
+        })
+      );
+      return;
+    }
+
+    for (const note of ordered) {
+      const item = el(
+        "div",
+        {
+          cls: "lf-sidebar-item",
+          attrs: { "data-lf-sidebar-note": note.id },
+          on: {
+            click: (e) => {
+              if (!e.target.closest("button, textarea")) pulseElement(noteAnchorElement(note));
+            },
+          },
+        },
+        el("div", { cls: "lf-anchor-quote", text: formatNoteAnchorLabel(note) })
+      );
+
+      if (sidebarEditingId === note.id) {
+        const { ta, actionsEl } = buildNoteEditor({
+          initialText: note.text,
+          placeholder: "Edit comment… (⌘↩ to save)",
+          stopProp: true,
+          onSave: (val) => editNote(note.id, val),
+          onCancel: () => {
+            sidebarEditingId = null;
+            renderSidebar();
+          },
+        });
+        item.append(ta, actionsEl);
+        setTimeout(() => focusEnd(ta), 0);
+      } else {
+        item.append(
+          el("div", { cls: "lf-card-body", text: note.text }),
+          el(
+            "div",
+            "lf-card-actions",
+            makeButton(
+              "Edit",
+              (e) => {
+                e.stopPropagation();
+                sidebarEditingId = note.id;
+                renderSidebar();
+              },
+              "lf-btn-quiet"
+            ),
+            makeButton(
+              "Delete",
+              (e) => {
+                e.stopPropagation();
+                deleteNote(note.id);
+              },
+              "lf-btn-quiet"
+            )
+          )
+        );
+      }
+      sidebarListEl.append(item);
+    }
+  }
+
+  // --- Browser T3 Code attached-chip composer dock (3b; hidden in Desktop) ---
+
+  let dockEl = null;
+  let dockChipsEl = null;
+  let dockPreviewEl = null;
+  let dockStatusEl = null;
+  let dockOverallInput = null;
+  let dockPreviewBtn = null;
+  let dockClearBtn = null;
+  let dockSendBtn = null;
+  let dockPreviewOpen = false;
+  let statusText = "";
+  let statusKind = "";
+
+  function setStatus(text, kind) {
+    statusText = text;
+    statusKind = kind || "";
+  }
+
+  function steerTargetLabel() {
+    if (work.kind === "task" && work.issue) return work.issue;
+    if (work.kind === "wave" && work.wave) return "wave " + work.wave;
+    if (work.kind === "session" && work.session) return "session";
+    return "repository";
+  }
+
+  function buildSteerOperation(message) {
+    if (work.kind === "task" && work.issue) {
+      return { kind: "task.steer", directory, issue: work.issue, message };
+    }
+    return {
+      kind: "session.steer",
+      directory,
+      session: work.kind === "session" ? work.session || null : null,
+      wave: work.kind === "wave" ? work.wave || null : null,
+      message,
+    };
+  }
+
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text);
+    }
+    return new Promise((resolve, reject) => {
+      const ta = el("textarea", { value: text });
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.append(ta);
+      ta.select();
+      try {
+        if (document.execCommand("copy")) resolve();
+        else reject(new Error("Clipboard is unavailable"));
+      } catch (err) {
+        reject(err);
+      } finally {
+        ta.remove();
+      }
+    });
+  }
+
+  // Drop unsent drafts while keeping rendered receipts; mark receipts reported only after a reply is sent.
+  function clearDrafts(options) {
+    const markReported = Boolean(options && options.markReported);
+    const persist = !options || options.persist !== false;
+    const receipts = markReported
+      ? state.receipts.map((r) => Object.assign({}, r, { reported: true }))
+      : state.receipts.slice();
+    state = emptyState();
+    state.receipts = receipts;
+    sidebarEditingId = null;
+    hideHoverCard();
+    refresh(persist);
+  }
+
+  function submitReply() {
+    if (desktopHandler || sendingReply) return;
+    const items = queueItems();
+    if (!items.length) return;
+    const message = formatReplyMessage(items);
+
+    if (hostMode === "loopback") {
+      // Retain edits made after the send, including receipts from actions
+      // that finish while the steer is in flight.
+      const sent = {
+        notes: new Set(state.notes),
+        choices: { ...state.choices },
+        multiselects: { ...state.multiselects },
+        questions: { ...state.questions },
+        offlineActions: new Set(state.offlineActions),
+        overall: state.overall,
+        receipts: new Set(state.receipts),
+      };
+      sendingReply = true;
+      setStatus("Sending…", "");
+      renderDock();
+      const operation = buildSteerOperation(message);
+      sendOperation(operation, randomId()).then(
+        (result) => {
+          sendingReply = false;
+          state.notes = state.notes.filter((note) => !sent.notes.has(note));
+          state.offlineActions = state.offlineActions.filter((action) => !sent.offlineActions.has(action));
+          for (const group of ["choices", "multiselects", "questions"]) {
+            for (const [key, value] of Object.entries(sent[group])) {
+              if (state[group][key] === value) delete state[group][key];
+            }
+          }
+          if (state.overall === sent.overall) state.overall = "";
+          for (const receipt of state.receipts) {
+            if (sent.receipts.has(receipt)) receipt.reported = true;
+          }
+          setStatus(formatReceipt(operation.kind, result), "ok");
+          saveState();
+          refresh(false);
+        },
+        (err) => {
+          sendingReply = false;
+          setStatus(errorMessage(err), "error");
+          renderDock();
+        }
+      );
+      return;
+    }
+
+    copyText(message).then(
+      () => {
+        setStatus(serverDisconnected ? "Copied reply (server disconnected)" : "Copied reply", "ok");
+        renderDock();
+      },
+      (err) => {
+        setStatus("Copy failed: " + errorMessage(err), "error");
+        renderDock();
+      }
+    );
+  }
+
+  function ensureDock() {
+    if (desktopHandler || dockEl) return;
+
+    dockChipsEl = el("div", "lf-dock-chips");
+    dockPreviewEl = el("div", { cls: "lf-dock-preview", hidden: true });
+    dockStatusEl = el("div", { cls: "lf-dock-status", hidden: true });
+
+    dockOverallInput = el("input", {
+      type: "text",
+      cls: "lf-dock-input",
+      placeholder: "Overall direction (optional)…",
+      attrs: { "aria-label": "Overall direction" },
+      on: {
+        input: () => {
+          state.overall = dockOverallInput.value;
+          setStatus("", "");
+          saveState();
+          updateDockMeta();
+        },
+      },
+    });
+
+    dockPreviewBtn = makeButton("Preview", () => {
+      dockPreviewOpen = !dockPreviewOpen;
+      updateDockMeta();
+    }, "lf-btn-quiet");
+    dockClearBtn = makeButton("Clear", () => clearDrafts({ markReported: false }), "lf-btn-quiet");
+    dockSendBtn = makeButton("", submitReply, "lf-btn-accent");
+
+    dockEl = el(
+      "div",
+      "lf-dock",
+      dockChipsEl,
+      dockPreviewEl,
+      dockStatusEl,
+      el("div", "lf-dock-row", dockOverallInput, el("div", "lf-dock-actions", dockPreviewBtn, dockClearBtn, dockSendBtn))
+    );
+    document.body.append(dockEl);
+    // Reserve the dock's height below the page so the last control stays reachable.
+    new ResizeObserver(() => {
+      document.documentElement.style.setProperty("--lf-dock-room", dockEl.offsetHeight + 40 + "px");
+    }).observe(dockEl);
+  }
+
+  function updateDockMeta(entries) {
+    if (desktopHandler || !dockEl) return;
+    const items = queueItems(entries);
+    const hasItems = items.length > 0;
+
+    if (dockOverallInput.value !== state.overall) dockOverallInput.value = state.overall;
+
+    dockPreviewBtn.hidden = !hasItems;
+    setPressed(dockPreviewBtn, dockPreviewOpen && hasItems);
+    dockClearBtn.hidden = !hasItems;
+
+    dockSendBtn.disabled = !hasItems || sendingReply;
+    dockSendBtn.textContent =
+      hostMode === "loopback" ? "Steer " + steerTargetLabel() + " ⌘↩" : "Copy reply ⌘↩";
+
+    dockPreviewEl.hidden = !(dockPreviewOpen && hasItems);
+    if (dockPreviewOpen && hasItems) dockPreviewEl.textContent = formatReplyMessage(items);
+
+    dockStatusEl.hidden = !statusText;
+    if (statusText) {
+      dockStatusEl.textContent = statusText;
+      dockStatusEl.className =
+        "lf-dock-status" + (statusKind === "error" ? " is-error" : statusKind === "ok" ? " is-ok" : "");
+    }
+  }
+
+  function renderDock() {
+    if (desktopHandler) return;
+    ensureDock();
+
+    const entries = queueEntries();
+    dockChipsEl.innerHTML = "";
+    dockChipsEl.hidden = entries.length === 0;
+    for (const entry of entries) {
+      dockChipsEl.append(
+        el(
+          "span",
+          { cls: "lf-chip", title: entry.title, on: { click: () => entry.jump() } },
+          el("span", { cls: "lf-chip-tag tag-" + entry.tag, text: entry.tag[0].toUpperCase() + entry.tag.slice(1) }),
+          el("span", { cls: "lf-chip-text", text: entry.summary }),
+          el("button", {
+            type: "button",
+            cls: "lf-chip-x",
+            text: "×",
+            title: "Remove",
+            attrs: { "aria-label": "Remove " + entry.tag },
+            on: {
+              click: (e) => {
+                e.stopPropagation();
+                entry.remove();
+              },
+            },
+          })
+        )
+      );
+    }
+
+    updateDockMeta(entries);
+  }
+
+  // --- Global keyboard shortcuts ---
+
+  document.addEventListener("keydown", (event) => {
+    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+      if (floatComposer && floatComposer.contains(document.activeElement)) return;
+      if (sidebarEl && sidebarEl.contains(document.activeElement) && document.activeElement.tagName === "TEXTAREA") {
+        return;
+      }
+      if (!desktopHandler && queueItems().length > 0) {
+        event.preventDefault();
+        submitReply();
+      }
+      return;
+    }
+
+    if (event.key === "Escape") {
+      if (floatComposer || floatPill || hoverCardEl) {
+        dismissFloats();
+        hideHoverCard();
+      } else if (sidebarOpen) {
+        closeSidebar();
+      }
+      return;
+    }
+
+    if (
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      event.key.toLowerCase() === "c" &&
+      pendingSelection &&
+      !(document.activeElement && document.activeElement.closest("input, textarea"))
+    ) {
+      event.preventDefault();
+      const selInfo = pendingSelection;
+      dismissFloatPill();
+      openProseComposer(selInfo);
+    }
+  });
+
+  wireControls();
+  wireCodeBlocks();
+  wireSelectionNotes();
+  renderSidebar();
+
+  if (desktopHandler) {
+    try {
+      const reply = desktopHandler.postMessage({
+        type: "ready",
+        build_id: buildId,
+      });
+      if (reply && typeof reply.then === "function") {
+        reply.then((loaded) => applyState(loaded), () => {});
+      }
+    } catch (_) {}
+  } else {
+    renderDock();
+    loadBrowserState();
+    connectLoopback();
+  }
+})();
+
+</script>
+</body>
+</html>

@@ -1,0 +1,413 @@
+<h1>Open Etude: Open-Invite Tournaments, Leaderboards &amp; Public Research Labs</h1>
+
+<p><strong>Goal.</strong> Turn Etude into a <strong>Marin-style open research lab</strong> and <strong>ARC-AGI-style verified tournament platform</strong> backed by <strong>CoGames-style BYO-model submissions</strong> over Academy's <code>managym.policy</code> contract. Anyone can inspect live training curves, ablation reports, downloadable checkpoints, and read-only bot-vs-bot replays at ~$10/mo serving cost, and anyone can package their own code + weights to compete in team-funded tournaments.</p>
+
+<p>This page walks through the exact <strong>data structures and APIs</strong> involved, marks proposed additions apart from existing Etude code, and breaks down the <strong>5 open design choices</strong> so you can pick the version you want to build.</p>
+
+<h2>1. System overview: how the pieces connect</h2>
+
+<pre><code>Author machine (any framework)               Team compute (Controller + Workers)
+  entrant.toml + code + HF weights             etude worker (owns managym.Env, seeds, replay)
+        │                                        ├── isolated entrant A (--network=none)
+        ├─ local: etude entrant check            └── isolated entrant B (--network=none)
+        │   (public panel + BLAKE3 replay)              │
+        └─ submit manifest (PR / CLI)                   ├─ sealed Parquet + replays ──▶ Cloudflare R2 ($0 egress)
+                        │                               ├─ milestone checkpoints ─────▶ Hugging Face Hub ($0 egress)
+                        ▼                               └─ grant-signed evidence ─────▶ Etude Server (Postgres)
+              Submission (pending_review)                                                        │
+              [team approves compute]                                          Cloudflare CDN (public GET cache)
+                        │                                                                        │
+                        └─ Qualifying gate ─▶ Admitted ─▶ Ladder pool ──────────────────▶ Public Lab + manabot.gg</code></pre>
+
+<table>
+<thead>
+<tr><th>Inspiration</th><th>What we take</th><th>Where it lives</th></tr>
+</thead>
+<tbody>
+<tr><td><strong>Marin</strong></td><td>All scientific artifacts public (curves, failed ablations, checkpoints, replays); compute &amp; writes strictly team-only; heavy weights on Hugging Face ($0 egress), static/cached web views</td><td><code>etude.server</code> (<code>--public</code> mode), <code>etude.publish</code>, Cloudflare R2 + HF Hub</td></tr>
+<tr><td><strong>ARC-AGI</strong></td><td>Host-funded verification compute with caps; three panel tiers (<code>public</code> dev, <code>semi_private</code> standing ladder, blind <code>private</code> finals); <strong>strength × efficiency</strong> Pareto axis</td><td><code>Ladder</code>, <code>Qualifying</code>, <code>Panel</code>, <code>Leaderboard</code> in <code>etude.eval</code> &amp; <code>etude.report</code></td></tr>
+<tr><td><strong>CoGames (pre-LLM) + Academy</strong></td><td>Self-contained policy bundles (code + lockfile/image + weights), local <code>--dry-run</code> against the exact harness, and <code>managym.policy.Policy</code> remoted across a process/container boundary</td><td><code>Entrant</code>, <code>EntrantChannel</code> (<code>etude.eval.sandbox</code>), and <code>managym.policy_wire</code></td></tr>
+</tbody>
+</table>
+
+<h2>2. Existing Etude vs. Proposed Data Structures</h2>
+
+<p>Today Etude models closed, single-checkout evaluations: every player is loaded inside the experiment's own Python process, and tournaments are either a checkpoint-tracking <code>Benchmark</code> or a finite all-pairs <code>RoundRobin</code>.</p>
+
+<lf-file path="src/etude/eval/records.py" lines="429-433"></lf-file>
+
+<lf-file path="src/etude/eval/records.py" lines="1573-1627"></lf-file>
+
+<lf-file path="src/etude/report.py" lines="254-259"></lf-file>
+
+<h3>Proposed A: External <code>Entrant</code> (new <code>Player</code> variant in <code>etude.eval.records</code>)</h3>
+
+<p>A first-class competitor whose code, dependencies, and weights live outside the tournament's checkout. Notice that <code>Entrant.key</code> hashes <strong>execution identity only</strong> (runtime digest + sorted artifact SHA-256s + config + compute class) — moving weights from R2 to Hugging Face or editing a description never invalidates prior matches.</p>
+
+<pre><code># Proposed — src/etude/eval/records.py
+class PinnedArtifact(Record):
+    """Immutable external file staged read-only at /entrant/artifacts/&lt;name&gt;."""
+    name: str
+    uri: str                                  # hf://owner/repo@rev/file, r2://..., s3://..., https://...
+    sha256: Digest
+    bytes: int = Field(ge=0)
+
+class UvRuntime(Record):
+    """Reproducible Python entrant (isolated uv venv or built OCI image)."""
+    kind: Literal["uv"] = "uv"
+    source: str                               # git URL or archive URI
+    revision: str                             # full git commit SHA or archive SHA-256
+    entrypoint: str                           # e.g. "jace.policy:build"
+    lock_sha256: Digest
+    python: str = "3.12"
+
+class ContainerRuntime(Record):
+    """Universal OCI image entrant (Rust, C++, JAX, custom CUDA)."""
+    kind: Literal["container"] = "container"
+    image: str
+    digest: Digest                            # immutable sha256:... image digest
+    command: tuple[str, ...] = ()
+
+type EntrantRuntime = Annotated[UvRuntime | ContainerRuntime, Field(discriminator="kind")]
+
+class EntrantMetadata(Record):
+    """Display provenance; excluded from player.key."""
+    repo: str | None = None
+    license: str | None = None
+    description: str | None = None
+    submitted_at: datetime | None = None
+
+class Entrant(Record):
+    kind: ClassVar[Literal["entrant"]] = "entrant"
+    author: Name                              # e.g. "ryansaxe", "jack-heart"
+    name: Name                                # e.g. "jace", "manabot-w384"
+    version: Name                             # immutable tag, e.g. "v4"
+    runtime: EntrantRuntime
+    artifacts: tuple[PinnedArtifact, ...] = ()
+    config: Config = {}
+    compute_class: Name                       # e.g. "raw-gpu", "search-5s", "cpu-scripted"
+    metadata: EntrantMetadata = EntrantMetadata()
+
+# Extended Player union:
+type Player = Annotated[
+    CheckpointPlayer | Code | Composition | Entrant,
+    Field(discriminator="kind"),
+    BeforeValidator(_player),
+]</code></pre>
+
+<h3>Proposed B: Open-Invite <code>Ladder</code> (new <code>TournamentDefinition</code> in <code>etude.eval.records</code>)</h3>
+
+<p>Reuses Etude's existing <code>EvalRun</code>, sealed Parquet <code>Block</code>s, and match-key deduplication — adding four semantics that <code>RoundRobin</code> doesn't have: a <code>Qualifying</code> gate, ARC-AGI visibility-tiered <code>Panel</code>s, budget-bounded <code>AdaptivePairing</code>, and compute-class divisions.</p>
+
+<pre><code># Proposed — src/etude/eval/records.py
+class ResourceLimits(Record):
+    max_wall_seconds: float | None = None
+    max_decision_seconds: float | None = None
+    max_memory_mb: int | None = None
+    max_vram_mb: int | None = None
+    network: Literal["none"] = "none"
+
+class Qualifying(Record):
+    """Cheap admission check run before spending rated pool compute."""
+    opponents: tuple[Player, ...]
+    config: Config = {}
+    base_seed: int = 0
+    games: int = Field(ge=1)
+    limits: ResourceLimits
+    min_score: float | None = None
+    max_usd: Decimal | None = None
+
+class Panel(Record):
+    """Public dev set, semi-private standing ladder, or blind private finals."""
+    name: Name                                # "public", "standing", "finals"
+    visibility: Literal["public", "semi_private", "private"]
+    config: Config | None = None              # omitted in public declarations when held out
+    config_sha256: Digest                     # cryptographic commitment to held-out deals &amp; seed
+    base_seed: int | None = None
+    games_per_pair: int = Field(ge=1)
+    publish_replays: int = 0                  # max showcase replays per pair (0 on private)
+
+class RoundRobinPairing(Record):
+    kind: Literal["round_robin"] = "round_robin"
+
+class AdaptivePairing(Record):
+    """Anchor-first, then highest-information overlapping-CI pairs within budget."""
+    kind: Literal["adaptive"] = "adaptive"
+    anchor_games: int = Field(ge=1)
+    target_ci_width: float = Field(gt=0)      # Elo half-width stop target
+    max_opponents: int = Field(ge=1)
+    min_games_per_pair: int = Field(ge=1)
+    per_entrant_max_usd: Decimal | None = None
+
+type PairingPolicy = Annotated[RoundRobinPairing | AdaptivePairing, Field(discriminator="kind")]
+
+class Ladder(Record):
+    kind: ClassVar[Literal["ladder"]] = "ladder"
+    name: str = Field(min_length=1, max_length=200)
+    environment: Environment
+    rollups: tuple[Rollup, ...] = ()
+    anchors: tuple[Player, ...]               # e.g. heuristic-v4 + baseline checkpoints
+    anchor_origin: tuple[str, float]          # e.g. ("heuristic-v4", 1000.0)
+    qualifying: Qualifying
+    panels: tuple[Panel, ...]
+    pairing: PairingPolicy = RoundRobinPairing()
+    divisions: tuple[Name, ...] = ()</code></pre>
+
+<h3>Proposed C: <code>Submission</code>, <code>Leaderboard</code> &amp; <code>EntrantChannel</code></h3>
+
+<pre><code># Proposed — submission lifecycle (etude.eval.ladder / Postgres)
+type SubmissionStatus = Literal[
+    "pending_review", "qualifying", "admitted", "rejected", "withdrawn"
+]
+
+class AdmissionReceipt(Record):
+    submission_id: str
+    passed: bool
+    eval_run_uid: str
+    score: float | None = None
+    p95_decision_ms: float | None = None
+    peak_memory_mb: int | None = None
+    replay_verified: bool
+    reason: str | None = None
+    finished_at: datetime
+
+class Submission(Record):
+    id: str
+    ladder: str
+    entrant: Entrant
+    submitted_by: str
+    submitted_at: datetime
+    status: SubmissionStatus
+    receipt: AdmissionReceipt | None = None
+
+# Proposed — Leaderboard report panel (src/etude/report.py)
+class BradleyTerry(Record):
+    kind: Literal["bradley_terry"] = "bradley_terry"
+    anchor: str
+    origin: float = 1000.0
+    scale: float = 400.0
+    seat_aware: bool = True
+    bootstrap_replicates: int = 1000
+    seed: int = 0
+
+class Leaderboard(Record):
+    kind: Literal["leaderboard"] = "leaderboard"
+    tournament: str
+    title: str = "Leaderboard"
+    panel: Name = "standing"
+    rating: BradleyTerry
+    efficiency_column: TableIdentifier | None = None   # ARC-AGI axis, e.g. "mean_decision_ms"
+    efficiency_label: str = "ms / decision"
+    group_by_author: bool = True
+    replay_blob: str | None = None
+    replay_viewer_url: str | None = None               # e.g. "https://manabot.gg/replay/{digest}"
+
+# Proposed — game-agnostic isolated runner bridge (src/etude/eval/sandbox.py)
+class EntrantChannel(Protocol):
+    entrant: Entrant
+    def request(self, payload: bytes, *, timeout: float | None = None) -&gt; bytes: ...
+    def stats(self) -&gt; EntrantUsage: ...</code></pre>
+
+<p>In <code>managym</code>, a companion <code>managym.policy_wire</code> module rides on top of <code>EntrantChannel</code> with 7 tiny framed messages: <code>hello</code>, <code>admit</code>, <code>load</code>, <code>observe</code>, <code>choose</code>, <strong><code>choose_batch</code></strong> (so 64-slot GPU evals stay batched across container boundaries), and <code>close</code>. Python authors implement ordinary <code>managym.policy.Policy</code> and run via <code>managym serve-policy</code>; Rust/C++ authors can speak the wire protocol directly.</p>
+
+<h3>Proposed CLI surface (explicit read / ask / wait)</h3>
+
+<table>
+<thead>
+<tr><th>Command</th><th>Kind</th><th>Who runs it</th><th>What it does</th></tr>
+</thead>
+<tbody>
+<tr><td><code>etude entrant check FILE --ladder NAME</code></td><td>wait (local)</td><td>Anyone</td><td>Runs entrant in isolated runtime on the <code>public</code> panel, checks replay parity &amp; latency, emits pinned manifest</td></tr>
+<tr><td><code>etude enter FILE --ladder NAME</code></td><td>ask</td><td>Anyone</td><td>Submits pinned entrant manifest (PR or server queue) as <code>pending_review</code></td></tr>
+<tr><td><code>etude ladder submissions NAME</code></td><td>read</td><td>Anyone</td><td>Lists submissions, qualifying receipts, and statuses</td></tr>
+<tr><td><code>etude ladder admit SUBMISSION_ID</code></td><td>ask</td><td>Team only</td><td>Approves funded compute for Qualifying → Standing</td></tr>
+<tr><td><code>etude ladder run FILE --ladder NAME</code></td><td>wait</td><td>Team only</td><td>Executes Qualifying + Adaptive/RoundRobin matches on owned/rented compute</td></tr>
+<tr><td><code>etude publish checkpoint REF --to hf://...</code></td><td>wait</td><td>Team only</td><td>Exports clean weights + provenance to Hugging Face Hub or public R2</td></tr>
+<tr><td><code>etude server run --public</code></td><td>daemon</td><td>Team only</td><td>Serves CDN-cacheable public lab &amp; <code>/ladders/&lt;name&gt;</code>; gates <code>/machines</code>, raw console, and <code>POST</code> rebuilds</td></tr>
+</tbody>
+</table>
+
+<hr>
+
+<h2>3. The 5 Open Choices</h2>
+
+<p>Click your preferred option on each decision below (or reply in the terminal with e.g. <code>1a, 2c, 3a, 4a, 5a</code>).</p>
+
+<h3>Choice 1 — Runtime isolation in Slice 1</h3>
+
+<p><strong>What changes in code:</strong> Whether <code>etude.eval.sandbox.open_entrants()</code> implements both a local <code>uv</code>-venv subprocess backend (for <code>UvRuntime</code>) and an OCI container backend (for <code>ContainerRuntime</code>), or compiles everything — including <code>UvRuntime</code> — into an OCI image and requires Docker/Podman for every run.</p>
+
+<lf-component name="before-after">
+<div slot="before">
+<h4>1a. Both <code>UvRuntime</code> (venv subprocess) and <code>ContainerRuntime</code> (OCI)</h4>
+<p><strong>APIs &amp; behavior:</strong> <code>UvRuntime</code> creates a cached isolated venv via <code>uv sync --locked</code> and spawns <code>managym serve-policy</code> over a Unix socket; <code>ContainerRuntime</code> runs <code>docker/podman run --network=none --read-only</code> over the exact same Unix socket and <code>EntrantChannel</code>.</p>
+<p><strong>Why choose this:</strong></p>
+<ul>
+<li>Zero Docker friction on macOS Apple Silicon (MLX!), Colab, and RunPod pods (many rented GPU pods can't run nested Docker).</li>
+<li>Season 0 (you + Ryan) works immediately on your Mac and rented L4s while still proving full process/dependency isolation and <code>choose_batch</code> RPC.</li>
+<li>When strangers submit untrusted code, the <code>Ladder</code>'s <code>Qualifying</code> simply requires <code>ContainerRuntime</code> (or runs a host build step that wraps <code>UvRuntime</code> into an OCI image on a Linux build host).</li>
+</ul>
+<p><strong>Trade-off:</strong> Two runtime launchers to test in <code>sandbox.py</code> (both share the same <code>EntrantChannel</code> and wire tests), and <code>UvRuntime</code> subprocesses only isolate dependencies, not hostile OS syscalls.</p>
+</div>
+<div slot="after">
+<h4>1b. OCI containers required for all external entrants from day one</h4>
+<p><strong>APIs &amp; behavior:</strong> Even <code>UvRuntime</code> is built into a deterministic OCI image (<code>docker build</code> from a generated template) before execution; <code>open_entrants()</code> only has one runtime backend (<code>docker/podman</code>).</p>
+<p><strong>Why choose this:</strong></p>
+<ul>
+<li>Single execution path from day one — zero behavioral drift between trusted Season 0 runs and untrusted public submissions.</li>
+<li>Strict OS/filesystem/network/cgroup enforcement (`--network=none`, `--memory`, `--gpus`) on every entrant, including your own local <code>etude entrant check</code>.</li>
+<li>Cleanly handles arbitrary system libraries (Rust toolchains, custom CUDA kernels) without host leaks.</li>
+</ul>
+<p><strong>Trade-off:</strong> Requires Docker/Podman everywhere <code>etude entrant check</code> or <code>etude ladder run</code> executes — breaks native Apple Silicon MLX inside Linux containers and rules out non-privileged rented pods (like Colab or standard RunPod containers without DinD).</p>
+</div>
+</lf-component>
+
+<div data-choice="q1" data-label="1. Runtime isolation in Slice 1">
+  <button data-value="1a">1a — Both UvRuntime (isolated venv) + ContainerRuntime (OCI) (Recommended)</button>
+  <button data-value="1b">1b — OCI containers required for every external entrant</button>
+</div>
+
+<h3>Choice 2 — Public submission intake (after you + Ryan)</h3>
+
+<p><strong>What changes in code:</strong> How an external author's <code>Entrant</code> record becomes a <code>Submission</code> and enters team-funded Qualifying. All three options share the exact same frozen <code>Entrant</code> and <code>Submission</code> schemas.</p>
+
+<lf-component name="before-after">
+<div slot="before">
+<h4>2a. GitHub PR-first (Marin style)</h4>
+<p><strong>Flow:</strong> Author runs <code>etude entrant check ./entrant.toml</code> → gets a pinned <code>entrants/ryansaxe-jace-v4.json</code> → opens a PR on the public tournament repo. Reviewing &amp; merging the PR <em>is</em> <code>admit</code>; the tournament experiment file simply reads <code>entrants/*.json</code>.</p>
+<p><strong>Why choose this:</strong></p>
+<ul>
+<li>Zero user accounts, OAuth, spam moderation, or upload servers to build or secure.</li>
+<li>Every submission automatically gets public discussion, git history, license check, and code review right on the PR — exactly how Marin manages experiments via GitHub issues/PRs.</li>
+<li>Trivial to launch with the essay: literally an <code>entrants/</code> folder in git.</li>
+</ul>
+<p><strong>Trade-off:</strong> Slightly more friction for non-GitHub-power-users than a one-line <code>etude enter</code> CLI, and status transitions live in git + server rather than one live Postgres queue.</p>
+</div>
+<div slot="after">
+<h4>2b. CLI + GitHub OAuth (CoGames style) · or 2c. Both</h4>
+<p><strong>Flow (2b):</strong> <code>etude login</code> (GitHub OAuth) → <code>etude enter ./entrant.toml --ladder tla-limited-s0</code> posts a <code>Submission</code> to Etude Server's Postgres table; team runs <code>etude ladder admit &lt;id&gt;</code> (or sets a per-week auto-admit budget).</p>
+<p><strong>Why choose 2b:</strong></p>
+<ul>
+<li>Dream CoGames DX: <code>check</code> → <code>enter</code> → watch live status on the web leaderboard without touching git PRs.</li>
+<li>Clean Postgres state machine (<code>pending_review → qualifying → admitted/rejected</code>) with automatic rate limits and receipts in one place.</li>
+</ul>
+<p><strong>Why choose 2c (Both):</strong></p>
+<ul>
+<li>Because both produce the exact same <code>Submission</code> JSON record, you launch immediately with <strong>2a (PR manifests)</strong> and add <code>POST /api/submissions</code> + <code>etude enter</code> in Slice 4 without throwing anything away.</li>
+</ul>
+</div>
+</lf-component>
+
+<div data-choice="q2" data-label="2. Public submission intake">
+  <button data-value="2a">2a — GitHub PR-first only (Marin style)</button>
+  <button data-value="2b">2b — CLI + GitHub OAuth queue on Etude Server (CoGames style)</button>
+  <button data-value="2c">2c — Both: PR manifests first, CLI queue over the same Submission record in Slice 4 (Recommended)</button>
+</div>
+
+<h3>Choice 3 — Where the public lab &amp; leaderboard live</h3>
+
+<p><strong>What changes in code:</strong> Whether Etude Server itself gains a hardened <code>--public</code> read-only mode behind Cloudflare CDN, or Etude exports static HTML/JSON/replay artifacts to R2 / Cloudflare Pages (or both).</p>
+
+<lf-component name="before-after">
+<div slot="before">
+<h4>3a. Public Etude Server (<code>lab.manabot.gg</code>) behind Cloudflare CDN</h4>
+<p><strong>APIs &amp; behavior:</strong> <code>etude server run --public</code> splits routes: public cached <code>GET</code>s for <code>/</code>, <code>/experiments/*</code>, <code>/runs/*</code> (curves + checkpoints, no raw console tails), <code>/ladders/*</code>, and <code>/ladders/*.json</code>; authenticated team-only routes for <code>/machines</code>, raw console, <code>POST</code> rebuilds, and <code>/api/*</code>. <code>manabot.gg</code> links to <code>lab.manabot.gg</code> or fetches its cached leaderboard JSON.</p>
+<p><strong>Why choose this:</strong></p>
+<ul>
+<li><strong>True live Marin lab:</strong> Anyone can watch a training run or tournament fill in live as blocks seal, with zero export cron or stale site rebuilds.</li>
+<li>Every Etude user (not just Manabot!) gets open-lab publishing out of the box with one flag.</li>
+<li>Behind Cloudflare CDN (<code>max-age=30, stale-while-revalidate=300</code>; <code>immutable</code> on replays), a single $5–15/mo server survives HN traffic easily because anonymous requests never run DuckDB.</li>
+</ul>
+<p><strong>Trade-off:</strong> You run a small always-on server + Postgres, and must carefully enforce the public vs. operator boundary in <code>etude.server.http</code> (tested by a dedicated security test suite).</p>
+</div>
+<div slot="after">
+<h4>3b. Static export (<code>etude export-site</code>) to R2 / Cloudflare Pages</h4>
+<p><strong>APIs &amp; behavior:</strong> An explicit command renders the experiment reports, leaderboard HTML/JSON, and replay blobs into a static directory synced to R2 / Cloudflare Pages. Etude Server stays private behind WorkOS/Tailscale for team use only.</p>
+<p><strong>Why choose this:</strong></p>
+<ul>
+<li><strong>Literal $0/mo origin and zero attack surface:</strong> No public Postgres, no public Python HTTP server, impossible to DoS, impossible to accidentally leak an operator route.</li>
+<li>Drop-in styling match with <code>manabot.gg</code>'s WUBRG/Velvet aesthetic.</li>
+</ul>
+<p><strong>Trade-off:</strong> Not live while a run is mid-flight unless a worker/CI re-exports periodically; requires maintaining a second static publishing pipeline alongside Etude Server's live pages.</p>
+</div>
+</lf-component>
+
+<div data-choice="q3" data-label="3. Public lab &amp; leaderboard hosting">
+  <button data-value="3a">3a — Public Etude Server (--public behind Cloudflare CDN) + JSON API for manabot.gg (Recommended)</button>
+  <button data-value="3b">3b — Static export only (R2 / Cloudflare Pages); keep Etude Server private</button>
+  <button data-value="3c">3c — Both: --public Etude Server for live lab + export-site for static Season snapshots</button>
+</div>
+
+<h3>Choice 4 — Hugging Face Hub integration scope</h3>
+
+<p><strong>What changes in code:</strong> Whether <code>etude.cache</code> adds an <code>hf://owner/repo@rev/path</code> read transport (zero boto3, plain HTTPS + SHA-256 verification) and whether Etude also ships <code>etude publish checkpoint --to hf://...</code> to mirror your milestones.</p>
+
+<lf-component name="before-after">
+<div slot="before">
+<h4>4a. Read (<code>hf://</code>) + Publish (<code>etude publish</code> to HF Hub)</h4>
+<p><strong>APIs &amp; behavior:</strong> <code data-no-check>PinnedArtifact(uri="hf://ryansaxe/jace@a1b2c3d/policy.safetensors", ...)</code> resolves natively through <code>etude.cache</code> (pinned to commit SHA + content SHA-256). And <code>etude publish checkpoint</code> uploads your clean milestone <code>.safetensors</code> + provenance card to <code>huggingface.co/manabot</code> and records the HF URL beside the run's R2 locator.</p>
+<p><strong>Why choose this:</strong></p>
+<ul>
+<li><strong>Zero egress &amp; zero storage bills</strong> for public downloads of your checkpoints and datasets — identical to Marin's <code>marin-community</code> HF org.</li>
+<li><strong>Distribution &amp; credibility:</strong> ML researchers already browse Hugging Face, cite HF repos, and pull weights with <code>hf_hub_download</code>.</li>
+<li>External authors (Ryan, Discord community) host their own weights on their own HF repos and hand Etude an immutable <code>hf://...@commit</code> URI.</li>
+</ul>
+<p><strong>Trade-off:</strong> Small extra publishing step/client (or optional <code>huggingface-hub</code> dependency) for milestone releases, and two places weights can live (R2 for raw live runs, HF for published milestones).</p>
+</div>
+<div slot="after">
+<h4>4b. Read-only <code>hf://</code> for external entrants; keep your checkpoints on public R2 CDN</h4>
+<p><strong>APIs &amp; behavior:</strong> <code>etude.cache</code> still reads <code>hf://</code> so external entrants can host weights on Hugging Face, while your own checkpoints stay in one place — public zero-egress Cloudflare R2 (<code>policies.manabot.gg</code> / <code>runs.manabot.gg</code>).</p>
+<p><strong>Why choose this:</strong></p>
+<ul>
+<li><strong>One source of truth:</strong> Zero syncing between R2 and HF Hub; every checkpoint Etude writes is immediately downloadable from R2 at $0 egress (~$0.75/mo per 1,000 checkpoints).</li>
+<li>Zero third-party platform dependency for your own runs (no HF rate limits or token management).</li>
+</ul>
+<p><strong>Trade-off:</strong> Misses Hugging Face's built-in discovery/model-card ecosystem unless you occasionally upload flagship models manually.</p>
+</div>
+</lf-component>
+
+<div data-choice="q4" data-label="4. Hugging Face Hub scope">
+  <button data-value="4a">4a — Read hf:// natively + etude publish to HF Hub for milestones (Recommended)</button>
+  <button data-value="4b">4b — Read hf:// for external entrants only; keep our own checkpoints on R2 CDN</button>
+</div>
+
+<h3>Choice 5 — First build slice</h3>
+
+<p><strong>What changes in order of delivery:</strong> Both paths lead to the same end state; this chooses what proves value first.</p>
+
+<lf-component name="before-after">
+<div slot="before">
+<h4>5a. Keystone first — Slice 1 (<code>Entrant</code> + <code>EntrantChannel</code> + <code>managym.policy_wire</code>)</h4>
+<p><strong>First real milestone:</strong> Your <code>manabot</code> checkpoint and Ryan's <code>jace</code> (each in its own isolated runtime) play crossed paired deals inside one Etude eval run with batched GPU inference and 100% BLAKE3 replay verification.</p>
+<p><strong>Why choose this:</strong></p>
+<ul>
+<li>De-risks the hardest technical boundary first — cross-process/container batching latency, artifact staging, and fault isolation.</li>
+<li>Gives you <em>real</em> Season 0 Manabot-vs-Jace match data immediately, so when you build the <code>Ladder</code> &amp; <code>Leaderboard</code> UI in Slices 2–3 you're rendering real multi-author matches instead of synthetic fixtures.</li>
+</ul>
+<p><strong>Trade-off:</strong> Public web pages and the <code>Leaderboard</code> view arrive in Slices 2–3 rather than first.</p>
+</div>
+<div slot="after">
+<h4>5b. Public lab &amp; leaderboard first — Slices 2–3 (<code>Ladder</code> + <code>Leaderboard</code> + <code>--public</code> Server)</h4>
+<p><strong>First real milestone:</strong> A live public <code>lab.manabot.gg</code> showing your existing training runs, reports, and a <code>Ladder</code>/<code>Leaderboard</code> over your own checkpoints + <code>heuristic-v4</code> + static Academy replays — ready to link from the launch essay right away — followed immediately by Slice 1 for external <code>Entrant</code>s like <code>jace</code>.</p>
+<p><strong>Why choose this:</strong></p>
+<ul>
+<li>Unblocks publishing the launch essay with a real live Marin-style open lab and clickable replays sooner.</li>
+<li>Lets you nail the Bradley-Terry Elo, efficiency frontier chart, and public/team server boundary before adding sandboxed execution.</li>
+</ul>
+<p><strong>Trade-off:</strong> Season 0 launches with internal checkpoints first until Slice 1 lands to bring Ryan's <code>jace</code> onto the board.</p>
+</div>
+</lf-component>
+
+<div data-choice="q5" data-label="5. First build slice">
+  <button data-value="5a">5a — Keystone first: Entrant + isolated EntrantChannel + managym.policy_wire (Recommended)</button>
+  <button data-value="5b">5b — Public lab &amp; Leaderboard first: Ladder + Leaderboard + --public Etude Server</button>
+</div>
+
+<hr>
+
+<h2>4. Any tweaks or other ideas?</h2>
+
+<div data-question="notes" data-label="Additional direction or constraints">
+  <p>Anything you want to add, cut, or reshape in the data structures, naming, or serving model?</p>
+  <textarea rows="4" placeholder="e.g. naming preferences (Ladder vs League vs Season), compute budgets, Replay viewer details..."></textarea>
+</div>
