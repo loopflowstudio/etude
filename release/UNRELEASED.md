@@ -8,26 +8,13 @@ These notes help existing Etude users upgrade their experiments to the next rele
 uv run --extra server etude server up --join
 ```
 
-`etude server up` starts a complete local Etude Server in one foreground
-command: it creates and migrates Postgres (`$ETUDE_HOME/postgres` or
-`--database-url`), persists owner-only keys in `$ETUDE_HOME/server/`
-(`encryption.key` and `operator.key`, mode `0600`), runs `etude server run` and
-`etude server provisioner` as child processes with `[web]` and `[provisioner]`
-log prefixes, prints `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` export lines,
-and stops everything cleanly on Ctrl-C. Pass `--join` to also create pool
-`local` (`slots=1`, setting it as the default target when none is set) and run
-`etude machine join` on this host; `--join` refuses to overwrite a
-`$ETUDE_HOME/machine.json` bound to another server origin.
+Copy the printed exports into your client shell. Ctrl-C stops the local server.
+`up` migrates the selected Postgres database and reuses its owner-only keys
+across restarts. Add `--join` to run queued jobs on this host in pool `local`.
 
-At most one `etude server up` runs per `$ETUDE_HOME`. When
-`ETUDE_SERVER_ENCRYPTION_KEY` is already set, `up` uses it without reading or
-writing `encryption.key`. The other `etude server` commands (`run`,
-`provisioner`, `upgrade`, `key *`, `token *`, `encryption-key *`) do not read
-`$ETUDE_HOME/server/` and keep requiring explicit migrations and keys; use them
-separately when Web and the provisioner need isolated credentials.
-
-See [Etude Server](../docs/tracking.md#etude-server) and
-[server architecture](../docs/dev/server.md).
+For deployments with separate Web and provisioner credentials, keep running
+`etude server upgrade`, `etude server run` and `etude server provisioner`
+individually. See [Etude Server setup](../docs/tracking.md#etude-server).
 
 ## Cloud rentals join Etude Server over HTTPS
 

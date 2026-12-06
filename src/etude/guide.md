@@ -38,13 +38,9 @@ uv run etude report experiment.py --open
   submitting, or `etude wait` to wait for submitted runs.
 - Base `etude-sdk` runs local experiments, executes jobs as workers on owned or
   rented compute, and acts as a stateless HTTP CLI against Etude Server.
-- `uv run --extra server etude server up` starts a local Postgres-backed Etude
-  Server (`etude-sdk[server]`) in one foreground command: it creates and
-  migrates `$ETUDE_HOME/postgres` (or `--database-url`), stores keys in
-  `$ETUDE_HOME/server/` (`0600`), runs `etude server run` and
-  `etude server provisioner` (plus `etude machine join` into pool `local` with
-  `--join`), prints `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY`, and stops
-  everything on Ctrl-C. All children share one trust domain.
+- Start a local server with `uv run --extra server etude server up` and copy the
+  printed exports into your client shell. Add `--join` to run jobs on this host
+  in pool `local`. Ctrl-C stops the server.
 - For separate credentials or a shared deployment, run `etude server upgrade`,
   `etude server run` and `etude server provisioner` directly for live curves,
   consoles, reports, `/machines`, owned-pool dispatch and cloud rentals. With

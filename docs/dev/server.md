@@ -47,13 +47,9 @@ omitted, `etude server upgrade` creates and migrates `$ETUDE_HOME/postgres`
 using `pgserver` with Python 3.12 on macOS and Linux x86_64, and subsequent
 server commands attach over a private Unix socket. Save the server's
 `etudeenc_` encryption key and pass the issuer key to operators as
-`ETUDE_SERVER_KEY`. `etude server up` (`src/etude/server/up.py`) wraps this sequence for a solo
-local server in one foreground process: it locks `$ETUDE_HOME/server/up.lock`,
-creates and migrates Postgres, manages owner-only keys under
-`$ETUDE_HOME/server/`, and supervises `etude server run`,
-`etude server provisioner` and (with `--join`) `etude machine join` as one-user
-child processes. The [tracking guide](../tracking.md#etude-server) covers local
-setup, control-plane pages and machine joining.
+`ETUDE_SERVER_KEY`. For a single-user deployment, `etude server up` manages
+both keys and processes. See the [tracking guide](../tracking.md#etude-server)
+for setup and machine enrollment.
 
 ## Deployment
 
@@ -656,19 +652,12 @@ tests enforce that the Web modules (`http.py`, `store.py`, `pages.py`,
 `server_database(url, *, create=...)` initializes `$ETUDE_HOME/postgres` with
 an owner-only socket during `etude server upgrade` (or `etude server up`).
 `postgres.lock` covers local cluster initialization only. Schema changes
-serialize within the migration transaction. `up.py` holds a single
-`server_database` handle through migration and until every child exits so
-`pg_ctl -w stop` sees no open connections. Other `etude server` commands never read
-`$ETUDE_HOME/server/`. Each supervised child runs with `start_new_session=True`,
-receives secrets via environment variables only (never argv), and inherits the
-caller's environment minus `ETUDE_SERVER_KEY` and `ETUDE_JOIN_TOKEN` (`machine`
-also drops `ETUDE_SERVER_DATABASE_URL` and `ETUDE_SERVER_ENCRYPTION_KEY`; `up`
-runs as one trust domain with no provider-key denylist on `web`). On `SIGINT`
-or `SIGTERM`, `up` stops `machine` first (`SIGTERM`, up to 6 s) so its clean-stop
-heartbeat lands while `web` serves, then `provisioner` (`SIGINT`) and `web`
-(`SIGTERM`) together for the remainder of `--shutdown-seconds` (16 s total by
-default), escalating to `SIGKILL` on timeout or a second
-signal before releasing Postgres. Each command holds a reference-counted
+serialize within the migration transaction. `up.py` holds the database open until
+its children exit. Each child runs in its own process group. On shutdown, the
+machine gets up to six seconds to send its final heartbeat while Web still
+serves. The provisioner then receives SIGINT and Web receives SIGTERM. Expiry
+of the shared shutdown allowance or a second signal triggers SIGKILL.
+Each command holds a reference-counted
 `pgserver.get_server(pgdata, cleanup_mode="stop")` handle. On SIGTERM,
 `server run` finishes its HTTP request handoff and closes its connection pool before
 releasing the handle. The last command to release its handle stops Postgres.

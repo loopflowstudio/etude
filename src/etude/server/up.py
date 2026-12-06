@@ -9,12 +9,10 @@ import re
 import signal
 import stat
 import sys
-from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from errno import ELOOP
 from getpass import getuser
-from hmac import compare_digest
 from math import isfinite
 from pathlib import Path
 from selectors import EVENT_READ, DefaultSelector
@@ -58,27 +56,30 @@ _WEB_READY = re.compile(rb"(http://\S+)/  \(")
 _MACHINE_READY = re.compile(rb"server: ")
 
 
-@contextmanager
-def _lock(directory: Path) -> Iterator[None]:
-    directory.mkdir(mode=0o700, exist_ok=True, parents=True)
+def _check_private(path: Path, info: os.stat_result) -> None:
+    shown = display_path(path)
+    if info.st_uid != os.geteuid():
+        raise LauncherError(f"{shown} must be owned by the current user")
+    if info.st_mode & 0o077:
+        mode = "700" if stat.S_ISDIR(info.st_mode) else "600"
+        raise LauncherError(f"{shown} must be private", fix=f"chmod {mode} {quote(str(shown))}")
+
+
+def _lock_directory(directory: Path, scope: ExitStack) -> None:
+    with suppress(FileExistsError):
+        directory.mkdir(mode=0o700, parents=True)
     info = directory.lstat()
     if not stat.S_ISDIR(info.st_mode):
         raise LauncherError(
             f"{display_path(directory.parent)}/server must be a directory, not a link"
         )
-    if info.st_uid != os.geteuid():
-        raise LauncherError(f"{display_path(directory)} must be owned by the current user")
-    if info.st_mode & 0o077:
-        path = display_path(directory)
-        raise LauncherError(f"{path} must be private", fix=f"chmod 700 {quote(str(path))}")
-    with ExitStack() as scope:
-        try:
-            scope.enter_context(lock_file(directory / "up.lock", wait=False))
-        except BlockingIOError:
-            raise LauncherError(
-                f"etude server up is already running for {display_path(directory.parent)}"
-            ) from None
-        yield
+    _check_private(directory, info)
+    try:
+        scope.enter_context(lock_file(directory / "up.lock", wait=False))
+    except BlockingIOError:
+        raise LauncherError(
+            f"etude server up is already running for {display_path(directory.parent)}"
+        ) from None
 
 
 def _read_key(path: Path) -> str | None:
@@ -92,17 +93,13 @@ def _read_key(path: Path) -> str | None:
         raise
     with os.fdopen(fd, encoding="ascii") as stream:
         info = os.fstat(stream.fileno())
-        shown = display_path(path)
         if not stat.S_ISREG(info.st_mode):
-            raise LauncherError(f"{shown} must be a regular key file")
-        if info.st_uid != os.geteuid():
-            raise LauncherError(f"{shown} must be owned by the current user")
-        if info.st_mode & 0o077:
-            raise LauncherError(f"{shown} must be private", fix=f"chmod 600 {quote(str(shown))}")
+            raise LauncherError(f"{display_path(path)} must be a regular key file")
+        _check_private(path, info)
         try:
             return stream.read().strip()
         except UnicodeError:
-            raise LauncherError(f"invalid key file at {shown}") from None
+            raise LauncherError(f"invalid key file at {display_path(path)}") from None
 
 
 def _operator_key(
@@ -119,8 +116,8 @@ def _operator_key(
             key = IssuerKey.parse(text)
         except ValueError:
             raise refusal from None
-        issuer = keys.active.get(key.kid)
-        if issuer and issuer.role == "operator" and compare_digest(issuer.key.secret, key.secret):
+        issuer = keys.authenticate(key)
+        if issuer and issuer.role == "operator":
             return key
         if keys.active or keys.revoked:
             raise refusal
@@ -139,6 +136,17 @@ def _operator_key(
     return key
 
 
+def _read_membership(listen: str) -> Membership | None:
+    membership = Membership.read(home() / "machine.json")
+    if membership is not None and membership.origin != listen:
+        raise LauncherError(
+            f"this host is joined to {membership.origin} as {membership.name}; "
+            "--join would replace that membership",
+            fix="reuse the original --host and --port, run without --join, or use another ETUDE_HOME",
+        )
+    return membership
+
+
 def _join_environment(
     url: str,
     origin: str,
@@ -146,30 +154,22 @@ def _join_environment(
     owner: str,
     membership: Membership | None,
     keys: IssuerKeys,
-    environment: dict[str, str],
 ) -> dict[str, str]:
     with connect(connection_string(url)) as db:
         store = PostgresLauncherStore(db)
         store.add_pool(Pool(name=_POOL, slots=1), if_absent=True)
         store.set_default_target(Target(pool=_POOL), if_unset=True)
-    env = {**environment, "ETUDE_SERVER_URL": origin, "ETUDE_MACHINE": name}
-    for setting in ("ETUDE_SERVER_DATABASE_URL", "ETUDE_SERVER_ENCRYPTION_KEY"):
-        env.pop(setting, None)
+    env = {"ETUDE_SERVER_URL": origin, "ETUDE_MACHINE": name}
     if membership is not None:
         key = IssuerKey.parse(membership.key)
-        issuer = keys.active.get(key.kid)
-        if issuer is not None or key.kid in keys.revoked:
-            if (
-                issuer is None
-                or issuer.role != "machine"
-                or issuer.machine_name != name
-                or not compare_digest(issuer.key.secret, key.secret)
-            ):
-                raise LauncherError(
-                    "machine.json does not hold an active key for this machine",
-                    fix="run without --join, or rejoin explicitly with a fresh token",
-                )
+        issuer = keys.authenticate(key)
+        if issuer and issuer.role == "machine" and issuer.machine_name == name:
             return env
+        if key.kid in keys.active or key.kid in keys.revoked:
+            raise LauncherError(
+                "machine.json does not hold an active key for this machine",
+                fix="run without --join, or rejoin explicitly with a fresh token",
+            )
     env["ETUDE_JOIN_TOKEN"] = create_join_token(
         url, owner=owner, machine_name=name, pool=_POOL, hours=1
     )
@@ -181,6 +181,10 @@ class _Child:
     name: str
     process: Popen[bytes]
     ready: re.Match[bytes] | None = None
+
+    def signal(self, signum: signal.Signals) -> None:
+        with suppress(ProcessLookupError):
+            os.killpg(self.process.pid, signum)
 
 
 class _Output:
@@ -210,13 +214,26 @@ class _Output:
 
 
 class _Supervisor:
-    def __init__(self, scope: ExitStack) -> None:
-        self._scope = scope
+    def __init__(self, scope: ExitStack, shutdown_seconds: float) -> None:
+        self._pipes = scope.enter_context(ExitStack())
         self._io = scope.enter_context(DefaultSelector())
         self.children: dict[str, _Child] = {}
         self.stops = 0
+        self._environment = os.environ.copy()
+        for credential in (
+            "ETUDE_SERVER_KEY",
+            "ETUDE_JOIN_TOKEN",
+            "ETUDE_SERVER_DATABASE_URL",
+            "ETUDE_SERVER_ENCRYPTION_KEY",
+        ):
+            self._environment.pop(credential, None)
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            previous = signal.signal(signum, self._stop)
+            scope.callback(signal.signal, signum, previous)
+        # Reap while the signal handlers, selector and all later-opened pipes are live.
+        scope.callback(self._shutdown, shutdown_seconds)
 
-    def stop(self, signum: int, frame: FrameType | None) -> None:
+    def _stop(self, signum: int, frame: FrameType | None) -> None:
         self.stops += 1
 
     def start(
@@ -231,7 +248,7 @@ class _Supervisor:
             name,
             Popen(
                 [sys.executable, "-m", "etude", *args],
-                env=env,
+                env=self._environment | env,
                 stdin=DEVNULL,
                 stdout=PIPE,
                 stderr=PIPE,
@@ -241,7 +258,7 @@ class _Supervisor:
         self.children[name] = child
         for stream, marker in ((child.process.stdout, ready), (child.process.stderr, None)):
             assert stream is not None
-            self._scope.enter_context(stream)
+            self._pipes.enter_context(stream)
             self._io.register(stream, EVENT_READ, _Output(child, marker))
         return child
 
@@ -275,11 +292,6 @@ class _Supervisor:
             self._check()
             self._collect(0.1)
 
-    @staticmethod
-    def _signal(child: _Child, signum: signal.Signals) -> None:
-        with suppress(ProcessLookupError):
-            os.killpg(child.process.pid, signum)
-
     def _wait(self, children: list[_Child], deadline: float) -> None:
         while self.stops < 2 and any(child.process.poll() is None for child in children):
             left = deadline - monotonic()
@@ -288,7 +300,7 @@ class _Supervisor:
             self._collect(min(left, 0.1))
         for child in children:
             if child.process.poll() is None:
-                self._signal(child, signal.SIGKILL)
+                child.signal(signal.SIGKILL)
                 with suppress(OSError):
                     print(
                         f"[{child.name}] graceful shutdown interrupted; sent SIGKILL",
@@ -296,32 +308,18 @@ class _Supervisor:
                     )
             child.process.wait()
 
-    def shutdown(self, seconds: float) -> None:
+    def _shutdown(self, seconds: float) -> None:
         start = monotonic()
-        if (machine := self.children.get("machine")) is not None:
-            self._signal(machine, signal.SIGTERM)
+        if (machine := self.children.pop("machine", None)) is not None:
+            machine.signal(signal.SIGTERM)
             self._wait([machine], start + min(6, seconds))
-        servers = [child for name, child in self.children.items() if name != "machine"]
+        servers = list(self.children.values())
         for child in servers:
-            self._signal(child, signal.SIGINT if child.name == "provisioner" else signal.SIGTERM)
+            child.signal(signal.SIGINT if child.name == "provisioner" else signal.SIGTERM)
         self._wait(servers, start + seconds)
         # Only our children own these pipes. Drain their final diagnostics.
         while self._io.get_map() and self._io.select(0):
             self._collect(0)
-
-
-@contextmanager
-def _supervise(seconds: float) -> Iterator[_Supervisor]:
-    with ExitStack() as scope:
-        processes = _Supervisor(scope)
-        for signum in (signal.SIGINT, signal.SIGTERM):
-            previous = signal.signal(signum, processes.stop)
-            scope.callback(signal.signal, signum, previous)
-        try:
-            yield processes
-        finally:
-            # Signal and reap while the selector, pipes and stop handlers are live.
-            processes.shutdown(seconds)
 
 
 def up(
@@ -354,88 +352,79 @@ def up(
             fix="unset ETUDE_SERVER_URL for --join, or enroll machines separately",
         )
     directory = home() / "server"
-    with _lock(directory):
-        membership = Membership.read(home() / "machine.json") if join else None
-        if membership is not None and (port == 0 or membership.origin != listen):
-            raise LauncherError(
-                f"this host is joined to {membership.origin} as {membership.name}; "
-                "--join would replace that membership",
-                fix="reuse the original --host and --port, run without --join, or use another ETUDE_HOME",
-            )
-        encryption_path = directory / "encryption.key"
-        setting = os.environ.get("ETUDE_SERVER_ENCRYPTION_KEY")
-        if setting is None:
-            setting = _read_key(encryption_path)
-        generated = setting is None
-        if setting is None:
-            setting = generate_encryption_key()
-        try:
-            keyring = EncryptionKeyring(setting)
-        except ValueError:
-            raise LauncherError(
-                "invalid encryption keyring; check ETUDE_SERVER_ENCRYPTION_KEY and encryption.key"
-            ) from None
+    try:
+        with ExitStack() as scope:
+            _lock_directory(directory, scope)
+            membership = _read_membership(listen) if join else None
+            encryption_path = directory / "encryption.key"
+            setting = os.environ.get("ETUDE_SERVER_ENCRYPTION_KEY")
+            if setting is None:
+                setting = _read_key(encryption_path)
+            generated = setting is None
+            if setting is None:
+                setting = generate_encryption_key()
+            try:
+                keyring = EncryptionKeyring(setting)
+            except ValueError:
+                raise LauncherError(
+                    "invalid encryption keyring; check ETUDE_SERVER_ENCRYPTION_KEY and encryption.key"
+                ) from None
 
-        try:
-            with (
-                server_database(database_url, create=True) as database,
-                _supervise(shutdown_seconds) as processes,
-            ):
-                upgrade(database.url)
-                with connect(connection_string(database.url)) as db:
-                    if generated:
-                        if has_encrypted_state(db):
-                            raise LauncherError(
-                                "set ETUDE_SERVER_ENCRYPTION_KEY to this server's existing keyring"
-                            )
-                        write(encryption_path, setting + "\n")
-                    keys = read_issuers(db, keyring)
-                    operator = _operator_key(db, directory / "operator.key", who, keyring, keys)
+            database = scope.enter_context(server_database(database_url, create=True))
+            processes = _Supervisor(scope, shutdown_seconds)
+            upgrade(database.url)
+            with connect(connection_string(database.url)) as db:
+                if generated:
+                    if has_encrypted_state(db):
+                        raise LauncherError(
+                            "set ETUDE_SERVER_ENCRYPTION_KEY to this server's existing keyring"
+                        )
+                    write(encryption_path, setting + "\n")
+                keys = read_issuers(db, keyring)
+                operator = _operator_key(db, directory / "operator.key", who, keyring, keys)
+            if processes.stops:
+                return
+            server_env = {
+                "ETUDE_SERVER_DATABASE_URL": database.url,
+                "ETUDE_SERVER_ENCRYPTION_KEY": setting,
+            }
+            deadline = monotonic() + startup_seconds
+            web = processes.start(
+                "web",
+                ["server", "run", "--host", host, "--port", str(port)],
+                server_env,
+                ready=_WEB_READY,
+            )
+            if (ready := processes.ready(web, deadline)) is None:
+                return
+            listen = ready[1].decode()
+            origin = public_origin or TypeAdapter(ServerOrigin).validate_python(listen)
+            processes.start(
+                "provisioner",
+                ["server", "provisioner", "--poll-seconds", str(poll_seconds)],
+                server_env | {"ETUDE_SERVER_URL": origin},
+            )
+            children = "web, provisioner"
+            if join:
+                name = membership.name if membership is not None else machine_name()
+                env = _join_environment(database.url, origin, name, who, membership, keys)
                 if processes.stops:
                     return
-                environment = dict(os.environ)
-                for credential in ("ETUDE_SERVER_KEY", "ETUDE_JOIN_TOKEN"):
-                    environment.pop(credential, None)
-                environment.update(
-                    ETUDE_SERVER_DATABASE_URL=database.url, ETUDE_SERVER_ENCRYPTION_KEY=setting
-                )
-                deadline = monotonic() + startup_seconds
-                web = processes.start(
-                    "web",
-                    ["server", "run", "--host", host, "--port", str(port)],
-                    environment,
-                    ready=_WEB_READY,
-                )
-                if (ready := processes.ready(web, deadline)) is None:
+                machine = processes.start("machine", ["machine", "join"], env, ready=_MACHINE_READY)
+                if processes.ready(machine, deadline) is None:
                     return
-                listen = ready[1].decode()
-                origin = public_origin or TypeAdapter(ServerOrigin).validate_python(listen)
-                processes.start(
-                    "provisioner",
-                    ["server", "provisioner", "--poll-seconds", str(poll_seconds)],
-                    {**environment, "ETUDE_SERVER_URL": origin},
-                )
-                children = "web, provisioner"
-                if join:
-                    name = membership.name if membership is not None else machine_name()
-                    env = _join_environment(
-                        database.url, origin, name, who, membership, keys, environment
-                    )
-                    if processes.stops:
-                        return
-                    machine = processes.start(
-                        "machine", ["machine", "join"], env, ready=_MACHINE_READY
-                    )
-                    if processes.ready(machine, deadline) is None:
-                        return
-                    children += f", machine ({name}, pool {_POOL})"
-                print(f"server: {listen}/  ({database.description})", flush=True)
-                print(f"keys: {display_path(directory)}", flush=True)
-                print(f"processes: {children}  (Ctrl-C to stop)", flush=True)
-                print(f"export ETUDE_SERVER_URL={quote(origin)}", flush=True)
-                print(f"export ETUDE_SERVER_KEY={quote(operator.text())}", flush=True)
-                processes.watch()
-        except OperationalError:
-            raise LauncherError(
-                "could not connect to Etude Server Postgres; check the database URL and server log"
-            ) from None
+                children += f", machine ({name}, pool {_POOL})"
+            print(
+                f"server: {listen}/  ({database.description})",
+                f"keys: {display_path(directory)}",
+                f"processes: {children}  (Ctrl-C to stop)",
+                f"export ETUDE_SERVER_URL={quote(origin)}",
+                f"export ETUDE_SERVER_KEY={quote(operator.text())}",
+                sep="\n",
+                flush=True,
+            )
+            processes.watch()
+    except OperationalError:
+        raise LauncherError(
+            "could not connect to Etude Server Postgres; check the database URL and server log"
+        ) from None

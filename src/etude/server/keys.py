@@ -105,6 +105,12 @@ class IssuerKeys:
     active: dict[str, Issuer]
     revoked: frozenset[str]
 
+    def authenticate(self, key: IssuerKey) -> Issuer | None:
+        issuer = self.active.get(key.kid)
+        if issuer and hmac.compare_digest(issuer.key.secret, key.secret):
+            return issuer
+        return None
+
 
 class EncryptionKeyring:
     """Seal under the first key and try each key in order when opening.

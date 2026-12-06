@@ -282,17 +282,7 @@ headers count items, and each theme uses a sequential colour scale.
 
 ## Etude Server
 
-Etude uses one Postgres-backed server locally and in a team. Your laptop runs
-the base `etude-sdk` install as a stateless HTTP CLI, workers run jobs on joined
-owned machines or rented compute with the base install, and Etude Server
-(`etude-sdk[server]`) runs as two processes: `etude server run` (Web/API/UI,
-zero cloud or bucket credentials) and `etude server provisioner` (headless
-scheduler for owned pools and cloud rentals).
-
-For a solo local server, start everything in one foreground command:
-
 ```text
-# On your laptop (requires etude-sdk[server]; add --join to enroll this host in pool local)
 $ uv run --extra server etude server up --join
 server: http://127.0.0.1:8765/  (local Postgres: /Users/alice/.etude/postgres)
 keys: /Users/alice/.etude/server
@@ -300,30 +290,24 @@ processes: web, provisioner, machine (alice-laptop, pool local)  (Ctrl-C to stop
 export ETUDE_SERVER_URL=http://127.0.0.1:8765
 export ETUDE_SERVER_KEY=etudekey_...:...
 
-# In another shell, paste those two exports and run an experiment
-$ export ETUDE_SERVER_URL=http://127.0.0.1:8765
-$ export ETUDE_SERVER_KEY=etudekey_...:...
+# In another shell, paste the two exports above, then run the experiment
 $ uv run etude run examples/prototype.py
 ...
 server: http://127.0.0.1:8765/runs/5f0c9e2a41d34b8f9a6e17c2d08b3e55
 ```
 
-`etude server up` creates and migrates Postgres (local Postgres under
-`$ETUDE_HOME/postgres`, or whatever URL `--database-url` or
-`ETUDE_SERVER_DATABASE_URL` names), stores owner-only keys under
-`$ETUDE_HOME/server/` (directory `0700`, files `0600`), runs `etude server run`
-and `etude server provisioner` as foreground children with `[web]` and
-`[provisioner]` prefixes on stderr, prints the export lines once ready, and
-stops all children and local Postgres cleanly on Ctrl-C (`SIGINT`/`SIGTERM`).
-At most one `etude server up` runs per `$ETUDE_HOME` (`$ETUDE_HOME/server/up.lock`);
-a second invocation exits immediately. If any child exits on its own, `up` stops
-the others and exits `1`.
+Install `etude-sdk[server]` on the server host. Clients and workers use base
+`etude-sdk`. The `up` command migrates Postgres and runs Web (`etude server run`)
+and the scheduler (`etude server provisioner`) in the foreground. It prefixes
+each child's output with its name on stderr. Ctrl-C or SIGTERM stops the
+children and releases local Postgres. If a child exits unexpectedly, `up` stops
+the others and exits with status 1. Only one `up` can run per `$ETUDE_HOME`.
 
 | Option | Effect |
 | --- | --- |
 | `--join` | Creates pool `local` (`slots=1`) if absent, sets it as the default target when none is set, and runs `etude machine join` with `[machine]` output. A new membership uses `ETUDE_MACHINE` or the hostname. Use a fixed `--port` to reuse membership across restarts. Unset `ETUDE_SERVER_URL` if it points anywhere other than this listener. |
 | `--host HOST`, `--port PORT` | Listener address for `web` (defaults `127.0.0.1` and `8765`; `--port 0` picks a free port). |
-| `--database-url URL` | Postgres URL (overrides `ETUDE_SERVER_DATABASE_URL`; migrates that database on startup). |
+| `--database-url URL` | Migrates this database, then uses it. Defaults to `ETUDE_SERVER_DATABASE_URL` or local Postgres in `$ETUDE_HOME/postgres`. |
 | `--owner OWNER` | Owner for the generated `operator` key (defaults to the OS user name). |
 | `--poll-seconds N` | Provisioner polling interval in seconds (default `5`). |
 | `--startup-seconds N` | Time for Web and optional machine readiness, after database setup (default `30`). |
@@ -333,7 +317,7 @@ the others and exits `1`.
 the local heartbeat process on shutdown. Work already dispatched to the host
 can finish independently and report back when the host rejoins.
 
-`etude server up` reuses the same database and keys across restarts:
+`up` keeps its keys in the owner-only `$ETUDE_HOME/server/` directory (mode `0700`).
 
 - **`$ETUDE_HOME/server/encryption.key` (`0600`).** Generated on first start.
   When `ETUDE_SERVER_ENCRYPTION_KEY` is already set in the environment, `up`
