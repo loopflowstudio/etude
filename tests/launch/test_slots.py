@@ -140,7 +140,7 @@ def test_dollar_only_queue_fills_a_cancelled_runs_slot_at_its_share(tmp_path: Pa
     b.scheduler.tick()
     with Counting(b.store, b.service).record() as counting:
         b.scheduler.tick()
-    assert counting.snapshot() == Counts(provider=1, bucket=2, database=44)
+    assert counting.snapshot() == Counts(provider=1, bucket=2, database=43)
     (joined,) = b.scheduler.attempts(waiting)
     assert joined.machine == rental.machine and joined.limit_seconds == (10 * 3600 + 1200)
     assert b.scheduler.read(peer).phase == "running"
