@@ -10,7 +10,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from select import select
-from shlex import split
 from socket import socket
 from tempfile import TemporaryFile
 from time import monotonic
@@ -54,7 +53,7 @@ class Running:
 
 
 def _shell(*args: str) -> list[str]:
-    return [sys.executable, "-m", "etude", *args]
+    return [sys.executable, "-P", "-m", "etude", *args]
 
 
 @contextmanager
@@ -80,14 +79,15 @@ def _running(
                 if not chunk:
                     break
                 out += chunk
-            exports = dict(
-                split(line)[1].split("=", 1)
-                for line in out.decode().splitlines()
-                if line.startswith("export ")
-            )
+            exports = [line for line in out.decode().splitlines() if line.startswith("export ")]
             assert len(exports) == 2, "missing client exports"
-            key = IssuerKey.parse(exports["ETUDE_SERVER_KEY"])
-            yield Running(parent, ServerSigner(exports["ETUDE_SERVER_URL"], key))
+            # Paste the exports into a shell elsewhere, as a client would.
+            script = "\n".join([*exports, 'echo "$ETUDE_SERVER_URL $ETUDE_SERVER_KEY"'])
+            origin, key = subprocess.check_output(["sh", "-c", script], cwd="/", text=True).split()
+            secret = key.rsplit(":", 1)[1].encode()
+            leaked = secret in out
+            assert not leaked, "the admin key was printed"
+            yield Running(parent, ServerSigner(origin, IssuerKey.parse(key)))
         finally:
             if parent.poll() is None:
                 parent.send_signal(stop)
@@ -267,6 +267,18 @@ def test_up_uses_configured_key_and_preserves_existing_pool_and_default(
         assert overview.default_target == Target(pool="chosen")
         assert {pool.name: pool.slots for pool in overview.pools} == {"local": 3, "chosen": 1}
         assert encryption.is_symlink()
+
+
+def test_up_children_ignore_modules_in_the_calling_directory(
+    local_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = local_home / "project"
+    project.mkdir()
+    (project / "etude.py").write_text("raise SystemExit('imported from the calling directory')")
+    monkeypatch.chdir(project)
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    with _running("--port", "0") as running:
+        assert _health(running.signer.origin) == "ok"
 
 
 def test_up_exits_when_a_child_dies(local_home: Path) -> None:

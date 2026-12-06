@@ -311,8 +311,8 @@ in a real terminal: `tmux -L qa` (a private socket), `send-keys C-c`, and
 case, since uv forwards it a second time. After each stop, require no process
 mentioning the lab (children and `postgres -D LAB/…`), an empty
 `HOME/postgres/.handle_pids.json` and a free port. `kill -9` of `up` leaves its
-children running: kill those you started. Take the client exports from the pane
-into a `0600` file and filter `etudekey_` out of every capture you print.
+children running: kill those you started. The printed key export reads
+`server/admin.key`; require that no capture contains an `etudekey_` value.
 
 With `--join`, a plain `train(config)` file launches nothing: append the
 getting-started `training_jobs()`, commit, then `etude launch`, `etude wait

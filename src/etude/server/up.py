@@ -105,7 +105,8 @@ def _read_key(path: Path) -> str | None:
 
 def _admin_key(
     db: Connection[TupleRow], path: Path, owner: str, keyring: EncryptionKeyring, keys: IssuerKeys
-) -> IssuerKey:
+) -> None:
+    """Ensure `path` holds an active admin key of this database."""
     text = _read_key(path)
     if text is not None:
         shown = display_path(path)
@@ -119,11 +120,11 @@ def _admin_key(
             raise refusal from None
         issuer = keys.authenticate(key)
         if issuer and issuer.role == "admin":
-            return key
+            return
         if keys.active or keys.revoked:
             raise refusal
         insert_issuer(db, Issuer(key=key, owner=owner, role="admin", machine_name=None), keyring)
-        return key
+        return
 
     key = IssuerKey.generate()
     # Confirm the private file can be written before inserting its issuer. Never
@@ -134,7 +135,6 @@ def _admin_key(
         insert_issuer(db, Issuer(key=key, owner=owner, role="admin", machine_name=None), keyring)
         db.commit()
         Path(staged.name).replace(path)
-    return key
 
 
 def _read_membership(listen: str) -> Membership | None:
@@ -158,24 +158,25 @@ def _join_environment(
     membership: Membership | None,
     keys: IssuerKeys,
 ) -> dict[str, str]:
+    joined = False
+    if membership is not None:
+        key = IssuerKey.parse(membership.key)
+        issuer = keys.authenticate(key)
+        joined = bool(issuer and issuer.role == "machine" and issuer.machine_name == name)
+        if not joined and (key.kid in keys.active or key.kid in keys.revoked):
+            raise LauncherError(
+                "machine.json does not hold an active key for this machine",
+                fix="run without --join, or rejoin explicitly with a fresh token",
+            )
     with connect(connection_string(url)) as db:
         store = PostgresLauncherStore(db)
         store.add_pool(Pool(name=_POOL, slots=1), if_absent=True)
         store.set_default_target(Target(pool=_POOL), if_unset=True)
     env = {"ETUDE_SERVER_URL": origin, "ETUDE_MACHINE": name}
-    if membership is not None:
-        key = IssuerKey.parse(membership.key)
-        issuer = keys.authenticate(key)
-        if issuer and issuer.role == "machine" and issuer.machine_name == name:
-            return env
-        if key.kid in keys.active or key.kid in keys.revoked:
-            raise LauncherError(
-                "machine.json does not hold an active key for this machine",
-                fix="run without --join, or rejoin explicitly with a fresh token",
-            )
-    env["ETUDE_JOIN_TOKEN"] = create_join_token(
-        url, owner=owner, machine_name=name, pool=_POOL, hours=1
-    )
+    if not joined:
+        env["ETUDE_JOIN_TOKEN"] = create_join_token(
+            url, owner=owner, machine_name=name, pool=_POOL, hours=1
+        )
     return env
 
 
@@ -266,7 +267,8 @@ class _Supervisor:
         child = _Child(
             name,
             Popen(
-                [sys.executable, "-m", "etude", *args],
+                # -P keeps modules in the caller's directory away from server credentials.
+                [sys.executable, "-P", "-m", "etude", *args],
                 env=self._environment | env,
                 stdin=DEVNULL,
                 stdout=PIPE,
@@ -393,6 +395,8 @@ def up(
             processes = _Supervisor(scope, shutdown_seconds)
             upgrade(database.url)
             with connect(connection_string(database.url)) as db:
+                # Homes sharing a database take turns choosing its first keys.
+                db.execute("SELECT pg_advisory_xact_lock(hashtext('etude:bootstrap'))")
                 if generated:
                     if has_encrypted_state(db):
                         raise LauncherError(
@@ -400,7 +404,8 @@ def up(
                         )
                     write(encryption_path, setting + "\n")
                 keys = read_issuers(db, keyring)
-                admin = _admin_key(db, directory / "admin.key", who, keyring, keys)
+                admin_path = (directory / "admin.key").absolute()
+                _admin_key(db, admin_path, who, keyring, keys)
             if processes.stops:
                 return
             server_env = {
@@ -438,7 +443,8 @@ def up(
                 f"keys: {display_path(directory)}",
                 f"processes: {children}  (Ctrl-C to stop)",
                 f"export ETUDE_SERVER_URL={quote(origin)}",
-                f"export ETUDE_SERVER_KEY={quote(admin.text())}",
+                # Read in the client's shell, so the key stays out of terminals and logs.
+                f'export ETUDE_SERVER_KEY="$(cat {quote(str(admin_path))})"',
                 sep="\n",
                 flush=True,
             )

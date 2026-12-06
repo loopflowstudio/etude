@@ -288,7 +288,7 @@ server: http://127.0.0.1:8765/  (local Postgres: /Users/alice/.etude/postgres)
 keys: /Users/alice/.etude/server
 processes: web, provisioner, machine (alice-laptop, pool local)  (Ctrl-C to stop)
 export ETUDE_SERVER_URL=http://127.0.0.1:8765
-export ETUDE_SERVER_KEY=etudekey_...:...
+export ETUDE_SERVER_KEY="$(cat /Users/alice/.etude/server/admin.key)"
 
 # In another shell, paste the two exports above, then run the experiment
 $ uv run etude run examples/prototype.py
@@ -327,7 +327,8 @@ can finish independently and report back when the host rejoins.
   already holds issuer keys or open outboxes, `up` refuses and names
   `ETUDE_SERVER_ENCRYPTION_KEY`.
 - **`$ETUDE_HOME/server/admin.key` (`0600`).** Created once under `--owner`
-  and reused while active. If the database was recreated empty, `up` re-inserts
+  and reused while active. The printed export reads this file, so the key stays
+  out of terminal scrollback and logs. If the database was recreated empty, `up` re-inserts
   the saved key so exported `ETUDE_SERVER_KEY` values keep working. If the file
   holds a revoked or mismatched key, `up` refuses; remove the file to mint a
   new key. Key files that are symlinks or readable by group or others are
@@ -337,7 +338,9 @@ All processes under `etude server up` run as your local user in one trust domain
 (inheriting the shell's environment minus `ETUDE_SERVER_KEY` and
 `ETUDE_JOIN_TOKEN`; `machine` also drops `ETUDE_SERVER_DATABASE_URL` and
 `ETUDE_SERVER_ENCRYPTION_KEY`). It does not isolate cloud or bucket credentials
-from `web`. The other `etude server` commands (`run`, `provisioner`, `upgrade`,
+from `web`. With `--join`, jobs run as your user and can read these files, so
+let only people you trust with the server submit to this host. Enroll a worker
+under another account or machine for anyone else. The other `etude server` commands (`run`, `provisioner`, `upgrade`,
 `key *`, `token *`, `encryption-key *`) never read `$ETUDE_HOME/server/`; to
 run `etude server key create` against an `up`-managed local database, pass
 `ETUDE_SERVER_ENCRYPTION_KEY="$(cat "${ETUDE_HOME:-$HOME/.etude}/server/encryption.key")"`.
