@@ -14,6 +14,7 @@ import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+from math import isfinite
 from multiprocessing.connection import Connection, Pipe, wait
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -22,7 +23,15 @@ from etude.deadline import remaining
 from etude.errors import EtudeError, RetryRequested
 from etude.eval.schedule import Batch, Bucket, Router, Scheduled, bucket_matches
 from etude.eval.worker import Assign, BatchEnd, Fault, Outcome, Stop
-from etude.hardware import Device, available_cpus, detect_accelerator, memory_bytes
+from etude.hardware import (
+    ALLOCATED_RAM_GB,
+    ALLOCATED_VCPUS,
+    THREAD_VARIABLES,
+    Device,
+    available_cpus,
+    detect_accelerator,
+    memory_bytes,
+)
 from etude.stopping import _block_interrupt
 
 if TYPE_CHECKING:
@@ -33,14 +42,6 @@ if TYPE_CHECKING:
 _CHECKPOINT_PROCESS_BYTES = 2 * 1024**3
 _CODE_PROCESS_BYTES = 256 * 1024**2
 _STOP_SECONDS = 2.0
-_THREAD_VARIABLES = (
-    "OMP_NUM_THREADS",
-    "OPENBLAS_NUM_THREADS",
-    "MKL_NUM_THREADS",
-    "NUMEXPR_NUM_THREADS",
-    "VECLIB_MAXIMUM_THREADS",
-    "BLIS_NUM_THREADS",
-)
 
 
 def _seconds_left() -> float | None:
@@ -83,7 +84,7 @@ class _Lane:
             "ETUDE_EVAL_HOST_MEMORY_MB": str(self.memory_mb),
             "ETUDE_SCRATCH_DIR": str(scratch),
             "TMPDIR": str(scratch),
-            **dict.fromkeys(_THREAD_VARIABLES, str(threads)),
+            **dict.fromkeys(THREAD_VARIABLES, str(threads)),
         }
 
 
@@ -99,22 +100,36 @@ def _lanes(buckets: Sequence[Bucket], workers: int | None) -> tuple[tuple[_Lane,
             ) from None
     if workers is not None and workers < 1:
         raise EtudeError("eval_workers_must_be_positive", 422)
-    cpus, budget = available_cpus(), memory_bytes() * 4 // 5
+    try:
+        allocated_cpus = int(os.environ.get(ALLOCATED_VCPUS, "0"))
+    except ValueError:
+        allocated_cpus = 0
+    try:
+        allocated_ram_gib = float(os.environ.get(ALLOCATED_RAM_GB, "0"))
+    except ValueError:
+        allocated_ram_gib = 0.0
+    has_ram_share = isfinite(allocated_ram_gib) and allocated_ram_gib > 0
+    cpus, ram = available_cpus(), memory_bytes()
+    if allocated_cpus > 0:
+        cpus = min(cpus, allocated_cpus)
+    if has_ram_share and allocated_ram_gib < ram / 1024**3:
+        ram = int(allocated_ram_gib * 1024**3)
+    budget = ram * 4 // 5
 
     def size(
         group: Sequence[Bucket], device: Device, cost: int, *, fallback: str | None = None
     ) -> tuple[_Lane, Router]:
         pending = sum(len(bucket.matches) for bucket in group)
         sizing = reason
-        if workers is None:
-            defaults = {"cpu": cpus, "metal": 2, "cuda": max(1, min(4, cpus // 3))}
-            count = min(pending, defaults[device])
+        defaults = {"cpu": cpus, "metal": 2, "cuda": max(1, min(4, cpus // 3))}
+        count = min(pending, defaults[device] if workers is None else workers)
+        # An explicit worker count can override host heuristics, not a co-tenant's share.
+        if allocated_cpus > 0 and count > cpus:
+            count, sizing = cpus, "allocated vCPUs"
+        if workers is None or has_ram_share:
             memory_limit = max(1, budget // cost)
             if count > memory_limit:
-                count = memory_limit
-                sizing = "memory"
-        else:
-            count = min(pending, workers)
+                count, sizing = memory_limit, "allocated RAM" if has_ram_share else "memory"
         if fallback is not None:
             sizing = f"{sizing}, {fallback}"
         lane = _Lane(

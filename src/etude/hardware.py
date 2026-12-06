@@ -10,6 +10,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+ALLOCATED_VCPUS = "ETUDE_ALLOCATED_VCPUS"
+ALLOCATED_RAM_GB = "ETUDE_ALLOCATED_RAM_GB"
+ALLOCATED_VRAM_GB = "ETUDE_ALLOCATED_VRAM_GB"
+THREAD_VARIABLES = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "BLIS_NUM_THREADS",
+)
+
 
 def _cgroups(controller: str) -> Iterator[Path]:
     """The container's cgroup and ancestors, for unified and v1 controller mounts."""

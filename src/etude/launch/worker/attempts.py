@@ -1,10 +1,10 @@
 """The session side: runs one packet's attempts and journals each one.
 
 The scheduler reserves the resources. Attempts start in the order given, each in its
-own thread with its own folder; they share the machine whole.
+own thread with its own folder and resource environment.
 
 Installed separately from the job environment. Run as
-`etude session DIRECTORY`. The directory holds
+`etude worker DIRECTORY`. The directory holds
 `packet.json` going in and, coming back:
 
     pid                          this process's id, written by whoever started it
@@ -55,6 +55,7 @@ from urllib.parse import unquote, urlsplit
 
 from etude.cache import Cache, Content
 from etude.errors import explain, sanitize
+from etude.hardware import ALLOCATED_RAM_GB, ALLOCATED_VCPUS, ALLOCATED_VRAM_GB, THREAD_VARIABLES
 from etude.launch.logging import LIMIT, Console, log_to
 from etude.launch.records import Output, Prepared
 from etude.launch.runtime import PROBE, find_python, select_runtime
@@ -165,6 +166,9 @@ def _lay_out(session: Path, home: Path, work: Work) -> tuple[dict[str, str], dic
         if name in ("PATH", "HOME", "LANG", "TMPDIR", "LD_LIBRARY_PATH")
         or name.startswith(("NVIDIA_", "CUDA_"))
     }
+    share = work.resources if work.resources is not None and not work.resources.exclusive else None
+    if share is not None and share.vcpus is not None:
+        environment.update(dict.fromkeys(THREAD_VARIABLES, str(share.vcpus)))
     # The job's own; Etude's names below win.
     environment.update(
         {
@@ -173,6 +177,15 @@ def _lay_out(session: Path, home: Path, work: Work) -> tuple[dict[str, str], dic
             if not variable.name.startswith("ETUDE_SERVER_")
         }
     )
+    for name, amount in (
+        (ALLOCATED_VCPUS, share.vcpus if share else None),
+        (ALLOCATED_RAM_GB, share.ram_gb if share else None),
+        (ALLOCATED_VRAM_GB, share.vram_gb if share else None),
+    ):
+        if amount is None:
+            environment.pop(name, None)
+        else:
+            environment[name] = str(amount)
     # The job may activate its own environment; never inherit the client's Python.
     client_bin = Path(sys.executable).parent
     environment["PATH"] = os.pathsep.join(

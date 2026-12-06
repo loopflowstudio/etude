@@ -30,7 +30,7 @@ from etude.eval.records import (
     Seating,
     checkpoint_player,
 )
-from etude.eval.result import Emit, EvalResult, Tables
+from etude.eval.result import Emit, EvalResult, Result, Tables
 from etude.eval.run import Playing, play_together
 from etude.eval.schedule import Router, Scheduled, bucket_matches
 from etude.eval.tournament import evaluating
@@ -269,6 +269,66 @@ def test_worker_overrides_are_honored_despite_a_small_memory_budget(
     loaded = [line.split() for line in log.read_text().splitlines()]
     assert Counter(key for key, _ in loaded) == {"a": 1, "b": 1, "c": 1}
     assert len({pid for _, pid in loaded}) == 2
+
+
+def _play_with_budget(match: Match) -> Result:
+    return Result(
+        tables={"scores": [{"seat": 0, "score": 1}]},
+        execution={
+            key: int(os.environ[key])
+            for key in (
+                "ETUDE_EVAL_WORKERS",
+                "ETUDE_EVAL_CPUS",
+                "ETUDE_EVAL_HOST_MEMORY_MB",
+                "OMP_NUM_THREADS",
+            )
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("vcpus", "ram", "workers", "override", "count", "cpus", "memory_mb"),
+    [
+        ("2", None, 4, None, 2, 1, 1638),
+        (None, "0.75", None, "4", 2, 2, 307),
+        ("3", "0.75", None, None, 2, 1, 307),
+        ("bad", "nan", None, None, 4, 1, 819),
+    ],
+)
+def test_eval_processes_stay_within_the_attempts_cpu_and_ram_share(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    vcpus: str | None,
+    ram: str | None,
+    workers: int | None,
+    override: str | None,
+    count: int,
+    cpus: int,
+    memory_mb: int,
+) -> None:
+    for name, value in (
+        ("ETUDE_ALLOCATED_VCPUS", vcpus),
+        ("ETUDE_ALLOCATED_RAM_GB", ram),
+        ("ETUDE_EVAL_WORKERS", override),
+    ):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    monkeypatch.setattr(pool, "available_cpus", lambda: 4)
+    monkeypatch.setattr(pool, "memory_bytes", lambda: 4 * 1024**3)
+    matches = _matches([((), 4)])
+    with evaluating(_WORLD, experiment="routed", matches=matches, directory=tmp_path) as run:
+        assert run.play(_play_with_budget, workers=workers).played == 4
+    results = run._stored()
+    assert set(results) == {match.key for match in matches}
+    for result in results.values():
+        assert result.execution == {
+            "ETUDE_EVAL_WORKERS": count,
+            "ETUDE_EVAL_CPUS": cpus,
+            "ETUDE_EVAL_HOST_MEMORY_MB": memory_mb,
+            "OMP_NUM_THREADS": cpus,
+        }
 
 
 class Deal(BaseModel):

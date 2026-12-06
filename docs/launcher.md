@@ -651,16 +651,16 @@ Each run keeps its own outputs, log, record and delivery.
   weighted share while peers continue — including a short run with a loose
   `max_hours` (such as an eval beside training). When the last active attempt
   finishes, all places end. A later batch starts paying from its own placement.
-- **CPU thread isolation and environment.** For every non-exclusive run, Etude
+- **CPU thread isolation and environment.** When a non-exclusive run reserves vCPUs, Etude
   sets `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`,
   `NUMEXPR_NUM_THREADS`, `VECLIB_MAXIMUM_THREADS` and `BLIS_NUM_THREADS` to the
   run's allocated `vcpus` before applying `job.environment`, so explicit job
   environment overrides win. After `job.environment`, Etude exports
   `ETUDE_ALLOCATED_VCPUS`, `ETUDE_ALLOCATED_RAM_GB` and
   `ETUDE_ALLOCATED_VRAM_GB` for each dimension the run actually reserved
-  (unreserved dimensions are omitted). Eval worker pools clamp their CPU and
-  host RAM budgets to `ETUDE_ALLOCATED_VCPUS` and `ETUDE_ALLOCATED_RAM_GB`
-  when set.
+  (unreserved dimensions are omitted). vCPU and RAM reservations cap eval pool sizes
+  even with an explicit worker count. These settings are sizing hints, not OS
+  enforcement of what a job can use.
 
 **Tuning concurrency on a shared machine.** Each layer parallelizes a different
 axis; derived budgets shrink automatically and are ceilings, not independent

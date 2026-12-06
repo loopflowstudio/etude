@@ -443,8 +443,7 @@ hardware probing and sizes for CPU. Otherwise Etude probes hardware without
 importing model libraries (`darwin` + `arm64` → `metal`, `nvidia-smi` respecting
 `CUDA_VISIBLE_DEVICES` → `cuda`, else `cpu`). When a non-exclusive eval run
 shares a machine, Etude clamps `available_cpus()` to `ETUDE_ALLOCATED_VCPUS`
-and host memory to `ETUDE_ALLOCATED_RAM_GB` when set (leaving an unreserved
-dimension sized from the host). Precedence for `K`:
+and host memory to `ETUDE_ALLOCATED_RAM_GB` when set. Precedence for `K`:
 
 1. Explicit `workers=N` on `EvalJob` or `EvalRun.play`/`play_batch` (must be
    positive).
@@ -452,11 +451,12 @@ dimension sized from the host). Precedence for `K`:
 3. Hardware default: `2` on `metal`, `max(1, min(4, available_cpus() // 3))` on
    `cuda`, and `available_cpus()` on `cpu` or for code-only groups.
 
-Every `K` is capped by pending matches, with a floor of `1`. The hardware
-default is also capped by host memory (80% of host RAM, budgeting 2 GiB plus the
+Every `K` is capped by pending matches, with a floor of `1`. On a shared machine,
+a reserved vCPU or RAM budget caps even explicit worker counts. The RAM cap uses
+80% of the smaller of the reservation and host RAM, budgeting 2 GiB plus the
 largest bucket's checkpoint bytes per checkpoint worker and 256 MiB per
-code-only worker); an explicit `workers=N` or `ETUDE_EVAL_WORKERS=N` is not.
-Accelerator memory is left to your loader.
+code-only worker. Without a RAM reservation, this memory cap applies only to
+the hardware default. Accelerator memory is left to your loader.
 
 **Mixed groups.** When a group contains both checkpoint and code-only matches,
 one CPU pool serves all matches on a CPU-only host and uses the checkpoint
@@ -472,7 +472,7 @@ the checkpoint lane leaves any remaining code-only matches for the next pass.
 | `ETUDE_EVAL_WORKER_INDEX` | `0` through `K - 1` |
 | `ETUDE_EVAL_DEVICE` | `"metal"`, `"cuda"`, or `"cpu"` |
 | `ETUDE_EVAL_CPUS` | `max(1, available_cpus() // K)` |
-| `ETUDE_EVAL_HOST_MEMORY_MB` | This worker's share of the host memory budget |
+| `ETUDE_EVAL_HOST_MEMORY_MB` | This worker's share of the RAM budget after any allocation clamp |
 | `ETUDE_SCRATCH_DIR`, `TMPDIR` | Per-worker fast scratch directory |
 | `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `NUMEXPR_NUM_THREADS`, `VECLIB_MAXIMUM_THREADS`, `BLIS_NUM_THREADS` | `1` on `metal`/`cuda` (leaving cores for app threads), `max(1, available_cpus() // K)` on `cpu` |
 

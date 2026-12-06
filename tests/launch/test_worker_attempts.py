@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -22,10 +23,11 @@ from etude.errors import LauncherError
 from etude.jobs import checkpoint_inputs_for, continue_from
 from etude.launch import client
 from etude.launch.records import Pool, Status
+from etude.launch.schemas import Packet, Work
 from etude.launch.worker.attempts import remove_tree
 from etude.records import Clock
 from etude.run import runs
-from etude.spec import Input, Job, Preparation, RunRequest, Until, job_id
+from etude.spec import Input, Job, Preparation, Resources, RunRequest, Until, Variable, job_id
 from etude.storage import DirectoryStorage
 from etude.train.read import read
 from etude.train.report import training
@@ -54,6 +56,100 @@ def until(job: str, phase: str) -> Status:
             return status
         time.sleep(0.05)
     raise AssertionError(f"job never reached {phase}: {status}")
+
+
+@pytest.fixture
+def worker_work() -> Work:
+    return Work(
+        attempt="attempt",
+        command="true",
+        limit_seconds=20,
+        limit_kind="out_of_time",
+        seed=None,
+        until=None,
+        config=None,
+        repo=None,
+        commit=None,
+        run="run",
+    )
+
+
+@pytest.mark.parametrize(
+    ("resources", "expected"),
+    [
+        (
+            Resources(vram_gb=1.5, ram_gb=4, vcpus=2),
+            {
+                "OPENBLAS_NUM_THREADS": "2",
+                "MKL_NUM_THREADS": "2",
+                "NUMEXPR_NUM_THREADS": "2",
+                "VECLIB_MAXIMUM_THREADS": "2",
+                "BLIS_NUM_THREADS": "2",
+                "ETUDE_ALLOCATED_VCPUS": "2",
+                "ETUDE_ALLOCATED_RAM_GB": "4.0",
+                "ETUDE_ALLOCATED_VRAM_GB": "1.5",
+            },
+        ),
+        (Resources(vram_gb=0.5), {"ETUDE_ALLOCATED_VRAM_GB": "0.5"}),
+        (Resources(vram_gb=8, ram_gb=16, vcpus=4, exclusive=True), {}),
+        (None, {}),
+    ],
+)
+def test_worker_exports_only_the_attempts_reserved_resources(
+    tmp_path: Path,
+    worker_work: Work,
+    resources: Resources | None,
+    expected: dict[str, str],
+) -> None:
+    session = tmp_path / "machine" / "sessions" / "test"
+    session.mkdir(parents=True)
+    script = """\
+import json
+import os
+
+print(json.dumps({k: v for k, v in os.environ.items() if
+    k.startswith('ETUDE_ALLOCATED_') or k.endswith(('_NUM_THREADS', '_MAXIMUM_THREADS'))}))
+"""
+    work = worker_work.model_copy(
+        update={
+            "command": shlex.join([sys.executable, "-c", script]),
+            "resources": resources,
+            "environment": (
+                Variable(name="OMP_NUM_THREADS", value="1"),
+                Variable(name="ETUDE_ALLOCATED_VCPUS", value="999"),
+                Variable(name="ETUDE_ALLOCATED_RAM_GB", value="999"),
+                Variable(name="ETUDE_ALLOCATED_VRAM_GB", value="999"),
+            ),
+        }
+    )
+    Packet(session=session.name, deadline=None, work=(work,)).place(session, {})
+    subprocess.run([sys.executable, "-m", "etude", "worker", str(session)], check=True, timeout=25)
+    log = session / "attempts" / work.attempt / "log"
+    assert json.loads(log.read_text()) == {"OMP_NUM_THREADS": "1", **expected}
+
+
+def test_worker_sigterm_waits_for_attempt_cleanup_before_ending(
+    tmp_path: Path, worker_work: Work
+) -> None:
+    session = tmp_path / "machine" / "sessions" / "test"
+    (session / "sources").mkdir(parents=True)
+    (session / "sources" / "sentinel").touch()
+    work = worker_work.model_copy(
+        update={
+            "command": 'kill -TERM "$PPID"; exec sleep 5',
+            "cleanup": (
+                'test -f "$ETUDE_SOURCE_DIR/../../../sources/sentinel" && '
+                'test ! -e "$ETUDE_SOURCE_DIR/../../../ended" && '
+                'printf cleaned > "$ETUDE_OUTPUT_DIR/cleaned"'
+            ),
+            "cleanup_seconds": 3,
+        }
+    )
+    Packet(session=session.name, deadline=None, work=(work,), kept=True).place(session, {})
+    stopped = subprocess.run([sys.executable, "-m", "etude", "worker", str(session)], timeout=25)
+    assert stopped.returncode == 128 + signal.SIGTERM
+    assert (session / "attempts" / work.attempt / "outputs" / "cleaned").read_text() == "cleaned"
+    assert (session / "ended").is_file() and not (session / "sources").exists()
 
 
 @pytest.mark.parametrize("revision", ["HEAD", None])

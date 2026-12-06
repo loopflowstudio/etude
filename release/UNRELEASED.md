@@ -108,10 +108,11 @@ workers ignore the new defaulted `Work.resources` field during rolling upgrades.
   `NUMEXPR_NUM_THREADS` / `VECLIB_MAXIMUM_THREADS` / `BLIS_NUM_THREADS` set to
   allocated `vcpus` (overridable by `job.environment`), plus Etude-owned
   `ETUDE_ALLOCATED_VCPUS`, `ETUDE_ALLOCATED_RAM_GB` and
-  `ETUDE_ALLOCATED_VRAM_GB` for reserved dimensions; `eval/pool.py` clamps
-  lanes to allocated vCPUs and RAM. `/experiments/NAME` Status tab now displays
-  active `Waiting · ...` capacity or machine-limit explanations alongside
-  committed spend, and `/machines` shows observed hardware for booted rentals.
+  `ETUDE_ALLOCATED_VRAM_GB` for reserved dimensions. Allocated vCPUs and RAM
+  cap eval lane sizes even with an explicit worker count. The `/experiments/NAME`
+  Status tab displays active `Waiting · ...` capacity or machine-limit
+  explanations alongside committed spend, and `/machines` shows observed
+  hardware for booted rentals.
 
 See [Sharing a machine](../docs/launcher.md#sharing-a-machine),
 [Workers and routing](../docs/evaluation.md#workers-and-routing) and
