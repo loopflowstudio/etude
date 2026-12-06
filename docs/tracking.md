@@ -624,8 +624,9 @@ What appears in the browser:
 - **`/experiments/NAME` (Status tab)** shows committed and in-flight spending
   (`$3.00 of $5.00 committed ($3.00 in flight)` with a limit, or
   `$3.00 committed ($3.00 in flight), no limit`), lists queued runs
-  before any worker pushes evidence, shows active `Waiting · ...` reasons for
-  queued runs, and provides **Cancel** while a managed run is queued or active.
+  before any worker pushes evidence, shows the selected queued run's
+  `Waiting · ...` reason, and provides **Cancel** while a managed run is queued
+  or active.
   Cancelling a queued run before it starts releases
   its reservation, marks it `cancelled` in the run table, and shows
   `Cancelled before starting.` on its Console, Config and Curves tabs.

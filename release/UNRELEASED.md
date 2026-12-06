@@ -75,9 +75,12 @@ isolates co-tenant CPU threads and eval pool lanes.
 ### Upgrade
 
 The server upgrade above also installs the resource scheduling schema.
-Historical queued runs without `resources` default to
-`exclusive=True`, historical attempts default to `cost_weight = 1`, and older
-workers ignore the new defaulted `Work.resources` field during rolling upgrades.
+Existing pools and on-demands infer capacity from hardware. Their old slot
+counts no longer control concurrency. Existing jobs without `resources`
+reserve the whole machine, and historical attempts retain a billing weight
+of 1. Update joined workers before scheduling shared jobs. Older workers can
+read new work packets, but they ignore allocations and keep their old
+concurrency limits.
 
 | Before | Now |
 | --- | --- |
@@ -110,9 +113,9 @@ workers ignore the new defaulted `Work.resources` field during rolling upgrades.
   `ETUDE_ALLOCATED_VCPUS`, `ETUDE_ALLOCATED_RAM_GB` and
   `ETUDE_ALLOCATED_VRAM_GB` for reserved dimensions. Allocated vCPUs and RAM
   cap eval lane sizes even with an explicit worker count. The `/experiments/NAME`
-  Status tab displays active `Waiting · ...` capacity or machine-limit
-  explanations alongside committed spend, and `/machines` shows observed
-  hardware for booted rentals.
+  Status tab displays the selected queued run's `Waiting · ...` reason
+  alongside committed spend, and `/machines` shows observed hardware for
+  rentals once they report it.
 
 See [Sharing a machine](../docs/launcher.md#sharing-a-machine),
 [Workers and routing](../docs/evaluation.md#workers-and-routing) and

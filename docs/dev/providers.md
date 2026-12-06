@@ -822,8 +822,7 @@ storage, add another name. `ondemand image` affects future machines.
 etude ondemand add l40s --provider runpod --gpu "NVIDIA L40S" \
     --usable-vram-gb 40 --usable-ram-gb 60 --usable-vcpus 12 \
     --max 2 --max-usd-per-hour 1.20
-etude launch sweep.py --rent l40s --quote                    # sweep/large@0  rent NVIDIA L40S at $0.80/hour, 20 GB VRAM, 24 GB RAM, 6 vCPUs with sweep/fork@0, sweep/fork@1  planned rental cost $0.50
-etude status                                                 # running, steps 1200, shared by 3 runs, ~$0.15
+etude launch sweep.py --rent l40s --quote
 ```
 
 Machines pack concurrent runs by `(vram_gb, ram_gb, vcpus, exclusive)` vector

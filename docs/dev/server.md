@@ -719,10 +719,11 @@ The Machines page joins recent heartbeats, `rentals` and `sessions` to active
 runs in `machines.py`, displaying observed `MachineHardware` for booted rentals
 when `machines.hardware != '{}'` (falling back to offer hardware pre-boot).
 `pages.py` renders `Waiting · <placement_wait>` on both `/runs/UID` and the
-`/experiments/NAME` Status tab (alongside `spend.format_committed()`) whenever
-a queued run has an active wait reason. Join and the evaluation pool share the
-standard-library probes in `etude.hardware`. Join and local publishers resolve the same machine
-name in `etude.identity`. Machine pages read the snapshot clock, open
+`/experiments/NAME` Status tab (alongside committed spend) when the selected
+run is queued and has an active wait reason. Join and the evaluation pool
+share the standard-library probes in `etude.hardware`. Join and local
+publishers resolve the same machine name in `etude.identity`. Machine pages
+read the snapshot clock, open
 experiments, joined/rented machines and active runs in four selects; `/runs/UID`
 joins `launcher_runs` inside its detail snapshot to stay at three selects. The
 machine query reads heartbeats from the last 14 days and leaves older rows in

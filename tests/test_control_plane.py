@@ -191,10 +191,10 @@ def test_owned_dispatch_upgrade_keeps_the_original_rental_storage(postgres_datab
             "INSERT INTO providers(name,kind,registry,storage) VALUES ('fake','runpod','','west')"
         )
         db.execute(
-            "INSERT INTO ondemands(name,body) VALUES ('l4',%s::jsonb)",
+            "INSERT INTO ondemands(name,body) VALUES ('l4',%s::jsonb - 'capacity' || '{\"slots\":4}')",
             (OnDemand(name="l4", template=L4).model_dump_json(),),
         )
-        db.execute("INSERT INTO pools(name,slots) VALUES ('lab',1)")
+        db.execute("INSERT INTO pools(name,slots) VALUES ('lab',4)")
         db.execute(
             """INSERT INTO machines(name,kind,pool,ondemand,storage,provider) VALUES
                ('rental','rented',NULL,'l4','west','fake'), ('mini','local','lab',NULL,NULL,NULL)"""
@@ -209,6 +209,10 @@ def test_owned_dispatch_upgrade_keeps_the_original_rental_storage(postgres_datab
         store = PostgresLauncherStore(db)
         assert store.session("rental").storage == "west"
         assert store.session("mini").storage is None
+        assert store.pool("lab").capacity is None and store.ondemand("l4").capacity is None
+        assert db.execute("SELECT body ? 'slots' FROM ondemands WHERE name='l4'").fetchone() == (
+            False,
+        )
 
 
 def test_upgrade_retires_launch_leases_but_keeps_admission_logs(

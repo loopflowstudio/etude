@@ -48,6 +48,7 @@ from etude.launch.executor import Executor, ProviderService
 from etude.launch.logs import LogCursor
 from etude.launch.provisioner.machines import OwnedMachine, Safeguards
 from etude.launch.records import (
+    GPU,
     Capacity,
     LogStream,
     Offer,
@@ -88,6 +89,7 @@ from etude.push import (
     ControlMethod,
     IssuerKey,
     MachineCredential,
+    MachineGPU,
     MachineGrant,
     MachineHardware,
     MachineJoinRequest,
@@ -95,6 +97,7 @@ from etude.push import (
     ServerSigner,
     control_request,
     decode_base64url,
+    post_machine_join,
     post_observation,
     put_heartbeat,
 )
@@ -716,6 +719,43 @@ def _rent_gpu(db: psycopg.Connection, deadline: datetime) -> None:
            VALUES ('gpu',1,1,%s,false,0,'usd',1)""",
         (deadline,),
     )
+
+
+def test_rental_hardware_on_machines_changes_after_its_first_heartbeat(postgres: str) -> None:
+    now = datetime.now(UTC)
+    offer = GPU(id="Offered L4", min_vcpus=6, min_memory_gb=48)
+    with psycopg.connect(postgres, autocommit=True) as db, live_server(postgres) as url:
+        db.execute("INSERT INTO machines(name,kind) VALUES ('gpu','rented')")
+        db.execute(
+            """INSERT INTO sessions(id,machine,planned_at,autorun,hardware)
+               VALUES ('rental','gpu',%s,false,%s::jsonb)""",
+            (now, offer.model_dump_json()),
+        )
+        deadline = now + timedelta(hours=1)
+        _rent_gpu(db, deadline)
+        page = url + "/machines"
+        before = _machine_row(_get(page), "gpu")
+        assert "<td>Offered L4 with at least 6 vCPUs, 48 GB</td>" in before
+
+        token = create_rental_join_token(db, "rental", deadline)
+        assert token is not None
+        member = post_machine_join(
+            url, token, MachineJoinRequest(name="hostname", ephemeral=True), seconds=5
+        )
+        heartbeat = MachineHeartbeat(
+            hardware=MachineHardware(
+                cpus=8,
+                memory_gb=64,
+                accelerator="cuda",
+                gpus=(MachineGPU(name="Observed <L4>", memory_gb=24),),
+            )
+        )
+        worker = ServerSigner(url, IssuerKey.parse(member.key))
+        put_heartbeat(worker, member.name, heartbeat.model_dump_json().encode(), seconds=5)
+        after = _machine_row(_get(page + "/status"), "gpu")
+        assert "<td>1× Observed &lt;L4&gt; (CUDA, 24 GB) · 8 CPUs · 64 GB</td>" in after
+        assert "Offered L4" not in after
+        assert 'action="/machines/gpu/terminate"' in after
 
 
 @pytest.mark.parametrize("end", ["refused", "finished", "expired"])
@@ -2279,8 +2319,28 @@ def test_thin_cli_configures_and_lists_through_etude_server(
         storage = ["--bucket", "b", "--prefix", "p", "--provider", "r2"]
         assert main(["storage", "add", "records", *storage]) == 0
         assert main(["provider", "set", "rp", "--kind", "runpod", "--storage", "records"]) == 0
-        assert main(["ondemand", "add", "l4", "--provider", "rp", "--gpu", "L4"]) == 0
-        assert main(["ondemand", "max", "l4", "3"]) == 0
+        usable = ["--usable-vram-gb", "40", "--usable-ram-gb", "60", "--usable-vcpus", "12"]
+        assert (
+            main(
+                [
+                    "ondemand",
+                    "add",
+                    "l40s",
+                    "--provider",
+                    "rp",
+                    "--gpu",
+                    "NVIDIA L40S",
+                    *usable,
+                    "--max",
+                    "2",
+                    "--max-usd-per-hour",
+                    "1.20",
+                ]
+            )
+            == 0
+        )
+        assert main(["ondemand", "max", "l40s", "3"]) == 0
+        assert main(["pool", "add", "mini", *usable]) == 0
         assert main(["pool", "startup", "mini", "--seconds", "30"]) == 0
         assert main(["pool", "off", "mini"]) == 0
         assert main(["default", "--pool", "mini"]) == 0
@@ -2289,8 +2349,12 @@ def test_thin_cli_configures_and_lists_through_etude_server(
         assert main(["machines"]) == 0
         out = capsys.readouterr().out
         assert "records  r2://b/p  -" in out
-        assert "l4  L4 on rp; up to 3 at once; records in records\n" in out
-        assert "mini  mini-host; files stay on each machine (off)\n" in out
+        dimensions = "usable 40 GiB VRAM, 60 GiB RAM, 12 vCPUs"
+        assert (
+            f"l40s  NVIDIA L40S on rp; up to 3 at once under $1.20/hour; "
+            f"{dimensions}; records in records\n"
+        ) in out
+        assert f"mini  mini-host; {dimensions}; files stay on each machine (off)\n" in out
         assert "default: pool mini, rent none\n" in out
         assert "demo  limited to $2.00" in out
         assert "demo  $0.00 of $2.00 committed\nread at " in out
@@ -2299,18 +2363,22 @@ def test_thin_cli_configures_and_lists_through_etude_server(
         )
 
         (stored,) = pool.scheduler.pools()
-        assert (stored.off, stored.startup_seconds) == (True, 30)
-        assert pool.scheduler.ondemands()[0].max_machines == 3
+        capacity = Capacity(vram_gb=40, ram_gb=60, vcpus=12)
+        assert (stored.off, stored.startup_seconds, stored.capacity) == (True, 30, capacity)
+        (demand,) = pool.scheduler.ondemands()
+        assert (demand.max_machines, demand.capacity) == (3, capacity)
         status = "GET /api/status"
         assert requests == [
             "PUT /api/storages/records",
             status,
             "PUT /api/providers/rp",
             status,
-            "PUT /api/ondemands/l4",
+            "PUT /api/ondemands/l40s",
             status,
             status,
-            "PUT /api/ondemands/l4",
+            "PUT /api/ondemands/l40s",
+            status,
+            "PUT /api/pools/mini",
             status,
             status,
             "PUT /api/pools/mini",

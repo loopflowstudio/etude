@@ -576,9 +576,10 @@ $ uv run etude ondemand add l40s --provider runpod --gpu "NVIDIA L40S" \
     --usable-vram-gb 40 --usable-ram-gb 60 --usable-vcpus 12 \
     --max 2 --max-usd-per-hour 1.20
 $ uv run etude launch sweep.py --rent l40s --quote
-sweep/large@0  rent NVIDIA L40S at $0.80/hour, 20 GB VRAM, 24 GB RAM, 6 vCPUs with sweep/fork@0, sweep/fork@1  planned rental cost $0.50
-sweep/fork@0  rent NVIDIA L40S at $0.80/hour, 10 GB VRAM, 3 vCPUs with sweep/large@0, sweep/fork@1  planned rental cost $0.25
-sweep/fork@1  rent NVIDIA L40S at $0.80/hour, 10 GB VRAM, 3 vCPUs with sweep/large@0, sweep/fork@0  planned rental cost $0.25
+...
+sweep/large@0  rent NVIDIA L40S at $0.8/hour, reserves 20 GiB VRAM, 24 GiB RAM, 6 vCPUs with sweep/fork@0, sweep/fork@1  planned rental cost $0.50
+sweep/fork@0  rent NVIDIA L40S at $0.8/hour, reserves 10 GiB VRAM, 3 vCPUs with sweep/large@0, sweep/fork@1  planned rental cost $0.25
+sweep/fork@1  rent NVIDIA L40S at $0.8/hour, reserves 10 GiB VRAM, 3 vCPUs with sweep/large@0, sweep/fork@0  planned rental cost $0.25
 planned first-wave rental cost: $1.00; nothing rented
 job rental budget: $1.20
 Rental costs assume deletion on time. Provider delays can exceed the budget; external storage charges are excluded.
@@ -629,8 +630,8 @@ Each run keeps its own outputs, log, record and delivery.
   Live machines are filled tightest-fit first (highest dominant utilization) so
   emptier rentals drain and retire. Skipping lets smaller runs backfill; on a
   supply at its machine limit, a large run can wait behind a stream of smaller
-  runs, and its `Waiting ·` line in `etude status` and on `/experiments/NAME`
-  names the supply's usable capacity and occupied resources.
+  runs. Its wait reason in `etude status` and in the selected run's details
+  on `/experiments/NAME` names the supply's usable capacity and occupied resources.
 - **Dominant-resource cost attribution.** Each run's weight is its largest
   fractional claim across known usable dimensions:
   `max(vram / usable_vram, ram / usable_ram, vcpus / usable_vcpus)` (`1` for
@@ -709,10 +710,10 @@ Server and covers every run with that label across all clients connected to the
 same server, including runs recorded before you set it. `etude limits` prints
 the totals and their read time in one HTTP request, with no provider keys or calls behind it. A `~`
 marks an estimated total. `in flight` shows the committed dollars beyond the
-spend already attributed. The experiment's Status tab on `/experiments/NAME` shows the stored ceiling,
-the same committed and in-flight totals (with spend attributed from the hourly
-ledger), and any active `Waiting · ...` limit or resource-capacity reason for
-queued runs. See [Etude Server control plane](tracking.md#control-plane).
+spend already attributed. The Status tab on `/experiments/NAME` shows the
+ceiling and the same committed and in-flight totals. Select a queued run to
+see any active `Waiting · ...` reason. For more on the browser and CLI views,
+see [Etude Server control plane](tracking.md#control-plane).
 
 An unfinished paid run commits the greater of its attributed spend and its
 job's `max_usd`. A finished run commits its attributed spend. Training,

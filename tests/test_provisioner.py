@@ -185,7 +185,7 @@ def test_hosted_machine_limit_wait_clears_when_the_first_run_finishes(
     ):
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
         signer = ServerSigner(origin, key)
-        _configure(signer)
+        _configure(signer, capacity=Capacity(vcpus=2))
         store = PostgresLauncherStore(db)
         assert store.ondemand("gpu").max_machines == 1
         old = Diagnostic(
@@ -196,7 +196,13 @@ def test_hosted_machine_limit_wait_clears_when_the_first_run_finishes(
             message="gpu: an earlier provider outage",
         )
         store.retain_diagnostic(old)
-        job = Job(experiment="demo", command="train", max_hours=1, max_usd=Decimal(5))
+        job = Job(
+            experiment="demo",
+            command="train",
+            max_hours=1,
+            max_usd=Decimal(5),
+            resources=Resources(vcpus=2),
+        )
         runs = [
             RunRequest(id=f"train@{seed}", seed=seed, job=job).model_dump(mode="json")
             for seed in (0, 1)
@@ -207,6 +213,7 @@ def test_hosted_machine_limit_wait_clears_when_the_first_run_finishes(
         ).runs
         run_provisioner(postgres_database, once=True, clock=clock)
         first_page, second_page = (f"{origin}/runs/{run.uid}" for run in (first, second))
+        experiment = f"{origin}/experiments/demo"
         wait = "at its machine limit"
         calls = cloud.calls.copy()
         page = _get(second_page)
@@ -216,15 +223,27 @@ def test_hosted_machine_limit_wait_clears_when_the_first_run_finishes(
         assert old.message in {diagnostic.message for diagnostic in status.diagnostics}
         with pytest.raises(EtudeError, match=f"^quote_unavailable: cannot launch on gpu: {wait}$"):
             control_request(signer, "POST", "/api/quote", body={**order, "runs": runs[1:]})
+        queued = _get(f"{experiment}?run={second.uid}")
+        assert "of $15.00 committed" in queued
+        assert '<p role="status">Waiting · at its machine limit</p>' in queued
+        assert "Waiting ·" not in _get(f"{experiment}?run={first.uid}")
         assert cloud.calls == calls and cloud.creates == 1
 
-        clock.advance(cloud.seconds)
+        clock.advance(10)
+        run_provisioner(postgres_database, once=True, clock=clock)
+        queued = _get(f"{experiment}/status?run={second.uid}")
+        assert "of $15.00 committed" in queued
+        assert "Waiting · at its machine limit; gpu has insufficient free capacity (" in queued
+        assert "2/2 vCPUs reserved)" in queued
+
+        clock.advance(cloud.seconds - 10)
         run_provisioner(postgres_database, once=True, clock=clock)
         assert ">succeeded</span>" in _get(first_page)
         clock.advance(1)
         run_provisioner(postgres_database, once=True, clock=clock)
         page = _get(second_page)
         assert ">queued</span>" not in page and wait not in page
+        assert "Waiting ·" not in _get(f"{experiment}/status?run={second.uid}")
         status = ControlStatus.model_validate(control_request(signer, "GET", "/api/status"))
         assert status.ondemands[0].wait is None
 

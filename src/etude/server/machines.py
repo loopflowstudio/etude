@@ -25,7 +25,6 @@ type _MachineState = Literal[
 
 
 class _JoinedMachine(Record):
-    hardware: MachineHardware
     labels: tuple[str, ...]
     seen_at: datetime
     ended_at: datetime | None
@@ -56,6 +55,7 @@ class MachineRow:
     """A machine with a heartbeat, a held rental, or active runs."""
 
     name: str
+    observed_hardware: MachineHardware | None
     heartbeat: _JoinedMachine | None
     rental: _ActiveRental | None
     supply: str | None
@@ -84,7 +84,8 @@ def read_machines(db: Connection, now: datetime) -> list[MachineRow]:
                     WHERE {ACTIVE_RUN} AND e.machine <> ''
                       AND NOT EXISTS (SELECT FROM launcher_runs r WHERE r.run_uid=e.uid)
                 )
-                SELECT coalesce(v.name,a.machine) AS name,m.labels,m.hardware,
+                SELECT coalesce(v.name,a.machine) AS name,m.labels,
+                       NULLIF(m.hardware, '{{}}'::jsonb) AS observed_hardware,
                        CASE WHEN v.deadline IS NULL THEN m.seen_at END AS seen_at,m.ended_at,m.off,
                        coalesce(m.pool,m.ondemand) AS supply,
                        v.deadline,v.started_at,v.terminate_requested_at,v.rental_hardware,
@@ -97,9 +98,13 @@ def read_machines(db: Connection, now: datetime) -> list[MachineRow]:
         machines = []
         for name, group in groupby(rows, lambda row: row["name"]):
             first, *rest = group
+            observed = first["observed_hardware"]
             machines.append(
                 MachineRow(
                     name=name,
+                    observed_hardware=(
+                        MachineHardware.model_validate(observed) if observed is not None else None
+                    ),
                     heartbeat=_JoinedMachine.model_validate(first) if first["seen_at"] else None,
                     rental=_ActiveRental.model_validate(first) if first["deadline"] else None,
                     supply=first["supply"],
@@ -137,8 +142,9 @@ def _render_row(row: MachineRow, now: datetime) -> str:
     runs = f"<ul>{active}</ul>" if active else "—"
     hardware, labels, heartbeat = "—", "—", "seen through its runs"
     actions = "—"
+    if row.observed_hardware is not None:
+        hardware = _hardware(row.observed_hardware)
     if machine := row.heartbeat:
-        hardware = _hardware(machine.hardware)
         labels = escape(", ".join(machine.labels)) or "—"
         heartbeat = (
             f'<time datetime="{machine.seen_at.isoformat()}">{age(machine.seen_at, now)}</time>'
@@ -150,7 +156,8 @@ def _render_row(row: MachineRow, now: datetime) -> str:
                 f"/machines/{quote(row.name, safe='')}/{turn}", turn.title(), subject=row.name
             )
     if rental := row.rental:
-        hardware = escape(str(rental.rental_hardware)) if rental.rental_hardware else "—"
+        if row.observed_hardware is None and rental.rental_hardware is not None:
+            hardware = escape(str(rental.rental_hardware))
         heartbeat = "—"
         if rental.terminate_requested_at is not None:
             state, actions = "terminating", "Termination requested"
