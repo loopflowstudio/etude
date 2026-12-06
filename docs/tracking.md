@@ -306,7 +306,7 @@ the others and exits with status 1. Only one `up` can run per `$ETUDE_HOME`.
 
 | Option | Effect |
 | --- | --- |
-| `--join` | Creates pool `local` (`slots=1`) if absent, sets it as the default target when none is set, and runs `etude machine join` with `[machine]` output. A new membership uses `ETUDE_MACHINE` or the hostname. Use a fixed `--port` to reuse membership across restarts. Unset `ETUDE_SERVER_URL` if it points anywhere other than this listener. |
+| `--join` | Creates pool `local` if absent, sets it as the default target when none is set, and runs `etude machine join` with `[machine]` output. A new membership uses `ETUDE_MACHINE` or the hostname. Use a fixed `--port` to reuse membership across restarts. Unset `ETUDE_SERVER_URL` if it points anywhere other than this listener. |
 | `--host HOST`, `--port PORT` | Listener address for `web` (defaults `127.0.0.1` and `8765`; `--port 0` picks a free port). |
 | `--database-url URL` | Migrates this database, then uses it. Defaults to `ETUDE_SERVER_DATABASE_URL` or local Postgres in `$ETUDE_HOME/postgres`. |
 | `--owner OWNER` | Owner for the generated `admin` key (defaults to the OS user name). |

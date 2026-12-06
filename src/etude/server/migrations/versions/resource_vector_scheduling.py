@@ -3,7 +3,7 @@
 from alembic import op
 
 revision = "resource_vector_scheduling"
-down_revision = "admin_member_roles_and_cleanup"
+down_revision = "retention_gc"
 
 
 def upgrade() -> None:
