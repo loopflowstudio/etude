@@ -129,6 +129,10 @@ _TRIES = """(SELECT count(*) FROM launcher_attempts a WHERE a.run = r.id
     AND (a.cause IS NULL OR a.cause <> ALL(%s)))"""
 _QUEUED = f"({_WAITING} AND {_TRIES} < (r.spec ->> 'max_attempts')::bigint)"
 _UNFINISHED = f"({_OPEN_ATTEMPT} OR {_QUEUED})"
+# Probe references by digest instead of joining all launcher history before LIMIT.
+_UNREFERENCED_ARCHIVE = f"""(
+    SELECT true FROM launcher_runs r WHERE r.source_archive_sha256=a.sha256 AND {_UNFINISHED}
+    LIMIT 1) IS NULL"""
 # Keep bills after run deletion, and only reserve the unspent part of each unfinished run's cap.
 _COMMITMENTS = f"""SELECT run, coalesce(billed.usd,0) AS spent,
        greatest(held.cap,coalesce(billed.usd,0)) AS committed,
@@ -2012,6 +2016,24 @@ class PostgresLauncherStore(LauncherStore):
             ),
         )
 
+    def prune_transfers(self, cutoff: datetime, *, limit: int) -> int:
+        """Delete old events unless their run is unfinished or recently finished."""
+        # Probe the selected run's recent attempts without hashing all attempt history.
+        return self._db.execute(
+            f"""DELETE FROM transfers WHERE id=ANY(ARRAY(
+                SELECT t.id FROM transfers t
+                WHERE t.observed_at<=%s AND (
+                    SELECT true FROM launcher_runs r WHERE r.id=t.body ->> 'run'
+                    AND ({_UNFINISHED} OR (
+                        SELECT true FROM launcher_attempts recent
+                        WHERE recent.run=r.id AND recent.finished_at>%s LIMIT 1
+                    ) IS NOT NULL)
+                ) IS NULL
+                ORDER BY t.observed_at,t.id LIMIT %s FOR UPDATE OF t SKIP LOCKED
+            ))""",
+            (cutoff, *RETRY_CAUSES, cutoff, limit),
+        ).rowcount
+
     def usage(self, *, run: str | None = None, machine: str | None = None) -> Usage:
         """Select only matching transfers and attribute older events by their session."""
         explicit = "nullif(t.body ->> 'machine','')"
@@ -2197,11 +2219,31 @@ class PostgresLauncherStore(LauncherStore):
 
     def _stage_source_archive(self, body: bytes) -> str:
         digest = sha256(body).hexdigest()
+        # Hold the row lock until admission commits, even when the bytes already exist.
         self._db.execute(
-            "INSERT INTO source_archives(sha256,body) VALUES (%s,%s) ON CONFLICT(sha256) DO NOTHING",
+            """INSERT INTO source_archives(sha256,body) VALUES (%s,%s)
+               ON CONFLICT(sha256) DO UPDATE SET created_at=excluded.created_at""",
             (digest, body),
         )
         return digest
+
+    def prune_source_archives(self, *, limit: int) -> int:
+        """Delete staged bytes no unfinished run needs, leaving digests and receipts."""
+        with self._db.transaction():
+            candidates = self._db.execute(
+                f"""SELECT a.sha256 FROM source_archives a WHERE {_UNREFERENCED_ARCHIVE}
+                    LIMIT %s FOR UPDATE OF a SKIP LOCKED""",
+                (*RETRY_CAUSES, limit),
+            ).fetchall()
+            if not candidates:
+                return 0
+            # A stage could have committed after the first snapshot but before we locked
+            # its row. Recheck references in a fresh snapshot while holding those locks.
+            return self._db.execute(
+                f"""DELETE FROM source_archives a
+                    WHERE a.sha256=ANY(%s) AND {_UNREFERENCED_ARCHIVE}""",
+                ([digest for (digest,) in candidates], *RETRY_CAUSES),
+            ).rowcount
 
     def pending_source_archive(self, digest: str, storage: str, key: str) -> bytes | None:
         row = self._db.execute(

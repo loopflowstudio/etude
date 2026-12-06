@@ -8,9 +8,10 @@ import socket
 from collections.abc import Callable, Sequence
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import cache, partial
 from ipaddress import IPv6Address, ip_address
+from math import isfinite
 from time import sleep
 from urllib.parse import urlsplit
 
@@ -67,6 +68,9 @@ _VAST_KEY = "VAST_API_KEY"
 _LIUM_KEY = "LIUM_API_KEY"
 _LAMBDA_KEY = "LAMBDA_API_KEY"
 _LAMBDA_TERMINATE = "LAMBDA_TERMINATE_KEY"
+_SOURCE_PRUNE_BATCH = 64
+_TRANSFER_PRUNE_BATCH = 1000
+_PRUNE_INTERVAL = timedelta(minutes=5)
 _RENTAL_ORIGIN_NEEDED = (
     "set the provisioner's ETUDE_SERVER_URL to a non-loopback HTTPS origin reachable by rentals"
 )
@@ -352,11 +356,15 @@ def run_provisioner(
     database_url: str | None = None,
     *,
     poll_seconds: float = 5,
+    transfer_retention_hours: float = 720,
     once: bool = False,
     clock: Callable[[], datetime] = _now,
 ) -> None:
-    """Advance rentals and retain each completed pass, without binding a socket."""
+    """Advance rentals and prune expired Postgres data without binding a socket."""
     pacer = Pacer(poll_seconds)
+    if not isfinite(transfer_retention_hours) or transfer_retention_hours < 0:
+        raise ValueError("--transfer-retention-hours must be finite and non-negative")
+    retention = timedelta(hours=transfer_retention_hours)
     origin = configured_origin()
     keyring = cache(lambda: configured_encryption_keyring(database_url))
     with (
@@ -396,6 +404,8 @@ def run_provisioner(
             retain_clients=False,
         )
         billed_at = None
+        sources_due: datetime | None = None
+        transfers_due: datetime | None = None
         store.abandon_rental_requests(clock())
         while True:
             with observe(store.retain_transfer_json):
@@ -408,6 +418,14 @@ def run_provisioner(
                 if billed_at != hour:
                     store.record_active_billing(at)
                     billed_at = hour
+            if sources_due is None or at >= sources_due:
+                deleted = store.prune_source_archives(limit=_SOURCE_PRUNE_BATCH)
+                sources_due = None if deleted == _SOURCE_PRUNE_BATCH else clock() + _PRUNE_INTERVAL
+            if transfers_due is None or at >= transfers_due:
+                deleted = store.prune_transfers(at - retention, limit=_TRANSFER_PRUNE_BATCH)
+                transfers_due = (
+                    None if deleted == _TRANSFER_PRUNE_BATCH else clock() + _PRUNE_INTERVAL
+                )
             store.record_provisioner_pass(clock(), scheduler.placement_waits())
             if once:
                 return
