@@ -113,9 +113,10 @@ failure recovery requires.
   authenticated HTTP, so neither laptops nor `etude server run` need bucket
   write keys, and deletes the staged bytes once no unfinished run references
   them (finished runs keep their digest and upload receipts stay). The
-  provisioner also prunes `transfers` older than `--transfer-retention-hours`
-  (default `720`, 30 days) once a run finishes, leaving `billing_hours` and
-  `rentals` untouched. When `ETUDE_SERVER_URL` is configured, dispatch fails before
+  provisioner also prunes old `transfers` after `--transfer-retention-hours`
+  (default `720`, 30 days), keeping a run's transfers whole through that window
+  after it finishes. `billing_hours` and `rentals` are untouched. When
+  `ETUDE_SERVER_URL` is configured, dispatch fails before
   starting work if the run owner has no active operator key.
   Browser **Cancel**, **Terminate**, **Off** and **On** buttons on
   `/experiments/NAME`, `/runs/UID` and `/machines` check same-origin headers.

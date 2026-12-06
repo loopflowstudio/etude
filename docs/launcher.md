@@ -707,7 +707,7 @@ explicitly lists that whole prefix so experiment-folder sources
 | `launch FILE.py --quote` | Previews placement against cached offers without submitting or renting. |
 | `status`, `runs`, `machines`, `pools`, `ondemands`, `providers`, `storages`, `limits` | Reads one Etude Server snapshot and prints its read time. |
 | `logs --run RUN`, `--machine MACHINE`, `--experiment EXPERIMENT` or `--job JOB` | Reads retained logs in one request, including finished runs. Prints the snapshot time and when each stream was collected. |
-| `availability`, `usage` | Reads retained offers or transfer observations in one request and prints when the evidence was observed. Run usage (`--run`) stays whole until `--transfer-retention-hours` after the run finishes, then prints `no retained transfer observations`; machine (`--machine`) and unfiltered usage cover a rolling retention window. |
+| `availability`, `usage` | Reads retained offers or transfer observations in one request and prints when the evidence was observed. Run usage (`--run`) stays whole through the retention window after the run finishes. Machine (`--machine`) and unfiltered usage also include retained shared traffic. |
 | `wait` | Polls Etude Server until selected runs finish and the machines rented for them read `deleted`. |
 | `logs --run RUN --follow --timeout SECONDS` | Polls Etude Server for new logs and prints them incrementally. |
 | `server run`, `server upgrade`, `server provisioner` | Serves the Postgres-backed Etude Server (zero cloud/bucket keys), applies Alembic migrations, and runs the headless scheduler/provisioner for pools and rentals (`$ETUDE_HOME/postgres` locally, or `ETUDE_SERVER_DATABASE_URL`). |
@@ -744,11 +744,12 @@ succeeds.
 
 To keep Postgres bounded, `etude server provisioner` deletes staged source
 archives once no unfinished run references them (finished runs keep their
-digest and bucket upload receipts stay) and deletes `transfers` once a run has
-been finished for `--transfer-retention-hours` (default `720`, 30 days; `0`
-prunes immediately on finish) or a non-run transfer is older than that window.
-`billing_hours` and `rentals` are never pruned. Backlogs drain in bounded
-batches per tick, then sweeps pause for 5 minutes once caught up.
+digest and bucket upload receipts stay). Transfers are eligible once they are at
+least `--transfer-retention-hours` old (default `720`, 30 days) and any associated
+run has been finished for at least that long. `0` removes the age delay but still
+protects unfinished runs. `billing_hours` and `rentals` are never pruned.
+Backlogs drain in bounded batches per tick, then sweeps pause for 5 minutes once
+caught up.
 
 ```sh
 uv run --extra server etude server provisioner --transfer-retention-hours 720

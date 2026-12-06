@@ -16,12 +16,13 @@ uv run --extra server etude server provisioner --transfer-retention-hours 2160
 ```
 
 **Deletion is on by default.** On its first pass after upgrade,
-`etude server provisioner` begins deleting `transfers` for runs finished more
-than 30 days ago (and non-run transfers older than 30 days) plus staged
+`etude server provisioner` begins deleting transfer observations at least 30
+days old if they have no known run or their run has been finished for at least
+30 days. It also deletes staged
 `source_archives` bytes no unfinished run references. Pass
 `--transfer-retention-hours HOURS` before starting the provisioner to keep a
-longer or shorter transfer window (`720` by default; `0` prunes as soon as a
-run finishes, not disabled).
+longer or shorter transfer window. `0` removes the age delay, leaving only
+unfinished runs protected.
 
 1. Run `uv run --extra server etude server upgrade` first.
 2. Upgrade and restart `etude server run` (Web) **before**
@@ -39,11 +40,10 @@ What the provisioner prunes and keeps:
   objects are untouched (managed by bucket lifecycle rules).
 - **Transfer observations (`transfers`)** for a run stay whole while the run is
   unfinished and for `--transfer-retention-hours` after its latest attempt
-  finishes (the same rule for owned-pool and rented runs). After that window,
-  `etude usage --run RUN` prints `no retained transfer observations`.
-  `etude usage --machine MACHINE` and unfiltered `etude usage` cover a rolling
-  retention window; open sessions on always-on machines no longer pin old
-  transfers.
+  finishes (the same rule for owned-pool and rented runs). After that, old
+  observations age out in batches. `etude usage --run RUN` prints
+  `no retained transfer observations` when neither run nor shared events remain.
+  Shared traffic ages independently, even on always-on machines.
 - **Never pruned:** `billing_hours`, `rentals`, `runs`, `launcher_runs`,
   `source_uploads`, `diagnostics` and `log_streams`.
 

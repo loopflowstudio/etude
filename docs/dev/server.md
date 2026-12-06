@@ -461,7 +461,7 @@ admitted = operator_request(
 | `GET /api/runs` | `OperatorGrant` (read) | Filtered `RunStandings` (`experiment`, `job`, `done`, or repeated `run`) returning `Standing` (`RunRecord` + `Status`). `finishing=1` includes pending machine shutdowns for the named runs or for all work when no runs are named. |
 | `GET /api/logs` | `OperatorGrant` (read) | One `LogSnapshot` for a `run`, a `machine`, or the runs filtered by `experiment` and/or `job`. Uses retained journal streams, joined-job consoles and diagnostics. |
 | `GET /api/outputs` | `OperatorGrant` (read) | `RunFiles` for one `run`: its latest attempt, session, machine and the `Storage` it delivered to (`null` in a storage-less pool). `etude fetch` then reads the attempt's outputs or `out` members from that bucket with the laptop's own storage credentials and checks each digest; Web holds no bucket key. `404 run_not_found`, `409 run_not_started`. |
-| `GET /api/usage` | `OperatorGrant` (read) | Filtered `Usage` (`run`, `machine`) from retained Postgres `transfers`. A run's transfers stay whole until `--transfer-retention-hours` after it finishes, then read empty; machine and unfiltered totals cover a rolling window. |
+| `GET /api/usage` | `OperatorGrant` (read) | Filtered `Usage` (`run`, `machine`) from retained Postgres `transfers`. A run's transfers stay whole until the retention window after it finishes, then age out in batches. Machine and unfiltered totals also include retained shared transfers. |
 | `GET /api/machines` | `OperatorGrant` (read) | Full machine status list (`all=0\|1`) covering joined hosts and active/ended rentals. |
 | `POST /api/runs/{uid}/cancel` | `OperatorGrant` (ask) | Record `launcher_runs.cancel_requested_at` for a managed run with zero provider calls (`404 run_not_found`, `409 run_not_managed`, `200` idempotently when already done). |
 | `POST /api/machines/{name}/off` & `/on` | `OperatorGrant` (ask) | Set or clear `machines.off` on a joined machine (`404 machine_not_found`, `409 machine_not_joined`). |
@@ -499,8 +499,8 @@ The CLI `etude terminate MACHINE` records the same request.
 
 `etude server provisioner` runs headless with no HTTP listener and accepts
 `--database-url`, `--poll-seconds` (five seconds between passes by default),
-`--transfer-retention-hours` (720 hours / 30 days by default; `0` prunes
-immediately once finished) and `--once` (one pass, then exit):
+`--transfer-retention-hours` (720 hours / 30 days by default, `0` makes transfers
+eligible as soon as the run finishes) and `--once` (one pass, then exit):
 
 ```bash
 uv run --extra server etude server provisioner --transfer-retention-hours 720
@@ -621,12 +621,12 @@ stdlib deadline guardians. It uses supply placement `locks` and versioned
     `--transfer-retention-hours` (default `720`, 30 days) after a finished
     run's latest `launcher_attempts.finished_at` (same rule for owned-pool and
     rented runs; open sessions, rentals and `billing_hours` do not pin old
-    transfers). Non-run transfers (`run` null or unknown) are kept for
-    `--transfer-retention-hours` after `observed_at`. Eligible rows are deleted
-    in batches of up to 1,000 rows per tick.
-  - Backlogs drain one batch per table per tick; once caught up, sweeps back
-    off for 5 minutes (zero GC queries on intermediate ticks). The first pass
-    and `--once` sweep each table once.
+    transfers). All transfers must also be at least that old by `observed_at`.
+    This is the only age check for transfers with no known run. Eligible rows
+    are deleted in batches of up to 1,000 rows per tick.
+  - Backlogs drain one batch per table per tick. Each table backs off for 5
+    minutes after a partial or empty batch, with no prune queries for that
+    table in the meantime. The first pass and `--once` sweep each table once.
   - `billing_hours`, `rentals`, `runs`, `launcher_runs`, `source_uploads`,
     `diagnostics` and `log_streams` are never pruned.
   - Upgrade and restart `etude server run` before `etude server provisioner` so
@@ -665,7 +665,7 @@ Hosted reports stage Parquet from Postgres for sandboxed DuckDB reads.
 | `rentals` | Paid cloud rental windows keyed by `machine`, with the rate, dollar cap, deadline and billed totals |
 | `launcher_attempts` | Scheduler `RunAttempt` lifecycle, separate from evidence ingest in `attempts` |
 | `billing_hours` | Attributed spend by rental, UTC hour and run UID, indexed by experiment |
-| `locks`, `launches`, `launcher_settings`, `diagnostics`, `log_streams`, `transfers`, `launcher_experiment_declarations` | Scheduler placement locks, launch records, provisioner pass heartbeat (`provisioner_last_pass_at`), retained launcher evidence and transfer observations (pruned after `--transfer-retention-hours`) |
+| `locks`, `launches`, `launcher_settings`, `diagnostics`, `log_streams`, `transfers`, `launcher_experiment_declarations` | Scheduler placement locks, launch records, provisioner pass heartbeat (`provisioner_last_pass_at`), retained launcher evidence and transfer observations |
 
 `http.py` owns the routes, `control.py` owns `PostgresLauncherStore` (the
 Postgres implementation of `LauncherStore` from `etude.launch.store`), frozen

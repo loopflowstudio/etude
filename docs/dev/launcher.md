@@ -1416,9 +1416,10 @@ and truncated operational logs leave unknown intervals.
 
 Run totals include that run's events and stay whole while the run is unfinished
 and for `--transfer-retention-hours` (default `720`, 30 days) after its latest
-attempt finishes; after that window, `etude usage --run RUN` prints
-`no retained transfer observations`. Shared source/runtime traffic appears in
-`shared_events`, outside run totals; it has no fabricated per-run allocation.
+attempt finishes. After that, each observation ages out in a batch once it is
+also older than the window. Shared source/runtime traffic appears in
+`shared_events`, outside run totals, and ages independently. `etude usage --run RUN`
+prints `no retained transfer observations` when neither kind remains.
 A session's files fetched for one run count as that run's. After its totals the
 command prints one line per purpose, so an input this machine already held reads
 apart from one it downloaded:
@@ -1427,9 +1428,10 @@ apart from one it downloaded:
 input: received 0 bytes, reused 19300000000 bytes
 ```
 Use `usage()` or `usage(machine=...)` for totals that include shared and
-unattributed launcher traffic once across the provisioner's rolling retention
-window (open sessions do not pin transfers past the window). Deduplicate exports by `Transfer.id` when
-combining scopes. Upload counts are body bytes supplied to urllib, including
+unattributed launcher traffic once. Open sessions do not pin it past the rolling
+window, though activity from unfinished and recently finished runs can reach
+further back. Deduplicate exports by `Transfer.id` when combining scopes.
+Upload counts are body bytes supplied to urllib, including
 multipart form framing, not confirmed socket bytes. Response counts are actual
 body reads, including partial responses and failures; object length is separate.
 
