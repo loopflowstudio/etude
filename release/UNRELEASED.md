@@ -89,6 +89,10 @@ Etude derives them from the requested memory share. Each run's largest
 fractional reservation determines its share of the rental bill. Resizing a
 job preserves its scientific identity.
 
+Queued runs use that weighted share for attempt deadlines both on new rentals
+and when joining active peers. A run no longer gets a solo-rate deadline on a
+shared machine.
+
 Run `etude server upgrade` and update joined workers before scheduling shared
 jobs. Older workers ignore allocations and keep their old concurrency limits.
 Existing jobs without `resources` reserve the whole machine. Historical

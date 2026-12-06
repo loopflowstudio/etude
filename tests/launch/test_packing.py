@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import Literal
 
 import psycopg
 import pytest
@@ -14,7 +15,9 @@ from psycopg.types.json import Jsonb
 from etude.errors import EtudeError
 from etude.launch import client
 from etude.launch.listing import show_quote
-from etude.launch.records import Capacity, Pool, RunAttempt, Stale
+from etude.launch.records import Capacity, Limit, Pool, RunAttempt, Stale
+from etude.launch.schemas import Work
+from etude.launch.worker import attempts
 from etude.push import MachineGPU, MachineHardware
 from etude.server.control import PostgresLauncherStore
 from etude.spec import Job, Resources, RunRequest
@@ -50,6 +53,73 @@ def test_a_machine_takes_waiting_runs_up_to_its_capacity(tmp_path: Path) -> None
     assert "shared by 2 runs" in str(shared[0])
     b.run(600)
     assert [b.scheduler.read(run).outcome for run in runs] == ["succeeded"] * 3
+
+
+@pytest.mark.parametrize(
+    ("hours", "seconds", "kind"),
+    [(3.9, 14040, "out_of_time"), (10, 14557, "over_budget")],
+)
+def test_seven_queued_runs_get_shared_deadlines_and_finish_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hours: float, seconds: int, kind: Limit
+) -> None:
+    b = bench(max_machines=1, capacity=Capacity(vcpus=8), usd_per_hour="2.69", startup_seconds=900)
+    b.service.seconds = 3 * 3600
+    job = Job(
+        command='printf "%s\\n" "$ETUDE_DEADLINE"',
+        max_hours=hours,
+        max_usd=Decimal("1.65"),
+        max_attempts=4,
+        resources=SHARE,
+    )
+    requests = job.runs(*range(7))
+    cost = _hours_usd(seconds + 900, "2.69")
+    if kind == "out_of_time":
+        quote = quote_runs(b.scheduler, requests, rent="l4")
+        assert quote.max_usd == pytest.approx(cost)
+        assert len(quote.machines) == 7
+        assert all(q.max_usd == cost / 7 and len(q.alongside) == 6 for q in quote.machines)
+    else:
+        with pytest.raises(EtudeError, match=UNFUNDED):
+            quote_runs(b.scheduler, requests, rent="l4")
+
+    runs = submit(b.scheduler, requests, rent="l4")
+    b.scheduler.tick()
+    (rental,) = b.store.rentals()
+    (session,) = b.service.sessions.values()
+    packet = session.packet
+    assert packet.deadline == rental.deadline == b.clock() + timedelta(seconds=seconds + 900)
+    assert packet.cap_usd == rental.cap_usd == cost <= 7 * Decimal("1.65")
+    assert len(packet.work) == 7
+    assert {(work.limit_seconds, work.limit_kind) for work in packet.work} == {(seconds, kind)}
+
+    # Boot before the reserve elapses so the worker's limit differs from the rental's.
+    started = b.clock() + timedelta(seconds=60)
+    monkeypatch.setattr(attempts, "_now", lambda: started)
+    directory = tmp_path / "sessions" / packet.session
+    work = packet.work[0]
+    home = directory / "attempts" / work.attempt
+    home.mkdir(parents=True)
+    attempts._run_attempt(directory, home, directory / "stop" / work.attempt, packet, work)
+    assert (home / "log").read_text().strip() == (started + timedelta(seconds=seconds)).isoformat()
+
+    b.run(3 * 3600)
+    for run in runs:
+        (attempt,) = b.scheduler.attempts(run)
+        assert (attempt.limit_seconds, attempt.limit_kind) == (seconds, kind)
+        assert attempt.machine == rental.machine and attempt.outcome == "succeeded"
+    assert b.service.creates == 1
+
+
+def test_fractional_startup_leaves_the_last_funded_work_second() -> None:
+    b = bench(usd_per_hour="3600")
+    b.scheduler.set_startup("l4", 0.5)
+    job = JOB.model_copy(update={"max_usd": Decimal("1.50")})
+    (run,) = submit(b.scheduler, job, rent="l4", place=True)
+    (rental,) = b.store.rentals()
+    (attempt,) = b.scheduler.attempts(run)
+    assert (attempt.limit_seconds, attempt.limit_kind) == (1, "over_budget")
+    assert rental.deadline == b.clock() + timedelta(seconds=1.5)
+    assert rental.cap_usd == Decimal("1.50")
 
 
 @pytest.mark.parametrize("kept", [False, True], ids=["new", "live"])
@@ -407,19 +477,20 @@ def test_group_includes_startup_reserve_and_provider_rounding(
         quote_runs(b.scheduler, short.runs(1, 2, 3), rent="l4")
     quote = quote_runs(b.scheduler, job.runs(1, 2, 3), rent="l4")
     assert [q.max_usd for q in quote.machines] == [Decimal(share)] * 3
-    # The live placer caps timed work at what its own dollars buy at full rate.
-    funded = job.model_copy(update={"max_usd": Decimal(share) * 3})
-    submit(b.scheduler, funded.runs(1, 2, 3), rent="l4", place=True)
+    submit(b.scheduler, job.runs(1, 2, 3), rent="l4", place=True)
     (rental,) = b.store.rentals()
     assert (rental.deadline - b.clock()).total_seconds() == 4500
     assert rental.cap_usd == quote.max_usd
 
 
-def test_joining_a_manual_rental_prices_the_peer_time_remaining(tmp_path: Path) -> None:
+def test_joining_a_manual_rental_prices_the_peer_time_remaining() -> None:
     b = bench(capacity=THREE_CPUS, max_machines=1, usd_per_hour="0.60")
     machine = b.scheduler.rent("l4", 2)
     # For the first half hour all three share; the newcomer funds its last half hour alone.
-    submit(b.scheduler, JOB.model_copy(update={"max_hours": 0.5}).runs(1, 2), rent="l4", place=True)
+    incumbent = JOB.model_copy(update={"max_hours": 0.5 + 1 / 60})
+    peers = submit(b.scheduler, incumbent.runs(1, 2), rent="l4", place=True)
+    b.run(60)
+    assert all(b.scheduler.read(peer).phase == "running" for peer in peers)
     job = JOB.model_copy(update={"max_usd": Decimal("0.40")})
     with pytest.raises(EtudeError, match=UNFUNDED):
         quote_runs(
@@ -427,10 +498,60 @@ def test_joining_a_manual_rental_prices_the_peer_time_remaining(tmp_path: Path) 
         )
     (q,) = quote_runs(b.scheduler, job.runs(3), rent="l4").machines
     assert q.machine == machine and q.max_usd == Decimal("0.40")
-    (run,) = submit(b.scheduler, job.runs(3), rent="l4", place=True)
+    (run,) = submit(b.scheduler, job.runs(3), rent="l4")
+    with Counting(b.store, b.service).record() as counting:
+        b.scheduler.tick()
+    assert counting.snapshot() == Counts(provider=1, bucket=2, database=61)
     (attempt,) = b.scheduler.attempts(run)
-    assert attempt.machine == machine and attempt.limit_seconds == 2400
+    assert attempt.machine == machine
+    assert (attempt.limit_seconds, attempt.limit_kind) == (3600, "out_of_time")
     assert b.service.creates == 1
+
+
+def test_unfunded_and_too_long_waiters_do_not_block_a_live_join() -> None:
+    b = bench(capacity=THREE_CPUS, max_machines=2, usd_per_hour="0.60")
+    b.service.seconds = 3600
+    machine = b.scheduler.rent("l4", 0.5)
+    active = JOB.model_copy(update={"max_hours": 0.5})
+    submit(b.scheduler, active.runs(0), rent="l4", place=True)
+    b.run(900)
+    poor = JOB.model_copy(update={"max_usd": Decimal("0.00001")})
+    short = JOB.model_copy(update={"max_hours": 0.2})
+    refused, long, joined = submit(
+        b.scheduler, [*poor.runs(1), *JOB.runs(2), *short.runs(3)], rent="l4", place=True
+    )
+    assert b.scheduler.read(refused).phase == "queued"
+    (new,) = b.scheduler.attempts(long)
+    assert new.machine != machine and new.limit_seconds == 3600
+    (added,) = b.scheduler.attempts(joined)
+    assert added.machine == machine and added.limit_seconds == 720
+    assert b.service.creates == 2
+
+
+@pytest.mark.parametrize("outcome", ["succeeded", "failed"])
+def test_a_peer_ending_early_does_not_raise_a_joiners_rate(
+    outcome: Literal["succeeded", "failed"],
+) -> None:
+    b = bench(capacity=TWO_CPUS, max_machines=1, usd_per_hour="0.60")
+    machine = b.scheduler.rent("l4", 2)
+    first = JOB.model_copy(update={"max_attempts": 1})
+    (peer,) = submit(b.scheduler, first.runs(1), rent="l4", place=True)
+    b.run(300)
+
+    def finish(work: Work) -> Literal["succeeded", "failed"]:
+        return outcome if work.seed == 1 else "succeeded"
+
+    b.service.outcome = finish
+    budget = Decimal("0.05")
+    short = JOB.model_copy(update={"max_hours": 1 / 6, "max_usd": budget})
+    (joined,) = submit(b.scheduler, short.runs(2), rent="l4", place=True)
+    b.run(301)
+    assert b.scheduler.read(peer).outcome == outcome
+    assert b.scheduler.read(joined).phase == "running"
+    b.run(299)
+    (attempt,) = b.scheduler.attempts(joined)
+    assert (attempt.machine, attempt.limit_seconds, attempt.outcome) == (machine, 600, "succeeded")
+    assert b.scheduler.read(joined).usd == budget
 
 
 @pytest.mark.parametrize(("rate", "window"), [("0.60", 5100), ("0.69", 5021.739130)])

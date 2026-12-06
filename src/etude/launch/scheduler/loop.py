@@ -1420,11 +1420,7 @@ class Scheduler:
             rental = self._store.rental_for(held)
             left = (rental.deadline - now).total_seconds() if rental else math.inf
             price = Decimal(0) if rental is None else rental.usd_per_hour
-            places = (
-                self._places(held, rental, now, project=True)
-                if rental is not None and any(r.launch.spec.max_hours is None for r in fit)
-                else None
-            )
+            places = self._places(held, rental, now, project=True) if rental is not None else None
             batch = funded_group(
                 (WaitingRun(run=run, budget=self._remaining(run, now)) for run in fit),
                 opened.capacity,
@@ -1434,7 +1430,7 @@ class Scheduler:
                 supply_name=supply.name,
                 peers=places.values() if places is not None else (),
                 window=left,
-                full_rate_for_timed=True,
+                shorten_timed=True,
             )
             if isinstance(batch, PlacementWait):
                 capacity_wait = capacity_wait or batch
@@ -1514,7 +1510,7 @@ class Scheduler:
                 Decimal(0),
                 now,
                 supply_name=supply.name,
-                full_rate_for_timed=True,
+                shorten_timed=True,
             )
             if isinstance(batch, PlacementWait):
                 capacity_wait = batch
@@ -1563,7 +1559,7 @@ class Scheduler:
             in_use=lambda: self._in_use(supply),
             longest=self._longest_rental(supply),
             reservation_hours=provider.safeguards.reservation_hours,
-            full_rate_for_timed=True,
+            shorten_timed=True,
         )
         if wave.wait is not None:
             self._trouble[supply.name] = wave.wait
@@ -1891,10 +1887,11 @@ class Scheduler:
         self, attempt: RunAttempt, cap: Decimal, price: Decimal, now: datetime
     ) -> RunAttempt:
         """Apply an initially unquoted price before handing work to the worker."""
-        limit = Budget(seconds=attempt.limit_seconds, usd=cap).timed_limit(price)
-        if limit is None:
+        seconds = int(min(attempt.limit_seconds, affordable_seconds(price, cap)))
+        if cap <= 0 or seconds < 1:
             return attempt.model_copy(update={"finished_at": now, "outcome": "over_budget"})
-        return attempt.model_copy(update={"limit_seconds": limit[0], "limit_kind": limit[1]})
+        kind = "over_budget" if seconds < attempt.limit_seconds else "out_of_time"
+        return attempt.model_copy(update={"limit_seconds": seconds, "limit_kind": kind})
 
     def _create(
         self,
@@ -2009,8 +2006,6 @@ class Scheduler:
                 cap = budget_cap
                 funded = max(1.0, affordable_seconds(price, cap, reservation))
                 deadline = min(deadline, origin + timedelta(seconds=funded))
-            # Queue has already reserved these places. Launch applies the same
-            # shared rate in _make_attempt before committing its first wave.
             pending = [a for a in placed if a.started_at is None and a.outcome is None]
             total_weight = sum((a.cost_weight for a in pending), Decimal(0))
             for attempt in pending:
