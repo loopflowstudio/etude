@@ -50,7 +50,7 @@ from etude.reconciler.experiment import ExperimentFile, read_experiment
 from etude.reconciler.report import build_report_page
 from etude.records import RunCounters, RunOutcome, RunProgress, RunRecord, RunSubmission
 from etude.run import RunFiles, StorageDestination, sync
-from etude.spec import Job, RunRequest
+from etude.spec import Job, Resources, RunRequest
 from etude.storage import DirectoryStorage, Storage
 from etude.train.read import read_all
 from tests.eval.arithmetic import checkpoint
@@ -247,12 +247,15 @@ def tournament(name: str, *, games: int = 1) -> RoundRobin:
     )
 
 
-def job(name: str, *, games: int = 1, workers: int | None = None) -> EvalJob:
+def job(
+    name: str, *, games: int = 1, workers: int | None = None, resources: Resources | None = None
+) -> EvalJob:
     return EvalJob(
         tournament=tournament(name, games=games),
         enter=(checkpoint("left"), checkpoint("right")),
         play=plain,
         workers=workers,
+        resources=resources,
         repo=None,
         max_hours=0.1,
         max_usd=Decimal(1),
@@ -670,6 +673,30 @@ def test_a_pass_groups_by_worker_override_and_keeps_group_limits(
             for spec in evaluation_group(record.launch.spec).evaluations
             for match in spec.matches
         )
+
+
+def test_a_pass_groups_only_evals_with_the_same_resource_request(
+    tmp_path: Path, waiting_pool: Bench
+) -> None:
+    small = Resources(vcpus=1)
+    large = Resources(vcpus=4)
+
+    def declare(state: ExperimentState) -> list[EvalJob]:
+        return [
+            job("one", resources=small),
+            job("two", resources=small),
+            job("wide", resources=large),
+        ]
+
+    decisions = advance(
+        ExperimentFile(name="grouped", eval=declare),
+        source=DirectoryStorage(tmp_path / "source"),
+        target=ConfiguredTarget(pool="waiting"),
+    ).tournaments
+    assert decisions[0].launched == decisions[1].launched != decisions[2].launched
+    assert {
+        record.id: record.launch.spec.resources for record in waiting_pool.scheduler.runs()
+    } == {decisions[0].launched: small, decisions[2].launched: large}
 
 
 @pytest.mark.parametrize("history", [False, True])

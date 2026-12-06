@@ -109,7 +109,7 @@ _MACHINES = """SELECT m.name, m.pool, m.ondemand, m.kind, m.cost_usd, m.expires_
     m.provider, m.address, COALESCE(m.storage, p.storage) AS storage, m.image, w.claimed_at,
     w.provider_id,
     w.started_at, w.hardware, w.refused_at, w.ended_at AS deleted_at, m.off,
-    m.hardware ->> 'accelerator' AS accelerator,
+    NULLIF(m.hardware, '{}'::jsonb) AS observed_hardware,
     (m.kind <> 'joined' OR (m.ended_at IS NULL
         AND m.seen_at > statement_timestamp() - interval '120 seconds')) AS online
     FROM machines m LEFT JOIN sessions w ON w.machine=m.name AND m.kind='rented'

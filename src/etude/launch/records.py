@@ -30,6 +30,7 @@ from etude.carriage import within
 from etude.errors import LauncherError as LauncherError
 from etude.errors import sanitize
 from etude.launch.commands import ProviderKind
+from etude.push import MachineHardware
 from etude.records import Cause, Outcome, RunWriter
 from etude.records import RunRecord as RunRecord
 from etude.records import Tally as Tally
@@ -40,6 +41,7 @@ from etude.spec import Job as Job
 from etude.spec import Param as Param
 from etude.spec import Preparation as Preparation
 from etude.spec import Record as Record
+from etude.spec import Resources
 from etude.spec import RunRequest as RunRequest
 from etude.spec import Runtime as Runtime
 from etude.spec import Smoke as Smoke
@@ -56,6 +58,7 @@ __all__ = (
     "OnDemand",
     "Provider",
     "Pool",
+    "Capacity",
     "Storage",
     "Image",
     "GPU",
@@ -237,6 +240,7 @@ class GPU(Record):
     flavor: str | None = None
     id: str  # the provider's GPU type id, such as "NVIDIA L4"
     count: int = Field(default=1, ge=1)
+    vram_gb: float | None = Field(default=None, ge=0, allow_inf_nan=False)  # per GPU, in GiB
     min_vcpus: int | None = None
     min_memory_gb: int | None = None
     disk_gb: int | None = None
@@ -336,6 +340,14 @@ STOCK_IMAGE = Image(
     requested="runpod/base:2.1.1-ubuntu2604",
     resolved="runpod/base@sha256:7cbb0a41a8c4271a9d54dbe31753535d898fec864ec0523faa968a9807018bac",
 )
+
+
+class Capacity(Record):
+    """Usable per-machine limits (GiB and vCPUs); None means not sized."""
+
+    vram_gb: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    ram_gb: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    vcpus: int | None = Field(default=None, ge=1)
 
 
 class Pool(Record):
@@ -477,7 +489,11 @@ class Machine(Record):
     deleted_at: datetime | None = None  # only a rented machine is ever deleted
     off: bool = False  # a joined machine its owner turned off: it takes no new work
     online: bool = True  # False for a joined machine whose host stopped or went quiet
-    accelerator: Literal["cuda", "metal", "cpu"] | None = None  # a joined host's last report
+    observed_hardware: MachineHardware | None = None  # the host's last report
+
+    @property
+    def accelerator(self) -> Literal["cuda", "metal", "cpu"] | None:
+        return self.observed_hardware.accelerator if self.observed_hardware is not None else None
 
     def accepts(self, job: Job) -> bool:
         """A job pinned to a CUDA build runs on a joined host only if it reported CUDA."""
@@ -658,6 +674,8 @@ class RunAttempt(Record):
     tally: Tally | None = None  # where the job last said its counted work stood
     # Tracking and eval contexts this allocation ran; they add no attempt or cost.
     writers: tuple[RunWriter, ...] = ()
+    resources: Resources | None = None  # the reservation made at placement
+    cost_weight: Decimal = Field(default=Decimal(1), gt=0, allow_inf_nan=False)
 
     def merge_writers(self, reported: tuple[RunWriter, ...]) -> tuple[RunWriter, ...]:
         """Keep the latest report from each writer in first-seen order."""

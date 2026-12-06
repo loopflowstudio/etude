@@ -597,7 +597,8 @@ Each run keeps its own outputs, log, record and delivery.
   whole machine. Passing dimensions with `exclusive=True` (such as
   `Resources(vram_gb=40, exclusive=True)`) reserves the whole machine while
   refusing machines with less usable capacity. A non-exclusive `Resources(...)`
-  must name at least one dimension (`vram_gb`, `ram_gb` or `vcpus`). When
+  must request a positive amount of at least one dimension (`vram_gb`, `ram_gb`
+  or `vcpus`). When
   `vcpus` is omitted on a non-exclusive request, Etude derives it proportionally
   from the requested VRAM share (or RAM share if VRAM is omitted):
   `max(1, floor(usable_vcpus * share))` (`3` vCPUs for `10 / 40` of 12 vCPUs

@@ -744,7 +744,7 @@ On both owned and rented machines, `PostgresLauncherStore._place` locks target
 `machines` rows (`FOR UPDATE`, sorted by name to prevent deadlocks), computes
 `effective_capacity` from `Pool`/`OnDemand.capacity`, `Machine.observed_hardware`,
 and session/offer hardware, and verifies every incoming attempt against open
-attempts' `resources` via `UsageVector.can_fit_stored`, raising `Stale` if
+attempts' `resources` via `UsageVector.can_fit`, raising `Stale` if
 capacity is insufficient. Live sessions are packed tightest-fit first (highest
 dominant utilization) so emptier rentals drain and terminate; owned sessions
 with a single `exclusive` attempt run with `kept=False` (`finish=True`), while
