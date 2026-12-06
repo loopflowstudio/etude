@@ -15,3 +15,5 @@ All five design choices are locked into `plan.md`:
 - `--public` exposes scientific reads only. Publication, machine grants, and
   control requests stay on the private listener, following the branch's
   keyless public-store change.
+- The v0.6.0 release reset takes precedence for already-released notes. Carry
+  only the tournament branch's unreleased section forward.
