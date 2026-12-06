@@ -170,7 +170,7 @@ Acceptance scenario, covered by focused headless checks across Postgres, the sch
 
 ## Review targets
 
-The provider VRAM sizing target from `.lf/scratch/concept-review.page.html` was resolved in pass 5. The quote regressions in `tests/launch/test_runpod_api.py` and `tests/launch/test_ec2.py` compare effective offer capacity to heartbeat fixtures. See `docs/launcher.md` and `docs/dev/providers.md` for what changes at boot.
+None open. Decision pass 2 re-ran the pass-5 target and found it met: pre-boot usable VRAM from a RunPod or EC2 offer is at most what the booted card reports (L4 21.234 vs 21.369 GiB, L40S 42.468 vs 42.739), pinned in `tests/launch/test_runpod_api.py` and `tests/launch/test_ec2.py`, with `docs/launcher.md` and `docs/dev/providers.md` stating that offer sizes are lower bounds. See `.lf/scratch/concept-review.page.html`.
 
 ## Deferred findings
 
@@ -179,10 +179,11 @@ For `ship-review`; none blocks the outcome.
 - **Silent whole-machine on an unsized supply.** A share request on an offer with no size (Colab; VRAM on Lambda and Lium, whose offers set no `vram_gb`) resolves exclusive, so ten shares with `--max 2` rent two machines and eight wait. Settled and documented; the quote line and `PlacementWait` do not name the cause or `--usable-vram-gb`. Small separate outcome.
 - **Vast host RAM** is decimal GB read as GiB (`int(cpu_ram / 1000)`); the 10% RAM headroom covers the 7%. Note.
 - **Owned session kept state is derived twice**: `Packet.kept` from the first packet, and a per-tick attempt scan in `Scheduler._open_sessions` (`loop.py`, "the exclusive owned packet exits on its own"). One stored fact would remove a query per idle pool session per tick. Separate outcome.
-- **Wait reason matched by text**: `_plan` appends the capacity wait only when the rental wait `startswith("at its machine limit")`. Small separate outcome.
+- **Wait reason matched by text**: `_plan` appends the capacity wait only when the rental wait `startswith("at its machine limit")` (`loop.py:1484`), and `loop.py:1745` compares the same message for equality. Small separate outcome.
+- **Pre-boot weights keep pre-boot denominators.** Capacity grows at first heartbeat, so a share placed before boot weighs under 1% more than an identical later neighbour; spend stays conserved. Note.
 - **Exclusive floors on an unsized rental** are not rechecked when hardware reports. Speculative note.
 - **`Resources` carries two readings**: floors on an exclusive request, a capacity snapshot on a stored whole-machine allocation. Works; note.
-- **CI still owes** the repository-wide `uv run pytest`, `uv run mypy`, ruff and the wheel smoke (deferred by pass 4).
+- **CI still owes** the repository-wide `uv run pytest`, `uv run mypy`, ruff and the wheel smoke (deferred by pass 4). No live rental has exercised the packing path yet.
 
 ---
 

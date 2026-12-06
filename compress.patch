@@ -1,0 +1,890 @@
+diff --git a/docs/dev/launcher.md b/docs/dev/launcher.md
+index ab4dcd72..de80dc53 100644
+--- a/docs/dev/launcher.md
++++ b/docs/dev/launcher.md
+@@ -740,16 +740,12 @@ For owned pools, the scheduler places work onto eligible joined machines before
+ renting from any on-demand supply. `_free_owned` skips machines that are `off`,
+ stale (heartbeat older than 120 seconds), or incompatible with the job's
+ hardware (`runtime.cuda` requires `accelerator == 'cuda'`) or required labels.
+-On both owned and rented machines, `PostgresLauncherStore._place` locks target
+-`machines` rows (`FOR UPDATE`, sorted by name to prevent deadlocks), computes
+-`effective_capacity` from `Pool`/`OnDemand.capacity`, `Machine.observed_hardware`,
+-and session/offer hardware, and verifies every incoming attempt against open
+-attempts' `resources` via `UsageVector.can_fit`, raising `Stale` if
+-capacity is insufficient. Live sessions are packed tightest-fit first (highest
+-dominant utilization) so emptier rentals drain and terminate; owned sessions
+-with a single `exclusive` attempt run with `kept=False` (`finish=True`), while
+-non-exclusive attempts on a machine with known capacity keep the session open
+-(`kept=True`) for co-packing.
++Each placement locks one machine row before its session, in the same order as
++a heartbeat. Under that lock, the store reads the current usable capacity and
++open reservations. It applies the planner's `UsageVector.try_reserve` to each
++attempt and raises `Stale` if the batch no longer fits. Live sessions with the
++highest dominant utilization fill first, allowing emptier rentals to drain.
++An owned session started for shared work stays open for more assignments.
+ For every machine (owned and rented), `PostgresJournal` seals the session's
+ `Outbox` (packet, `AttemptGrant`s, optional `StorageDelivery`, added work with
+ `Work.resources` and control notes) under `ETUDE_SERVER_ENCRYPTION_KEY` in `sessions.outbox`
+diff --git a/docs/launcher.md b/docs/launcher.md
+index a3813a09..eb95a71d 100644
+--- a/docs/launcher.md
++++ b/docs/launcher.md
+@@ -589,105 +589,73 @@ sweep/large@0  large  running, steps 1200, shared by 3 runs, ~$0.15, machine l40
+ ...
+ ```
+ 
+-Attach `resources=etude.Resources(vram_gb=..., ram_gb=..., vcpus=...)` to any
+-`TrainingJob`, `EvalJob` or `Job` to pack mixed-size runs onto one machine.
+-Each run keeps its own outputs, log, record and delivery.
+-
+-- **Defaults and exclusive runs.** Omitting `resources` (or passing
+-  `resources=None`) defaults to `Resources(exclusive=True)` and reserves the
+-  whole machine. Passing dimensions with `exclusive=True` (such as
+-  `Resources(vram_gb=40, exclusive=True)`) reserves the whole machine while
+-  refusing machines with less usable capacity. A non-exclusive `Resources(...)`
+-  must request a positive amount of at least one dimension (`vram_gb`, `ram_gb`
+-  or `vcpus`). When
+-  `vcpus` is omitted on a non-exclusive request, Etude derives it proportionally
+-  from the requested VRAM share (or RAM share if VRAM is omitted):
+-  `max(1, floor(usable_vcpus * share))` (`3` vCPUs for `10 / 40` of 12 vCPUs
+-  above). Omitted `ram_gb` or `vram_gb` reserves nothing on that axis. Changing
+-  `resources` never changes a job's scientific identity; eval jobs with
+-  different `resources` run in separate eval groups.
+-- **Usable capacity and headroom.** Etude infers each machine's usable capacity
+-  automatically from three sources in order:
+-  1. Explicit `--usable-vram-gb`, `--usable-ram-gb` and `--usable-vcpus` on
+-     `ondemand add` or `pool add` (replaces default headroom, capped per
+-     dimension by the machine's raw observed hardware once it reports so a
+-     supply-level flag never overcommits a smaller host in a mixed pool).
+-  2. Observed hardware from the host's heartbeat (`etude machine join`, on both
+-     owned hosts and booted rentals), applying default headroom of 5% VRAM and
+-     10% RAM.
+-  3. Provider offer hardware before boot (5% VRAM and 10% RAM headroom).
+-     RunPod and EC2 offers use a conservative lower bound from the advertised
+-     GPU size. Usable VRAM can grow when the first heartbeat reports the
+-     measured hardware.
+-
+-  When a supply's offer reports no machine size before boot (such as an
+-  unconfigured Colab on-demand) and a job requests a dimension the supply
+-  cannot size yet, Etude allocates that pre-boot run the whole machine
+-  (`exclusive=True`, weight `1`); once the machine boots and reports its
+-  hardware on its heartbeat, later placements co-pack. A request larger than a
+-  supply's usable capacity is refused before renting (`launch` and `--quote`
+-  fail fast against explicit capacity; offer/observed capacity blocks placement
+-  without renting a machine).
+-- **Packing order and consolidation.** Runs are placed in queue order, skipping
+-  any run that does not fit (first fit) on both new rentals and live machines.
+-  Live machines are filled tightest-fit first (highest dominant utilization) so
+-  emptier rentals drain and retire. Skipping lets smaller runs backfill; on a
+-  supply at its machine limit, a large run can wait behind a stream of smaller
+-  runs. Its wait reason in `etude status` and in the selected run's details
+-  on `/experiments/NAME` names the supply's usable capacity and occupied resources.
+-- **Dominant-resource cost attribution.** Each run's weight is its largest
+-  fractional claim across known usable dimensions:
+-  `max(vram / usable_vram, ram / usable_ram, vcpus / usable_vcpus)` (`1` for
+-  exclusive). In the example above, `large@0` holds `0.50` (`20/40` VRAM,
+-  `6/12` vCPUs) and each `fork` seed holds `0.25` (`10/40` VRAM, `3/12`
+-  vCPUs), splitting the $1.00 rental (1.25 hours at $0.80/hour with RunPod's
+-  15-minute startup reserve) into $0.50, $0.25 and $0.25. Runs placed together
+-  each fund only their weighted share of the rental, conserving 100% of the
+-  machine's real bill across co-tenants. One `fork` seed alone would need all
+-  $1.00 and is refused by `launch` and `--quote` for exceeding its $0.30 cap.
+-  When a funded group fits and an underfunded run waits behind it, the funded
+-  group launches for its full window and the underfunded run stays queued.
+-- **Place lifetime.** Each run placed on a rental holds a **place** on the
+-  machine until its attempt's time limit while at least one run is still active
+-  there. Occupied time is split by the weights of the runs holding places then,
+-  so a peer that fails, is cancelled or finishes early never raises what the
+-  remaining runs pay. The trade-off: a run that leaves early keeps paying its
+-  weighted share while peers continue — including a short run with a loose
+-  `max_hours` (such as an eval beside training). When the last active attempt
+-  finishes, all places end. A later batch starts paying from its own placement.
+-- **CPU thread isolation and environment.** When a non-exclusive run reserves vCPUs, Etude
+-  sets `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`,
+-  `NUMEXPR_NUM_THREADS`, `VECLIB_MAXIMUM_THREADS` and `BLIS_NUM_THREADS` to the
+-  run's allocated `vcpus` before applying `job.environment`, so explicit job
+-  environment overrides win. After `job.environment`, Etude exports
+-  `ETUDE_ALLOCATED_VCPUS`, `ETUDE_ALLOCATED_RAM_GB` and
+-  `ETUDE_ALLOCATED_VRAM_GB` for each dimension the run actually reserved
+-  (unreserved dimensions are omitted). vCPU and RAM reservations cap eval pool sizes
+-  even with an explicit worker count. These settings are sizing hints, not OS
+-  enforcement of what a job can use.
+-
+-**Tuning concurrency on a shared machine.** Each layer parallelizes a different
+-axis; derived budgets shrink automatically and are ceilings, not independent
+-knobs:
+-
+-| Layer | Parallelizes | Raise when | Stop raising when |
+-| --- | --- | --- | --- |
+-| Co-packed runs (`Resources(...)`) | Separate training/eval runs sharing one host's VRAM, RAM and vCPUs | GPU memory and compute sit underutilized by one run and peer runs fit within usable capacity | Adding a peer causes OOM, saturates GPU/PCIe bandwidth, or shrinks per-run vCPUs below what data loading needs |
+-| Allocated vCPUs (`Resources.vcpus` or derived `ETUDE_ALLOCATED_VCPUS`) | CPU cores reserved per co-packed run (derived from `floor(usable_vcpus * share)` when omitted) | Data loading, simulation or eval stepping inside this run is CPU-bound while other runs leave vCPUs idle | GPU forward/backward dominates step time, or raising `vcpus` crowds out co-tenants on the machine |
+-| Eval workers (`EvalJob(workers=K)`) | Separate Python eval processes and accelerator queues inside one eval run | Accelerator utilization is low and `ETUDE_ALLOCATED_VRAM_GB` / `ETUDE_ALLOCATED_RAM_GB` fit another model copy | Throughput flattens, memory gets tight, or `ETUDE_EVAL_CPUS` (`max(1, allocated_vcpus // K)`) leaves too few cores per worker |
+-| App / BLAS threads (`OMP_NUM_THREADS`, etc.) | Multi-threaded CPU work inside one worker (defaults to `ETUDE_ALLOCATED_VCPUS` for training; `1` on GPU / `ETUDE_EVAL_CPUS` on CPU for eval) | CPU-only math or pure-CPU simulation stalls the run and spare cores remain under `ETUDE_ALLOCATED_VCPUS` | Total active threads exceed `ETUDE_ALLOCATED_VCPUS` (or `ETUDE_EVAL_CPUS`), causing context-switch contention with co-tenants |
+-
+-**Current packing limits (v1):**
+-
+-- On a machine with several GPUs, Etude sums their VRAM into one machine total
+-  and sets no `CUDA_VISIBLE_DEVICES`, so the job chooses its GPU.
+-- An omitted `ram_gb` reserves no host memory (`0` in fit checks and no
+-  `ETUDE_ALLOCATED_RAM_GB` exported), so set `ram_gb` whenever co-packed jobs
+-  can compete for host RAM.
+-
+-Use `etude launch` for runs with `max_hours` whose `max_usd` covers only their
+-weighted share. See [Several runs on one machine](dev/providers.md#several-runs-on-one-machine)
+-for window sizing, provider rounding and retries.
++Use `etude.Resources` on a `TrainingJob`, `EvalJob` or `Job` to share a
++machine. Each run keeps its own outputs, log and delivery. Resizing a job
++preserves its scientific identity. Eval jobs with different requests form
++separate groups.
++
++| Job request | Reservation |
++| --- | --- |
++| Omit `resources` or pass `None` | The whole machine |
++| `Resources(vram_gb=40, exclusive=True)` | The whole machine, with at least 40 GiB usable VRAM when its size is known |
++| `Resources(vram_gb=10)` | 10 GiB VRAM and a proportional share of known vCPUs. On the machine above, `floor(12 × 10 / 40) = 3` vCPUs. |
++
++A shared request needs a positive quantity on at least one axis. Omitted
++vCPUs derive from the VRAM share, or the RAM share if VRAM is omitted, with a
++one-vCPU floor. Set `ram_gb` when runs compete for host memory. Omitted RAM
++and VRAM reserve nothing on those axes. On multi-GPU machines Etude sums the
++cards' VRAM. The job chooses its device.
++
++**Capacity and placement.** Before boot, Etude uses the provider's offer.
++Once a heartbeat reports a dimension, the measurement takes precedence. Both
++sources leave 5% of VRAM and 10% of RAM free. RunPod and EC2 advertise
++conservative VRAM estimates, so usable VRAM can grow at boot. To override
++headroom on any axis, set `--usable-vram-gb`, `--usable-ram-gb` or
++`--usable-vcpus` on `pool add` or `ondemand add`. Each override is capped at
++the machine's observed hardware.
++
++If the offer omits a requested dimension, as on an unconfigured Colab rental,
++the first run holds the whole machine until it finishes. Later placements can
++share once the size is known. Both launch and quote refuse requests exceeding
++every target's explicit capacity. When an offer or heartbeat reveals a machine
++is too small, the scheduler skips it.
++
++The scheduler fills the busiest eligible machines first, ranked by their
++largest fraction of reserved VRAM, RAM or vCPUs. It considers runs in queue
++order and skips those that do not fit. A large run can wait behind smaller
++ones when the supply reaches its machine limit. Check `etude status` or select
++the queued run on the experiment's Status tab for the wait reason.
++
++**Rental cost.** A run's billing weight is its largest fraction of usable
++VRAM, RAM or vCPUs, or 1 for an exclusive reservation. In the example,
++`large@0` uses half the VRAM and half the vCPUs. Each fork uses a quarter of
++both. One hour of work plus 15 minutes of startup at $0.80/hour costs $1.00,
++split $0.50, $0.25 and $0.25. A fork alone would owe the full $1.00 and
++exceed its $0.30 cap. Use `etude launch` for timed runs that can fund their
++share together. A funded group can start while underfunded runs wait.
++
++If a run finishes early, fails or is cancelled, it keeps paying its share up
++to its attempt limit while peers are active. When the last active run
++finishes, all places end. A later batch pays from its own placement.
++[Rental windows, rounding and retries](dev/providers.md#several-runs-on-one-machine)
++
++**Thread and worker sizing.** On shared runs, Etude sets `OMP_NUM_THREADS`,
++`OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `NUMEXPR_NUM_THREADS`,
++`VECLIB_MAXIMUM_THREADS` and `BLIS_NUM_THREADS` to the reserved vCPUs when
++known. Override these defaults in `job.environment`. The job can read its
++reservations from `ETUDE_ALLOCATED_VCPUS`, `ETUDE_ALLOCATED_RAM_GB` and
++`ETUDE_ALLOCATED_VRAM_GB`. Etude exports only reserved dimensions. These
++values guide sizing. The OS does not enforce them.
++
++| Tune | When to raise it | What limits it |
++| --- | --- | --- |
++| Runs sharing a machine | One run leaves GPU compute and memory idle | Total VRAM, RAM, vCPUs and GPU bandwidth |
++| A run's vCPUs | Data loading or simulation is CPU-bound | Cores needed by other runs |
++| Eval workers | One worker leaves the accelerator idle | Pending matches, model copies and the run's CPU and RAM reservations, even with an explicit worker count |
++| BLAS threads | CPU math benefits from spare cores | The run's vCPUs, or each eval worker's share of them |
++
++For per-worker budgets and thread defaults on GPU and CPU, see
++[Workers and routing](evaluation.md#workers-and-routing).
+ 
+ ## Spending limits
+ 
+diff --git a/release/UNRELEASED.md b/release/UNRELEASED.md
+index b7d25924..7e75b6d8 100644
+--- a/release/UNRELEASED.md
++++ b/release/UNRELEASED.md
+@@ -29,97 +29,35 @@ Status tab show `cancelled`, and run details show `Cancelled before starting.`
+ ## Granular VRAM, RAM and vCPU scheduling
+ 
+ ```python
+-from decimal import Decimal
+-
+ import etude
+ 
+-
+-def training_jobs() -> list[etude.TrainingJob[Config]]:
+-    return [
+-        etude.TrainingJob(
+-            name="large",
+-            train=train,
+-            config=Config(width=512),
+-            seeds=(0,),
+-            max_hours=1,
+-            max_usd=Decimal("0.60"),
+-            resources=etude.Resources(vram_gb=20, ram_gb=24, vcpus=6),
+-        ),
+-        etude.TrainingJob(
+-            name="fork",
+-            train=train,
+-            config=Config(width=256),
+-            seeds=(0, 1),
+-            max_hours=1,
+-            max_usd=Decimal("0.30"),
+-            resources=etude.Resources(vram_gb=10),
+-        ),
+-    ]
++job = etude.TrainingJob(
++    name="fork", train=train, config=config, max_hours=1, resources=etude.Resources(vram_gb=10)
++)
+ ```
+ 
+-```sh
+-# One hardware-class on-demand packs mixed runs without -s2/-s4/-s8 template copies
+-uv run etude ondemand add l40s --provider runpod --gpu "NVIDIA L40S" \
+-    --usable-vram-gb 40 --usable-ram-gb 60 --usable-vcpus 12 \
+-    --max 2 --max-usd-per-hour 1.20
+-uv run etude launch sweep.py --rent l40s --quote
+-```
+-
+-Fixed integer `--slots` is replaced with `(vram_gb, ram_gb, vcpus, exclusive)`
+-resource-vector scheduling. One hardware-class on-demand or owned pool packs
+-mixed-footprint `TrainingJob` and `EvalJob` runs in queue order (first fit),
+-consolidates onto the tightest-fit live machines, splits rental costs by
+-dominant resource weight, refuses oversized requests before renting, and
+-isolates co-tenant CPU threads and eval pool lanes.
++`TrainingJob`, `EvalJob` and `Job` can now share an owned or rented machine.
++Each run reserves its declared VRAM, RAM and vCPUs. When vCPUs are omitted,
++Etude derives them from the requested memory share. Each run's largest
++fractional reservation determines its share of the rental bill. Resizing a
++job preserves its scientific identity.
+ 
+-### Upgrade
+-
+-The server upgrade above also installs the resource scheduling schema.
+-Existing pools and on-demands infer capacity from hardware. Their old slot
+-counts no longer control concurrency. Existing jobs without `resources`
+-reserve the whole machine, and historical attempts retain a billing weight
+-of 1. Update joined workers before scheduling shared jobs. Older workers can
+-read new work packets, but they ignore allocations and keep their old
+-concurrency limits.
++Run `etude server upgrade` and update joined workers before scheduling shared
++jobs. Older workers ignore allocations and keep their old concurrency limits.
++Existing jobs without `resources` reserve the whole machine. Historical
++attempts retain a billing weight of 1.
+ 
+-| Before | Now |
++| Setting | Upgrade |
+ | --- | --- |
+-| `etude ondemand add NAME ... --slots N` | `etude ondemand add NAME ... [--usable-vram-gb G] [--usable-ram-gb G] [--usable-vcpus N]` (optional; auto-inferred when omitted) |
+-| `etude pool add NAME --slots N` | `etude pool add NAME [--usable-vram-gb G] [--usable-ram-gb G] [--usable-vcpus N]` |
+-| `Pool(slots=N)`, `OnDemand(slots=N)` | `Pool(capacity=Capacity(...))`, `OnDemand(capacity=Capacity(...))` (`None` infers from hardware) |
+-| `PUT /api/pools/{name}`, `PUT /api/ondemands/{name}` with `"slots"` | `"capacity": {"vram_gb": ..., "ram_gb": ..., "vcpus": ...}` (`"slots"` returns `422`) |
+-| equal `1/N` cost split across co-tenants | dominant-resource weighted split (`max(vram/cap_vram, ram/cap_ram, vcpus/cap_vcpus)`) |
+-
+-- **Default behavior is exclusive.** Omitting `resources` (or passing
+-  `resources=None`) defaults to `Resources(exclusive=True)` and reserves the
+-  whole machine. Passing dimensions with `exclusive=True` sets minimum machine
+-  floors while keeping the machine exclusive.
+-- **Partial non-exclusive requests.** Omitted `vcpus` derives proportionally
+-  from VRAM (or RAM if VRAM is omitted): `max(1, floor(usable_vcpus * share))`.
+-  Omitted `ram_gb` or `vram_gb` reserves nothing. Changing `resources` never
+-  changes `job_id`, while eval jobs with different `resources` run in separate
+-  groups.
+-- **Automatic usable capacity.** Precedence is explicit `--usable-*` flags
+-  (capped per dimension by raw observed hardware once a machine reports) >
+-  observed `MachineHardware` from heartbeats (5% VRAM, 10% RAM headroom) >
+-  provider offer hardware (5% VRAM, 10% RAM headroom). Unconfigured supplies
+-  whose offer reports no size before boot (such as Colab) allocate the pre-boot
+-  run `exclusive=True` and co-pack later placements once the booted heartbeat
+-  reports hardware.
+-- **Worker thread isolation and Status visibility.** Non-exclusive attempts
+-  receive `OMP_NUM_THREADS` / `OPENBLAS_NUM_THREADS` / `MKL_NUM_THREADS` /
+-  `NUMEXPR_NUM_THREADS` / `VECLIB_MAXIMUM_THREADS` / `BLIS_NUM_THREADS` set to
+-  allocated `vcpus` (overridable by `job.environment`), plus Etude-owned
+-  `ETUDE_ALLOCATED_VCPUS`, `ETUDE_ALLOCATED_RAM_GB` and
+-  `ETUDE_ALLOCATED_VRAM_GB` for reserved dimensions. Allocated vCPUs and RAM
+-  cap eval lane sizes even with an explicit worker count. The `/experiments/NAME`
+-  Status tab displays the selected queued run's `Waiting · ...` reason
+-  alongside committed spend, and `/machines` shows observed hardware for
+-  rentals once they report it.
+-
+-See [Sharing a machine](../docs/launcher.md#sharing-a-machine),
+-[Workers and routing](../docs/evaluation.md#workers-and-routing) and
+-[Several runs on one machine](../docs/dev/providers.md#several-runs-on-one-machine).
++| `pool add` or `ondemand add` with `--slots N` | Remove `--slots`. Etude infers capacity from hardware. Override individual limits with `--usable-vram-gb`, `--usable-ram-gb` and `--usable-vcpus`. |
++| `Pool(slots=N)` or `OnDemand(slots=N)` | Omit `capacity` to infer it or pass `capacity=Capacity(...)`. |
++| `"slots"` in a pool or on-demand HTTP request | Omit the field or send a `"capacity"` object with `vram_gb`, `ram_gb` or `vcpus`. Requests containing `"slots"` return `422`. |
++
++The experiment Status tab shows why a selected run is waiting. The Machines
++page shows a rental's observed hardware after its first heartbeat. For a
++mixed-size quote and per-run thread and eval-worker sizing, see
++[Sharing a machine](../docs/launcher.md#sharing-a-machine) and
++[Workers and routing](../docs/evaluation.md#workers-and-routing).
+ 
+ ## Cloud rentals join Etude Server over HTTPS
+ 
+diff --git a/src/etude/launch/provisioner/providers/vast/api.py b/src/etude/launch/provisioner/providers/vast/api.py
+index babe2ebb..f2ec5451 100644
+--- a/src/etude/launch/provisioner/providers/vast/api.py
++++ b/src/etude/launch/provisioner/providers/vast/api.py
+@@ -20,24 +20,12 @@ from etude.launch.records import GPU, MachineTemplate
+ from etude.spec import Record
+ 
+ 
+-class VastOffer(Record):
+-    id: int = Field(gt=0)
++class _VastHardware(Record):
+     gpu_name: str
+     num_gpus: int
+     gpu_ram: Decimal | None = Field(default=None, ge=0, allow_inf_nan=False)  # MiB per GPU
+-    cpu_arch: str
+     cpu_cores_effective: Decimal = Field(ge=0, allow_inf_nan=False)
+     cpu_ram: Decimal = Field(ge=0, allow_inf_nan=False)  # allocated MB; CLI uses 1000 MB/GB
+-    disk_space: Decimal = Field(ge=0, allow_inf_nan=False)
+-    dph_total: Decimal = Field(gt=0, allow_inf_nan=False)  # includes allocated_storage
+-    storage_total_cost: Decimal = Field(ge=0, allow_inf_nan=False)
+-    inet_up_cost: Decimal = Field(ge=0, allow_inf_nan=False)
+-    inet_down_cost: Decimal = Field(ge=0, allow_inf_nan=False)
+-    rentable: bool
+-    rented: bool
+-    verification: str
+-    geolocation: str
+-    end_date: float | None = Field(default=None, allow_inf_nan=False)
+ 
+     @property
+     def hardware(self) -> GPU:
+@@ -49,6 +37,21 @@ class VastOffer(Record):
+             min_memory_gb=int(self.cpu_ram / 1000),
+         )
+ 
++
++class VastOffer(_VastHardware):
++    id: int = Field(gt=0)
++    cpu_arch: str
++    disk_space: Decimal = Field(ge=0, allow_inf_nan=False)
++    dph_total: Decimal = Field(gt=0, allow_inf_nan=False)  # includes allocated_storage
++    storage_total_cost: Decimal = Field(ge=0, allow_inf_nan=False)
++    inet_up_cost: Decimal = Field(ge=0, allow_inf_nan=False)
++    inet_down_cost: Decimal = Field(ge=0, allow_inf_nan=False)
++    rentable: bool
++    rented: bool
++    verification: str
++    geolocation: str
++    end_date: float | None = Field(default=None, allow_inf_nan=False)
++
+     @property
+     def price(self) -> Decimal:
+         return self.dph_total
+@@ -67,28 +70,14 @@ class InstanceIdentity(Record):
+     label: str | None
+ 
+ 
+-class Instance(InstanceIdentity):
++class Instance(InstanceIdentity, _VastHardware):
+     actual_status: str | None
+     start_date: float = Field(gt=0, allow_inf_nan=False)
+     dph_total: Decimal = Field(ge=0, allow_inf_nan=False)
+-    gpu_name: str
+     num_gpus: int = 1  # previously published receipts represented exactly one GPU
+-    gpu_ram: Decimal | None = Field(default=None, ge=0, allow_inf_nan=False)  # MiB per GPU
+-    cpu_cores_effective: Decimal = Field(ge=0, allow_inf_nan=False)
+-    cpu_ram: Decimal = Field(ge=0, allow_inf_nan=False)
+     ssh_host: str | None = None
+     ssh_port: int | None = Field(default=None, gt=0, le=65535)
+ 
+-    @property
+-    def hardware(self) -> GPU:
+-        return GPU(
+-            id=self.gpu_name,
+-            count=self.num_gpus,
+-            vram_gb=float(self.gpu_ram / 1024) if self.gpu_ram else None,
+-            min_vcpus=int(self.cpu_cores_effective),
+-            min_memory_gb=int(self.cpu_ram / 1000),
+-        )
+-
+     @property
+     def created_at(self) -> datetime:
+         return datetime.fromtimestamp(self.start_date, UTC)
+diff --git a/src/etude/launch/scheduler/costs.py b/src/etude/launch/scheduler/costs.py
+index 1f732ab6..8be132de 100644
+--- a/src/etude/launch/scheduler/costs.py
++++ b/src/etude/launch/scheduler/costs.py
+@@ -161,7 +161,7 @@ def group_shares(
+     *,
+     reservation_hours: int,
+     reservation_window: float | None = None,
+-    weights: Mapping[str, Decimal] | None = None,
++    weights: Mapping[str, Decimal],
+ ) -> dict[str, Decimal]:
+     """Price the overlapping places, prorating any fixed reservation over its window."""
+     places = list(peers)
+@@ -173,7 +173,7 @@ def group_shares(
+                 start=now,
+                 active_until=end,
+                 held_until=end,
+-                weight=Decimal(1) if weights is None else weights[run],
++                weight=weights[run],
+             )
+         )
+     window = reservation_window if reservation_window is not None else max(seconds.values())
+@@ -203,7 +203,7 @@ def shared_limits(
+     *,
+     window: float,
+     reservation_hours: int,
+-    weights: Mapping[str, Decimal] | None = None,
++    weights: Mapping[str, Decimal],
+ ) -> dict[str, int]:
+     """Size dollar-only attempts by what they can afford alongside other places."""
+     timed_end = max(timed.values(), default=0)
+@@ -211,7 +211,7 @@ def shared_limits(
+     # Beyond other places, only the new dollar-only caps can fund more time.
+     bound = max(timed_end, peer_end) + affordable_seconds(price, sum(dollars.values(), Decimal(0)))
+     # The cheapest cap per unit weight expires first.
+-    ratios = {run: cap if weights is None else cap / weights[run] for run, cap in dollars.items()}
++    ratios = {run: cap / weights[run] for run, cap in dollars.items()}
+ 
+     def fit(end: float, rounding: int = 0) -> dict[str, int]:
+         limits: dict[str, int] = {}
+diff --git a/src/etude/launch/scheduler/loop.py b/src/etude/launch/scheduler/loop.py
+index a526a2f2..f96ca2b8 100644
+--- a/src/etude/launch/scheduler/loop.py
++++ b/src/etude/launch/scheduler/loop.py
+@@ -1866,7 +1866,7 @@ class Scheduler:
+             used = self._store.machine_usage(session.machine)
+             if (
+                 isinstance(supply, Pool)
+-                and not used.open_count
++                and not used.occupied
+                 and not any(
+                     a.resources is not None and not a.resources.exclusive and not a.added
+                     for a in self._store.attempts(session=session.id)
+diff --git a/src/etude/launch/scheduler/placement.py b/src/etude/launch/scheduler/placement.py
+index f572f727..8a85bd11 100644
+--- a/src/etude/launch/scheduler/placement.py
++++ b/src/etude/launch/scheduler/placement.py
+@@ -4,6 +4,7 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, S
+ from dataclasses import dataclass
+ from datetime import datetime
+ from decimal import Decimal
++from itertools import chain
+ from math import ceil, inf, isinf
+ 
+ from etude.errors import LauncherError
+@@ -107,6 +108,63 @@ class Placement(Record):
+         return self.model_copy(update={"seconds": seconds, "waiting_usd": extra})
+ 
+ 
++@dataclass(frozen=True)
++class _Candidate:
++    waiting: WaitingRun
++    allocation: ResolvedAllocation
++    timed_limit: tuple[int, Limit] | None
++
++
++def _price_group(
++    group: Mapping[str, _Candidate],
++    price: Decimal,
++    now: datetime,
++    peers: Collection[Place],
++    startup_reserve: float,
++    reservation_hours: int,
++    window: float,
++) -> tuple[PlannedRun, ...] | _Candidate:
++    """Return the funded group or the one candidate to drop before repacking."""
++    limits = {key: c.timed_limit for key, c in group.items() if c.timed_limit is not None}
++    occupied = {key: seconds + startup_reserve for key, (seconds, _) in limits.items()}
++    weights = {key: c.allocation.cost_weight for key, c in group.items()}
++    dollars = {key: c.waiting.budget.usd for key, c in group.items() if key not in limits}
++    if dollars:
++        shared = shared_limits(
++            occupied,
++            dollars,
++            price,
++            now,
++            peers,
++            window=window,
++            reservation_hours=reservation_hours,
++            weights=weights,
++        )
++        if unfunded := [key for key, seconds in shared.items() if seconds == 0]:
++            return group[min(unfunded, key=lambda key: dollars[key] / weights[key])]
++        occupied.update(shared)
++        for key, seconds in shared.items():
++            limits[key] = seconds, "over_budget" if seconds + 1 <= window else "out_of_time"
++
++    shares = group_shares(
++        occupied, price, now, peers, reservation_hours=reservation_hours, weights=weights
++    )
++    worst = max(group, key=lambda key: shares[key] - group[key].waiting.budget.usd)
++    if shares[worst] > group[worst].waiting.budget.usd:
++        return group[worst]
++    return tuple(
++        PlannedRun(
++            run=c.waiting.run,
++            usd=shares[key],
++            seconds=limits[key][0],
++            limit=limits[key][1],
++            resources=c.allocation.resources,
++            cost_weight=c.allocation.cost_weight,
++        )
++        for key, c in group.items()
++    )
++
++
+ def funded_group(
+     candidates: Iterable[WaitingRun],
+     capacity: Capacity,
+@@ -122,13 +180,11 @@ def funded_group(
+     full_rate_for_timed: bool = False,
+ ) -> tuple[PlannedRun, ...] | PlacementWait:
+     """Pack in queue order, reconsidering skipped runs when a reservation is dropped."""
+-    type Candidate = tuple[WaitingRun, ResolvedAllocation, tuple[int, Limit] | None]
+-    eligible: dict[str, Candidate] = {}
+     oversize: PlacementWait | None = None
+     unfunded_run: WaitingRun | None = None
+     work_window = window - startup_reserve
+ 
+-    def qualifying() -> Iterator[Candidate]:
++    def qualifying() -> Iterator[_Candidate]:
+         nonlocal oversize, unfunded_run
+         for candidate in candidates:
+             allocation = resolve_allocation(
+@@ -158,98 +214,33 @@ def funded_group(
+                 if limit is None or limit[0] > work_window:
+                     unfunded_run = unfunded_run or candidate
+                     continue
+-            yield candidate, allocation, limit
++            yield _Candidate(candidate, allocation, limit)
+ 
+     waiting = qualifying()
+-
+-    def choices() -> Iterator[Candidate]:
+-        yield from tuple(eligible.values())
+-        for item in waiting:
+-            eligible[item[0].run.id] = item
+-            yield item
+-
++    eligible: dict[str, _Candidate] = {}
+     while True:
+         usage = used
+-        group: dict[str, WaitingRun] = {}
+-        weights: dict[str, Decimal] = {}
+-        limits: dict[str, tuple[int, Limit]] = {}
+-        available = choices()
+-        # Every share reserves a vCPU when the machine can size them. Once that
+-        # axis fills, defer the rest of the queue and its budget reads.
+-        while not usage.has_exclusive and (capacity.vcpus is None or usage.vcpus < capacity.vcpus):
+-            choice = next(available, None)
+-            if choice is None:
+-                break
+-            candidate, allocation, limit = choice
+-            if not usage.can_fit(allocation.resources, capacity):
+-                continue
+-            key = candidate.run.id
+-            usage = usage.reserve(allocation.resources)
+-            group[key] = candidate
+-            weights[key] = allocation.cost_weight
+-            if limit is not None:
+-                limits[key] = limit
++        group: dict[str, _Candidate] = {}
++        # Replay already sized runs before reading more budgets from the queue.
++        available = chain(tuple(eligible.values()), waiting)
++        while not usage.is_full(capacity) and (item := next(available, None)) is not None:
++            key = item.waiting.run.id
++            eligible[key] = item
++            reserved = usage.try_reserve(item.allocation.resources, capacity)
++            if reserved is not None:
++                group[key] = item
++                usage = reserved
+         if not group:
+-            if used.open_count and (
+-                eligible
+-                or used.has_exclusive
+-                or (capacity.vcpus is not None and used.vcpus >= capacity.vcpus)
+-            ):
+-                held = ", ".join(
+-                    f"{held:g}/{total:g} {unit}"
+-                    for held, total, unit in (
+-                        (used.vram_gb, capacity.vram_gb, "GiB VRAM"),
+-                        (used.ram_gb, capacity.ram_gb, "GiB RAM"),
+-                        (used.vcpus, capacity.vcpus, "vCPUs"),
+-                    )
+-                    if total is not None
+-                )
+-                reserved = (
+-                    "the whole machine is reserved" if used.has_exclusive else f"{held} reserved"
+-                )
++            if used.occupied and (eligible or used.is_full(capacity)):
+                 return PlacementWait(
+-                    message=f"{supply_name} has insufficient free capacity ({reserved})"
++                    message=f"{supply_name} has insufficient free capacity ({used.describe(capacity)})"
+                 )
+             break
+-
+-        occupied = {key: seconds + startup_reserve for key, (seconds, _) in limits.items()}
+-        dollars = {key: c.budget.usd for key, c in group.items() if key not in limits}
+-        if dollars:
+-            shared = shared_limits(
+-                occupied,
+-                dollars,
+-                price,
+-                now,
+-                peers,
+-                window=window,
+-                reservation_hours=reservation_hours,
+-                weights=weights,
+-            )
+-            occupied.update(shared)
+-            for key, seconds in shared.items():
+-                limits[key] = seconds, "over_budget" if seconds + 1 <= window else "out_of_time"
+-        unfunded = [key for key in group if limits[key][0] == 0]
+-        if unfunded:
+-            worst = min(unfunded, key=lambda key: dollars[key] / weights[key])
+-        else:
+-            shares = group_shares(
+-                occupied, price, now, peers, reservation_hours=reservation_hours, weights=weights
+-            )
+-            worst = max(group, key=lambda key: shares[key] - group[key].budget.usd)
+-            if shares[worst] <= group[worst].budget.usd:
+-                return tuple(
+-                    PlannedRun(
+-                        run=candidate.run,
+-                        usd=shares[key],
+-                        seconds=limits[key][0],
+-                        limit=limits[key][1],
+-                        resources=eligible[key][1].resources,
+-                        cost_weight=weights[key],
+-                    )
+-                    for key, candidate in group.items()
+-                )
+-        unfunded_run = unfunded_run or group[worst]
+-        del eligible[worst]
++        priced = _price_group(group, price, now, peers, startup_reserve, reservation_hours, window)
++        if not isinstance(priced, _Candidate):
++            return priced
++        unfunded_run = unfunded_run or priced.waiting
++        del eligible[priced.waiting.run.id]
+     if unfunded_run is not None:
+         return PlacementWait(
+             message=unfunded_run.funding_refusal(price, reservation_hours), blocked=True
+diff --git a/src/etude/launch/scheduler/resources.py b/src/etude/launch/scheduler/resources.py
+index 8b959200..5162471b 100644
+--- a/src/etude/launch/scheduler/resources.py
++++ b/src/etude/launch/scheduler/resources.py
+@@ -80,23 +80,13 @@ class ResolvedAllocation:
+     cost_weight: Decimal
+ 
+ 
+-def _fractions(vram: float, ram: float, vcpus: int, cap: Capacity) -> Iterator[Decimal]:
+-    for used, total in ((vram, cap.vram_gb), (ram, cap.ram_gb), (vcpus, cap.vcpus)):
+-        if used and total:
+-            yield Decimal(str(used)) / Decimal(str(total))
+-
+-
+ def resolve_allocation(
+     request: Resources | None, cap: Capacity, *, supply_name: str = ""
+ ) -> ResolvedAllocation | PlacementWait:
+     """Freeze the reservation and billing weight against the capacity known now."""
+     unknown = False
+     if request is not None:
+-        for needed, usable, unit in (
+-            (request.vram_gb, cap.vram_gb, "GiB VRAM"),
+-            (request.ram_gb, cap.ram_gb, "GiB RAM"),
+-            (request.vcpus, cap.vcpus, "vCPUs"),
+-        ):
++        for needed, usable, unit in _dimensions(request, cap):
+             if not needed:
+                 continue
+             if usable is None:
+@@ -126,7 +116,7 @@ def resolve_allocation(
+     reserved = Resources(
+         vram_gb=request.vram_gb or None, ram_gb=request.ram_gb or None, vcpus=vcpus
+     )
+-    weight = max(_fractions(reserved.vram_gb or 0, reserved.ram_gb or 0, vcpus or 0, cap))
++    weight = _dominant_share(reserved, cap)
+     return ResolvedAllocation(
+         resources=reserved,
+         cost_weight=min(Decimal(1), max(_MIN_WEIGHT, weight.quantize(_MIN_WEIGHT))),
+@@ -139,42 +129,71 @@ class UsageVector:
+     ram_gb: float = 0
+     vcpus: int = 0
+     has_exclusive: bool = False
+-    open_count: int = 0
++
++    @property
++    def occupied(self) -> bool:
++        return self.has_exclusive or bool(self.vram_gb or self.ram_gb or self.vcpus)
+ 
+     @classmethod
+     def from_attempts(cls, attempts: Iterable[Resources | None]) -> "UsageVector":
+         used = cls()
+         for resources in attempts:
+-            used = used.reserve(resources)
++            used = used._add(resources)
+         return used
+ 
+-    def reserve(self, resources: Resources | None) -> "UsageVector":
++    def _add(self, resources: Resources | None) -> "UsageVector":
+         if resources is None:
+-            return replace(self, open_count=self.open_count + 1, has_exclusive=True)
++            return replace(self, has_exclusive=True)
+         return UsageVector(
+             vram_gb=self.vram_gb + (resources.vram_gb or 0),
+             ram_gb=self.ram_gb + (resources.ram_gb or 0),
+             vcpus=self.vcpus + (resources.vcpus or 0),
+             has_exclusive=self.has_exclusive or resources.exclusive,
+-            open_count=self.open_count + 1,
+         )
+ 
+-    def can_fit(self, resources: Resources | None, cap: Capacity) -> bool:
++    def is_full(self, cap: Capacity) -> bool:
++        # Every new share reserves at least one vCPU when the machine can size them.
++        return self.has_exclusive or (cap.vcpus is not None and self.vcpus >= cap.vcpus)
++
++    def try_reserve(self, resources: Resources | None, cap: Capacity) -> "UsageVector | None":
+         if resources is None or resources.exclusive:
+-            return self.open_count == 0
++            return None if self.occupied else self._add(resources)
++        if self.has_exclusive:
++            return None
++        combined = self._add(resources)
++        for used, total, _ in _dimensions(combined, cap):
++            if used and (total is None or total == 0 or used > total + _EPS):
++                return None
++        return combined
++
++    def describe(self, cap: Capacity) -> str:
+         if self.has_exclusive:
+-            return False
+-        combined = self.reserve(resources)
+-        return all(
+-            not used or (total is not None and total > 0 and used <= total + _EPS)
+-            for used, total in (
+-                (combined.vram_gb, cap.vram_gb),
+-                (combined.ram_gb, cap.ram_gb),
+-                (combined.vcpus, cap.vcpus),
+-            )
++            return "the whole machine is reserved"
++        amounts = ", ".join(
++            f"{used:g}/{total:g} {unit}"
++            for used, total, unit in _dimensions(self, cap)
++            if total is not None
+         )
++        return f"{amounts} reserved"
+ 
+     def dominant_utilization(self, cap: Capacity) -> Decimal:
+         if self.has_exclusive:
+             return Decimal(1)
+-        return max(_fractions(self.vram_gb, self.ram_gb, self.vcpus, cap), default=Decimal(0))
++        return _dominant_share(self, cap)
++
++
++def _dimensions(
++    vector: Resources | UsageVector, cap: Capacity
++) -> Iterator[tuple[float, float | None, str]]:
++    yield vector.vram_gb or 0, cap.vram_gb, "GiB VRAM"
++    yield vector.ram_gb or 0, cap.ram_gb, "GiB RAM"
++    yield vector.vcpus or 0, cap.vcpus, "vCPUs"
++
++
++def _dominant_share(vector: Resources | UsageVector, cap: Capacity) -> Decimal:
++    fractions = (
++        Decimal(str(used)) / Decimal(str(total))
++        for used, total, _ in _dimensions(vector, cap)
++        if used and total
++    )
++    return max(fractions, default=Decimal(0))
+diff --git a/src/etude/server/control.py b/src/etude/server/control.py
+index 6de6d8d5..46116e48 100644
+--- a/src/etude/server/control.py
++++ b/src/etude/server/control.py
+@@ -1555,9 +1555,10 @@ class PostgresLauncherStore(LauncherStore):
+                 raise ValueError("an allocation must belong to its placement's machine and session")
+             resources = attempt.resources
+             current = resolve_allocation(requests[attempt.run], capacity, supply_name=supply.name)
++            reserved = used.try_reserve(resources, capacity)
+             if (
+                 isinstance(current, PlacementWait)
+-                or not used.can_fit(resources, capacity)
++                or reserved is None
+                 or (
+                     resources is not None
+                     and not resources.exclusive
+@@ -1569,7 +1570,7 @@ class PostgresLauncherStore(LauncherStore):
+                 raise Stale(
+                     f"machine {machine.name!r} has insufficient capacity or its capacity changed"
+                 )
+-            used = used.reserve(resources)
++            used = reserved
+             try:
+                 self._db.execute(
+                     """INSERT INTO launcher_attempts(id,run,session,machine,number,position,
+diff --git a/tests/launch/test_packing.py b/tests/launch/test_packing.py
+index a8e4529e..0dab93d9 100644
+--- a/tests/launch/test_packing.py
++++ b/tests/launch/test_packing.py
+@@ -449,12 +449,18 @@ def test_waiting_run_funds_only_the_extension(tmp_path: Path, rate: str, window:
+ 
+ 
+ def test_unfunded_place_is_replaced_before_another_offer(tmp_path: Path) -> None:
+-    b = bench(capacity=THREE_CPUS, max_machines=1, usd_per_hour="0.69", startup_seconds=120)
+-    poor = JOB.model_copy(update={"max_usd": Decimal("0.01")})
++    b = bench(capacity=Capacity(vcpus=4), max_machines=1, usd_per_hour="0.69", startup_seconds=120)
++    poor = JOB.model_copy(update={"resources": Resources(vcpus=2), "max_usd": Decimal("0.01")})
++    wide = poor.model_copy(update={"resources": Resources(vcpus=3)})
+     funded = JOB.model_copy(update={"max_usd": Decimal("0.72")})
+-    runs = submit(b.scheduler, [*poor.runs(0), *funded.runs(1, 2, 3)], rent="l4", place=True)
+-    assert b.scheduler.read(runs[0]).phase == "queued"
+-    assert all(b.scheduler.attempts(r)[0].limit_seconds == 3600 for r in runs[1:])
++    # The wide run only fits on the second pass. Dropping it must recover both
++    # the skipped seeds and the seeds whose budgets have yet to be read.
++    requests = [*poor.runs(0), *wide.runs(1), *funded.runs(2, 3, 4, 5)]
++    quote = quote_runs(b.scheduler, requests, rent="l4")
++    assert [machine.resources for machine in quote.machines] == [SHARE] * 4
++    runs = submit(b.scheduler, requests, rent="l4", place=True)
++    assert all(b.scheduler.read(run).phase == "queued" for run in runs[:2])
++    assert all(b.scheduler.attempts(run)[0].limit_seconds == 3600 for run in runs[2:])
+     assert b.service.creates == b.service.offers == 1
+ 
+ 
+diff --git a/tests/launch/test_resources.py b/tests/launch/test_resources.py
+index 87e02a89..93f80b79 100644
+--- a/tests/launch/test_resources.py
++++ b/tests/launch/test_resources.py
+@@ -86,23 +86,25 @@ def test_mixed_allocations_fill_cpu_before_vram_and_ram() -> None:
+     for request in queue:
+         allocation = resolve_allocation(request, CAPACITY)
+         assert isinstance(allocation, ResolvedAllocation)
+-        assert used.can_fit(allocation.resources, CAPACITY)
+-        used = used.reserve(allocation.resources)
++        reserved = used.try_reserve(allocation.resources, CAPACITY)
++        assert reserved is not None
++        used = reserved
+         weights.append(allocation.cost_weight)
+     assert weights == [Decimal("0.25")] * 2 + [Decimal("0.111111")] * 4 + [Decimal("0.041667")] * 4
+-    assert used == UsageVector(vram_gb=88, ram_gb=64, vcpus=24, open_count=10)
++    assert used == UsageVector(vram_gb=88, ram_gb=64, vcpus=24)
+     assert used.dominant_utilization(CAPACITY) == 1
+-    assert not used.can_fit(Resources(vcpus=1), CAPACITY)
+-    assert not used.can_fit(None, CAPACITY)
+-    assert not UsageVector.from_attempts([None]).can_fit(queue[0], CAPACITY)
++    assert used.try_reserve(Resources(vcpus=1), CAPACITY) is None
++    assert used.try_reserve(None, CAPACITY) is None
++    assert UsageVector.from_attempts([None]).try_reserve(queue[0], CAPACITY) is None
+ 
+ 
+ def test_exact_memory_fit_tolerates_float_representation() -> None:
+     cap = Capacity(vram_gb=0.3)
+     part = Resources(vram_gb=0.1)
+     used = UsageVector.from_attempts([part, part])
+-    assert used.can_fit(part, cap)
+-    assert not used.reserve(part).can_fit(part, cap)
++    full = used.try_reserve(part, cap)
++    assert full is not None
++    assert full.try_reserve(part, cap) is None
+ 
+ 
+ def test_dollar_limits_group_by_budget_per_weight() -> None:

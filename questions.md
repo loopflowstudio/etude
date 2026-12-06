@@ -51,3 +51,11 @@ Open, for a person (public API, fixed once released):
 
 - Retired open question 1: `Resources.exclusive` stays a field, as the Task brief and settled decisions say. It becomes fixed public API at release.
 - Pass 5 treats advertised RunPod GPU sizes and the nominal EC2 rating as decimal GB for pre-boot sizing. EC2 labels the response field MiB, so applying the decimal factor is a conservative estimate, not a claim about the API's units. A card that reports its full nominal size in GiB at boot can recover about 7% at first heartbeat. Alternative not taken: larger offer-only headroom in `effective_capacity`.
+
+## Concept review, decision pass 2 (built)
+
+- Advance. The provider VRAM target is met and nothing new reached the review-target bar. Public and stored shapes fixed at release, all as settled: `Resources` with `exclusive`, `Capacity`, `--usable-*`, `launcher_attempts.resources` and `cost_weight`, `Work.resources`.
+
+## Compression pass
+
+- Keep the public records, stored fields and CLI unchanged. Combine the internal fit check and reservation, keep lazy budget reads in queue order, and make the launcher guide the source for the worked sharing example.
