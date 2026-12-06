@@ -117,7 +117,7 @@ test("training cards show one plot with a shared legend, measured key and Python
   assert.deepEqual(legend.children.map(el => el.textContent), [" small", " job-0", " job-1", " job-2", " job-3", "+2 more"]);
   assert.equal(plots.length, 1);
   const {options, instance} = plots[0];
-  assert.equal(options.height, 140);
+  assert.equal(options.height, 160);
   assert.equal(options.series[1].stroke, options.series[2].stroke);
   assert.notEqual(options.series[2].stroke, options.series[3].stroke);
   instance.cursor = {idx: 0, left: 0, top: 0};
