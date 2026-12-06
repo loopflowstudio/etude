@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from itertools import chain
 from math import ceil, inf, isinf
@@ -139,6 +139,7 @@ def _price_group(
     for key, candidate in group.items():
         budget = candidate.waiting.budget
         usd = budget.usd
+        startup = 0.0
         if isinf(budget.seconds):
             seconds = window
         else:
@@ -148,36 +149,19 @@ def _price_group(
             elif not isinf(window):
                 # Price far enough to distinguish a time limit from a budget limit.
                 cap = min(cap, int(work_window) + 1)
-            seconds = cap + startup_reserve
+            seconds = cap
+            startup = startup_reserve
         budgets[key] = PlaceBudget(
-            seconds=seconds, usd=usd, weight=candidate.allocation.cost_weight
+            seconds=seconds, usd=usd, weight=candidate.allocation.cost_weight, startup=startup
         )
 
-    settled = shared_limits(budgets, price, now, peers, reservation_hours=reservation_hours)
-    limits: dict[str, tuple[int, Limit]] = {}
-    occupied: dict[str, float] = {}
-    for key, duration in settled.items():
-        requested = group[key].waiting.budget.seconds
-        if isinf(requested):
-            work = int(duration)
-            limits[key] = work, "over_budget" if work + 1 <= window else "out_of_time"
-            occupied[key] = work
-        else:
-            requested_work = int(requested)
-            work = (
-                requested_work
-                if duration == requested_work + startup_reserve
-                else max(0, int(duration - startup_reserve))
-            )
-            limits[key] = work, "over_budget" if work < requested_work else "out_of_time"
-            occupied[key] = work + startup_reserve
-
-    if unfunded := [key for key, (work, _) in limits.items() if work == 0]:
+    funded = shared_limits(budgets, price, now, peers, reservation_hours=reservation_hours)
+    if unfunded := [key for key, work in funded.items() if work == 0]:
         worst = min(unfunded, key=lambda key: group[key].waiting.budget.usd / budgets[key].weight)
         return _RejectedPlace(worst, "unfunded")
 
     shares = group_shares(
-        occupied,
+        {key: work + budgets[key].startup for key, work in funded.items()},
         price,
         now,
         peers,
@@ -187,20 +171,24 @@ def _price_group(
     worst = max(group, key=lambda key: shares[key] - group[key].waiting.budget.usd)
     if shares[worst] > group[worst].waiting.budget.usd:
         return _RejectedPlace(worst, "unfunded")
-    for key, (work, _) in limits.items():
-        if not isinf(group[key].waiting.budget.seconds) and work > work_window:
+    planned: list[PlannedRun] = []
+    for key, candidate in group.items():
+        work = funded[key]
+        requested = candidate.waiting.budget.seconds
+        if not isinf(requested) and work > work_window:
             return _RejectedPlace(key, "too_long")
-    return tuple(
-        PlannedRun(
-            run=c.waiting.run,
-            usd=shares[key],
-            seconds=limits[key][0],
-            limit=limits[key][1],
-            resources=c.allocation.resources,
-            cost_weight=c.allocation.cost_weight,
+        shortened = work + 1 <= window if isinf(requested) else work < int(requested)
+        planned.append(
+            PlannedRun(
+                run=candidate.waiting.run,
+                usd=shares[key],
+                seconds=work,
+                limit="over_budget" if shortened else "out_of_time",
+                resources=candidate.allocation.resources,
+                cost_weight=candidate.allocation.cost_weight,
+            )
         )
-        for key, c in group.items()
-    )
+    return tuple(planned)
 
 
 def funded_group(
@@ -302,6 +290,7 @@ def rental_wave(
     shorten_timed: bool = False,
 ) -> RentalWave:
     """Place the first wave, funding extensions from those still waiting."""
+    startup_reserve = timedelta(seconds=startup_reserve).total_seconds()
     pending = dict(candidates)
     placed: list[Placement] = []
     wait = None

@@ -856,9 +856,9 @@ tightest-fit first (highest dominant utilization) so emptier rentals drain and
 retire. For runs with `max_hours`, a new rental covers the startup reserve plus
 the longest placed attempt. For dollar-only runs (`max_hours=None`), `max_usd`
 pays for boot too. `shared_limits` sizes both timed and dollar-only runs
-together from each candidate's `PlaceBudget(seconds, usd, weight)` alongside
-co-placed runs and any held places (`peers`), water-filling across time caps
-and dollar caps up to the storage grant window. On live placement
+together from each candidate's `PlaceBudget` alongside co-placed runs and held
+places. It prices each candidate's startup reserve plus whole seconds of work
+against time and dollar caps up to the storage grant window. On live placement
 (`shorten_timed=True`), a timed run whose remaining `max_usd` covers less than
 its remaining `max_hours` (plus startup reserve and any whole-hour reservation
 on a new rental) at the shared rate is shortened to what those dollars buy

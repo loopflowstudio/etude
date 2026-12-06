@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from math import inf
 
 import pytest
 from pydantic import ValidationError
@@ -118,6 +119,35 @@ def test_dollar_limits_group_by_budget_per_weight() -> None:
     assert (
         group_shares(limits, Decimal(3), START, (), reservation_hours=0, weights=weights) == budgets
     )
+
+
+def test_dollar_limits_settle_on_each_runs_work_second() -> None:
+    places = {
+        "timed": PlaceBudget(seconds=10, usd=Decimal("0.75"), weight=Decimal(1), startup=0.5),
+        "dollars": PlaceBudget(seconds=inf, usd=Decimal("1.25"), weight=Decimal(1)),
+    }
+    assert shared_limits(places, Decimal(3600), START, (), reservation_hours=0) == {
+        "timed": 1,
+        "dollars": 2,
+    }
+
+
+def test_rounded_dollar_limit_falls_back_to_the_last_funded_increment() -> None:
+    places = {
+        "timed": PlaceBudget(seconds=10000, usd=Decimal("2.50"), weight=Decimal(1), startup=0.5)
+    }
+    assert shared_limits(places, Decimal(2), START, (), reservation_hours=1) == {"timed": 3599}
+
+
+def test_free_placement_gives_each_run_its_time_cap() -> None:
+    places = {
+        "short": PlaceBudget(seconds=30, usd=Decimal("Infinity"), weight=Decimal(1)),
+        "long": PlaceBudget(seconds=60, usd=Decimal("0.01"), weight=Decimal(2)),
+    }
+    assert shared_limits(places, Decimal(0), START, (), reservation_hours=0) == {
+        "short": 30,
+        "long": 60,
+    }
 
 
 def test_weighted_bills_and_run_spend_keep_one_share_across_a_retry() -> None:
