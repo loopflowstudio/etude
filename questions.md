@@ -10,8 +10,8 @@ All five design choices are locked into `plan.md`:
 
 ## Sync assumptions
 
-- The tournament branch's unpublished telemetry migration follows main's rental
-  join revision. Main's migration chain stays unchanged.
-- `--public` exposes scientific reads and grant-authenticated publication, but
-  keeps main's operator API and browser controls exclusive to private listeners.
-  The existing machine-grant protocol remains authenticated on either listener.
+- The tournament branch's unpublished telemetry migration follows main's
+  `retention_gc` revision. Main's migration chain stays unchanged.
+- `--public` exposes scientific reads only. Publication, machine grants, and
+  control requests stay on the private listener, following the branch's
+  keyless public-store change.
