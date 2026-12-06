@@ -619,12 +619,12 @@ and wrapper records at module level in a `.py` file, and call `run.play` or
 ## Open-invite ladders and external entrants
 
 ```python
+from etude.eval.match import environment
 from etude.eval.records import (
     AdaptivePairing,
     Code,
     Entrant,
     EntrantMetadata,
-    Environment,
     Ladder,
     Panel,
     PinnedArtifact,
@@ -635,6 +635,7 @@ from etude.eval.records import (
 from etude.report import BradleyTerry, Leaderboard, Report
 
 entrant = Entrant(
+    author="manabot",
     name="manabot-v4",
     release="v4",
     runtime=UvRuntime(
@@ -651,30 +652,29 @@ entrant = Entrant(
             bytes=4096,
         ),
     ),
-    limits=ResourceLimits(memory_mb=4096, init_seconds=30.0, step_seconds=0.5),
-    metadata=EntrantMetadata(author="Manabot Team", license="MIT"),
+    compute_class="raw-gpu",
+    metadata=EntrantMetadata(license="MIT"),
 )
 
 ladder = Ladder(
     name="season-1",
-    environment=Environment(name="duel", version="1"),
-    seats=2,
-    panels=(Panel(name="public", visibility="public", configs=({"seed": 0},)),),
-    anchors=(Code(name="baseline"),),
-    entrants=(entrant,),
+    environment=environment("duel"),
+    anchors=(Code(name="heuristic"),),
+    anchor_origin=("heuristic", 200.0),
     qualifying=Qualifying(
-        opponents=(Code(name="baseline"),),
-        matches_per_opponent=4,
-        max_crash_rate=0.0,
+        opponents=(Code(name="heuristic"),),
+        games=4,
+        limits=ResourceLimits(max_memory_mb=4096, max_decision_seconds=0.5),
     ),
-    pairing=AdaptivePairing(games_per_entrant=24, games_per_pair=4),
+    panels=(Panel(name="public", visibility="public", config={"seed": 0}, games_per_pair=24),),
+    pairing=AdaptivePairing(anchor_games=16, target_ci_width=25.0, min_games_per_pair=4),
 )
 
 report = Report(
     evals=(
         Leaderboard(
             tournament="season-1",
-            rating=BradleyTerry(anchor="baseline", anchor_rating=1500.0),
+            rating=BradleyTerry(anchor="heuristic", origin=200.0),
         ),
     )
 )
