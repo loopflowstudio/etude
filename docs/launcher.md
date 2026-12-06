@@ -707,7 +707,7 @@ explicitly lists that whole prefix so experiment-folder sources
 | `launch FILE.py --quote` | Previews placement against cached offers without submitting or renting. |
 | `status`, `runs`, `machines`, `pools`, `ondemands`, `providers`, `storages`, `limits` | Reads one Etude Server snapshot and prints its read time. |
 | `logs --run RUN`, `--machine MACHINE`, `--experiment EXPERIMENT` or `--job JOB` | Reads retained logs in one request, including finished runs. Prints the snapshot time and when each stream was collected. |
-| `availability`, `usage` | Reads retained offers or transfer observations in one request and prints when the evidence was observed. |
+| `availability`, `usage` | Reads retained offers or transfer observations in one request and prints when the evidence was observed. Run usage (`--run`) stays whole until `--transfer-retention-hours` after the run finishes, then prints `no retained transfer observations`; machine (`--machine`) and unfiltered usage cover a rolling retention window. |
 | `wait` | Polls Etude Server until selected runs finish and the machines rented for them read `deleted`. |
 | `logs --run RUN --follow --timeout SECONDS` | Polls Etude Server for new logs and prints them incrementally. |
 | `server run`, `server upgrade`, `server provisioner` | Serves the Postgres-backed Etude Server (zero cloud/bucket keys), applies Alembic migrations, and runs the headless scheduler/provisioner for pools and rentals (`$ETUDE_HOME/postgres` locally, or `ETUDE_SERVER_DATABASE_URL`). |
@@ -741,6 +741,18 @@ One-shot CLI reads (`status`, `availability`, `limits`, `machines`) never call a
 provider. If background polling receives HTTP 429, the provisioner pauses for
 that provider account for one minute, doubling up to 30 minutes until a request
 succeeds.
+
+To keep Postgres bounded, `etude server provisioner` deletes staged source
+archives once no unfinished run references them (finished runs keep their
+digest and bucket upload receipts stay) and deletes `transfers` once a run has
+been finished for `--transfer-retention-hours` (default `720`, 30 days; `0`
+prunes immediately on finish) or a non-run transfer is older than that window.
+`billing_hours` and `rentals` are never pruned. Backlogs drain in bounded
+batches per tick, then sweeps pause for 5 minutes once caught up.
+
+```sh
+uv run --extra server etude server provisioner --transfer-retention-hours 720
+```
 
 ## Fetching a run's files
 
@@ -816,7 +828,8 @@ Postgres holds all launcher and server state. Package installation and database
 migration are separate actions: `etude server run` and
 `etude server provisioner` refuse to start against an unmigrated schema and
 never migrate implicitly. Run `etude server upgrade` explicitly before starting
-a new release; running workers and rental guardians keep working during an
+a new release, and restart `etude server run` before `etude server provisioner`;
+running workers and rental guardians keep working during an
 upgrade. See [Etude Server](dev/server.md) for deployment and migration details.
 
 ## Launching from Python

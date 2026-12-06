@@ -2,6 +2,57 @@
 
 These notes help existing Etude users upgrade their experiments to the next release.
 
+## Provisioner prunes staged source archives and old transfers
+
+```sh
+# 1. Apply the schema migration
+uv run --extra server etude server upgrade
+
+# 2. Restart Web before the provisioner
+uv run --extra server etude server run
+
+# 3. Start the provisioner (default transfer retention is 720 hours / 30 days)
+uv run --extra server etude server provisioner --transfer-retention-hours 2160
+```
+
+**Deletion is on by default.** On its first pass after upgrade,
+`etude server provisioner` begins deleting `transfers` for runs finished more
+than 30 days ago (and non-run transfers older than 30 days) plus staged
+`source_archives` bytes no unfinished run references. Pass
+`--transfer-retention-hours HOURS` before starting the provisioner to keep a
+longer or shorter transfer window (`720` by default; `0` prunes as soon as a
+run finishes, not disabled).
+
+1. Run `uv run --extra server etude server upgrade` first.
+2. Upgrade and restart `etude server run` (Web) **before**
+   `etude server provisioner`. An older Web process stages archives without
+   locking the existing row, so a same-digest relaunch racing a prune can fail
+   at staging with `no staged archive`.
+
+What the provisioner prunes and keeps:
+
+- **Staged archives (`source_archives`)** live in Postgres only while an
+  unfinished run references them. Finished runs keep their
+  `source_archive_sha256` digest (`etude source RUN` uses git and `--resume`
+  re-stages fresh bytes), and `source_uploads` receipts remain so relaunching
+  the same archive to the same storage does not re-upload. Bucket source
+  objects are untouched (managed by bucket lifecycle rules).
+- **Transfer observations (`transfers`)** for a run stay whole while the run is
+  unfinished and for `--transfer-retention-hours` after its latest attempt
+  finishes (the same rule for owned-pool and rented runs). After that window,
+  `etude usage --run RUN` prints `no retained transfer observations`.
+  `etude usage --machine MACHINE` and unfiltered `etude usage` cover a rolling
+  retention window; open sessions on always-on machines no longer pin old
+  transfers.
+- **Never pruned:** `billing_hours`, `rentals`, `runs`, `launcher_runs`,
+  `source_uploads`, `diagnostics` and `log_streams`.
+
+Sweeps run in bounded batches (up to 64 archives and 1,000 transfers per tick)
+while a backlog remains, then back off for 5 minutes once caught up.
+
+See [Etude Server](../docs/dev/server.md#provisioner-and-secrets) and
+[Running on machines](../docs/launcher.md).
+
 ## Cloud rentals join Etude Server over HTTPS
 
 ```sh

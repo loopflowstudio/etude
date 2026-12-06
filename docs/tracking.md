@@ -588,9 +588,13 @@ $ uv run --extra server etude server provisioner
 ```
 
 `etude server provisioner` binds no HTTP listener and polls Postgres
-(`--poll-seconds` sets the interval; `--once` runs a single pass). It places
+(`--poll-seconds` sets the interval; `--transfer-retention-hours` sets how long
+finished runs' and shared `transfers` stay in Postgres, `720` hours / 30 days
+by default; `--once` runs a single pass). It places
 both owned-pool and rented work (pools first, so a free owned machine is used
-before anything is rented). Set `ETUDE_SERVER_URL` to the same worker-reachable
+before anything is rented), prunes staged source archives once no unfinished
+run references them, and prunes aged `transfers` while keeping `billing_hours`
+and `rentals`. Set `ETUDE_SERVER_URL` to the same worker-reachable
 origin in both processes: `etude server provisioner` requires `ETUDE_SERVER_URL`
 to rent cloud machines (refusing before any provider call if unset), and cloud
 rentals connect outbound to that HTTPS origin via
