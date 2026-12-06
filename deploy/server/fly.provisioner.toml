@@ -1,0 +1,12 @@
+app = "etude-server-provisioner"
+primary_region = "sjc"
+
+[env]
+  ETUDE_SERVER_URL = "https://server.etude.gg"
+
+[processes]
+  app = "etude server provisioner"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

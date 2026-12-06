@@ -88,14 +88,14 @@ and machine enrollment.
 ### Hosted Fly deployment
 
 ```sh
-# Local image check (also run on pull requests touching deploy/server/ or lockfiles)
+# Local image check (also run on pull requests that change image inputs)
 docker build -f deploy/server/Dockerfile -t etude-server .
 docker run --rm etude-server etude server --help
 
-# Roll order across the three Fly apps sharing one Postgres database
-fly deploy --config deploy/server/fly.web.toml --dockerfile deploy/server/Dockerfile
-fly deploy --config deploy/server/fly.public.toml --dockerfile deploy/server/Dockerfile
-fly deploy --config deploy/server/fly.provisioner.toml --dockerfile deploy/server/Dockerfile
+# Retry the roll for the current, CI-proven main commit
+gh workflow run deploy-server.yml --ref main
+
+# After the workflow succeeds
 curl --fail https://server.etude.gg/healthz
 curl --fail https://lab.manabot.gg/healthz
 ```
@@ -113,15 +113,27 @@ stays bundled):
 | `etude-server-provisioner` | `deploy/server/fly.provisioner.toml` | Headless `etude server provisioner` (no HTTP listener) | `ETUDE_SERVER_DATABASE_URL`, `ETUDE_SERVER_ENCRYPTION_KEY`, cloud and bucket secrets |
 
 `.github/workflows/deploy-server.yml` rolls the three apps in that order after
-`CI` succeeds on `main` (and supports manual `workflow_dispatch`), checking out
-the CI-proven commit (`github.event.workflow_run.head_sha || github.sha`) under
-a non-cancelling `deploy-server` concurrency group. Fly aborts a deploy when its
-release command or `/healthz` check fails, so a failed migration stops before
-Public or Provisioner updates. GitHub Actions holds only `FLY_API_TOKEN` in the
-`server` environment; database and cloud credentials stay in Fly. Pull requests
-touching `deploy/server/**`, `pyproject.toml`, `uv.lock`, or the workflow file
-run the image build and `etude server --help` check without pushing or using
-secrets.
+`CI` succeeds on a push to `main`. Rolls queue and run one at a time without
+interrupting an active deploy. A queued run skips its rollout if `main` has
+moved, so a late CI result or rerun cannot roll the server back. Manual runs
+also require successful CI at the selected `main` commit. A failed migration or Fly HTTP
+health check stops the roll before subsequent apps update. After all three
+deploys, both public origins must answer `ok` on `/healthz`.
+
+Before the first roll, restrict the GitHub `server` environment to `main` and
+set one [app-scoped Fly deploy token](https://fly.io/docs/security/tokens/#create-deploy-tokens)
+per app. Set `FLY_API_TOKEN_WEB`, `FLY_API_TOKEN_PUBLIC` and
+`FLY_API_TOKEN_PROVISIONER` for the corresponding apps in the table. For example:
+
+```sh
+fly tokens create deploy -a etude-server-web --expiry 2160h |
+  gh secret set FLY_API_TOKEN_WEB --env server
+```
+
+Rotate each token before its expiry. Database and cloud credentials stay in
+Fly, including during migrations. Pull requests that change the image inputs,
+Fly config or workflow run the image build and help check without deploy
+credentials.
 
 ## Roles
 
@@ -581,9 +593,10 @@ $ uv run etude pool add lab ...
 etude: invalid_request: ...; this client (etude-sdk 0.7.0) is older than the server (0.8.0); upgrade etude-sdk
 ```
 
-Etude Server rolls forward on every green `main`, ahead of laptops and joined
-machines. Wire strictness is a property of each decode site rather than the
-model class:
+Etude Server rolls forward from green `main` commits, ahead of laptops and
+joined machines. Clients before 0.7 did not consistently tolerate additive
+reply fields. Keep their reply shapes intact while supporting them. In newer
+clients and servers, wire strictness belongs to each decode site:
 
 - **Tolerant reply reads (`extra="ignore"`):** `ServerClient` in
   `etude.launch.client`, `MachineReply` in `etude.join`, and
@@ -623,7 +636,7 @@ Headerless `0.6.0` joined workers treat an unknown heartbeat status as a retried
 transport error; upgrade and rejoin owned `0.6.0` hosts when raising the floor.
 
 **Release cadence and raising the floor.** Hosted Etude Server deploys from
-every green `main` commit; `etude-sdk` releases on PyPI remain explicit
+green `main` commits; `etude-sdk` releases on PyPI remain explicit
 (`release/README.md`). Cut and publish an `etude-sdk` release when clients need
 a new feature, and always before committing a bump to `MIN_CLIENT_VERSION` in
 `src/etude/server/http.py`.

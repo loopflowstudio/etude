@@ -14,8 +14,8 @@ $ uv sync --upgrade-package etude-sdk
   joined-host, and worker request to Etude Server sends
   `X-Etude-Client-Version: <etude-sdk version>`. Client and joined-host reply
   decoders (`ServerClient`, `MachineReply`, `MachineCredential`) ignore unknown
-  fields in server responses, allowing Etude Server to roll forward ahead of
-  installed `etude-sdk` clients.
+  fields in server responses, so clients on this release can keep using newer
+  servers that add reply fields. Earlier clients may still reject those fields.
 - **Minimum client floor (`426`) and older-client validation hints (`422`).**
   Etude Server rejects clients below `MIN_CLIENT_VERSION` (unset by default)
   with HTTP `426 client_upgrade_required` after authentication and before
@@ -28,7 +28,8 @@ $ uv sync --upgrade-package etude-sdk
   (`fly.web.toml`, `fly.public.toml`, `fly.provisioner.toml`), and
   `.github/workflows/deploy-server.yml` roll Web (with `etude server upgrade`
   as its release command), Public, and Provisioner in order after `CI` succeeds
-  on `main`. See [Etude Server](../docs/dev/server.md#wire-compatibility-and-release-cadence).
+  on `main`. See [Etude Server](../docs/dev/server.md#hosted-fly-deployment)
+  for the app-scoped deploy credentials and rollout checks.
 
 ## Open-invite ladders, external entrants, public server mode, and checkpoint publishing
 

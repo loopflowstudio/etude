@@ -892,12 +892,12 @@ etude: client_upgrade_required: Etude Server requires etude-sdk>=0.8.0; this cli
 $ uv sync --upgrade-package etude-sdk
 ```
 
-Etude Server can run ahead of laptops and joined machines: clients send
-`X-Etude-Client-Version` on every server request and ignore unfamiliar fields in
-server replies, so additive server updates do not require an immediate client
-upgrade. When a server raises its minimum client version floor, older CLI
+Etude Server can run ahead of laptops and joined machines. Clients starting
+with 0.7 send `X-Etude-Client-Version` on every server request and ignore
+unfamiliar reply fields, so additive server updates do not require an immediate
+client upgrade. When a server raises its minimum client version floor, older CLI
 commands fail with `client_upgrade_required` naming the required version,
-`etude machine join` exits cleanly asking you to upgrade `etude-sdk` on that
+`etude machine join` stops and asks you to upgrade `etude-sdk` on that
 host, and running jobs log once and finish without retrying refused evidence
 pushes. When an older client sends a request field a newer server no longer
 accepts, the `422 invalid_request` error also notes the version mismatch and
@@ -916,7 +916,7 @@ selected database at startup and starts Web before the provisioner. For separate
 deployments, run `etude server upgrade` explicitly before starting a new release,
 then restart `etude server run`, any `etude server run --public` frontend, and
 `etude server provisioner` in order. Neither process migrates implicitly.
-Running workers and rental guardians keep working during an upgrade. See
+Running workers and rental guardians continue during compatible server upgrades. See
 [Etude Server](dev/server.md#wire-compatibility-and-release-cadence) for
 wire-compatibility, floor, and deployment details.
 
