@@ -38,3 +38,7 @@ Open, for a person (public API, fixed once released):
 ## Sync with main
 
 - Keep main's `ControlGrant` roles and the branch's capacity request fields. Put the unmerged resource migration after main's issuer-role migration to preserve one Alembic head without editing a merged revision.
+
+## Implementation pass 3
+
+- An explicit eval worker count still overrides ordinary host sizing, but not a shared run's reserved vCPUs or RAM. Keep the existing one-worker floor because sizing estimates cannot prove that a match will not fit. Treat missing or invalid allocation hints as unreserved. Strip author-supplied allocation values even on whole-machine runs or for omitted dimensions.
