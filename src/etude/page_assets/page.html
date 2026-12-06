@@ -514,6 +514,41 @@ function renderReport(hidden, vis) {
         }
       }
       rampLegend(c, ref, found, `· ${met.length} anchor${met.length > 1 ? "s" : ""}: code, or checkpoints with no position`);
+    } else if (panel.kind === "leaderboard") {
+      const board = D.leaderboards?.[String(pi)];
+      const c = card(body, panel.title, caption(panel.tournament, `Bradley-Terry Elo · anchor ${panel.rating.anchor} = ${panel.rating.origin}`), "full");
+      if (!board || !board.standings?.length) { c.appendChild(node("div", "na", "No complete rated matches yet")); continue; }
+      const tbl = node("table", "runs");
+      const hasEff = board.standings.some(r => r.efficiency != null);
+      const thead = node("thead");
+      const hr = node("tr");
+      for (const h of ["#", "Entrant", "Class", "Elo (95% CI)", "vs Anchor", "Games", ...(hasEff ? [panel.efficiency_label || "Efficiency"] : [])]) {
+        hr.appendChild(node("th", "", h));
+      }
+      thead.appendChild(hr); tbl.appendChild(thead);
+      const tbody = node("tbody");
+      let rows = board.standings;
+      if (panel.group_by_author) {
+        const seen = new Set();
+        rows = rows.filter(r => !r.author || !seen.has(r.author) && (seen.add(r.author), true));
+      }
+      rows.forEach((r, idx) => {
+        const tr = node("tr");
+        const eloText = `${Math.round(r.rating)} [${Math.round(r.low)}, ${Math.round(r.high)}]`;
+        const ancText = r.anchor_win_rate == null ? "—" : `${(r.anchor_win_rate * 100).toFixed(1)}%`;
+        const cells = [
+          String(idx + 1),
+          r.name,
+          r.compute_class || "—",
+          eloText,
+          ancText,
+          String(r.games),
+          ...(hasEff ? [r.efficiency == null ? "—" : r.efficiency.toFixed(1)] : []),
+        ];
+        for (const text of cells) tr.appendChild(node("td", "", text));
+        tbody.appendChild(tr);
+      });
+      tbl.appendChild(tbody); c.appendChild(tbl);
     } else card(body, `Unknown panel kind ${JSON.stringify(panel.kind)}`, "not drawn");
   }
   if (hasAnchors) control(ec, "Anchor lines", [["on", "On"], ["off", "Off"]], "lines");

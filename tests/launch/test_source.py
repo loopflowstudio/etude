@@ -1,7 +1,7 @@
-"""Transferred sources keep their original bytes across competing submissions."""
+"""Run source is frozen in Git and delivered as a repeatable archive."""
 
+import gzip
 import subprocess
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -10,26 +10,10 @@ from etude.errors import LauncherError
 from etude.launch.listing import show_runs
 from etude.launch.records import Pool
 from etude.launch.scheduler.loop import Scheduler
-from etude.launch.source import checkout, line, retain, source_archive, stored
+from etude.launch.source import checkout, line, source_archive
 from etude.spec import Job, SourcePosition
 from tests.launch.fake import open_store, submit
 from tests.postgres import fresh_database
-
-
-def test_concurrent_archives_cannot_replace_frozen_source(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
-    bodies = (b"first archive", b"other archive")
-    with ThreadPoolExecutor(max_workers=2) as clients:
-        submissions = [clients.submit(retain, "/absent/repo", "commit", body) for body in bodies]
-        errors = [submission.exception() for submission in submissions]
-    assert sum(error is None for error in errors) == 1
-    assert sum(isinstance(error, LauncherError) for error in errors) == 1
-    winner = bodies[errors.index(None)]
-    retain("/absent/repo", "commit", winner)  # identical submissions are idempotent
-    assert source_archive("/absent/repo", "commit") == winner
-    assert list((tmp_path / "sources").iterdir()) == [stored("/absent/repo", "commit")]
 
 
 def git(repo: Path, *args: str) -> str:
@@ -58,6 +42,25 @@ def repository(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, P
     git(repo, "remote", "add", "origin", str(origin))
     git(repo, "push", "origin", "main", "--tags")
     return repo, origin
+
+
+def test_source_archive_is_a_repeatable_gzip_of_the_frozen_commit(
+    repository: tuple[Path, Path],
+) -> None:
+    repo, _ = repository
+    commit = git(repo, "rev-parse", "HEAD")
+    (repo / "train").write_text("uncommitted\n")
+    original = subprocess.run(
+        ["git", "-C", str(repo), "archive", "--format=tar", commit],
+        check=True,
+        capture_output=True,
+    ).stdout
+
+    archive = source_archive(str(repo), commit)
+
+    assert archive[:10] == b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff"
+    assert gzip.decompress(archive) == original
+    assert source_archive(str(repo), commit) == archive
 
 
 def test_position_snapshot_publication_and_checkout(repository: tuple[Path, Path]) -> None:

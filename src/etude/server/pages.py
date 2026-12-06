@@ -24,7 +24,7 @@ from etude.push import run_path
 from etude.server.machines import render_machines
 from etude.server.markup import age, control_form, table
 from etude.server.projection import RunDetail, RunLink, RunRow
-from etude.server.reports import ReportCard
+from etude.server.reports import ReportCard, strip_refresh_control
 from etude.server.store import Snapshot
 from etude.spec import number
 
@@ -32,7 +32,10 @@ _REFRESH = 5
 REPORT_ROUTE = re.compile(r"/experiments/([^/]+)/report")
 EXPERIMENT_ROUTE = re.compile(r"/experiments/([^/]+)(/status/?|/)?")
 _RUN_TABS = ("overview", "charts", "console", "config", "checkpoints", "files")
+_PUBLIC_RUN_TABS = ("overview", "charts", "checkpoints")
 _DETAIL_TABS = ("console", "curves", "config", "checkpoints")
+_PUBLIC_DETAIL_TABS = ("curves", "checkpoints")
+_PUBLIC_HIDDEN_TABS = frozenset({"console", "config", "files"})
 _WAITING_FOR_METRICS = "<p>Waiting for sealed metrics.</p>"
 _CANCELLED_BEFORE_START = "Cancelled before starting."
 
@@ -40,8 +43,9 @@ _CANCELLED_BEFORE_START = "Cancelled before starting."
 class Pages:
     """Render the routes for a single committed snapshot."""
 
-    def __init__(self, snapshot: Snapshot) -> None:
+    def __init__(self, snapshot: Snapshot, *, public: bool = False) -> None:
         self.snapshot = snapshot
+        self.public = public
         self.open_experiments = snapshot.open_experiments()
 
     def rail(self, section: str) -> str:
@@ -49,12 +53,14 @@ class Pages:
             f'<a href="/experiments/{quote(name)}">{escape(name)}</a>'
             for name in self.open_experiments
         )
-        nav = []
-        for path, label in (
+        items: tuple[tuple[str, str], ...] = (
             ("/", "Experiments"),
             ("/reports", "Reports"),
-            ("/machines", "Machines"),
-        ):
+        )
+        if not self.public:
+            items = (*items, ("/machines", "Machines"))
+        nav = []
+        for path, label in items:
             current = ' aria-current="location"' if path == section else ""
             nav.append(f'<a href="{path}"{current}>{label}</a>')
         return (
@@ -75,21 +81,24 @@ class Pages:
             if chart.has_evidence
             else "No evidence received yet."
         )
-        for error in (chart.error, chart.dispatch_failure):
-            if error:
-                message += f" · {error}"
-        waiting = chart.placement_wait if chart.launcher_state == "queued" else None
-        if waiting is not None:
-            message += f" · Waiting · {waiting}"
-        details = (
-            chart.error,
-            chart.dispatch_failure,
+        details: tuple[object, ...] = (
             chart.parent.uid if chart.parent else None,
             chart.launcher_attempt,
-            chart.launcher_cause,
-            chart.cancel_requested_at is not None,
-            waiting,
         )
+        if not self.public:
+            for error in (chart.error, chart.dispatch_failure):
+                if error:
+                    message += f" · {error}"
+            waiting = chart.placement_wait if chart.launcher_state == "queued" else None
+            if waiting is not None:
+                message += f" · Waiting · {waiting}"
+            details += (
+                chart.error,
+                chart.dispatch_failure,
+                chart.launcher_cause,
+                chart.cancel_requested_at is not None,
+                waiting,
+            )
         token = f"{chart.revision}-{_version(details)}"
         if tab in ("files", "overview", "console", "config"):
             token += f"-{chart.evidence_revision}"
@@ -107,26 +116,28 @@ class Pages:
         heading = (
             _breadcrumbs(chart.experiment, run=chart)
             + f'<header class="head"><h1>{title}</h1></header>'
-            + f"<p>{_run_summary(chart, state)}</p>"
-            + _cancel_control(chart)
+            + f"<p>{_run_summary(chart, state, public=self.public)}</p>"
+            + ("" if self.public else _cancel_control(chart))
         )
         if evaluation:
             heading += f'<p>Evaluation scores are in the <a href="/experiments/{quote(chart.experiment)}#report">experiment report</a>.</p>'
+            if self.public:
+                return _document(address, heading + notice)
             links = '<p><a href="?tab=console">Console</a> · <a href="?tab=files">Files</a></p>'
             section = _attempt_panel(chart, "files" if tab == "files" else "console")
             return _document(address, heading + links + notice + section)
         if tab == "overview":
             heading += _continuation(chart)
-        heading += _run_tabs(tab) + notice
+        heading += _run_tabs(tab, public=self.public) + notice
         if tab in ("overview", "charts"):
             return _chart_page(
                 chart,
                 heading,
-                _overview_facts(chart, state) + _attempt_panel(chart, tab)
+                _overview_facts(chart, state) + _attempt_panel(chart, tab, public=self.public)
                 if tab == "overview"
                 else "",
             )
-        return _document(address, heading + _attempt_panel(chart, tab))
+        return _document(address, heading + _attempt_panel(chart, tab, public=self.public))
 
     def experiments(self, *, observe: bool) -> str:
         rows = self.snapshot.rows(None, observe=observe)
@@ -153,7 +164,9 @@ class Pages:
             placement = [(r.uid, r.display_state(now), r.machine) for r in runs]
             versions.append((name, version, placement))
             cards = opened if name in self.open_experiments else completed
-            cards.append(_card(name, chart, runs, now, version=version, report=report))
+            cards.append(
+                _card(name, chart, runs, now, version=version, report=report, public=self.public)
+            )
         body = (
             _experiment_cards("Open", opened) + _experiment_cards("Completed", completed)
             if rows
@@ -205,11 +218,14 @@ class Pages:
             return None
         now = self.snapshot.now
         selected = run or rows[0].uid
-        (spend,) = self.snapshot.control.experiment_spending(experiment)
-        provisioner = self.snapshot.control.provisioner_status(
-            now, work_waiting=any(row.unfinished for row in rows)
-        )
-        spending = f'<p class="context">{escape(spend.format_committed())}</p>'
+        operations = ""
+        if not self.public:
+            (spend,) = self.snapshot.control.experiment_spending(experiment)
+            provisioner = self.snapshot.control.provisioner_status(
+                now, work_waiting=any(row.unfinished for row in rows)
+            )
+            operations = f'<p class="context">{escape(spend.format_committed())}</p>'
+            operations += _provisioner_warning(provisioner.warning)
         addresses = Counter(row.address for row in rows)
         labels = Counter(
             (row.address, row.first_push_at.replace(microsecond=0), row.machine) for row in rows
@@ -233,12 +249,14 @@ class Pages:
                 label = " · ".join(part for part in (label, published) if part)
                 if labels[row.address, first, row.machine] > 1:
                     label += f" · {row.uid[:8]}"
+            machine_cell = "" if self.public else f"<td>{escape(row.machine or '—')}</td>"
+            actions_cell = "" if self.public else f"<td>{_cancel_control(row) or '—'}</td>"
             body.append(
                 f'<tr><td><a title="{escape(row.address)}" href="{pick}{tab}#run-detail"{current}>{escape(short)}</a>'
                 f'<small>{escape(label)}</small></td><td><span class="pill">{escape(state)}</span></td>'
                 f"<td>{escape(row.position or '—')}<small>{freshness}</small></td>"
-                f"<td>{escape(metric or '—')}</td><td>{escape(row.machine or '—')}</td>"
-                f"<td>{escape(row.owner)}</td><td>{_cancel_control(row) or '—'}</td></tr>"
+                f"<td>{escape(metric or '—')}</td>{machine_cell}"
+                f"<td>{escape(row.owner)}</td>{actions_cell}</tr>"
             )
             if row.uid == selected:
                 found = self.snapshot.detail(selected, tab=tab, observe=observe, mounted=curves)
@@ -253,18 +271,24 @@ class Pages:
                     else:
                         section = _WAITING_FOR_METRICS
                 else:
-                    section = _attempt_panel(found, tab)
-                for error in (found.error, found.dispatch_failure):
-                    if error:
-                        section += f'<p role="status">{escape(error)}</p>'
-                if found.launcher_state == "queued" and found.placement_wait:
-                    section += f'<p role="status">Waiting · {escape(found.placement_wait)}</p>'
-                detail = _run_detail(found, pick, tab, section, _run_summary(found, state))
+                    section = _attempt_panel(found, tab, public=self.public)
+                if not self.public:
+                    for error in (found.error, found.dispatch_failure):
+                        if error:
+                            section += f'<p role="status">{escape(error)}</p>'
+                    if found.launcher_state == "queued" and found.placement_wait:
+                        section += f'<p role="status">Waiting · {escape(found.placement_wait)}</p>'
+                detail = _run_detail(
+                    found,
+                    pick,
+                    tab,
+                    section,
+                    _run_summary(found, state, public=self.public),
+                    public=self.public,
+                )
         if run and not detail:
             detail = "<p>The selected run is unavailable in this experiment.</p>"
-        return _live_status(
-            spending + _provisioner_warning(provisioner.warning) + _experiment_table(body, detail)
-        )
+        return _live_status(operations + _experiment_table(body, detail, public=self.public))
 
     def browse(
         self,
@@ -275,9 +299,12 @@ class Pages:
     ) -> str | None:
         tab = query.get("tab", [""])[0]
         if path.startswith("/runs/"):
+            if self.public and tab in _PUBLIC_HIDDEN_TABS:
+                return None
+            allowed_run_tabs = _PUBLIC_RUN_TABS if self.public else _RUN_TABS
             html = self.run(
                 path.removeprefix("/runs/"),
-                tab=tab if tab in _RUN_TABS else "overview",
+                tab=tab if tab in allowed_run_tabs else "overview",
                 observe=observe,
             )
             if html is None:
@@ -295,6 +322,8 @@ class Pages:
             title, status = "Reports", self.reports()
             section = route
         elif route == "/machines":
+            if self.public:
+                return None
             title = "Machines"
             machines = self.snapshot.machines()
             provisioner = self.snapshot.control.provisioner_status(
@@ -307,12 +336,16 @@ class Pages:
             )
             section = route
         elif match := EXPERIMENT_ROUTE.fullmatch(path):
+            if self.public and tab in _PUBLIC_HIDDEN_TABS:
+                return None
             fragment = observe or match[2] == "/status"
             title = match[1]
+            allowed_detail_tabs = _PUBLIC_DETAIL_TABS if self.public else _DETAIL_TABS
+            default_detail_tab = "curves" if self.public else "console"
             found = self.experiment_status(
                 title,
                 run=query.get("run", [""])[0] or None,
-                tab=tab if tab in _DETAIL_TABS else "console",
+                tab=tab if tab in allowed_detail_tabs else default_detail_tab,
                 curves=query.get("curves", [None])[0] if fragment else None,
                 observe=observe,
             )
@@ -345,6 +378,20 @@ def report_page(
     return _shell(report_html, rail, breadcrumbs) if rail else report_html
 
 
+def cached_report_page(experiment: str, html: str | None, rail: str, observe: bool) -> str:
+    """Serve a pre-built cached report without triggering DuckDB builds."""
+    breadcrumbs = _breadcrumbs(experiment, report=True) if rail and not observe else ""
+    if html is None:
+        notice = _observation("report", "waiting", "Report has not been built yet.")
+        return (
+            notice + rail if observe else _shell(_document(experiment, notice), rail, breadcrumbs)
+        )
+    if observe:
+        return _observation("report", "cached", "Report ready.") + rail
+    cleaned = strip_refresh_control(html)
+    return _shell(cleaned, rail, breadcrumbs) if rail else cleaned
+
+
 def report_error_page(experiment: str, reason: str, rail: str) -> str:
     html = _document(
         "Experiment report",
@@ -366,8 +413,12 @@ def _waiting_for_push() -> str:
     return _observation("run", "waiting", "No evidence received yet.")
 
 
-def _experiment_table(rows: list[str], detail: str) -> str:
-    columns = ("Run", "State", "Clock", "Latest metric", "Machine", "Owner", "Actions")
+def _experiment_table(rows: list[str], detail: str, *, public: bool = False) -> str:
+    columns = (
+        ("Run", "State", "Clock", "Latest metric", "Owner")
+        if public
+        else ("Run", "State", "Clock", "Latest metric", "Machine", "Owner", "Actions")
+    )
     runs = table(columns, rows)
     return f'<div class="experiment-split"><section class="sec"><h2>Runs</h2>{runs}</section>{detail}</div>'
 
@@ -392,12 +443,15 @@ def _curves_section(kind: str | None, generation: str, payload: str | None) -> s
     return f'<div class="run-curves" data-generation="{generation}">{data}</div>'
 
 
-def _run_detail(run: RunDetail, pick: str, tab: str, section: str, summary: str) -> str:
+def _run_detail(
+    run: RunDetail, pick: str, tab: str, section: str, summary: str, *, public: bool = False
+) -> str:
+    choices = _PUBLIC_DETAIL_TABS if public else _DETAIL_TABS
     tabs = "".join(
         f'<a id="detail-{name}" href="{pick}{name}#run-detail"'
         + (' aria-current="page"' if name == tab else "")
         + f">{name.title()}</a>"
-        for name in _DETAIL_TABS
+        for name in choices
     )
     return (
         f'<aside id="run-detail" class="run-detail"><h2>{_run_link(run)}</h2>'
@@ -493,6 +547,7 @@ def _card(
     *,
     version: str,
     report: ReportCard | None,
+    public: bool = False,
 ) -> str:
     counts = Counter[str]()
     dots = []
@@ -500,7 +555,11 @@ def _card(
         state = run.display_state(now)
         counts[state] += 1
         freshness = _freshness(run.received, run.last_progress_at, now)
-        facts = (run.address, state, run.position, run.machine, freshness)
+        facts = (
+            (run.address, state, run.position, freshness)
+            if public
+            else (run.address, state, run.position, run.machine, freshness)
+        )
         label = escape(" · ".join(fact for fact in facts if fact))
         dots.append(
             f'<a class="run-dot" href="{run_path(run.uid)}" aria-label="{label}" title="{label}">'
@@ -513,7 +572,11 @@ def _card(
         built = report.evaluated_at.astimezone(UTC)
         fmt = "%H:%M UTC" if built.date() == now.astimezone(UTC).date() else "%Y-%m-%d %H:%M UTC"
         footer += f' · Evaluations as of <time datetime="{built.isoformat()}">{built:{fmt}}</time>'
-    if any(r.kind == "evaluation" for r in runs) and not (report and report.evaluations_current):
+    if (
+        not public
+        and any(r.kind == "evaluation" for r in runs)
+        and not (report and report.evaluations_current)
+    ):
         footer += f' · <a href="{link}#report">Update report</a>'
     badge = ""
     chart = ""
@@ -586,12 +649,13 @@ def _shell(html: str, rail: str, breadcrumbs: str = "") -> str:
     return html.replace("<body>", opening, 1).replace("</body>", closing, 1)
 
 
-def _run_tabs(tab: str) -> str:
+def _run_tabs(tab: str, *, public: bool = False) -> str:
+    choices = _PUBLIC_RUN_TABS if public else _RUN_TABS
     links = "".join(
         f'<a href="?tab={name}"'
         + (' aria-current="page"' if name == tab else "")
         + f">{name.title()}</a>"
-        for name in _RUN_TABS
+        for name in choices
     )
     return f'<nav class="tabs" aria-label="Run tabs">{links}</nav>'
 
@@ -644,9 +708,11 @@ def _overview_facts(chart: RunDetail, state: str) -> str:
     return "".join(f"<p><b>{label}</b> {escape(value)}</p>" for label, value in facts)
 
 
-def _attempt_panel(chart: RunDetail, tab: str) -> str:
+def _attempt_panel(chart: RunDetail, tab: str, *, public: bool = False) -> str:
     attempt = chart.attempt
     if tab == "files":
+        if public:
+            return ""
         files = "".join(f"<li><code>{escape(key)}</code></li>" for key in chart.files)
         return f'<section class="sec"><h2>Files</h2><p>Evidence received by the server. Checkpoint weights and job outputs remain in canonical storage.</p><ul class="file-keys">{files}</ul></section>'
     marks = chart.checkpoints or "<p>No checkpoint records received.</p>"
@@ -654,7 +720,12 @@ def _attempt_panel(chart: RunDetail, tab: str) -> str:
     if tab == "checkpoints":
         return checkpoints
     if tab == "console":
-        return _attempt_console(chart)
+        return "" if public else _attempt_console(chart)
+    if public:
+        if tab == "config":
+            return ""
+        cancelled = f"<p>{_CANCELLED_BEFORE_START}</p>" if chart.cancelled_before_start else ""
+        return cancelled + checkpoints
     if attempt is None:
         if chart.cancelled_before_start:
             waiting = f"<p>{_CANCELLED_BEFORE_START}</p>"
@@ -714,14 +785,14 @@ def _headline_panel(rows: list[RunRow]) -> tuple[str | None, int | None]:
     )
 
 
-def _run_summary(chart: RunDetail, state: str) -> str:
+def _run_summary(chart: RunDetail, state: str, *, public: bool = False) -> str:
     attempt = chart.launcher_attempt or chart.attempt_number
     # A newer allocation that has not pushed yet must not wear the previous attempt's machine.
-    summary = chart.summary if attempt == chart.attempt_number else None
+    summary = chart.summary if not public and attempt == chart.attempt_number else None
     facts = (
         summary or (f"Attempt {attempt}" if attempt else None),
         chart.launcher_cause.replace("_", " ")
-        if chart.launcher_cause and not chart.unfinished
+        if not public and chart.launcher_cause and not chart.unfinished
         else None,
         chart.position,
         f"Owner {chart.owner}",

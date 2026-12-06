@@ -3,7 +3,7 @@
 from alembic import op
 
 revision = "resource_vector_scheduling"
-down_revision = "retention_gc"
+down_revision = "source_archive_limit"
 
 
 def upgrade() -> None:

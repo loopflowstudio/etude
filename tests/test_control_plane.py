@@ -5,11 +5,12 @@ import json
 from base64 import b64encode, urlsafe_b64encode
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
 from http.client import HTTPConnection
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote as quote_path
@@ -57,6 +58,7 @@ from etude.push import (
 from etude.server.billing import billing_hours
 from etude.server.control import PostgresLauncherStore
 from etude.server.keys import configured_encryption_keyring, create_key, revoke_key, run_issuer
+from etude.server.pages import Pages
 from etude.server.schema import _migrations, head
 from etude.server.secrets import read_secret
 from etude.server.store import Snapshot
@@ -290,6 +292,16 @@ def test_hourly_rental_cost_preserves_each_run_share() -> None:
         "demo/b": Decimal("0.375"),
     }
     assert {hour.hour_start for hour in hours} == {start}
+
+
+def test_postgres_stages_archives_up_to_the_launch_limit() -> None:
+    archive = b"\0" * (40 * 1024 * 1024)
+    digest = sha256(archive).hexdigest()
+    with psycopg.connect(fresh_database(), autocommit=True) as db:
+        store = PostgresLauncherStore(db, owner="fixture", clock=Clock())
+        assert store._stage_source_archive(archive) == digest
+        row = db.execute("SELECT size_bytes FROM source_archives").fetchone()
+        assert row == (len(archive),)
 
 
 def test_prune_source_archives_keeps_finished_identity_and_receipts() -> None:
@@ -745,9 +757,7 @@ def test_control_grant_preserves_v1_wire_format(monkeypatch: pytest.MonkeyPatch)
     )
 
 
-def test_control_grants_bind_each_request_and_enforce_roles(
-    postgres_database: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_control_grants_bind_each_request_and_enforce_roles(postgres_database: str) -> None:
     assert main(["server", "upgrade"]) == 0
     admin, machine, member, revoked = (IssuerKey.generate() for _ in range(4))
     create_key(postgres_database, admin, owner="alice", role="admin")
@@ -848,13 +858,10 @@ def test_control_grants_bind_each_request_and_enforce_roles(
             {"code": "server_grant_refused"},
         )
         token = signer.control_grant("POST", "/api/launch")
+        assert MAX_LAUNCH_REQUEST_BYTES == 64 * 1024 * 1024
         assert _control_http(
             origin, "POST", "/api/launch", token, content_length=MAX_LAUNCH_REQUEST_BYTES + 1
         ) == (413, {"code": "payload_too_large"})
-        # The client rejects an oversized request before attempting a send.
-        monkeypatch.setattr(push, "MAX_LAUNCH_REQUEST_BYTES", 8)
-        with pytest.raises(EtudeError, match="payload_too_large"):
-            control_request(signer, "POST", "/api/launch", body={"source_archive": "AAAA"})
         for key in (revoked, admin):
             if key is admin:
                 revoke_key(postgres_database, admin.kid)
@@ -863,6 +870,39 @@ def test_control_grants_bind_each_request_and_enforce_roles(
                 401,
                 {"code": "server_key_revoked"},
             )
+
+
+@pytest.mark.parametrize(("action", "limit_mib"), [("launch", 2), ("quote", 1)])
+def test_control_client_reports_oversized_json_before_sending(
+    monkeypatch: pytest.MonkeyPatch, action: str, limit_mib: int
+) -> None:
+    monkeypatch.setattr(push, "MAX_LAUNCH_REQUEST_BYTES", 2 * 1024 * 1024)
+    monkeypatch.setattr(push, "_response", lambda *_: pytest.fail("sent an oversized request"))
+    signer = ServerSigner("https://etude.example", IssuerKey.generate())
+    # The field fits exactly. Its JSON encoding puts the request just over the limit.
+    body = {"source": "x" * (limit_mib * 1024 * 1024)}
+
+    with pytest.raises(EtudeError) as error:
+        control_request(signer, "POST", f"/api/{action}", body=body)
+
+    assert (error.value.status, error.value.code) == (413, "payload_too_large")
+    assert error.value.detail == f"{action} request is {limit_mib}.1 MiB (limit {limit_mib} MiB)"
+
+
+@pytest.mark.parametrize("size", [64, 65])
+def test_machine_source_uses_the_launch_limit(monkeypatch: pytest.MonkeyPatch, size: int) -> None:
+    monkeypatch.setattr(push, "MAX_LAUNCH_REQUEST_BYTES", 64)
+    archive = b"x" * size
+    response = SimpleNamespace(status=200, read=BytesIO(archive).read)
+    monkeypatch.setattr(push, "_response", lambda *_: nullcontext(response))
+    signer = ServerSigner("https://etude.example", IssuerKey.generate())
+
+    digest = sha256(archive).hexdigest()
+    if size == 64:
+        assert push.get_machine_source(signer, "mini", digest, seconds=None) == archive
+    else:
+        with pytest.raises(OSError, match="exceeds the launch request limit"):
+            push.get_machine_source(signer, "mini", digest, seconds=None)
 
 
 def test_member_can_only_cancel_or_resume_runs_owned_by_their_key(postgres_database: str) -> None:
@@ -1243,6 +1283,13 @@ def test_control_api_quotes_and_admits_under_the_shared_ceiling(
                 f"Waiting for {expected}" in page
                 for expected in ("retained console.", "an attempt observation.", "sealed metrics.")
             ), path
+        assert run.uid is not None
+        public_pages = Pages(Snapshot(db), public=True)
+        for tab in ("overview", "charts"):
+            public_html = public_pages.run(run.uid, tab=tab)
+            assert public_html is not None and "Cancelled before starting." in public_html
+            assert "Waiting for sealed metrics." not in public_html
+            assert "?tab=console" not in public_html
         assert "no pass has completed" not in _get(origin + "/machines")
         assert secret.encode() not in _dump_postgres(postgres_database)
 

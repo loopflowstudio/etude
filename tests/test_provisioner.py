@@ -67,8 +67,10 @@ from etude.server.keys import (
     create_key,
     revoke_key,
 )
+from etude.server.pages import Pages
 from etude.server.provisioner import rental_services, run_provisioner
 from etude.server.secrets import read_secret
+from etude.server.store import Snapshot
 from etude.spec import Job, Resources, RunRequest
 from etude.transport import HTTPReply
 from tests.launch.fake import L4, Clock, FakeService, open_store
@@ -305,6 +307,13 @@ def test_hosted_machine_limit_wait_clears_when_the_first_run_finishes(
         assert "of $15.00 committed" in queued
         assert "Waiting · at its machine limit; gpu has insufficient free capacity (" in queued
         assert "2/2 vCPUs reserved)" in queued
+        assert second.uid is not None
+        public = Pages(Snapshot(db), public=True).experiment_status(
+            "demo", run=second.uid, tab="curves", curves=None
+        )
+        assert public is not None and ">queued</span>" in public
+        assert "insufficient free capacity" not in public
+        assert "committed" not in public
 
         clock.advance(cloud.seconds - 10)
         run_provisioner(postgres_database, once=True, clock=clock)

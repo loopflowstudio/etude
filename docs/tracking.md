@@ -372,8 +372,10 @@ and inject your own `admin` or `member` key as `ETUDE_SERVER_KEY`.
 
 `etude server run` listens on `127.0.0.1:8765` by default and prints its origin
 beside the database it opened. Use `--host` and `--port` to change the listener.
-It handles up to eight HTTP requests at once (`--request-limit`) and allows ten
-seconds of socket idle time or total evidence body read time (`--request-timeout`).
+It handles up to eight HTTP requests at once (`--request-limit`) and allows 60
+seconds of socket idle time or total body read and control-plane request time
+(`--request-timeout`). Raise `--request-timeout` when submitting large source
+archives over slow uplinks.
 With `ETUDE_SERVER_DATABASE_URL` and `--database-url` omitted,
 `etude server upgrade` creates and migrates a local Postgres database at
 `$ETUDE_HOME/postgres` over a private Unix socket and prints the path.
@@ -673,8 +675,8 @@ environment variables, or the [AWS credential sources](#storage) Etude uses for
 S3 and EC2, and never stores them in Postgres. Replacing a mounted secret file
 takes effect automatically on the next pass without restarting.
 
-The CLI sends bounded source archives to Web in a signed HTTP request. Web
-stages them in Postgres, so neither process needs bucket write keys.
+The CLI sends gzip-compressed source archives to Web in a signed launch request.
+Web stages them in Postgres, so neither process needs bucket write keys.
 See the [control-plane API reference](dev/server.md#control-plane-api).
 
 What appears in the browser:

@@ -30,7 +30,14 @@ from pydantic import ValidationError
 
 from etude.deadline import limit_time, remaining
 from etude.errors import EtudeError, LauncherError, sanitize
-from etude.hardware import Accelerator, Device, available_cpus, detect_accelerator, memory_bytes
+from etude.hardware import (
+    Accelerator,
+    Device,
+    available_cpus,
+    detect_accelerator,
+    memory_bytes,
+    sample_telemetry,
+)
 from etude.home import home
 from etude.identity import machine_name
 from etude.launch.environment import startup_timeout
@@ -58,6 +65,7 @@ from etude.push import (
     MachineJoinRequest,
     ServerOrigin,
     ServerSigner,
+    Telemetry,
     configured_origin,
     get_machine_source,
     post_machine_join,
@@ -210,6 +218,26 @@ def _probe_hardware() -> MachineHardware:
         gpus=gpus,
         platform=platform.system() or None,
         arch=platform.machine() or None,
+    )
+
+
+_TELEMETRY_SECONDS = 30.0
+_TELEMETRY_TIMEOUT_SECONDS = 1.0
+
+
+def _sample_telemetry(*, total_memory_mb: float | None = None) -> Telemetry | None:
+    sample = None
+    with limit_time(_TELEMETRY_TIMEOUT_SECONDS), suppress(OSError, ValueError, SubprocessError):
+        sample = sample_telemetry(timeout=remaining(), total_memory_mb=total_memory_mb)
+    if sample is None or sample.is_empty():
+        return None
+    return Telemetry(
+        cpu_load_1m=sample.cpu_load_1m,
+        memory_used_mb=sample.memory_used_mb,
+        memory_total_mb=sample.memory_total_mb,
+        gpu_util_percent=sample.gpu_util_percent,
+        gpu_memory_used_mb=sample.gpu_memory_used_mb,
+        gpu_memory_total_mb=sample.gpu_memory_total_mb,
     )
 
 
@@ -579,7 +607,9 @@ def join_machine(
         signer, local_name, joined = _join_credentials(
             name, token if token is not None else join_token, ephemeral=ephemeral
         )
-    heartbeat = MachineHeartbeat(labels=labels, hardware=_probe_hardware())
+    hardware = _probe_hardware()
+    total_memory_mb = hardware.memory_gb * 1024.0 if hardware.memory_gb is not None else None
+    heartbeat = MachineHeartbeat(labels=labels, hardware=hardware)
     host = _Host(
         signer,
         local_name,
@@ -634,8 +664,15 @@ def join_machine(
             scope.callback(signal.signal, sig, previous)
         backoff = 1
         printed_link = False
+        cached_telemetry: Telemetry | None = None
+        last_telemetry_at: float | None = None
         while stopped_at is None:
-            if send(heartbeat, report_failure=backoff == 1):
+            now_mono = time.monotonic()
+            if last_telemetry_at is None or now_mono - last_telemetry_at >= _TELEMETRY_SECONDS:
+                cached_telemetry = _sample_telemetry(total_memory_mb=total_memory_mb)
+                last_telemetry_at = now_mono
+            current = heartbeat.model_copy(update={"telemetry": cached_telemetry})
+            if send(current, report_failure=backoff == 1):
                 if not printed_link:
                     print(f"server: {signer.origin}/machines", flush=True)
                     printed_link = True

@@ -51,6 +51,7 @@ from etude.eval.records import (
     Benchmark,
     Composition,
     Environment,
+    Ladder,
     Line,
     Match,
     MatchRecord,
@@ -579,7 +580,7 @@ def _added(
 ) -> TournamentRun:
     if isinstance(tournament, Benchmark) and enter:
         raise EtudeError("benchmark_holds_checkpoints_not_entrants", 422)
-    if isinstance(tournament, RoundRobin) and checkpoints:
+    if isinstance(tournament, (RoundRobin, Ladder)) and checkpoints:
         raise EtudeError("round_robin_holds_entrants_not_checkpoints", 422)
     return TournamentRun(tournament=tournament, checkpoints=checkpoints, entrants=tuple(enter))
 

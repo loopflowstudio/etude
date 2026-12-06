@@ -33,8 +33,9 @@ if TYPE_CHECKING:
         TrainingRunSummary,
         continue_from,
     )
+    from etude.publish import publish_checkpoint
     from etude.reconciler.declarations import push_experiment
-    from etude.records import Record
+    from etude.records import PinnedArtifact, Record
     from etude.report import Report, Score
     from etude.spec import Resources, Until
     from etude.stopping import Stopped
@@ -54,6 +55,7 @@ __all__ = (
     "EvalJob",
     "ExperimentState",
     "Match",
+    "PinnedArtifact",
     "Record",
     "Report",
     "Resources",
@@ -75,6 +77,7 @@ __all__ = (
     "compose",
     "continue_from",
     "environment",
+    "publish_checkpoint",
     "push_experiment",
     "restore",
     "statsdb",
@@ -95,6 +98,7 @@ _EXPORTS = {
     "EvalJob": "etude.jobs",
     "ExperimentState": "etude.jobs",
     "Match": "etude.eval.records",
+    "PinnedArtifact": "etude.records",
     "Record": "etude.records",
     "Report": "etude.report",
     "Resources": "etude.spec",
@@ -116,6 +120,7 @@ _EXPORTS = {
     "compose": "etude.eval.records",
     "continue_from": "etude.jobs",
     "environment": "etude.eval.match",
+    "publish_checkpoint": "etude.publish",
     "push_experiment": "etude.reconciler.declarations",
     "restore": "etude.eval.records",
     "statsdb": "etude.eval.query",

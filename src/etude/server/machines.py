@@ -11,7 +11,7 @@ from psycopg import Connection
 from psycopg.rows import dict_row
 
 from etude.launch.records import Hardware
-from etude.push import MachineHardware, run_path
+from etude.push import MachineHardware, Telemetry, run_path
 from etude.server.markup import age, control_form, table
 from etude.server.projection import ACTIVE_RUN, SILENT, RunLink
 from etude.spec import Record, number
@@ -26,6 +26,7 @@ type _MachineState = Literal[
 
 class _JoinedMachine(Record):
     labels: tuple[str, ...]
+    telemetry: Telemetry | None = None
     seen_at: datetime
     ended_at: datetime | None
     off: bool  # takes no new work; what it holds finishes
@@ -84,7 +85,7 @@ def read_machines(db: Connection, now: datetime) -> list[MachineRow]:
                     WHERE {ACTIVE_RUN} AND e.machine <> ''
                       AND NOT EXISTS (SELECT FROM launcher_runs r WHERE r.run_uid=e.uid)
                 )
-                SELECT coalesce(v.name,a.machine) AS name,m.labels,
+                SELECT coalesce(v.name,a.machine) AS name,m.labels,m.telemetry,
                        NULLIF(m.hardware, '{{}}'::jsonb) AS observed_hardware,
                        CASE WHEN v.deadline IS NULL THEN m.seen_at END AS seen_at,m.ended_at,m.off,
                        coalesce(m.pool,m.ondemand) AS supply,
@@ -145,6 +146,10 @@ def _render_row(row: MachineRow, now: datetime) -> str:
     if row.observed_hardware is not None:
         hardware = _hardware(row.observed_hardware)
     if machine := row.heartbeat:
+        if state != "offline" and machine.telemetry is not None:
+            utilization = _telemetry(machine.telemetry)
+            if utilization:
+                hardware = f"{hardware}<small>{utilization}</small>"
         labels = escape(", ".join(machine.labels)) or "—"
         heartbeat = (
             f'<time datetime="{machine.seen_at.isoformat()}">{age(machine.seen_at, now)}</time>'
@@ -182,6 +187,23 @@ def _render_row(row: MachineRow, now: datetime) -> str:
         f"<td>{labels}</td><td>{heartbeat}</td><td>{runs}</td>"
         f"<td>{supply}</td><td>{actions}</td></tr>"
     )
+
+
+def _telemetry(telemetry: Telemetry) -> str:
+    parts: list[str] = []
+    if telemetry.gpu_util_percent is not None:
+        parts.append(f"GPU {number(telemetry.gpu_util_percent)}%")
+    if telemetry.gpu_memory_used_mb is not None and telemetry.gpu_memory_total_mb is not None:
+        used_gb = telemetry.gpu_memory_used_mb / 1024.0
+        total_gb = telemetry.gpu_memory_total_mb / 1024.0
+        parts.append(f"VRAM {used_gb:.1f}/{total_gb:.1f} GB")
+    if telemetry.memory_used_mb is not None and telemetry.memory_total_mb is not None:
+        used_gb = telemetry.memory_used_mb / 1024.0
+        total_gb = telemetry.memory_total_mb / 1024.0
+        parts.append(f"RAM {used_gb:.1f}/{total_gb:.1f} GB")
+    if telemetry.cpu_load_1m is not None:
+        parts.append(f"load {telemetry.cpu_load_1m:.2f}")
+    return escape(" · ".join(parts))
 
 
 def _hardware(hardware: MachineHardware) -> str:

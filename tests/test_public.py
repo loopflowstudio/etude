@@ -13,12 +13,15 @@ ROOT = Path(__file__).resolve().parents[1]
 # Changing support is a deliberate API decision, separate from adding a definition.
 SURFACE: dict[str, tuple[str, ...]] = {
     "etude": tuple(
-        "Benchmark CheckpointPlayer CheckpointRecord CheckpointRef CheckpointSlot "
-        "Code Composition Emit Environment Estimate EvalJob ExperimentState "
-        "Match Record Report Resources Result RetryRequested RoundRobin Scenario Scenarios "
-        "Score Seat Seating Stopped Tables TrainingJob TrainingRunSummary "
-        "Until checkpoint_player compare compose continue_from environment push_experiment "
+        "Benchmark CheckpointPlayer CheckpointRecord CheckpointRef CheckpointSlot Code "
+        "Composition Emit Environment Estimate EvalJob ExperimentState Match PinnedArtifact "
+        "Record Report Resources Result RetryRequested RoundRobin Scenario Scenarios Score Seat "
+        "Seating Stopped Tables TrainingJob TrainingRunSummary Until checkpoint_player "
+        "compare compose continue_from environment publish_checkpoint push_experiment "
         "restore statsdb track".split()
+    ),
+    "etude.artifacts": tuple(
+        "HfRef parse_hf_uri resolve_hf_url stage_artifact stage_artifacts".split()
     ),
     "etude.reconciler.declarations": ("push_experiment",),
     "etude.jobs": tuple(
@@ -30,7 +33,7 @@ SURFACE: dict[str, tuple[str, ...]] = {
     "etude.train.records": ("Time",),
     "etude.train.read": tuple("read read_all RunData Points buckets Buckets lines".split()),
     "etude.checkpoints": tuple("CheckpointRef CheckpointRecord PolicyKey".split()),
-    "etude.records": tuple("Record ArtifactRef Clock SourceKey".split()),
+    "etude.records": tuple("Record ArtifactRef PinnedArtifact Clock SourceKey".split()),
     "etude.storage": tuple(
         "default_root storage_from_uri Storage DirectoryStorage S3Storage ObjectVersion".split()
     ),
@@ -38,15 +41,28 @@ SURFACE: dict[str, tuple[str, ...]] = {
     "etude.errors": tuple("EtudeError LauncherError RetryRequested".split()),
     "etude.deadline": ("limit_time",),
     "etude.eval.records": tuple(
-        "CheckpointPlayer Code CheckpointSlot checkpoint_player Composition compose restore Benchmark RoundRobin Seating Seat Earlier "
-        "Fraction At Final Aligned Match Environment Scenario Scenarios Player Rollup".split()
+        "CheckpointPlayer Code UvRuntime ContainerRuntime EntrantRuntime "
+        "EntrantMetadata Entrant ResourceLimits Qualifying Panel RoundRobinPairing "
+        "AdaptivePairing PairingPolicy Ladder SubmissionStatus AdmissionReceipt Submission "
+        "CheckpointSlot checkpoint_player Composition compose "
+        "restore Benchmark RoundRobin Seating Seat Earlier Fraction At Final Aligned "
+        "Match Environment Scenario Scenarios Player Rollup".split()
+    ),
+    "etude.eval.sandbox": tuple(
+        "EntrantUsage EntrantFault EntrantChannel "
+        "build_container_command open_entrants serve_channel".split()
+    ),
+    "etude.eval.ladder": tuple(
+        "MatchOutcome RatedPlayer MatchupCell RatingTable DrainResult "
+        "fit_bradley_terry plan_ladder outcomes_from_db check_entrant drain_ladder".split()
     ),
     "etude.eval.match": ("environment",),
     "etude.eval.result": tuple("Tables Row Value Result Emit".split()),
     "etude.eval.tournament": tuple("evaluating scores ScorePoint Scores".split()),
     "etude.eval.query": tuple("statsdb read_blobs estimate compare Estimate Comparison".split()),
     "etude.report": tuple(
-        "Report Include Score Matches Curve Matrix Scorecard Ranking Anchors ML Crosstable "
+        "Report Include Score Matches Curve Matrix Scorecard Ranking Anchors "
+        "BradleyTerry Leaderboard ML Crosstable "
         "Series Counters Flame Pace Elapsed Attempts".split()
     ),
     "etude.spec": tuple(
@@ -61,6 +77,7 @@ SURFACE: dict[str, tuple[str, ...]] = {
     ),
     "etude.launch.provisioner.images": ("resolve_image",),
     "etude.launch.usage": tuple("Usage Transfer".split()),
+    "etude.publish": ("publish_checkpoint",),
 }
 
 

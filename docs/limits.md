@@ -111,11 +111,11 @@ failure recovery requires.
   provisioner to an HTTPS origin reachable from rented machines (unset refuses
   before any provider call; an unreachable origin fails join and deletes the
   rental). A dispatch whose heartbeat reply would exceed 4 MiB is also refused
-  before any provider call. Bounded launch source archives (up to 32 MiB per `POST /api/launch`
-  request) are staged in Postgres: the provisioner uploads them to the target
-  bucket before renting, or serves them to the assigned joined machine over
-  authenticated HTTP, so neither laptops nor `etude server run` need bucket
-  write keys. Staged bytes expire when no unfinished run references them.
+  before any provider call. Postgres stages launch source archives. The provisioner
+  uploads them to the target bucket before renting, or Web serves them to the
+  assigned joined machine over authenticated HTTP. Neither laptops nor
+  `etude server run` need bucket write keys. Staged bytes expire when no
+  unfinished run references them.
   See [Postgres retention](dev/server.md#postgres-retention) for transfer
   limits. When `ETUDE_SERVER_URL` is configured, dispatch fails before
   starting work if the run owner has no active `admin` or `member` key.
@@ -175,9 +175,13 @@ failure recovery requires.
   the later of the recorded session end and the end of the last published
   billing hour. Settlement stops billing polls for that rental, so rows
   published after settlement are omitted.
-- `etude launch` against Etude Server caps requests at 32 MiB (including base64
-  source archives) and rejects submissions exceeding the experiment spending
-  limit atomically before queuing.
+- `etude launch` caps the full JSON request at 64 MiB. Base64 encoding leaves
+  room for less than 48 MiB of gzip-compressed source alongside run metadata.
+  Oversized launches fail before upload, for example with
+  `etude: payload_too_large: launch request is 64.1 MiB (limit 64 MiB)`.
+  Mark unneeded files `export-ignore` in `.gitattributes` to omit them.
+  Submissions exceeding the experiment spending limit are rejected atomically
+  before queuing.
 - `availability` and `--quote` report cached offers refreshed by
   `etude server provisioner`, not a reservation. A provider can call hardware
   `rentable now` and refuse the create seconds later; the refusal records the

@@ -243,7 +243,7 @@ The server retains the submitted bytes and validates the fields it understands.
 | `POST /api/experiments` | Issuer-authorized `ExperimentDeclaration` JSON, up to 32 MiB. The signed body names the experiment. |
 | `POST /api/files` | Bounded binary run files, including `run.json`, outcomes, sealed metrics, checkpoint descriptors and evaluation Parquet tables and indexes. Headers give the run-relative key, SHA256 and modification time. |
 | `POST /api/machines/join` | `MachineJoinRequest` JSON (`name`, `ephemeral: bool = False`) up to 64 KiB, authorized by `Authorization: Bearer etudejoin_…`. Checks scope before burning (`403 join_token_scope_refused` if `ephemeral` disagrees with whether `join_tokens.session` is set). For owned-host join tokens (`session IS NULL`), binds `join_tokens.pool` onto `machines.pool` and rejects rentals (`409 machine_name_in_use`). For rental session tokens (`session IS NOT NULL`), verifies the session is open on `machines.kind='rented'` (`401 join_token_expired` otherwise) without altering `kind`, `ondemand` or `pool`. Returns a fresh `MachineCredential` with `Cache-Control: no-store`. |
-| `PUT /api/machines/{name}` | `MachineHeartbeat` JSON up to 64 KiB with labels, hardware, optional clean-stop marker and `sessions` mapping session IDs to `SessionReport` (including `outbox`, the SHA256 digest last applied). Accepts `kind='joined'` machines for `admin` or pinned `machine` keys, and accepts `kind='rented'` machines only when authenticated by a `role='machine'` key pinned to `name` (`admin` keys get `409 machine_name_in_use`; `member` keys get `403 server_key_role_refused`). Stores reports, stamps `sessions.outbox_sent_at` on first outbox delivery, and returns `MachineReply` (up to 4 MiB) with changed `Outbox` bodies in `sessions` and unchanged open session IDs in `unchanged`. |
+| `PUT /api/machines/{name}` | `MachineHeartbeat` JSON up to 64 KiB with labels, hardware, optional utilization telemetry, an optional clean-stop marker, and `sessions` mapping session IDs to `SessionReport` (including `outbox`, the SHA256 digest last applied). Accepts `kind='joined'` machines for `admin` or pinned `machine` keys, and accepts `kind='rented'` machines only when authenticated by a `role='machine'` key pinned to `name` (`admin` keys get `409 machine_name_in_use`; `member` keys get `403 server_key_role_refused`). Stores reports, stamps `sessions.outbox_sent_at` on first outbox delivery, and returns `MachineReply` (up to 4 MiB) with changed `Outbox` bodies in `sessions` and unchanged open session IDs in `unchanged`. |
 | `GET /api/machines/{name}/sources/{sha256}` | `MachineGrant` (`admin` or pinned `machine` key; `member` gets `403 server_key_role_refused`) with empty body. Streams `source_archives.body` only while `{name}` holds an open attempt referencing `sha256` (`403` otherwise, `404` if absent). |
 
 A one-time join token is `"etudejoin_" + base64url(os.urandom(48))` (384 bits);
@@ -388,11 +388,12 @@ Control-plane requests query Postgres and return JSON. Error responses carry a
 `message` when the server can name the problem without exposing database
 details. Quote and launch requests accept `pool`, `rent`, or both (resolving
 `default_target` when omitted), enforcing `max_hours` for pools and `max_usd`
-plus any spending ceiling for rentals. The request limits are 32 MiB for
+plus any spending ceiling for rentals. The request limits are 64 MiB for
 `/api/launch`, 1 MiB for `/api/quote` and 64 KiB for configuration and machine
 writes. Cancel, off/on and terminate take an empty body. The launch cap covers
-the entire JSON request, including the base64 encoding of the source archive.
-Larger requests return `413 payload_too_large`.
+the entire JSON request, including the base64-encoded source archive. Oversized
+requests return `413 payload_too_large`. For launch and quote, the client
+reports the request size and limit in MiB before uploading.
 
 Every run in an admission names the same experiment as the request. A launch
 with repository-backed jobs supplies one archive and one frozen repository and
@@ -456,7 +457,7 @@ quote = control_request(
 )
 # {"experiment": "exp-demo", "ask_usd": "3.00", "offer_observed_at": "...", ...}
 
-archive = source_archive(repo, commit)  # git tar archive, uploaded by the provisioner
+archive = source_archive(repo, commit)
 admitted = control_request(
     signer,
     "POST",
@@ -480,8 +481,8 @@ admitted = control_request(
 | `PUT /api/default` | `ControlGrant` (`admin`, ask) | Set `default_pool` and/or `default_rent` (`Target`). |
 | `PUT /api/limits/{experiment}` | `ControlGrant` (`admin`, ask) | Store or update the shared spending ceiling (`max_usd`) for `experiment`. |
 | `DELETE /api/limits/{experiment}` | `ControlGrant` (`admin`, ask) | Remove the spending ceiling (`404 limit_not_found`). |
-| `POST /api/quote` | `ControlGrant` (`admin`/`member`, read) | Dry-run placement on `pool`, `rent`, or both using cached offers (`offer_observed_at`) and current pool availability. A missing offer returns `409 ondemand_offer_unavailable`; insufficient room or funding returns `409 quote_unavailable`. |
-| `POST /api/launch` | `ControlGrant` (`admin`/`member`, ask) | Queue structured runs on `pool`, `rent`, or both (with optional `declaration`, per-run `resume=True`, and base64 `source_archive` staged in `source_archives`). Requests over 32 MiB return `413 payload_too_large`. Admission checks any ceiling under a per-experiment lock and returns `409 experiment_limit_exceeded` if exceeded. A `member` passing `resume=True` for another owner's run returns `403 run_owner_mismatch`. |
+| `POST /api/quote` | `ControlGrant` (`admin`/`member`, read) | Dry-run placement on `pool`, `rent`, or both using cached offers (`offer_observed_at`) and current pool availability. A missing offer returns `409 ondemand_offer_unavailable`; insufficient capacity or funding returns `409 quote_unavailable`. |
+| `POST /api/launch` | `ControlGrant` (`admin`/`member`, ask) | Queue structured runs on `pool`, `rent`, or both (with optional `declaration`, per-run `resume=True`, and base64 `source_archive` staged in `source_archives`). Requests over 64 MiB return `413 payload_too_large`. Admission checks any ceiling under a per-experiment lock and returns `409 experiment_limit_exceeded` if exceeded. A `member` passing `resume=True` for another owner's run returns `403 run_owner_mismatch`. |
 | `POST /api/observation` | `ControlGrant` (`admin`/`member`, read) | Return run standings for an experiment, with retained console updates after the supplied stream positions. |
 | `POST /api/ondemands/{name}/rent` | `ControlGrant` (`admin`, ask) | Store a `rental_requests` row (`hours`, optional `max_usd`) and return its `RentalRequest`; `404 ondemand_not_found`. The provisioner takes each request once and settles it with the kept machine or a refusal; `GET /api/status` lists waiting requests and those refused in the last day. A request taken by a provisioner that then stopped is refused, never retried. |
 | `GET /api/status` | `ControlGrant` (`admin`/`member`, read) | Return `default_target`, `pools` (with member machines & `off`), `machines` (joined + active rentals), `storages`, `providers`, `ondemands` (with cached `offer`, `offer_observed_at` and nullable `wait`), `spending`, `runs`, `rentals`, `observed_at`, the last completed pass, and up to 20 sanitized diagnostics ordered by `last_seen_at`. |
@@ -602,9 +603,9 @@ stdlib deadline guardians. It uses supply placement `locks` and versioned
   without recording provider deletion. A final heartbeat closes dispatch,
   and `confirm_ended` or `record_refusal` revokes the key and burns any unused
   tokens in the same transaction.
-- **Source archive staging** stages bounded source archives in Postgres
-  (`source_archives`) while unfinished runs reference them. For rentals and
-  storage-backed pools, the provisioner uploads the archive to the target
+- **Source archive staging** keeps archives in Postgres (`source_archives`)
+  while unfinished runs reference them. For rentals
+  and storage-backed pools, the provisioner uploads the archive to the target
   bucket before starting; runs sharing it reuse the same upload receipt. For
   storage-less joined pools, the host downloads the archive directly from Web
   via `GET /api/machines/{name}/sources/{sha256}` and caches it by SHA256.
@@ -669,7 +670,7 @@ Hosted reports stage Parquet from Postgres for sandboxed DuckDB reads.
 | `run_charts` | Projected training series |
 | `experiments` | Latest issuer-authorized report and wanted tournaments per experiment, with capture time and owner |
 | `reports` | Cached HTML, evaluation card chart and input revisions |
-| `machines` | Each joined or rented machine's `kind` (`joined`, `rented`), `off`, optional `pool` or `ondemand`, labels, hardware, join, heartbeat and end times |
+| `machines` | Each joined or rented machine's `kind` (`joined`, `rented`), `off`, optional `pool` or `ondemand`, labels, hardware, optional telemetry, join, heartbeat and end times |
 | `storages` | S3 and R2 bucket locations (provider, bucket, prefix, region; never credentials) |
 | `providers` | Cloud provider accounts (`kind`, `storage`, optional `registry` or `usd_per_unit`; never credentials) |
 | `pools` | Owned-machine pool definitions (nullable `capacity` jsonb, `off`, optional `storage`, timing allowances; legacy `slots` column defaults to `1` during expand-before-contract) |
@@ -751,9 +752,9 @@ report visit rebuilds them from retained evidence.
 The Machines page joins recent heartbeats, `rentals` and `sessions` to active
 runs in `machines.py`, displaying observed `MachineHardware` for booted rentals
 when `machines.hardware != '{}'` (falling back to offer hardware pre-boot).
-`pages.py` renders `Waiting · <placement_wait>` on both `/runs/UID` and the
-`/experiments/NAME` Status tab (alongside committed spend) when the selected
-run is queued and has an active wait reason. Join and the evaluation pool
+On private servers, `pages.py` renders `Waiting · <placement_wait>` on
+`/runs/UID` and the `/experiments/NAME` Status tab (alongside committed spend)
+when the selected run is queued and has an active wait reason. Join and the evaluation pool
 share the standard-library probes in `etude.hardware`. Join and local
 publishers resolve the same machine name in `etude.identity`. Machine pages
 read the snapshot clock, open
@@ -766,8 +767,10 @@ experiments. An active run makes a host busy regardless of its last heartbeat.
 
 Each connection takes one request slot through response or disconnect. The
 server returns `503` when all slots are occupied (`--request-limit`, default
-8). `--request-timeout` defaults to 10 seconds for socket idle I/O and caps
-the entire evidence body read, which returns `408` on expiry. Browser pages
+8). `--request-timeout` defaults to 60 seconds for socket idle I/O and caps
+each evidence body read and control-plane request, returning `408` on expiry.
+Raise it for slow uplinks. A 64 MiB upload in 60 seconds needs roughly
+9 Mbit/s. Browser pages
 use the deployment's authentication proxy or private network. Responses carry
 `nosniff` and `SAMEORIGIN`, with HSTS for HTTPS. Control pages use the
 `same-origin` referrer policy so native form submissions carry an origin.
@@ -788,6 +791,36 @@ directly:
 | `/runs/UID?observe=1` | Push/progress ages and the version of the run shown in the tab |
 | `/reports/status` | The reports index rows |
 | `/machines/status` or `/machines?observe=1` | The Machines table and experiment rail |
+
+## Public read-only mode
+
+Start a dedicated read-only frontend with `etude server run --public` (or
+`ETUDE_SERVER_PUBLIC=1`) pointing at the shared Postgres database to serve
+public experiments, cached reports, and leaderboards behind a CDN with zero
+secrets on the public host (`--public` opens Postgres read-only without
+`ETUDE_SERVER_ENCRYPTION_KEY`, issuer keys, provider keys, or background
+writer threads, so it can connect with a read-only Postgres role):
+
+- `/machines` and `/machines/status` return `404`, and the navigation rail omits
+  Machines. Machine hostnames and outbound telemetry are never rendered in public
+  HTML or JSON.
+- Raw console, config, and files tabs (`?tab=console`, `?tab=config`, `?tab=files`)
+  return `404`, and run overviews omit retained console tails and raw configs.
+- Browser requests to rebuild reports, cancel runs, or change machine state
+  return `403 server_public_read_only`.
+- All write, join, machine source, and operator API routes (`/api/files`,
+  `/api/attempts`, `/api/experiments`, `/api/machines/*`, `/api/launch`, etc.)
+  return `404` on the public listener. Keep workers and CLI commands pointed at
+  the private control-plane listener.
+- `GET /experiments/<name>/report` reads only pre-built HTML cached in Postgres
+  (`reports`), strips the refresh control, and never triggers a synchronous DuckDB
+  build.
+- Successful public `GET` views send `Cache-Control: public, max-age=30, stale-while-revalidate=300`
+  (while `/healthz`, error responses, and uncached waiting pages stay `no-store`).
+- `GET /api/public/v1/experiments` and `GET /api/public/v1/experiments/<name>/leaderboard`
+  serve CORS-enabled JSON (`Access-Control-Allow-Origin: *`) directly from committed
+  Postgres snapshots **only** when `--public` is enabled (private servers return
+  `404` with no CORS header).
 
 ## Deferred
 

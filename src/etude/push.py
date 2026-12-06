@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from hashlib import sha256
 from http.client import HTTPConnection, HTTPException, HTTPResponse, HTTPSConnection
+from math import ceil
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Annotated, ClassVar, Literal, Self, TextIO
@@ -42,7 +43,7 @@ MAX_FILE_BYTES = 32 * 1024 * 1024
 MAX_MACHINE_REQUEST_BYTES = 64 * 1024
 # A heartbeat reply carries the open session's outbox: its work and attempt grants.
 MAX_MACHINE_REPLY_BYTES = 4 * 1024 * 1024
-MAX_LAUNCH_REQUEST_BYTES = 32 * 1024 * 1024
+MAX_LAUNCH_REQUEST_BYTES = 64 * 1024 * 1024
 MAX_QUOTE_REQUEST_BYTES = 1024 * 1024
 MACHINE_JOIN_ROUTE = "/api/machines/join"
 _WRITER_RECORD = re.compile(r"metrics/[0-9a-f]{12}\.json")
@@ -312,6 +313,17 @@ class MachineHardware(Record):
     arch: MachineText | None = None
 
 
+class Telemetry(Record):
+    """Point-in-time host utilization sent on outbound machine heartbeats and attempt updates."""
+
+    cpu_load_1m: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    memory_used_mb: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    memory_total_mb: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    gpu_util_percent: float | None = Field(default=None, ge=0, le=100, allow_inf_nan=False)
+    gpu_memory_used_mb: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    gpu_memory_total_mb: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+
 class ExperimentCapture(Record):
     """Serialized declaration with the fields the issuer uses to order and sign it."""
 
@@ -427,6 +439,7 @@ class AttemptStatus(Record):
     tally: Tally | None
     context: AttemptContext
     console: ConsoleObservation | None
+    telemetry: Telemetry | None = None
 
 
 class AttemptExit(AttemptStatus):
@@ -583,12 +596,15 @@ def get_machine_source(
 
     def exchange() -> bytes:
         with _response("GET", signer.origin, token, route, b"", {}) as response:
-            body = response.read(MAX_FILE_BYTES + 1)
             if response.status != 200:
-                code = body[:128].decode("ascii", errors="replace")
+                code = response.read(128).decode("ascii", errors="replace")
                 raise OSError(
                     f"Etude Server refused source {digest} (HTTP {response.status}, {code})"
                 )
+            # Source bytes were admitted inside a launch, not as pushed evidence.
+            body = response.read(MAX_LAUNCH_REQUEST_BYTES + 1)
+        if len(body) > MAX_LAUNCH_REQUEST_BYTES:
+            raise OSError(f"source archive {digest} exceeds the launch request limit")
         if sha256(body).hexdigest() != digest:
             raise OSError(f"source archive {digest} arrived with another digest")
         return body
@@ -667,7 +683,14 @@ def control_request(
         "/api/quote": MAX_QUOTE_REQUEST_BYTES,
     }.get(path)
     if limit is not None and len(data) > limit:
-        raise EtudeError("payload_too_large", 413)
+        mib = 1024 * 1024
+        actual_mib = ceil(len(data) * 10 / mib) / 10
+        action = path.removeprefix("/api/")
+        raise EtudeError(
+            "payload_too_large",
+            413,
+            detail=f"{action} request is {actual_mib:.1f} MiB (limit {limit // mib} MiB)",
+        )
     token = signer.control_grant(method, path, data)
 
     def exchange() -> dict[str, object]:
