@@ -476,3 +476,38 @@ def test_private_mode_retains_machines_console_and_hides_public_api(postgres: st
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
+
+
+def test_public_read_only_store_starts_without_encryption_key(
+    postgres: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Seed data with the private store first, then drop ETUDE_SERVER_ENCRYPTION_KEY completely.
+    with ServerStore.open(postgres) as writer:
+        experiment, _ = _seed_run_and_machine(writer, "http://127.0.0.1:8765", postgres)
+
+    monkeypatch.delenv("ETUDE_SERVER_ENCRYPTION_KEY", raising=False)
+    with ServerStore.open(postgres, read_only=True) as store:
+        assert store.read_only
+        assert store._projector is None
+        assert store._reporter is None
+        server = EtudeServer(
+            ("127.0.0.1", 0),
+            store,
+            None,
+            request_timeout=5.0,
+            request_limit=8,
+            public=True,
+        )
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            origin = server.listen_origin
+            status, headers, exp_json = _fetch(f"{origin}/api/public/v1/experiments")
+            assert status == 200
+            assert "public, max-age=30" in headers["cache-control"]
+            parsed = PublicExperimentsResponse.model_validate_json(exp_json)
+            assert [item.experiment for item in parsed.experiments] == [experiment]
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)

@@ -67,6 +67,7 @@ from etude.server.control import (
 from etude.server.journal import open_outbox
 from etude.server.keys import (
     EncryptionKeyring,
+    IssuerKeys,
     configured_encryption_keyring,
     read_issuers,
     redeem_join_token,
@@ -471,23 +472,28 @@ def _check_declaration(prior: RunRecord, record: RunRecord) -> None:
 class ServerStore:
     @classmethod
     @contextmanager
-    def open(cls, url: str | None) -> Iterator[Self]:
+    def open(cls, url: str | None, *, read_only: bool = False) -> Iterator[Self]:
         """Close the pool and its workers before releasing the local postmaster."""
-        keyring = configured_encryption_keyring(url)
+        keyring = None if read_only else configured_encryption_keyring(url)
         with server_database(url) as database, closing(cls(database, keyring)) as store:
             yield store
 
-    def __init__(self, database: ServerDatabase, keyring: EncryptionKeyring) -> None:
+    def __init__(self, database: ServerDatabase, keyring: EncryptionKeyring | None) -> None:
         self.database = database
+        self.read_only = keyring is None
         self._keyring = keyring
         self.pool: ConnectionPool[Connection] = ConnectionPool(
             connection_string(database.url), min_size=0, max_size=8, open=True
         )
-        self._projector = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="etude-server-panels"
+        self._projector: ThreadPoolExecutor | None = (
+            None
+            if keyring is None
+            else ThreadPoolExecutor(max_workers=1, thread_name_prefix="etude-server-panels")
         )
-        self._reporter = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="etude-server-reports"
+        self._reporter: ThreadPoolExecutor | None = (
+            None
+            if keyring is None
+            else ThreadPoolExecutor(max_workers=1, thread_name_prefix="etude-server-reports")
         )
         self._projection_lock = Lock()
         self._pending_projections: set[tuple[_ProjectionScope, str]] = set()
@@ -497,10 +503,15 @@ class ServerStore:
         try:
             with self.pool.connection() as db:
                 check(db)
-                self._keys = read_issuers(db, self._keyring)
+                self._keys = (
+                    IssuerKeys({}, frozenset())
+                    if self._keyring is None
+                    else read_issuers(db, self._keyring)
+                )
                 self._keys_read_at = time.monotonic()
             self._reports = ReportBuilds()
-            self._projector.submit(self._reconcile_projections)
+            if self._projector is not None:
+                self._projector.submit(self._reconcile_projections)
         except BaseException:
             self.close()
             raise
@@ -509,8 +520,10 @@ class ServerStore:
         with self._projection_lock:
             self._closed = True
             self._pending_projections.clear()
-        self._projector.shutdown(cancel_futures=True)
-        self._reporter.shutdown(cancel_futures=True)
+        if self._projector is not None:
+            self._projector.shutdown(cancel_futures=True)
+        if self._reporter is not None:
+            self._reporter.shutdown(cancel_futures=True)
         self.pool.close()
 
     def issuer_key(self, kid: str) -> IssuerKey | None:
@@ -519,6 +532,8 @@ class ServerStore:
         Unknown key ids cannot make unauthenticated traffic hold pool connections;
         a failed refresh makes cache misses unavailable for that interval.
         """
+        if self._keyring is None:
+            return None
         with self._reading_keys:
             if (
                 kid not in self._keys.active
@@ -590,6 +605,8 @@ class ServerStore:
             remaining()
 
     def exchange_join_token(self, token: str, request: MachineJoinRequest) -> MachineCredential:
+        if self._keyring is None:
+            raise EtudeError("server_public_read_only", 403)
         with self.pool.connection() as db:
             issuer = redeem_join_token(db, self._keyring, token, request)
         # Publish only after commit, and serialize with refreshes of the issuer cache.
@@ -670,6 +687,8 @@ class ServerStore:
             elif sealed is None:
                 reply = MachineReply(unchanged=(session,))
             else:
+                if self._keyring is None:
+                    raise EtudeError("server_public_read_only", 403)
                 reply = MachineReply(
                     sessions=(open_outbox(self._keyring, session, grant.name, sealed),),
                     digest=digest,
@@ -877,10 +896,10 @@ class ServerStore:
     def _queue_projection(self, name: str, *, scope: _ProjectionScope = "run") -> None:
         with self._projection_lock:
             task = (scope, name)
-            if self._closed or task in self._pending_projections:
+            worker = self._reporter if scope == "report" else self._projector
+            if self._closed or worker is None or task in self._pending_projections:
                 return
             self._pending_projections.add(task)
-            worker = self._reporter if scope == "report" else self._projector
             worker.submit(self._project_pending, scope, name)
 
     def _project_pending(self, scope: _ProjectionScope, name: str) -> None:

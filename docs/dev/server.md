@@ -722,7 +722,9 @@ directly:
 Start a dedicated read-only frontend with `etude server run --public` (or
 `ETUDE_SERVER_PUBLIC=1`) pointing at the shared Postgres database to serve
 public experiments, cached reports, and leaderboards behind a CDN with zero
-provider keys on the public host:
+secrets on the public host (`--public` opens Postgres read-only without
+`ETUDE_SERVER_ENCRYPTION_KEY`, issuer keys, provider keys, or background
+writer threads, so it can connect with a read-only Postgres role):
 
 - `/machines` and `/machines/status` return `404`, and the navigation rail omits
   Machines. Machine hostnames and outbound telemetry are never rendered in public

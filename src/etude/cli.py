@@ -428,7 +428,7 @@ def server_run(
         raise ValueError("install etude-sdk[server] to run the Etude Server") from error
 
     with (
-        ServerStore.open(database_url) as store,
+        ServerStore.open(database_url, read_only=public_mode) as store,
         EtudeServer(
             (host, port),
             store,
