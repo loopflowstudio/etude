@@ -302,6 +302,26 @@ Returning-user checks explicitly read released config panels and multi-game
 records with their original keys and seeds. They do not teach those formats for
 new declarations. Use a disposable retained-data copy, never operational state.
 
+## Etude: `etude server up`
+
+Clone the committed checkout into a short `/tmp` folder, `uv sync --extra server`
+there, and give each scenario its own `ETUDE_HOME`. Signals matter, so run `up`
+in a real terminal: `tmux -L qa` (a private socket), `send-keys C-c`, and
+`kill-session` for a closed window. Group `SIGTERM` through `uv run` is its own
+case, since uv forwards it a second time. After each stop, require no process
+mentioning the lab (children and `postgres -D LAB/…`), an empty
+`HOME/postgres/.handle_pids.json` and a free port. `kill -9` of `up` leaves its
+children running: kill those you started. The printed key export reads
+`server/admin.key`; require that no capture contains an `etudekey_` value.
+
+With `--join`, a plain `train(config)` file launches nothing: append the
+getting-started `training_jobs()`, commit, then `etude launch`, `etude wait
+--experiment prototype`, and launch again with `--source HOME/machine/track` for
+the evals. Use a fixed `--port` to restart with the same membership. Screenshot
+run and report pages with headless Chrome (`--headless=new --screenshot=PNG
+--virtual-time-budget=8000` and a throwaway `--user-data-dir`); stop the process
+once the file exists.
+
 ## Etude: a joined pool on this Mac
 
 Every remote command talks to Etude Server; there is no local launcher database,
@@ -313,7 +333,7 @@ hosted control plane section) so neither inherits lab variables:
 ```sh
 (umask 077; ETUDE_HOME=LAB/srv/home etude server encryption-key generate > srv/enc)
 ETUDE_HOME=LAB/srv/home ETUDE_SERVER_ENCRYPTION_KEY="$(cat srv/enc)" etude server upgrade
-(umask 077; ... etude server key create --owner qa > srv/issuer)
+(umask 077; ... etude server key create --owner qa --role admin > srv/issuer)
 srv/web.sh &   # etude server run --port 8791
 srv/prov.sh &  # etude server provisioner --poll-seconds 3, plus ETUDE_SERVER_URL
 etude pool add mini --slots 1
@@ -358,7 +378,7 @@ every other server command attaches to it; `server run` prints the path beside i
 origin, and SIGTERM to `server run` leaves no postmaster. Generate the key first:
 `(umask 077; etude server encryption-key generate > enc)`, export it as
 `ETUDE_SERVER_ENCRYPTION_KEY`, then `etude server upgrade` and
-`(umask 077; etude server key create --owner qa > issuer)`. For a database `psql` can
+`(umask 077; etude server key create --owner qa --role admin > issuer)` (the default role is `member`, which cannot configure anything). For a database `psql` can
 reach, take Postgres from the pgserver wheel instead:
 `BIN=REPO/.venv/lib/python3.12/site-packages/pgserver/pginstall/bin`, then
 `$BIN/initdb -D LAB/pg -U etude -A trust --no-locale --encoding=UTF8` and
@@ -457,7 +477,33 @@ every five seconds to watch live refresh. After clicking **Refresh report**, wai
 for the navigation before reading text. Stop the server's Python child too: killing
 the `uv run` wrapper can leave it serving. Stop Postgres with `pg_ctl -m fast stop`.
 
-## Etude: the hosted control plane (operator API and provisioner)
+## Etude: a server upgrade with existing data
+
+Export the base release with `git archive BASE | tar -x -C LAB/old`, `uv sync
+--all-extras` it, and give both builds a wrapper `oe|ne ROLE ARGS` that sets
+`ETUDE_HOME=LAB/ROLE`, the shared encryption key, server URL and issuer key.
+Don't name a wrapper after the export folder. Run the old Web, provisioner and
+joins, finish some work, leave one long run going with another queued behind it,
+then `ne server server upgrade`. When crossing `admin_member_roles_and_cleanup`,
+verify that old keys are revoked, reissue owner keys before restarting the
+provisioner, and rejoin owned machines with fresh tokens. Restart Web before
+the provisioner. The bundled database answers `psql -h LAB/server/postgres -U
+postgres`.
+
+A storage-less pool records no `transfers` and no upload receipts. For those,
+add an R2 pool (storage on an isolated `manabot` prefix) and run its provisioner
+and join under the Doppler `manabot/prd` R2 variables; delete the prefix after
+(`uv run --no-project --with boto3`; the venv has no `boto3`). Use a
+`training_jobs()` file: `etude run FILE --pool P` on the plain-`train(config)`
+prototype submitted no training (seen on 99bd70c5), though local `run` trains it.
+
+For retention, `server provisioner --once --transfer-retention-hours 0` sweeps
+now; a small fraction such as `0.02` (72 s) checks the window in real time. A
+looping provisioner re-sweeps a caught-up table only every five minutes. Then
+fetch from, continue and `--resume` runs whose archives are gone, and empty a
+join's `JOIN_HOME/machine/sources` to force a fresh source download.
+
+## Etude: the hosted control plane (control-plane API and provisioner)
 
 Run both processes from wrapper scripts that start with `env -i` so the
 isolation is real: Web gets only `PATH`, `HOME`, `ETUDE_HOME` (bundled
@@ -471,8 +517,8 @@ with the folder empty to see the missing-secret wait, then add files while
 Web takes 5–10 s to listen. `ps eww -p $(lsof -tiTCP:PORT -sTCP:LISTEN)`
 lists Web's environment names.
 
-There is no operator CLI yet. Drive the API with a small `op.py` that calls
-`etude.push.operator_request(ServerSigner.configured(), METHOD, PATH, body=...)`
+There is no separate admin CLI. Drive the API with a small `op.py` that calls
+`etude.push.control_request(ServerSigner.configured(), METHOD, PATH, body=...)`
 and prints `EtudeError`; build quote and launch bodies from
 `etude.spec.Job(command=..., repo=".", revision=resolve(".", "HEAD"),
 experiment=..., name=..., max_usd=..., max_hours=...)` and
@@ -573,6 +619,31 @@ $0.0052; one seed alone needs $0.0156 and is refused). Commit each variant in th
 launch fills; `etude terminate MACHINE` ends it. If displayed spend drops at
 completion, compare the last estimate with `etude.launch.client.status(RUN).usd`
 after settlement. The machine total includes idle time.
+
+## Etude: issuer roles and upgrading a server
+
+Roles: `admin`, `member` (the `key create` default), `machine`. Give each key its own
+file under `srv/` and a `c.sh KEY args...` wrapper that cds into the lab and sets
+`ETUDE_HOME=home-KEY`, `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY="$(cat srv/KEY)"`. Drive the
+real CLI: a member's `limit set`, `pool add`, `machine off`, `rent` and `terminate` each
+print `server_key_role_refused` with a `fix:` line; `cancel` or a `--resume --until N`
+launch of another owner's run prints `run_owner_mismatch`; a machine key reads nothing.
+`etude machine join` with a member key says `cannot send machine heartbeats`. A pool
+needs a join token (`server token create --owner hosts --machine mini --pool mini`), not
+a key, for `etude machine join`; rejoining revokes that machine's earlier keys.
+
+To check an upgrade, `git archive $(git merge-base HEAD origin/main)` into a second lab
+whose `etude-sdk` path points there, run its `server upgrade` and keys (`operator`), queue
+runs with the pool's machine off, cancel one, join a host and finish a few, stop
+everything, `cp -cR srv/home srv/home-preupgrade`, then run the new lab's `server upgrade`.
+Expect every old key `revoked` (`etude server key list`), `server_key_revoked` from old
+keys, history, limits and `etude logs --run` still reading, and a queued run whose owner
+has no new key failing at dispatch (read `etude logs --run`; a new key plus `launch --resume`
+recovers it). A launch refused for spending leaves no run when `etude launch FILE` quotes
+first: make one by calling `etude.launch.client.server().launch(Job(...), rent=ONDEMAND)`
+under a tiny `limit set`, then read `etude logs --run EXPERIMENT/NAME@0`. Experiment cards
+on `/` must read `1 cancelled` for a run cancelled before it started, and redraw from
+`queued` in about four seconds with one page load.
 
 ## Etude: Colab without spending
 

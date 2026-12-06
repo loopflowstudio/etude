@@ -38,16 +38,21 @@ uv run etude report experiment.py --open
   submitting, or `etude wait` to wait for submitted runs.
 - Base `etude-sdk` runs local experiments, executes jobs as workers on owned or
   rented compute, and acts as a stateless HTTP CLI against Etude Server.
-- `etude server upgrade`, `etude server run` and `etude server provisioner` run
-  the Postgres-backed Etude Server (`etude-sdk[server]`) for live curves,
+- Start a local server with `uv run --extra server etude server up` and copy the
+  printed exports into your client shell. Add `--join` to run jobs on this host
+  in pool `local`. Ctrl-C stops the server.
+- For separate credentials or a shared deployment, run `etude server upgrade`,
+  `etude server run` and `etude server provisioner` directly for live curves,
   consoles, reports, `/machines`, owned-pool dispatch and cloud rentals. With
   Python 3.12 on macOS or Linux x86_64, omit `ETUDE_SERVER_DATABASE_URL` to
   have `etude server upgrade` create local Postgres at `$ETUDE_HOME/postgres`.
   Set `ETUDE_SERVER_DATABASE_URL` for external Postgres. Set
   `ETUDE_SERVER_ENCRYPTION_KEY` on the server (comma-separated `NEW,OLD` plus
   `etude server encryption-key rewrap` for zero-downtime rotation) and run
-  `etude server key create --owner OWNER` there to create an `operator` issuer
-  key. Set `ETUDE_SERVER_URL` and that `ETUDE_SERVER_KEY` where you train or
+  `etude server key create --owner OWNER --role admin` there for initial setup
+  (the default `--role member` creates a key that can read, quote, launch and
+  cancel or resume its own runs; `admin` also configures targets, spending
+  limits and machines). Set `ETUDE_SERVER_URL` and that `ETUDE_SERVER_KEY` where you train or
   launch. Remote and pool CLI commands talk to `ETUDE_SERVER_URL` over HTTP;
   cloud and bucket write secrets stay on `etude server provisioner`. Use
   `etude push experiment FILE` to update a hosted report declaration.

@@ -1,7 +1,7 @@
 # Etude Server
 
 ```text
-thin CLI (operator key) ──OperatorGrant + source archive──▶ server run (Web; zero cloud/bucket keys) ──▶ Postgres
+thin CLI (admin/member key) ──ControlGrant + source archive──▶ server run (Web; zero cloud/bucket keys) ──▶ Postgres
                                                               ▲  ▲  ▲                                      ▲  │
                                                               │  │  │                                      │  │
 provisioner (no HTTP; sole Scheduler + secrets / etude.aws) ──┼──┼──┼── writes wrapped sessions.outbox ────┘  │
@@ -24,7 +24,8 @@ owned host (`etude machine join`) or cloud rental (`--ephemeral`)│  │
 # Process 1 — internet-facing Web/API/UI (zero cloud or bucket secrets)
 export ETUDE_SERVER_ENCRYPTION_KEY="$(uv run --extra server etude server encryption-key generate)"
 uv run --extra server etude server upgrade
-issuer_key="$(uv run --extra server etude server key create --owner alice)"
+admin_key="$(uv run --extra server etude server key create --owner alice --role admin)"
+member_key="$(uv run --extra server etude server key create --owner bob)"
 uv run --extra server etude server run
 
 # Process 2 — private headless Provisioner (separate shell or container, no HTTP listener; includes Colab)
@@ -46,9 +47,11 @@ cloud/bucket secret files or AWS credentials. With both database options
 omitted, `etude server upgrade` creates and migrates `$ETUDE_HOME/postgres`
 using `pgserver` with Python 3.12 on macOS and Linux x86_64, and subsequent
 server commands attach over a private Unix socket. Save the server's
-`etudeenc_` encryption key and pass the issuer key to operators as
-`ETUDE_SERVER_KEY`. The [tracking guide](../tracking.md#etude-server) covers
-local setup, control-plane pages and machine joining.
+`etudeenc_` encryption key and pass each `admin` or `member` issuer key as
+`ETUDE_SERVER_KEY`. For a single-user deployment, `etude server up` manages
+the encryption key, the local admin key and both processes. See the
+[tracking guide](../tracking.md#etude-server) for setup, control-plane pages
+and machine enrollment.
 
 ## Deployment
 
@@ -75,23 +78,23 @@ local setup, control-plane pages and machine joining.
   mounted files (`ETUDE_SECRETS_DIR` or `*_FILE`) or `etude.aws` credential
   sources.
 - If the authentication proxy uses WorkOS or issues its own session cookies,
-  use at least 256 bits of entropy for operator-generated secrets. Set session
+  use at least 256 bits of entropy for deployment-generated secrets. Set session
   cookies `HttpOnly`, `Secure` and `SameSite=Strict`. Browser control buttons
   (`Cancel`, `Terminate`, `Off`, `On`) check same-origin headers without a
-  built-in UI login, so anyone who passes the authentication proxy can use them
-  from the UI; `/api/*` routes still require a signed `OperatorGrant` from an
-  `operator` key.
+  built-in UI login: roles limit a key, not a person, so anyone who passes the
+  authentication proxy can use them from the UI; `/api/*` routes still require a
+  signed `ControlGrant` from an `admin` or `member` key.
 
 ## Roles
 
 - The **thin CLI** (`etude` / `etude.launch.client`, base `etude-sdk`) sends
-  `OperatorGrant`-signed HTTP requests to `ETUDE_SERVER_URL`. It imports zero
+  `ControlGrant`-signed HTTP requests to `ETUDE_SERVER_URL`. It imports zero
   cloud providers, zero `Scheduler`, zero Postgres or SQLite, and zero SSH.
   Standalone local commands (`check`, `smoke`, `train`, `eval`, `report`,
   `guide`) run with no server and no database.
 - The **web server** (`etude server run`, `etude-sdk[server]`) uses Postgres to
   serve run state, curves, console tails, DuckDB reports, `/machines`, evidence
-  ingest, `OperatorGrant` control-plane routes, and `MachineGrant` heartbeats
+  ingest, `ControlGrant` control-plane routes, and `MachineGrant` heartbeats
   and source-archive downloads. It holds zero cloud provider or bucket
   credentials, places nothing, settles nothing, and makes zero outbound cloud or
   bucket API calls: it relays observations into Postgres and unwraps
@@ -113,10 +116,10 @@ local setup, control-plane pages and machine joining.
   with its TLS 1.3 floor and independent stdlib deadline guardian, refreshes
   cached on-demand offers, settles exits, retries, cancellations, terminations
   and hourly `billing_hours`, revokes ephemeral rental keys on session end or
-  refusal, and unwraps each run owner's active `operator` issuer key via
-  `ETUDE_SERVER_ENCRYPTION_KEY` to sign worker `AttemptGrant`s. Dispatch fails
-  if the run owner has no active operator key. A replacement key for the same
-  owner can sign queued work.
+  refusal, and unwraps each run owner's newest active `admin` or `member`
+  issuer key via `ETUDE_SERVER_ENCRYPTION_KEY` to sign worker `AttemptGrant`s.
+  Dispatch fails if the run owner has no active `admin` or `member` key. A
+  replacement key for the same owner can sign queued work.
 - The **joined host** (`etude machine join`, base `etude-sdk`) runs on both
   owned machines (persisting `$ETUDE_HOME/machine.json` mode `0600`) and rented
   cloud GPUs (started by `bootstrap.py` with `--ephemeral`, keeping its
@@ -143,29 +146,51 @@ local setup, control-plane pages and machine joining.
   files using its per-attempt `AttemptGrant`.
 
 An issuer signs `AttemptGrant`, `ExperimentGrant`, `MachineGrant` and
-`OperatorGrant` with its 384-bit HMAC-SHA384 key in `ETUDE_SERVER_KEY` (or, for
+`ControlGrant` with its 384-bit HMAC-SHA384 key in `ETUDE_SERVER_KEY` (or, for
 joined hosts, the machine-scoped key saved in `$ETUDE_HOME/machine.json`). The
-provisioner (unwrapping the run owner's issuer key via
-`ETUDE_SERVER_ENCRYPTION_KEY`) signs `AttemptGrant`s for launched workers; local
-CLI runs sign in the parent process. All grants name one origin, issue time and
-expiration. An attempt grant names a run UID and attempt (workers receive an
-`AttemptGrant`, not a minted per-attempt issuer key). An experiment grant names
-the experiment and the SHA256 of the exact declaration bytes and lasts 60
-seconds. An operator grant names the HTTP method (`GET`, `POST`, `PUT`,
+provisioner (unwrapping the run owner's newest active `admin` or `member` key
+via `ETUDE_SERVER_ENCRYPTION_KEY`) signs `AttemptGrant`s for launched workers;
+local CLI runs sign in the parent process. All grants name one origin, issue
+time and expiration. An attempt grant names a run UID and attempt (workers
+receive an `AttemptGrant`, not a minted per-attempt issuer key). An experiment
+grant names the experiment and the SHA256 of the exact declaration bytes and
+lasts 60 seconds. A control grant names the HTTP method (`GET`, `POST`, `PUT`,
 `DELETE`), canonical path including any `?query` string, and SHA256 of the exact
 request body bytes, lasting at most 60 seconds.
 
-Each `issuer_keys` row carries a `role` (`operator`, `machine`, or `attempt`)
-and a nullable `machine_name` enforced by `issuer_keys_machine_scope` (`machine`
-rows must carry a non-empty `machine_name`; other roles must leave it `NULL`).
-`operator` keys authorize evidence writes and all control-plane `/api/*` routes.
-`machine` keys authorize only `PUT /api/machines/{name}` and
-`GET /api/machines/{name}/sources/{sha256}` for their pinned `machine_name`.
-After validating the grant or evidence, the accepting transaction checks
-revocation (`401 server_key_revoked`) before role and machine scope
-(`403 server_key_role_refused` on disallowed routes,
-`403 server_machine_scope_refused` on another machine's heartbeat or source
-download).
+Each `issuer_keys` row carries a `role` (`admin`, `member`, or `machine`;
+default `member`) and a nullable `machine_name` enforced by
+`issuer_keys_machine_scope` (`machine` rows must carry a non-empty
+`machine_name`; `admin` and `member` rows must leave it `NULL`), with partial
+index `active_user_keys_by_owner` on
+`(owner, created_at DESC, key_id) WHERE role IN ('admin', 'member') AND revoked_at IS NULL`.
+
+| Role | Evidence routes | Control-plane `/api/*` | Machine routes (`/api/machines/{name}`) |
+| --- | --- | --- | --- |
+| `admin` | Allowed | All reads and asks, including config, limits, machine controls, and cancelling/resuming any run | Allowed on `kind='joined'` (`409 machine_name_in_use` on `kind='rented'`) |
+| `member` (default) | Allowed | Reads, `quote`, `launch`, `observation`, and `cancel`/`resume=True` on own runs (`403 run_owner_mismatch` on another owner's run; `403 server_key_role_refused` on admin mutations) | Refused (`403 server_key_role_refused`) |
+| `machine` | Refused (`403 server_key_role_refused`) | Refused (`403 server_key_role_refused`) | Allowed for pinned `machine_name` only (`403 server_machine_scope_refused` on another machine; `401 server_rental_expired` past rental deadline) |
+
+- **Roles limit a key, not a person:** browser **Cancel**, **Terminate**,
+  **Off** and **On** act for anyone who passes the proxy, whatever key they
+  hold.
+- **Upgrading revokes prior keys:** `etude server upgrade` to
+  `admin_member_roles_and_cleanup` revokes every key created before it. Create
+  an admin key first (`etude server key create --owner OWNER --role admin`);
+  reissue a key for each owner with queued work before restarting the provisioner.
+  Rejoin owned machines with fresh join tokens.
+  Queued work whose owner has no active key fails at dispatch (`DispatchRefused`,
+  an `attempt dispatch refused` diagnostic); `--resume` relaunches it.
+- **Changing roles with in-flight runs:** a worker's `AttemptGrant` is signed
+  with its run owner's key. To change someone's role or rotate a key, create
+  the new key and revoke the old one after their in-flight runs finish, or
+  those attempts stop delivering evidence.
+
+After validating the grant or evidence, `ServerStore._authorize` checks
+revocation (`401 server_key_revoked`) inside the request's Postgres transaction
+before checking role, machine scope (`403 server_key_role_refused`,
+`403 server_machine_scope_refused`) and rental deadline
+(`401 server_rental_expired`).
 
 `etude.server.keys` parses `ETUDE_SERVER_ENCRYPTION_KEY` into an
 `EncryptionKeyring` from a comma-separated list of 256-bit AES-GCM keys.
@@ -173,10 +198,9 @@ Malformed lists fail before Etude opens Postgres. If the setting is empty or
 unset, Etude checks the issuer table. Existing rows prompt for the server's
 saved key. An empty table prompts for `etude server encryption-key generate`.
 New keys wrap under the first key, and unwrapping tries each key in order.
-AES-GCM authenticates the JSON array `[kid, owner]` for operator keys,
-preserving the wrapping used before roles were introduced. For scoped keys,
-the array is `[kid, owner, role, machine_name]`. Changing the scope makes
-unwrapping fail.
+AES-GCM authenticates the JSON array `[kid, owner, role, machine_name]`
+uniformly for every role. Changing `owner`, `role` or `machine_name` in
+Postgres makes unwrapping fail.
 
 Before listening, the server unwraps and caches every active issuer. It
 refreshes the cache for an unknown key ID at most once every five seconds.
@@ -218,9 +242,9 @@ The server retains the submitted bytes and validates the fields it understands.
 | `POST /api/attempts` | `AttemptObservation` JSON with the producer sequence, execution state, progress, display context and sanitized console tail. Never writes `launcher_attempts`. |
 | `POST /api/experiments` | Issuer-authorized `ExperimentDeclaration` JSON, up to 32 MiB. The signed body names the experiment. |
 | `POST /api/files` | Bounded binary run files, including `run.json`, outcomes, sealed metrics, checkpoint descriptors and evaluation Parquet tables and indexes. Headers give the run-relative key, SHA256 and modification time. |
-| `POST /api/machines/join` | `MachineJoinRequest` JSON (`name`, `ephemeral: bool = False`) up to 64 KiB, authorized by `Authorization: Bearer etudejoin_…`. Checks scope before burning (`403 join_token_scope_refused` if `ephemeral` disagrees with whether `join_tokens.session` is set). For operator tokens (`session IS NULL`), binds `join_tokens.pool` onto `machines.pool` and rejects rentals (`409 machine_name_in_use`). For rental session tokens (`session IS NOT NULL`), verifies the session is open on `machines.kind='rented'` (`401 join_token_expired` otherwise) without altering `kind`, `ondemand` or `pool`. Returns a fresh `MachineCredential` with `Cache-Control: no-store`. |
-| `PUT /api/machines/{name}` | `MachineHeartbeat` JSON up to 64 KiB with labels, hardware, optional utilization telemetry and clean-stop marker and `sessions` mapping session IDs to `SessionReport` (including `outbox`, the SHA256 digest last applied). Accepts `kind='joined'` machines and accepts `kind='rented'` machines only when authenticated by a `role='machine'` key pinned to `name` (operator keys still get `409 machine_name_in_use`). Stores reports, stamps `sessions.outbox_sent_at` on first outbox delivery, and returns `MachineReply` (up to 4 MiB) with changed `Outbox` bodies in `sessions` and unchanged open session IDs in `unchanged`. |
-| `GET /api/machines/{name}/sources/{sha256}` | `MachineGrant` with empty body. Streams `source_archives.body` only while `{name}` holds an open attempt referencing `sha256` (`403` otherwise, `404` if absent). |
+| `POST /api/machines/join` | `MachineJoinRequest` JSON (`name`, `ephemeral: bool = False`) up to 64 KiB, authorized by `Authorization: Bearer etudejoin_…`. Checks scope before burning (`403 join_token_scope_refused` if `ephemeral` disagrees with whether `join_tokens.session` is set). For owned-host join tokens (`session IS NULL`), binds `join_tokens.pool` onto `machines.pool` and rejects rentals (`409 machine_name_in_use`). For rental session tokens (`session IS NOT NULL`), verifies the session is open on `machines.kind='rented'` (`401 join_token_expired` otherwise) without altering `kind`, `ondemand` or `pool`. Returns a fresh `MachineCredential` with `Cache-Control: no-store`. |
+| `PUT /api/machines/{name}` | `MachineHeartbeat` JSON up to 64 KiB with labels, hardware, optional utilization telemetry, an optional clean-stop marker, and `sessions` mapping session IDs to `SessionReport` (including `outbox`, the SHA256 digest last applied). Accepts `kind='joined'` machines for `admin` or pinned `machine` keys, and accepts `kind='rented'` machines only when authenticated by a `role='machine'` key pinned to `name` (`admin` keys get `409 machine_name_in_use`; `member` keys get `403 server_key_role_refused`). Stores reports, stamps `sessions.outbox_sent_at` on first outbox delivery, and returns `MachineReply` (up to 4 MiB) with changed `Outbox` bodies in `sessions` and unchanged open session IDs in `unchanged`. |
+| `GET /api/machines/{name}/sources/{sha256}` | `MachineGrant` (`admin` or pinned `machine` key; `member` gets `403 server_key_role_refused`) with empty body. Streams `source_archives.body` only while `{name}` holds an open attempt referencing `sha256` (`403` otherwise, `404` if absent). |
 
 A one-time join token is `"etudejoin_" + base64url(os.urandom(48))` (384 bits);
 Postgres stores only `"sha384:" + sha384(raw).hexdigest()` in `join_tokens` with
@@ -238,9 +262,9 @@ session's outstanding tokens. `POST /api/machines/join` checks state, refuses a 
 between `MachineJoinRequest.ephemeral` and `join_tokens.session IS NOT NULL`
 with `403 join_token_scope_refused`, and atomically sets `used_at` only for an
 unused, unexpired token in the same transaction that binds the machine and
-issues its key. An operator token (`session IS NULL`) only touches
+issues its key. An owned-host join token (`session IS NULL`) only touches
 `kind='joined'` rows (an unpinned token cannot claim an existing name, and no
-operator token can take over a rental: `409 machine_name_in_use`). A rental
+owned-host token can take over a rental: `409 machine_name_in_use`). A rental
 session token (`session IS NOT NULL`) requires the session to be open on its
 assigned rental, without a refusal, provider end or final host report
 (`401 join_token_expired` otherwise), updating `joined_at`/`seen_at`
@@ -276,7 +300,8 @@ Each heartbeat uses a fresh `MachineGrant` for the machine name, valid for up
 to 60 seconds. The grant must match the decoded route name (and, for a `machine`
 key, its pinned `machine_name`). The accepting transaction checks key
 revocation and scope, allows `kind='rented'` only for a pinned `role='machine'`
-key (operator keys still get `409 machine_name_in_use`), replaces the named
+key (`admin` keys still get `409 machine_name_in_use`; `member` keys get
+`403 server_key_role_refused`), replaces the named
 machine's labels, hardware and heartbeat time (never altering `kind`,
 `ondemand` or `pool`), and stores each `SessionReport` on its `sessions` row
 (`sessions.report`, `sessions.reported_at`) without touching
@@ -334,7 +359,7 @@ The provisioner can settle an attempt before the worker has published any
 tracking data. Late terminal observations can still add console output without
 changing the settled outcome. Ownership and attempt fencing apply to run
 evidence.
-For every new session (`pushed_console = True`), operator log reads use the
+For every new session (`pushed_console = True`), log reads use the
 allocated attempt's published console in `attempts` and its database receipt
 time, plus `bootstrap.log` collected from the bucket for cloud rentals
 (historical `pushed_console = False` sessions remain readable). The
@@ -344,16 +369,19 @@ separate character offset for `--follow`, and only the producer closes it.
 ## Control-plane API
 
 All control-plane HTTP routes live on `etude server run` and require a bearer
-`OperatorGrant` signed by an active `role=operator` issuer key. `OperatorGrant`
+`ControlGrant` signed by an active `admin` or `member` issuer key. `ControlGrant`
 uses `v=1`, HMAC-SHA384, a 60-second maximum lifetime, origin pinning, and binds
 `method` (`GET`, `POST`, `PUT`, `DELETE`), canonical `path` (including any
 `?query` string) and the SHA256 digest of the exact request body bytes.
-`etude.push` provides `OperatorGrant`, `ServerSigner.operator_grant()` and
-`operator_request()` (enforcing TLS 1.3 for HTTPS and refusing redirects).
+The signed JSON contains those claims and no Python type name.
+`etude.push` provides `ControlGrant`, `ServerSigner.control_grant()` and
+`control_request()` (enforcing TLS 1.3 for HTTPS and refusing redirects).
 Missing or malformed headers return `401 missing_server_grant` or
 `401 invalid_server_grant`; revoked keys return `401 server_key_revoked`;
-`machine` keys return `403 server_key_role_refused`; method, path, digest,
-origin or expiry mismatches return `403 server_grant_refused`.
+disallowed roles (`machine` keys on control routes, or `member` keys on
+`admin`-only routes) return `403 server_key_role_refused`; a `member` cancelling
+or resuming another owner's run returns `403 run_owner_mismatch`; method, path,
+digest, origin or expiry mismatches return `403 server_grant_refused`.
 
 Control-plane requests query Postgres and return JSON. Error responses carry a
 `code`. Validation refusals return `422 invalid_request` with a sanitized
@@ -379,25 +407,25 @@ from base64 import b64encode
 from decimal import Decimal
 
 from etude.launch.source import resolve, source_archive
-from etude.push import ServerSigner, operator_request
+from etude.push import ServerSigner, control_request
 from etude.spec import Job, RunRequest
 
 signer = ServerSigner.configured()
 assert signer is not None
 
-operator_request(
+control_request(
     signer,
     "PUT",
     "/api/storages/primary",
     body={"provider": "s3", "bucket": "my-bucket", "prefix": "etude", "region": "us-east-1"},
 )
-operator_request(
+control_request(
     signer,
     "PUT",
     "/api/providers/runpod",
     body={"kind": "runpod", "storage": "primary"},
 )
-operator_request(
+control_request(
     signer,
     "PUT",
     "/api/ondemands/gpu-l4",
@@ -407,7 +435,7 @@ operator_request(
         "max_usd_per_hour": "1.00",
     },
 )
-operator_request(signer, "PUT", "/api/limits/exp-demo", body={"max_usd": "5.00"})
+control_request(signer, "PUT", "/api/limits/exp-demo", body={"max_usd": "5.00"})
 
 repo = "."
 commit = resolve(repo, "HEAD")
@@ -420,7 +448,7 @@ job = Job(
     revision=commit,
 )
 runs = [RunRequest(job=job, id="exp-demo/base@0", seed=0).model_dump(mode="json")]
-quote = operator_request(
+quote = control_request(
     signer,
     "POST",
     "/api/quote",
@@ -429,7 +457,7 @@ quote = operator_request(
 # {"experiment": "exp-demo", "ask_usd": "3.00", "offer_observed_at": "...", ...}
 
 archive = source_archive(repo, commit)  # git tar archive, uploaded by the provisioner
-admitted = operator_request(
+admitted = control_request(
     signer,
     "POST",
     "/api/launch",
@@ -445,25 +473,27 @@ admitted = operator_request(
 
 | Route | Auth & Kind | Purpose & key error states |
 | --- | --- | --- |
-| `PUT /api/storages/{name}` | `OperatorGrant` (ask) | Register or update S3/R2 storage metadata (bucket, prefix, region). Once a session uses a storage, its location cannot change (`409 storage_in_use`). Register a new name and change the pool or on-demand to use it. Updating an unused storage clears its upload receipts. |
-| `PUT /api/providers/{name}` | `OperatorGrant` (ask) | Register or update a cloud provider account (`kind`, `storage`, optional `registry` or `usd_per_unit`). Missing storage returns `404 storage_not_found`. On-demands that use the account prevent a change of kind (`409 provider_in_use`). |
-| `PUT /api/pools/{name}` | `OperatorGrant` (ask) | Create or update an owned `Pool` (`slots`, `off`, optional `storage`, timing allowances). Missing storage returns `404 storage_not_found`; an on-demand name clash returns `409`. |
-| `PUT /api/ondemands/{name}` | `OperatorGrant` (ask) | Register or update a cloud on-demand (`template`, `max_machines`, `max_usd_per_hour`, `slots`, timing allowances, optional `storage`). The template names a registered provider. Changed settings clear the cached offer and wait. Active rentals prevent moving the on-demand to another provider or storage (`409 ondemand_in_use`). |
-| `PUT /api/default` | `OperatorGrant` (ask) | Set `default_pool` and/or `default_rent` (`Target`). |
-| `PUT /api/limits/{experiment}` | `OperatorGrant` (ask) | Store or update the shared spending ceiling (`max_usd`) for `experiment`. |
-| `DELETE /api/limits/{experiment}` | `OperatorGrant` (ask) | Remove the spending ceiling (`404 limit_not_found`). |
-| `POST /api/quote` | `OperatorGrant` (read) | Dry-run placement on `pool`, `rent`, or both using cached offers (`offer_observed_at`) and current pool availability. A missing offer returns `409 ondemand_offer_unavailable`; insufficient capacity or funding returns `409 quote_unavailable`. |
-| `POST /api/launch` | `OperatorGrant` (ask) | Queue structured runs on `pool`, `rent`, or both (with optional `declaration`, per-run `resume=True`, and base64 `source_archive` staged in `source_archives`). Requests over 32 MiB return `413 payload_too_large`. Admission checks any ceiling under a per-experiment lock and returns `409 experiment_limit_exceeded` if exceeded. |
-| `POST /api/ondemands/{name}/rent` | `OperatorGrant` (ask) | Store a `rental_requests` row (`hours`, optional `max_usd`) and return its `RentalRequest`; `404 ondemand_not_found`. The provisioner takes each request once and settles it with the kept machine or a refusal; `GET /api/status` lists waiting requests and those refused in the last day. A request taken by a provisioner that then stopped is refused, never retried. |
-| `GET /api/status` | `OperatorGrant` (read) | Return `default_target`, `pools` (with member machines & `off`), `machines` (joined + active rentals), `storages`, `providers`, `ondemands` (with cached `offer`, `offer_observed_at` and nullable `wait`), `spending`, `runs`, `rentals`, `observed_at`, the last completed pass, and up to 20 sanitized diagnostics ordered by `last_seen_at`. |
-| `GET /api/runs` | `OperatorGrant` (read) | Filtered `RunStandings` (`experiment`, `job`, `done`, or repeated `run`) returning `Standing` (`RunRecord` + `Status`). `finishing=1` includes pending machine shutdowns for the named runs or for all work when no runs are named. |
-| `GET /api/logs` | `OperatorGrant` (read) | One `LogSnapshot` for a `run`, a `machine`, or the runs filtered by `experiment` and/or `job`. Uses retained journal streams, joined-job consoles and diagnostics. |
-| `GET /api/outputs` | `OperatorGrant` (read) | `RunFiles` for one `run`: its latest attempt, session, machine and the `Storage` it delivered to (`null` in a storage-less pool). `etude fetch` then reads the attempt's outputs or `out` members from that bucket with the laptop's own storage credentials and checks each digest; Web holds no bucket key. `404 run_not_found`, `409 run_not_started`. |
-| `GET /api/usage` | `OperatorGrant` (read) | Filtered `Usage` (`run`, `machine`) from Postgres `transfers`. |
-| `GET /api/machines` | `OperatorGrant` (read) | Full machine status list (`all=0\|1`) covering joined hosts and active/ended rentals. |
-| `POST /api/runs/{uid}/cancel` | `OperatorGrant` (ask) | Record `launcher_runs.cancel_requested_at` for a managed run with zero provider calls (`404 run_not_found`, `409 run_not_managed`, `200` idempotently when already done). |
-| `POST /api/machines/{name}/off` & `/on` | `OperatorGrant` (ask) | Set or clear `machines.off` on a joined machine (`404 machine_not_found`, `409 machine_not_joined`). |
-| `POST /api/machines/{name}/terminate` | `OperatorGrant` (ask) | Request termination of the active rental and cancellation of its unfinished managed runs in one transaction. The response's `cancel_requested_runs` lists the run UIDs newly marked for cancellation. Unknown and non-rented machines return `404 machine_not_found` and `409 machine_not_rented`. |
+| `PUT /api/storages/{name}` | `ControlGrant` (`admin`, ask) | Register or update S3/R2 storage metadata (bucket, prefix, region). Once a session uses a storage, its location cannot change (`409 storage_in_use`). Register a new name and change the pool or on-demand to use it. Updating an unused storage clears its upload receipts. |
+| `PUT /api/providers/{name}` | `ControlGrant` (`admin`, ask) | Register or update a cloud provider account (`kind`, `storage`, optional `registry` or `usd_per_unit`). Missing storage returns `404 storage_not_found`. On-demands that use the account prevent a change of kind (`409 provider_in_use`). |
+| `PUT /api/pools/{name}` | `ControlGrant` (`admin`, ask) | Create or update an owned `Pool` (`slots`, `off`, optional `storage`, timing allowances). Missing storage returns `404 storage_not_found`; an on-demand name clash returns `409`. |
+| `PUT /api/ondemands/{name}` | `ControlGrant` (`admin`, ask) | Register or update a cloud on-demand (`template`, `max_machines`, `max_usd_per_hour`, `slots`, timing allowances, optional `storage`). The template names a registered provider. Changed settings clear the cached offer and wait. Active rentals prevent moving the on-demand to another provider or storage (`409 ondemand_in_use`). |
+| `PUT /api/default` | `ControlGrant` (`admin`, ask) | Set `default_pool` and/or `default_rent` (`Target`). |
+| `PUT /api/limits/{experiment}` | `ControlGrant` (`admin`, ask) | Store or update the shared spending ceiling (`max_usd`) for `experiment`. |
+| `DELETE /api/limits/{experiment}` | `ControlGrant` (`admin`, ask) | Remove the spending ceiling (`404 limit_not_found`). |
+| `POST /api/quote` | `ControlGrant` (`admin`/`member`, read) | Dry-run placement on `pool`, `rent`, or both using cached offers (`offer_observed_at`) and current pool availability. A missing offer returns `409 ondemand_offer_unavailable`; insufficient capacity or funding returns `409 quote_unavailable`. |
+| `POST /api/launch` | `ControlGrant` (`admin`/`member`, ask) | Queue structured runs on `pool`, `rent`, or both (with optional `declaration`, per-run `resume=True`, and base64 `source_archive` staged in `source_archives`). Requests over 32 MiB return `413 payload_too_large`. Admission checks any ceiling under a per-experiment lock and returns `409 experiment_limit_exceeded` if exceeded. A `member` passing `resume=True` for another owner's run returns `403 run_owner_mismatch`. |
+| `POST /api/observation` | `ControlGrant` (`admin`/`member`, read) | Return run standings for an experiment, with retained console updates after the supplied stream positions. |
+| `POST /api/ondemands/{name}/rent` | `ControlGrant` (`admin`, ask) | Store a `rental_requests` row (`hours`, optional `max_usd`) and return its `RentalRequest`; `404 ondemand_not_found`. The provisioner takes each request once and settles it with the kept machine or a refusal; `GET /api/status` lists waiting requests and those refused in the last day. A request taken by a provisioner that then stopped is refused, never retried. |
+| `GET /api/status` | `ControlGrant` (`admin`/`member`, read) | Return `default_target`, `pools` (with member machines & `off`), `machines` (joined + active rentals), `storages`, `providers`, `ondemands` (with cached `offer`, `offer_observed_at` and nullable `wait`), `spending`, `runs`, `rentals`, `observed_at`, the last completed pass, and up to 20 sanitized diagnostics ordered by `last_seen_at`. |
+| `GET /api/runs` | `ControlGrant` (`admin`/`member`, read) | Filtered `RunStandings` (`experiment`, `job`, `done`, or repeated `run`) returning `Standing` (`RunRecord` + `Status`). `finishing=1` includes pending machine shutdowns for the named runs or for all work when no runs are named. |
+| `GET /api/logs` | `ControlGrant` (`admin`/`member`, read) | One `LogSnapshot` for a `run`, a `machine`, or the runs filtered by `experiment` and/or `job`. Uses retained journal streams, joined-job consoles and diagnostics. |
+| `GET /api/outputs` | `ControlGrant` (`admin`/`member`, read) | `RunFiles` for one `run`: its latest attempt, session, machine and the `Storage` it delivered to (`null` in a storage-less pool). `etude fetch` then reads the attempt's outputs or `out` members from that bucket with the laptop's own storage credentials and checks each digest; Web holds no bucket key. `404 run_not_found`, `409 run_not_started`. |
+| `GET /api/usage` | `ControlGrant` (`admin`/`member`, read) | Filtered `Usage` (`run`, `machine`) from retained Postgres `transfers`. See [Postgres retention](#postgres-retention). |
+| `GET /api/limits` | `ControlGrant` (`admin`/`member`, read) | Stored spending ceilings and committed totals (optionally filtered by `experiment`). |
+| `GET /api/machines` | `ControlGrant` (`admin`/`member`, read) | Full machine status list (`all=0\|1`) covering joined hosts and active/ended rentals. |
+| `POST /api/runs/{uid}/cancel` | `ControlGrant` (`admin`/`member`, ask) | Record `launcher_runs.cancel_requested_at` for a managed run with zero provider calls (`404 run_not_found`, `409 run_not_managed`, `403 run_owner_mismatch` when a `member` targets another owner's run, `200` idempotently when already done). |
+| `POST /api/machines/{name}/off` & `/on` | `ControlGrant` (`admin`, ask) | Set or clear `machines.off` on a joined machine (`404 machine_not_found`, `409 machine_not_joined`). |
+| `POST /api/machines/{name}/terminate` | `ControlGrant` (`admin`, ask) | Request termination of the active rental and cancellation of its unfinished managed runs in one transaction. The response's `cancel_requested_runs` lists the run UIDs newly marked for cancellation. Unknown and non-rented machines return `404 machine_not_found` and `409 machine_not_rented`. |
 
 A hosted quote previews placement now. A hosted launch queues admitted runs
 even when placement must wait.
@@ -496,8 +526,8 @@ The CLI `etude terminate MACHINE` records the same request.
 ## Provisioner and secrets
 
 `etude server provisioner` runs headless with no HTTP listener and accepts
-`--database-url`, `--poll-seconds` (five seconds between passes by default) and
-`--once` (one pass, then exit). Each pass
+`--database-url`, `--poll-seconds` (five seconds between passes by default),
+`--transfer-retention-hours` and `--once` (one pass, then exit). Each pass
 updates the heartbeat in `launcher_settings` (`provisioner_last_pass_at`) so
 `/experiments/NAME`, `/machines` and `GET /api/status` warn `"work is waiting
 and no pass has completed in 30 seconds"` when queued or active work is waiting
@@ -571,22 +601,22 @@ stdlib deadline guardians. It uses supply placement `locks` and versioned
   and `confirm_ended` or `record_refusal` revokes the key and burns any unused
   tokens in the same transaction.
 - **Source archive staging** stages bounded source archives in Postgres
-  (`source_archives`). For rentals and storage-backed pools, the provisioner
-  uploads the archive to the target bucket before starting; runs sharing it
-  reuse the same upload receipt. For storage-less joined pools, the host
-  downloads the archive directly from Web via
-  `GET /api/machines/{name}/sources/{sha256}` and caches it by SHA256.
+  (`source_archives`) while unfinished runs reference them. For rentals and
+  storage-backed pools, the provisioner uploads the archive to the target
+  bucket before starting; runs sharing it reuse the same upload receipt. For
+  storage-less joined pools, the host downloads the archive directly from Web
+  via `GET /api/machines/{name}/sources/{sha256}` and caches it by SHA256.
 - **Claim before create**: uncertain create errors leave the session claimed
   and recover via `find(session.id)` on the next pass rather than creating a
   duplicate machine.
 - **Dated deletion**: `sessions.ended_at` is set only after dated provider
   confirmation; failures retry on the next pass while the stdlib deadline
   guardian remains the independent backstop.
-- **Per-owner `AttemptGrant` signing**: unwraps the run owner's active
-  `role=operator` issuer key using `ETUDE_SERVER_ENCRYPTION_KEY` to sign worker
-  `AttemptGrant`s for `ETUDE_SERVER_URL`. If the run owner has no active
-  operator key, the provisioner records a dispatch failure before starting a
-  rental.
+- **Per-owner `AttemptGrant` signing**: unwraps the run owner's newest active
+  `admin` or `member` issuer key using `ETUDE_SERVER_ENCRYPTION_KEY` to sign
+  worker `AttemptGrant`s for `ETUDE_SERVER_URL`. If the run owner has no active
+  `admin` or `member` key, the provisioner records a dispatch failure before
+  starting a rental.
 - **Offer refresh, control asks and billing**: refreshes `ondemands.offer` and
   `ondemands.offer_observed_at` for missing offers or offers at least 60 seconds
   old, acts on `cancel_requested_at` and `terminate_requested_at`, and settles
@@ -596,6 +626,26 @@ stdlib deadline guardians. It uses supply placement `locks` and versioned
   rental costs to individual runs in UTC hours, including startup and
   delivery time. Provider bills replace the covered portion of each estimate
   as they arrive.
+
+### Postgres retention
+
+Each pass, including `--once`, can delete up to 64 staged archives and 1,000
+transfer observations. Each table is swept again on the next pass after a full
+batch or after five minutes otherwise. Locked rows are skipped.
+
+- A staged archive expires once no unfinished run references its digest. The
+  run keeps `source_archive_sha256`, and its `launch.archive` reads `None`
+  after pruning. Resume stages fresh bytes. The upload receipt survives, so a
+  relaunch can reuse the bucket object.
+- A transfer expires when its `observed_at` is at least
+  `--transfer-retention-hours` old (default 720 hours, or 30 days). An
+  unfinished run keeps all its transfers, as does a finished run whose latest
+  attempt finished within the window. Shared and unknown-run transfers age
+  from observation alone. Set the window to `0` to keep only the unfinished-run
+  protection. Billing and rental records remain available.
+
+After `etude server upgrade`, restart Web before the provisioner. Web locks
+the archive row while admitting a run so pruning can safely skip it.
 
 ## Storage and reads
 
@@ -629,7 +679,7 @@ Hosted reports stage Parquet from Postgres for sandboxed DuckDB reads.
 | `rentals` | Paid cloud rental windows keyed by `machine`, with the rate, dollar cap, deadline and billed totals |
 | `launcher_attempts` | Scheduler `RunAttempt` lifecycle, separate from evidence ingest in `attempts` |
 | `billing_hours` | Attributed spend by rental, UTC hour and run UID, indexed by experiment |
-| `locks`, `launches`, `launcher_settings`, `diagnostics`, `log_streams`, `transfers`, `launcher_experiment_declarations` | Scheduler placement locks, launch records, provisioner pass heartbeat (`provisioner_last_pass_at`) and retained launcher evidence |
+| `locks`, `launches`, `launch_runs`, `launcher_settings`, `diagnostics`, `log_streams`, `transfers` | Scheduler placement locks, launch records and admission-failure logs, provisioner pass heartbeat (`provisioner_last_pass_at`) and retained launcher evidence |
 
 `http.py` owns the routes, `control.py` owns `PostgresLauncherStore` (the
 Postgres implementation of `LauncherStore` from `etude.launch.store`), frozen
@@ -641,12 +691,23 @@ applies Alembic revisions from `migrations/`, `journal.py` implements
 `PostgresJournal`, `secrets.py` owns on-demand provisioner secret loading and
 `provisioner.py` wires `PostgresLauncherStore`, `PostgresJournal`,
 `BucketStorage`, `secrets.py`, `keys.py` and
-`etude.launch.scheduler.loop.Scheduler`. Layout
+`etude.launch.scheduler.loop.Scheduler`, and `up.py` owns the local
+`etude server up` bootstrapper (`$ETUDE_HOME/server/{encryption.key,admin.key,up.lock}`,
+child environments and foreground supervision). Layout
 tests enforce that the Web modules (`http.py`, `store.py`, `pages.py`,
 `machines.py`, `control.py`) never transitively import `secrets.py`,
-`provisioner.py`, `etude.launch.provisioner.providers.*` or `websockets`. `server_database(url, *, create=...)`
-initializes `$ETUDE_HOME/postgres` with an owner-only socket during
-`etude server upgrade`. Each command holds a reference-counted
+`provisioner.py`, `up.py`, `etude.launch.provisioner.providers.*` or
+`websockets`, and `etude.launch.client` never imports `up.py`.
+`server_database(url, *, create=...)` initializes `$ETUDE_HOME/postgres` with
+an owner-only socket during `etude server upgrade` (or `etude server up`).
+`postgres.lock` covers local cluster initialization only. Schema changes
+serialize within the migration transaction. `up.py` holds the database open until
+its children exit. Each child runs in its own process group. On shutdown, the
+machine gets up to six seconds to send its final heartbeat while Web still
+serves. The provisioner then receives SIGINT and Web receives SIGTERM. Expiry
+of the shared shutdown allowance or another SIGINT triggers SIGKILL. SIGTERM
+and SIGHUP request one stop however often they arrive.
+Each command holds a reference-counted
 `pgserver.get_server(pgdata, cleanup_mode="stop")` handle. On SIGTERM,
 `server run` finishes its HTTP request handoff and closes its connection pool before
 releasing the handle. The last command to release its handle stops Postgres.
@@ -672,10 +733,14 @@ table bodies by digest or opening DuckDB. A failed rebuild retains the last
 successful report.
 
 Experiment cards read the report's cached evaluation chart or merge training
-run headlines from Postgres. The four queries on `/?observe=1` skip blob
-payloads. An evaluation card's version is its chart's build time. A training
-card's version fingerprints its panel and run revisions. The browser fetches
-`/status` when the page version changes and keeps plots with matching versions.
+run headlines from Postgres, joining launcher placement state so home cards
+reflect live managed states (including `cancelled` before starting) in the same
+query. The four queries on `/?observe=1` skip blob payloads. The page version
+tracks displayed run states and machines as well as chart versions, so a
+cancellation refreshes the cards even if no new evidence arrives. An evaluation
+chart's version is its build time. A training chart's version fingerprints its
+panel and run revisions. The browser fetches `/status` when the page version
+changes and keeps plots with matching versions.
 The **Update report** notice tracks evaluation revisions across the report's
 dependencies independently of the plotted data. Upgrading a database with
 cached evaluation cards clears those charts. The next evaluation block or
@@ -750,7 +815,7 @@ writer threads, so it can connect with a read-only Postgres role):
 ## Deferred
 
 Unifying or renaming `Pool` and `OnDemand`, evidence replay after a server
-outage, a one-command local server launcher, reading `machine.json` from
+outage, reading `machine.json` from
 `etude.identity.machine_name()`, standalone SDK push, evaluation rollup
 projections and replay serving, and built-in workspace/user authentication are
 future work.

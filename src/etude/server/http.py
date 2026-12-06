@@ -1,4 +1,4 @@
-"""Receive evidence and operator requests, and serve the committed pages over HTTP."""
+"""Receive evidence and control-plane requests, and serve the committed pages over HTTP."""
 
 from __future__ import annotations
 
@@ -43,12 +43,12 @@ from etude.push import (
     MAX_QUOTE_REQUEST_BYTES,
     AttemptGrant,
     AttemptObservation,
+    ControlGrant,
+    ControlMethod,
     ExperimentGrant,
     MachineGrant,
     MachineJoinRequest,
     MachineName,
-    OperatorGrant,
-    OperatorMethod,
     run_path,
     split_run_key,
 )
@@ -126,6 +126,10 @@ def _one(query: dict[str, list[str]], name: str) -> str | None:
     return values[0]
 
 
+def listen_origin(host: str, port: int) -> str:
+    return f"http://{host if host not in ('', '0.0.0.0') else '127.0.0.1'}:{port}"
+
+
 class EtudeServer(ThreadingHTTPServer):
     def __init__(
         self,
@@ -151,8 +155,7 @@ class EtudeServer(ThreadingHTTPServer):
             raise ValueError(
                 "set ETUDE_SERVER_URL to the server's public HTTPS origin to bind publicly"
             )
-        host = address[0] if address[0] not in ("", "0.0.0.0") else "127.0.0.1"
-        self.listen_origin = f"http://{host}:{self.server_port}"
+        self.listen_origin = listen_origin(address[0], self.server_port)
 
     def process_request(
         self, request: socket.socket | tuple[bytes, socket.socket], client_address: object
@@ -233,7 +236,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         path = urlsplit(self.path).path
         if read := _READS.get(path):
-            return self._operator("GET", read[0])
+            return self._control_request("GET", read[0])
         if path == "/favicon.ico":
             self.send_response(204)
             self.end_headers()
@@ -427,28 +430,30 @@ class _ServerHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         path = urlsplit(self.path).path
         if path == "/api/quote":
-            return self._operator("POST", "quote", limit=MAX_QUOTE_REQUEST_BYTES)
+            return self._control_request("POST", "quote", limit=MAX_QUOTE_REQUEST_BYTES)
         if path == "/api/launch":
-            return self._operator("POST", "launch", limit=MAX_LAUNCH_REQUEST_BYTES)
+            return self._control_request("POST", "launch", limit=MAX_LAUNCH_REQUEST_BYTES)
         if path == "/api/observation":
-            return self._operator("POST", "observe", limit=MAX_QUOTE_REQUEST_BYTES)
+            return self._control_request("POST", "observe", limit=MAX_QUOTE_REQUEST_BYTES)
         if match := _RENT_ROUTE.fullmatch(path):
-            return self._operator("POST", "rent", unquote(match[1]), limit=MAX_QUOTE_REQUEST_BYTES)
+            return self._control_request(
+                "POST", "rent", unquote(match[1]), limit=MAX_QUOTE_REQUEST_BYTES
+            )
         control_path = path.removeprefix("/api")
         if match := _CANCEL_ROUTE.fullmatch(control_path):
             uid = unquote(match[1])
             if path != control_path:
-                return self._operator("POST", "cancel_run", uid)
+                return self._control_request("POST", "cancel_run", uid)
             return self._browser_control("cancel", uid, run_path(uid))
         if match := _TERMINATE_ROUTE.fullmatch(control_path):
             name = unquote(match[1])
             if path != control_path:
-                return self._operator("POST", "terminate", name)
+                return self._control_request("POST", "terminate", name)
             return self._browser_control("terminate", name, "/machines")
         if match := _TURN_ROUTE.fullmatch(control_path):
             name = unquote(match[1])
             if path != control_path:
-                return self._operator("POST", match[2], name)
+                return self._control_request("POST", match[2], name)
             return self._browser_control(match[2], name, "/machines")
         if self.path == MACHINE_JOIN_ROUTE:
             if self.server.public:
@@ -473,16 +478,16 @@ class _ServerHandler(BaseHTTPRequestHandler):
         match = _CONFIG_ROUTE.fullmatch(urlsplit(self.path).path)
         if match is None or match[1] != "limits":
             return self._reply(404)
-        self._operator("DELETE", "unset_limit", unquote(match[2]))
+        self._control_request("DELETE", "unset_limit", unquote(match[2]))
 
     def do_PUT(self) -> None:  # noqa: N802
         if self.server.public:
             return self._reply(404)
         path = urlsplit(self.path).path
         if path == "/api/default":
-            return self._operator("PUT", "default", limit=MAX_MACHINE_REQUEST_BYTES)
+            return self._control_request("PUT", "default", limit=MAX_MACHINE_REQUEST_BYTES)
         if match := _CONFIG_ROUTE.fullmatch(path):
-            return self._operator(
+            return self._control_request(
                 "PUT", match[1], unquote(match[2]), limit=MAX_MACHINE_REQUEST_BYTES
             )
         match = _MACHINE_ROUTE.fullmatch(path)
@@ -551,8 +556,8 @@ class _ServerHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
-    def _operator(
-        self, method: OperatorMethod, action: str, name: str = "", *, limit: int = 0
+    def _control_request(
+        self, method: ControlMethod, action: str, name: str = "", *, limit: int = 0
     ) -> None:
         if self.server.public:
             return self._reply(404)
@@ -561,7 +566,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
                 store = self.server.store
                 token = self._bearer("missing_server_grant", invalid="invalid_server_grant")
                 audience = self.server.origin or self.server.listen_origin
-                grant = OperatorGrant.verify(token, store.issuer_key, audience)
+                grant = ControlGrant.verify(token, store.issuer_key, audience)
                 if (grant.method, grant.path) != (method, self.path):
                     raise EtudeError("server_grant_refused", 403)
                 size = 0
@@ -574,7 +579,8 @@ class _ServerHandler(BaseHTTPRequestHandler):
                     raise EtudeError("server_grant_refused", 403)
                 # Quotes and observations carry structured questions, so they POST a read.
                 read = method == "GET" or action in ("quote", "observe")
-                with store.control(grant=grant, read=read) as control:
+                admin = not read and action not in ("launch", "cancel_run")
+                with store.control(grant=grant, read=read, admin=admin) as control:
                     if limit and self.headers.get_content_type() != "application/json":
                         raise EtudeError("expected_json", 415)
                     result = self._control(control, action, name, data)
@@ -599,12 +605,12 @@ class _ServerHandler(BaseHTTPRequestHandler):
                 "application/json",
             )
         except EtudeError as error:
-            return self._operator_error(error.status, error.code, error.detail)
+            return self._control_error(error.status, error.code, error.detail)
         except (DataError, CheckViolation):
             return self._reply(422, '{"code":"invalid_request"}', "application/json")
         except (ValueError, LauncherError) as error:
             detail = validation_message(error) if isinstance(error, ValidationError) else str(error)
-            return self._operator_error(422, "invalid_request", detail)
+            return self._control_error(422, "invalid_request", detail)
         except (TimeoutError, QueryCanceled):
             return self._reply(408, '{"code":"server_request_timeout"}', "application/json")
         except _DISCONNECTED:
@@ -616,7 +622,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
             200, result.model_dump_json() if result is not None else "{}", "application/json"
         )
 
-    def _operator_error(self, status: int, code: str, detail: str | None) -> None:
+    def _control_error(self, status: int, code: str, detail: str | None) -> None:
         body = {"code": code}
         if detail is not None:
             # Bound the sanitized line to fit the client's 4 KiB error read, including escapes.

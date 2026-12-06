@@ -3,7 +3,7 @@
 from alembic import op
 
 revision = "machine_telemetry"
-down_revision = "ephemeral_rental_join"
+down_revision = "retention_gc"
 
 
 def upgrade() -> None:

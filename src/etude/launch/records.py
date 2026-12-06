@@ -820,7 +820,7 @@ class ExperimentSpend(Record):
 
     # Attributed spend plus `reserved_usd`.
     committed_usd: Decimal
-    # Committed dollars beyond the spend already attributed, including pending launches.
+    # Committed dollars beyond the spend already attributed.
     reserved_usd: Decimal
     estimated: bool
 
@@ -847,16 +847,11 @@ class ExperimentLimit(ExperimentCeiling, ExperimentSpend):
     ) -> str:
         return self.format_commitment(self.max_usd if show_limit else None, committed=committed)
 
-    def explain_refusal(self, ask: Decimal, *, pending: Decimal) -> str:
-        suggestion = (
-            "Retry after in-flight launches settle, or use"
-            if self.allows(self.committed_usd - pending, ask)
-            else "Use"
-        )
+    def explain_refusal(self, ask: Decimal) -> str:
         return (
             f"experiment {self.experiment!r} is limited to {self.format_usd(self.max_usd)}: "
             f"{self.format_committed()} and this launch asks {self.format_usd(ask)}. "
-            f"{suggestion} `etude limit set {self.experiment} --max-usd D` to raise the limit"
+            f"Use `etude limit set {self.experiment} --max-usd D` to raise the limit"
         )
 
 
@@ -889,15 +884,7 @@ class Launch(Record):
     requests: tuple[LaunchRequest, ...]
     created_at: datetime
     target: Target | None = None  # absent from evidence written before experiment limits
-    state: Literal["preparing", "admitting", "admitted", "failed"] = "preparing"
-    expires_at: datetime | None = None
-
-    @property
-    def pending(self) -> bool:
-        return self.state in {"preparing", "admitting"}
-
-    def lease_live(self, at: datetime) -> bool:
-        return self.pending and self.expires_at is not None and self.expires_at > at
+    state: Literal["admitted", "failed"]
 
 
 class Diagnostic(Record):
@@ -971,10 +958,6 @@ class LogSnapshot(RunConsole):
     observed_at: datetime
     launches: tuple[Launch, ...] = ()
     diagnostics: tuple[Diagnostic, ...] = ()
-    expired_launches: frozenset[str] = frozenset()
-
-    def launch_state(self, launch: Launch) -> str:
-        return "expired" if launch.id in self.expired_launches else launch.state
 
     @property
     def complete(self) -> bool:

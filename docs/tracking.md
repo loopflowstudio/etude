@@ -282,36 +282,93 @@ headers count items, and each theme uses a sequential colour scale.
 
 ## Etude Server
 
-Etude uses one Postgres-backed server locally and in a team. Your laptop runs
-the base `etude-sdk` install as a stateless HTTP CLI, workers run jobs on joined
-owned machines or rented compute with the base install, and Etude Server
-(`etude-sdk[server]`) runs as two processes: `etude server run` (Web/API/UI,
-zero cloud or bucket credentials) and `etude server provisioner` (headless
-scheduler for owned pools and cloud rentals).
+```text
+$ uv run --extra server etude server up --join
+server: http://127.0.0.1:8765/  (local Postgres: /Users/alice/.etude/postgres)
+keys: /Users/alice/.etude/server
+processes: web, provisioner, machine (alice-laptop, pool local)  (Ctrl-C to stop)
+export ETUDE_SERVER_URL=http://127.0.0.1:8765
+export ETUDE_SERVER_KEY="$(cat /Users/alice/.etude/server/admin.key)"
+
+# In another shell, paste the two exports above, then run the experiment
+$ uv run etude run examples/prototype.py
+...
+server: http://127.0.0.1:8765/runs/5f0c9e2a41d34b8f9a6e17c2d08b3e55
+```
+
+Install `etude-sdk[server]` on the server host. Clients and workers use base
+`etude-sdk`. The `up` command migrates Postgres and runs Web (`etude server run`)
+and the scheduler (`etude server provisioner`) in the foreground. It prefixes
+each child's output with its name on stderr. Ctrl-C, SIGTERM or closing the
+terminal stops the children and releases local Postgres (under `nohup`, a
+closed terminal is ignored). A second Ctrl-C kills the children at once. If a child exits unexpectedly, `up` stops
+the others and exits with status 1. Only one `up` can run per `$ETUDE_HOME`.
+
+| Option | Effect |
+| --- | --- |
+| `--join` | Creates pool `local` (`slots=1`) if absent, sets it as the default target when none is set, and runs `etude machine join` with `[machine]` output. A new membership uses `ETUDE_MACHINE` or the hostname. Use a fixed `--port` to reuse membership across restarts. Unset `ETUDE_SERVER_URL` if it points anywhere other than this listener. |
+| `--host HOST`, `--port PORT` | Listener address for `web` (defaults `127.0.0.1` and `8765`; `--port 0` picks a free port). |
+| `--database-url URL` | Migrates this database, then uses it. Defaults to `ETUDE_SERVER_DATABASE_URL` or local Postgres in `$ETUDE_HOME/postgres`. |
+| `--owner OWNER` | Owner for the generated `admin` key (defaults to the OS user name). |
+| `--poll-seconds N` | Provisioner polling interval in seconds (default `5`). |
+| `--startup-seconds N` | Time for Web and optional machine readiness, after database setup (default `30`). |
+| `--shutdown-seconds N` | Total time for graceful child shutdown before forced cleanup (default `16`). |
+
+`--join` refuses to replace a membership for another server origin. It stops
+the local heartbeat process on shutdown. Work already dispatched to the host
+can finish independently and report back when the host rejoins.
+
+`up` keeps its keys in the owner-only `$ETUDE_HOME/server/` directory (mode `0700`).
+
+- **`$ETUDE_HOME/server/encryption.key` (`0600`).** Generated on first start.
+  When `ETUDE_SERVER_ENCRYPTION_KEY` is already set in the environment, `up`
+  uses it and neither reads nor writes `encryption.key` (also how to adopt an
+  existing manually configured database). If neither exists and the database
+  already holds issuer keys or open outboxes, `up` refuses and names
+  `ETUDE_SERVER_ENCRYPTION_KEY`.
+- **`$ETUDE_HOME/server/admin.key` (`0600`).** Created once under `--owner`
+  and reused while active. The printed export reads this file, so the key stays
+  out of terminal scrollback and logs. If the database was recreated empty, `up` re-inserts
+  the saved key so exported `ETUDE_SERVER_KEY` values keep working. If the file
+  holds a revoked or mismatched key, `up` refuses; remove the file to mint a
+  new key. Key files that are symlinks or readable by group or others are
+  refused (`chmod 600`).
+
+All processes under `etude server up` run as your local user in one trust domain
+(inheriting the shell's environment minus `ETUDE_SERVER_KEY` and
+`ETUDE_JOIN_TOKEN`; `machine` also drops `ETUDE_SERVER_DATABASE_URL` and
+`ETUDE_SERVER_ENCRYPTION_KEY`). It does not isolate cloud or bucket credentials
+from `web`. With `--join`, jobs run as your user and can read these files, so
+let only people you trust with the server submit to this host. Enroll a worker
+under another account or machine for anyone else. The other `etude server` commands (`run`, `provisioner`, `upgrade`,
+`key *`, `token *`, `encryption-key *`) never read `$ETUDE_HOME/server/`; to
+run `etude server key create` against an `up`-managed local database, pass
+`ETUDE_SERVER_ENCRYPTION_KEY="$(cat "${ETUDE_HOME:-$HOME/.etude}/server/encryption.key")"`.
+
+For separate credentials or a shared deployment, manage keys, migrations and
+the two server processes explicitly (see [Control plane](#control-plane) for
+remote Postgres and mounted secrets):
 
 ```text
-# On the server host (or locally on your laptop), install etude-sdk[server].
+# On the server host, install etude-sdk[server].
 # Omit ETUDE_SERVER_DATABASE_URL to use local Postgres under ~/.etude/postgres,
 # or set it to your team's Postgres URL.
 $ export ETUDE_SERVER_ENCRYPTION_KEY="$(uv run --extra server etude server encryption-key generate)"
 $ uv run --extra server etude server upgrade
 created local Postgres at /Users/alice/.etude/postgres
-$ issuer_key="$(uv run --extra server etude server key create --owner alice)"
-# Save both keys in your secret store. Give the client only issuer_key.
+$ admin_key="$(uv run --extra server etude server key create --owner alice --role admin)"
+$ member_key="$(uv run --extra server etude server key create --owner bob)"
+# Save the encryption key and issuer keys in your secret store. Give clients only their own issuer key.
 $ uv run --extra server etude server run
 http://127.0.0.1:8765/  (local Postgres: /Users/alice/.etude/postgres)
 
 # In a second shell (or container), start the scheduler/provisioner
 $ export ETUDE_SERVER_URL=http://127.0.0.1:8765
 $ uv run --extra server etude server provisioner
-
-# On your laptop
-$ export ETUDE_SERVER_URL=http://127.0.0.1:8765
-$ export ETUDE_SERVER_KEY=etudekey_...:...   # inject issuer_key from your secret store
-$ uv run etude run examples/prototype.py
-...
-server: http://127.0.0.1:8765/runs/5f0c9e2a41d34b8f9a6e17c2d08b3e55
 ```
+
+In the client shell, set `ETUDE_SERVER_URL` to the server's reachable origin
+and inject your own `admin` or `member` key as `ETUDE_SERVER_KEY`.
 
 `etude server run` listens on `127.0.0.1:8765` by default and prints its origin
 beside the database it opened. Use `--host` and `--port` to change the listener.
@@ -339,21 +396,35 @@ client and Alembic, with DuckDB from the base package. Keep your project
 checkout where you run or submit experiments. Only the processes that
 write or replay the portable bucket record need bucket credentials.
 
-Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` together wherever you run or
-launch experiments. Each issuer signs its grants with its own 384-bit
-HMAC-SHA384 key. Run `etude server key create --owner OWNER` on the server host
-with `ETUDE_SERVER_ENCRYPTION_KEY` set (and `ETUDE_SERVER_DATABASE_URL` when
-using an external database). It prints the issuer key once and stores it in
-Postgres encrypted with AES-256-GCM. Keys default to the `operator` role, which
-authorizes control-plane API calls, run evidence, experiment declarations and
-machine heartbeats. Pass `--role machine --machine NAME` to create a key that
-may only heartbeat and fetch assigned sources for `NAME`. The server returns
-`403` for well-formed writes outside the key's scope. Inject the same 256-bit
-encryption key into every server and provisioner replica and keep it in your
-secret store alongside your database backup procedures.
+### Issuer keys
 
-A run belongs to the owner whose key created it. To rotate an issuer key, create
-a key with the same owner, switch the issuer to it, then revoke the old key.
+Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` together wherever you run or
+launch experiments. On the server host, `etude server key create --owner OWNER`
+prints a 384-bit HMAC-SHA384 signing key once. Postgres stores it encrypted
+with AES-256-GCM. Inject the same `ETUDE_SERVER_ENCRYPTION_KEY` into every Web
+and provisioner replica and key-management command. Keep it in your secret
+store for database recovery.
+
+| Create option | Access |
+| --- | --- |
+| `--role member` (default) | Read status, runs, logs, outputs, usage, limits and machines. Quote and launch jobs, push evidence and experiment declarations, and cancel or resume runs belonging to the key's owner. |
+| `--role admin` | All member actions, plus server configuration, spending limits, machine rental and controls, cancellation or resume for any owner, and heartbeats and source downloads for joined machines. |
+| `--role machine --machine NAME` | Send heartbeats and download assigned sources for that machine. |
+
+Upgrading to the three-role schema revokes all existing issuer keys. Create
+an admin key for setup and reissue keys for each run owner before restarting
+the provisioner. Dispatch needs an active admin or member key for that owner:
+a queued run whose owner has none fails with `run owner has no active admin or
+member key` (see `etude logs --run RUN`). Create the key, then relaunch the run
+with `--resume`. Rejoin owned machines with fresh join tokens. If `up --join`
+finds a revoked membership, start `up` without `--join` and rejoin explicitly
+before using `up --join` again.
+
+For routine rotation or a role change, create the replacement key first.
+The provisioner signs each new worker's grant with the owner's newest active
+admin or member key. Let workers using the old key finish before revoking it
+so they can deliver their evidence.
+
 `etude server key list` shows each key's ID, owner, role, pinned machine (if
 any) and status. `etude server key revoke KID` refuses its grants from the next
 request on, across replicas. Allow up to five seconds for a new key to be
@@ -588,9 +659,11 @@ $ uv run --extra server etude server provisioner
 ```
 
 `etude server provisioner` binds no HTTP listener and polls Postgres
-(`--poll-seconds` sets the interval; `--once` runs a single pass). It places
+(`--poll-seconds` sets the interval, `--transfer-retention-hours` sets the
+window for pruning old `transfers`, and `--once` runs a single pass). It places
 both owned-pool and rented work (pools first, so a free owned machine is used
-before anything is rented). Set `ETUDE_SERVER_URL` to the same worker-reachable
+before anything is rented). See [Postgres retention](dev/server.md#postgres-retention)
+for archive and transfer lifetimes. Set `ETUDE_SERVER_URL` to the same worker-reachable
 origin in both processes: `etude server provisioner` requires `ETUDE_SERVER_URL`
 to rent cloud machines (refusing before any provider call if unset), and cloud
 rentals connect outbound to that HTTPS origin via
@@ -600,29 +673,28 @@ environment variables, or the [AWS credential sources](#storage) Etude uses for
 S3 and EC2, and never stores them in Postgres. Replacing a mounted secret file
 takes effect automatically on the next pass without restarting.
 
-Operators configure pools, storages, providers, on-demands and spending limits,
-request quotes, submit runs with bounded source archives (staged in Postgres so
-laptops and `etude server run` need no bucket write keys) and inspect status
-through the `/api/*` control-plane routes authenticated by short-lived
-`OperatorGrant` tokens from an `operator` key; see the
-[control-plane API reference](dev/server.md#control-plane-api). When
-`ETUDE_SERVER_URL` is configured, the provisioner unwraps the run owner's active
-`operator` issuer key to sign worker `AttemptGrant`s. Dispatch fails if the
-run owner has no active operator key. Queued runs can use a replacement key
-issued to the same owner.
+The CLI sends bounded source archives to Web in a signed HTTP request. Web
+stages them in Postgres, so neither process needs bucket write keys.
+See the [control-plane API reference](dev/server.md#control-plane-api).
 
 What appears in the browser:
 
+- **`/`** shows experiment cards with live managed run states—including
+  `cancelled` when a queued run is cancelled before starting.
 - **`/experiments/NAME` (Status tab)** shows committed and in-flight spending
   (`$3.00 of $5.00 committed ($3.00 in flight)` with a limit, or
   `$3.00 committed ($3.00 in flight), no limit`), lists queued runs
   before any worker pushes evidence, and provides **Cancel** while a managed
-  run is queued or active.
+  run is queued or active. Cancelling a queued run before it starts releases
+  its reservation, marks it `cancelled` in the run table, and shows
+  `Cancelled before starting.` on its Console, Config and Curves tabs.
 - **`/runs/UID`** shows the scheduler's state for a managed run, including
   dispatch failures before a worker starts. While the run is queued, it shows
   why its target is waiting as of the last completed provisioner pass
   (`Waiting · at its machine limit`); the reason clears when the wait does.
-  **Cancel** records a request for the provisioner to handle.
+  A run cancelled before any attempt starts shows `Cancelled before starting.`
+  on Overview, Console and Config instead of waiting for output. **Cancel**
+  records a request for the provisioner to handle.
 - **`/machines`** lists each joined machine's pool, state (`online`, `off`,
   `busy`, `stale`, `offline`) and **Off**/**On** controls alongside active cloud
   rentals and their **Terminate** controls. **Terminate** requests deletion and
@@ -635,9 +707,8 @@ What appears in the browser:
   30 seconds`).
 
 Browser **Cancel**, **Terminate**, **Off** and **On** buttons check same-origin
-headers and rely on the deployment's authentication proxy or private network: on
-a shared deployment, anyone who passes the proxy can use them from the UI, while
-`/api/*` routes require an `operator` issuer key.
+headers. Anyone with access through the authentication proxy or private network
+can use these controls. Issuer roles apply to signed API requests.
 
 ### Machines
 
@@ -689,10 +760,10 @@ The command chooses credentials in this order.
    the prior membership. An unpinned token can only enroll an unused name.
    Reusing a token returns HTTP 401.
 3. With a saved membership, it polls under the joined name even when
-   the shell has an operator key. After a token replay on a joined host,
-   restart with plain `etude machine join`.
+   the shell has an `admin` or `member` key. After a token replay on a joined
+   host, restart with plain `etude machine join`.
 4. Otherwise, set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` together. Use an
-   operator key or a machine key pinned to the machine name.
+   `admin` key or a `machine` key pinned to the machine name.
 
 Use `etude machine off NAME` and `etude machine on NAME` (or **Off**/**On** on
 `/machines`) to stop a joined machine from taking new work while letting active

@@ -395,6 +395,38 @@ def smoke_experiment(
     )
 
 
+@server_app.command("up")
+@kind(Kind.wait)
+def server_up(
+    database_url: Annotated[str | None, typer.Option(help="Postgres URL to migrate")] = None,
+    host: Annotated[str, typer.Option(help="the address to bind")] = "127.0.0.1",
+    port: Annotated[int, typer.Option(min=0, max=65535, help="0 picks a free port")] = 8765,
+    owner: Annotated[str | None, typer.Option(help="admin key owner (default: OS user)")] = None,
+    poll_seconds: Annotated[float, typer.Option(help="seconds between completed passes")] = 5,
+    join: Annotated[bool, typer.Option("--join", help="enroll this host in pool local")] = False,
+    startup_seconds: Annotated[float, typer.Option(help="seconds for child readiness")] = 30,
+    shutdown_seconds: Annotated[
+        float, typer.Option(help="seconds for graceful child shutdown")
+    ] = 16,
+) -> None:
+    """Migrate Postgres and run a local Etude Server in the foreground."""
+    # This command loads the optional server dependencies.
+    try:
+        from etude.server.up import up
+    except ModuleNotFoundError as error:
+        raise ValueError("install etude-sdk[server] to run the Etude Server") from error
+    up(
+        database_url,
+        host=host,
+        port=port,
+        owner=owner,
+        poll_seconds=poll_seconds,
+        join=join,
+        startup_seconds=startup_seconds,
+        shutdown_seconds=shutdown_seconds,
+    )
+
+
 @server_app.command("run")
 @kind(Kind.wait)
 def server_run(
@@ -446,9 +478,13 @@ def server_run(
 def server_provisioner(
     database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
     poll_seconds: Annotated[float, typer.Option(help="seconds between completed passes")] = 5,
+    transfer_retention_hours: Annotated[
+        float,
+        typer.Option(min=0, help="hours to keep transfers after observation and run completion"),
+    ] = 720,
     once: Annotated[bool, typer.Option(help="complete one pass and exit")] = False,
 ) -> None:
-    """Advance hosted launches and rentals."""
+    """Advance hosted launches and rentals and prune expired Postgres data."""
     # This command loads the optional server dependencies.
     try:
         from etude.server.provisioner import run_provisioner
@@ -456,7 +492,12 @@ def server_provisioner(
         raise ValueError("install etude-sdk[server] to run the Etude Provisioner") from error
 
     try:
-        run_provisioner(database_url, poll_seconds=poll_seconds, once=once)
+        run_provisioner(
+            database_url,
+            poll_seconds=poll_seconds,
+            transfer_retention_hours=transfer_retention_hours,
+            once=once,
+        )
     except KeyboardInterrupt:
         raise typer.Exit(130) from None
 
@@ -612,7 +653,9 @@ server_app.add_typer(key_app, name="key")
 @kind(Kind.wait)
 def key_create(
     owner: Annotated[str, typer.Option(help="who the runs belong to across keys")],
-    role: Annotated[Literal["operator", "machine"], typer.Option(help="issuer role")] = "operator",
+    role: Annotated[
+        Literal["admin", "member", "machine"], typer.Option(help="issuer role")
+    ] = "member",
     machine: Annotated[
         str | None, typer.Option(help="the name a machine key can heartbeat")
     ] = None,

@@ -1,4 +1,4 @@
-"""Exercise the headless process against the operator API and bounded cloud fixtures."""
+"""Exercise the headless process against the control-plane API and bounded cloud fixtures."""
 
 import os
 import signal
@@ -48,13 +48,15 @@ from etude.launch.schemas import (
     ControlStatus,
     Finished,
     LaunchAdmission,
+    LaunchOrder,
     Packet,
     SessionReport,
 )
 from etude.launch.storage.bucket import BucketStorage
 from etude.launch.store import LauncherStore
+from etude.launch.usage import Transfer
 from etude.launch.worker.attempts import _lay_out
-from etude.push import AttemptGrant, IssuerKey, ServerGrantTarget, ServerSigner, operator_request
+from etude.push import AttemptGrant, IssuerKey, ServerGrantTarget, ServerSigner, control_request
 from etude.s3 import Bucket, Grant, PostForm
 from etude.server import provisioner
 from etude.server.control import PostgresLauncherStore
@@ -78,6 +80,74 @@ from tests.test_server import _dump_postgres, _get, _wait_for
 from tests.test_server import postgres_database as postgres_database
 
 
+def test_provisioner_prune_flag_is_in_help(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["server", "provisioner", "--help"]) == 0
+    help_text = capsys.readouterr().out
+    assert "--transfer-retention-hours" in help_text and "720" in help_text
+
+
+@pytest.mark.parametrize("hours", ["-1", "nan", "inf"])
+def test_provisioner_prune_rejects_invalid_retention(
+    hours: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["server", "provisioner", "--transfer-retention-hours", hours, "--once"]) == 1
+    assert "--transfer-retention-hours" in capsys.readouterr().err
+
+
+def test_provisioner_prunes_in_batches_then_backs_off_each_table(
+    postgres_database: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert main(["server", "upgrade"]) == 0
+    clock = Clock()
+    clock.now = datetime.now(UTC)
+    older = clock() - timedelta(hours=3)
+    with (
+        psycopg.connect(postgres_database, autocommit=True) as db,
+        (tmp_path / "sql.log").open("rb") as log,
+    ):
+        store = PostgresLauncherStore(db)
+        db.execute("""INSERT INTO source_archives(sha256,body)
+                      SELECT lpad(i::text,64,'0'),'fixture'::bytea FROM generate_series(1,65) i""")
+        event = Transfer(
+            id="recent",
+            observed_at=clock() - timedelta(hours=1),
+            backend="s3",
+            key="result",
+            operation="PUT",
+            purpose="result",
+            completed=True,
+        )
+        expired = [
+            event.model_copy(update={"id": str(i), "observed_at": older}) for i in range(2001)
+        ]
+        store.retain_transfers([event, *expired])
+        assert main(["server", "provisioner", "--once", "--transfer-retention-hours", "2"]) == 0
+        assert db.execute("SELECT count(*) FROM source_archives").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM transfers").fetchone() == (1002,)
+
+        log.seek(0, 2)
+        counts: list[tuple[int, int]] = []
+
+        def next_pass(seconds: float) -> None:
+            sql = log.read()
+            counts.append(
+                (sql.count(b"FROM source_archives a"), sql.count(b"DELETE FROM transfers WHERE"))
+            )
+            assert db.execute("SELECT count(*) FROM source_archives").fetchone() == (0,)
+            assert db.execute("SELECT count(*) FROM transfers").fetchone() == (
+                2 if len(counts) == 1 else 1,
+            )
+            if len(counts) == 5:
+                raise KeyboardInterrupt
+            clock.advance((10, 289, 1, 10)[len(counts) - 1])
+
+        monkeypatch.setattr(provisioner, "sleep", next_pass)
+        with pytest.raises(KeyboardInterrupt):
+            run_provisioner(postgres_database, transfer_retention_hours=2, clock=clock)
+        assert counts == [(2, 1), (0, 1), (0, 0), (1, 0), (0, 1)]
+        assert store.usage().events == (event,)
+
+
 def test_queued_run_explains_a_missing_secret_and_quotes_only_read_cached_offers(
     postgres_database: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -85,7 +155,7 @@ def test_queued_run_explains_a_missing_secret_and_quotes_only_read_cached_offers
     clock = Clock()
     clock.now = datetime.now(UTC)
     key = IssuerKey.generate()
-    create_key(postgres_database, key, owner="alice")
+    create_key(postgres_database, key, owner="alice", role="admin")
     secret = tmp_path / "provider-key"
     monkeypatch.setenv("RUNPOD_API_KEY_FILE", str(secret))
     cloud = FakeService(clock)
@@ -107,19 +177,19 @@ def test_queued_run_explains_a_missing_secret_and_quotes_only_read_cached_offers
         first = clock()
         run_provisioner(postgres_database, once=True, clock=clock)
         missing = "RUNPOD_API_KEY_FILE does not point to a secret file"
-        status = ControlStatus.model_validate(operator_request(signer, "GET", "/api/status"))
+        status = ControlStatus.model_validate(control_request(signer, "GET", "/api/status"))
         assert status.runs == ()
         wait = status.ondemands[0].wait
         assert wait is not None and missing in wait and "[redacted URL]" in wait
         log = tmp_path / "sql.log"
         mark = log.stat().st_size
         with pytest.raises(EtudeError, match=r"^ondemand_offer_unavailable: .*" + missing) as error:
-            operator_request(signer, "POST", "/api/quote", body=order)
+            control_request(signer, "POST", "/api/quote", body=order)
         assert error.value.status == 409 and error.value.detail == wait
         assert b"FROM diagnostics" not in log.read_bytes()[mark:]
 
         admitted = LaunchAdmission.model_validate(
-            operator_request(signer, "POST", "/api/launch", body=order)
+            control_request(signer, "POST", "/api/launch", body=order)
         )
         (run,) = admitted.runs
         path = f"/runs/{run.uid}"
@@ -141,24 +211,24 @@ def test_queued_run_explains_a_missing_secret_and_quotes_only_read_cached_offers
         secret.unlink()
         run_provisioner(postgres_database, once=True, clock=clock)
         assert missing in _get(origin + path)
-        status = ControlStatus.model_validate(operator_request(signer, "GET", "/api/status"))
+        status = ControlStatus.model_validate(control_request(signer, "GET", "/api/status"))
         repeated, other = status.diagnostics
         assert repeated.supply == other.supply == "gpu"
         assert repeated.observed_at == first and repeated.last_seen_at == clock()
         assert "[redacted URL]" in repeated.message and signed_url not in status.model_dump_json()
         assert missing in repeated.message and cloud.offers == cloud.creates == 0
 
-        operator_request(signer, "POST", f"/api/runs/{quote_path(run.address, safe='')}/cancel")
+        control_request(signer, "POST", f"/api/runs/{quote_path(run.address, safe='')}/cancel")
         assert missing not in _get(origin + path)
 
         secret.write_text("fixture-key")
         clock.advance(1)
         run_provisioner(postgres_database, once=True, clock=clock)
         assert cloud.offers == 1
-        status = ControlStatus.model_validate(operator_request(signer, "GET", "/api/status"))
+        status = ControlStatus.model_validate(control_request(signer, "GET", "/api/status"))
         assert status.ondemands[0].wait is None
         clock.advance(59)
-        quote = operator_request(signer, "POST", "/api/quote", body=order)
+        quote = control_request(signer, "POST", "/api/quote", body=order)
         assert quote["ask_usd"] == "10"
         run_provisioner(postgres_database, once=True, clock=clock)
         assert cloud.offers == 1
@@ -177,7 +247,7 @@ def test_hosted_machine_limit_wait_clears_when_the_first_run_finishes(
     reach = ProviderService(lambda demand: cloud, Safeguards(), startup_seconds=0)
     monkeypatch.setattr(provisioner, "rental_services", lambda *a, **kw: {"runpod": reach})
     key = IssuerKey.generate()
-    create_key(postgres_database, key, owner="alice")
+    create_key(postgres_database, key, owner="alice", role="admin")
     with (
         live_server(postgres_database) as origin,
         psycopg.connect(postgres_database, autocommit=True) as db,
@@ -202,7 +272,7 @@ def test_hosted_machine_limit_wait_clears_when_the_first_run_finishes(
         ]
         order = {"experiment": "demo", "rent": "gpu", "runs": runs}
         first, second = LaunchAdmission.model_validate(
-            operator_request(signer, "POST", "/api/launch", body=order)
+            control_request(signer, "POST", "/api/launch", body=order)
         ).runs
         run_provisioner(postgres_database, once=True, clock=clock)
         first_page, second_page = (f"{origin}/runs/{run.uid}" for run in (first, second))
@@ -210,11 +280,11 @@ def test_hosted_machine_limit_wait_clears_when_the_first_run_finishes(
         calls = cloud.calls.copy()
         page = _get(second_page)
         assert ">queued</span>" in page and wait in page and old.message not in page
-        status = ControlStatus.model_validate(operator_request(signer, "GET", "/api/status"))
+        status = ControlStatus.model_validate(control_request(signer, "GET", "/api/status"))
         assert status.ondemands[0].wait == wait
         assert old.message in {diagnostic.message for diagnostic in status.diagnostics}
         with pytest.raises(EtudeError, match=f"^quote_unavailable: cannot launch on gpu: {wait}$"):
-            operator_request(signer, "POST", "/api/quote", body={**order, "runs": runs[1:]})
+            control_request(signer, "POST", "/api/quote", body={**order, "runs": runs[1:]})
         assert cloud.calls == calls and cloud.creates == 1
 
         clock.advance(cloud.seconds)
@@ -224,21 +294,21 @@ def test_hosted_machine_limit_wait_clears_when_the_first_run_finishes(
         run_provisioner(postgres_database, once=True, clock=clock)
         page = _get(second_page)
         assert ">queued</span>" not in page and wait not in page
-        status = ControlStatus.model_validate(operator_request(signer, "GET", "/api/status"))
+        status = ControlStatus.model_validate(control_request(signer, "GET", "/api/status"))
         assert status.ondemands[0].wait is None
 
 
 def _configure(signer: ServerSigner, template: MachineTemplate = L4, *, slots: int = 1) -> None:
-    operator_request(
+    control_request(
         signer,
         "PUT",
         "/api/storages/primary",
         body={"provider": "s3", "bucket": "example", "prefix": "runs", "region": "us-east-1"},
     )
-    operator_request(
+    control_request(
         signer, "PUT", "/api/providers/cloud", body={"kind": "runpod", "storage": "primary"}
     )
-    operator_request(
+    control_request(
         signer,
         "PUT",
         "/api/ondemands/gpu",
@@ -247,7 +317,7 @@ def _configure(signer: ServerSigner, template: MachineTemplate = L4, *, slots: i
             "slots": slots,
         },
     )
-    operator_request(signer, "PUT", "/api/limits/demo", body={"max_usd": "15"})
+    control_request(signer, "PUT", "/api/limits/demo", body={"max_usd": "15"})
 
 
 def _order(*, source: bool = True) -> dict[str, object]:
@@ -285,14 +355,14 @@ def test_provisioner_refuses_a_loopback_origin_before_contacting_cloud(
     monkeypatch.setattr(provisioner, "open_bucket", lambda *args, **kwargs: bucket)
     monkeypatch.setenv("RUNPOD_API_KEY", "fixture-account-key")
     key = IssuerKey.generate()
-    create_key(postgres_database, key, owner="alice")
+    create_key(postgres_database, key, owner="alice", role="admin")
     with live_server(postgres_database) as origin:
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
         signer = ServerSigner(origin, key)
         _configure(signer)
-        operator_request(signer, "POST", "/api/launch", body=_order(source=False))
+        control_request(signer, "POST", "/api/launch", body=_order(source=False))
         run_provisioner(postgres_database, once=True)
-        status = ControlStatus.model_validate(operator_request(signer, "GET", "/api/status"))
+        status = ControlStatus.model_validate(control_request(signer, "GET", "/api/status"))
         wait = status.ondemands[0].wait
         assert wait is not None and "non-loopback HTTPS origin" in wait
         with psycopg.connect(postgres_database) as db:
@@ -317,7 +387,7 @@ def test_ephemeral_rental_boots_through_machine_join_and_exits_cleanly(
     monkeypatch.setattr(provisioner, "RunPodAPI", lambda key: RunPodAPI(key, provider))
     monkeypatch.setenv("RUNPOD_API_KEY", "fixture-account-key")
     key = IssuerKey.generate()
-    create_key(postgres_database, key, owner="alice")
+    create_key(postgres_database, key, owner="alice", role="admin")
     final_log = threading.Event()
     release_log = threading.Event()
 
@@ -436,7 +506,7 @@ with evaluating(environment("duel"), matches=[match], run=os.environ["ETUDE_RUN"
                     ],
                 }
                 admission = LaunchAdmission.model_validate(
-                    operator_request(signer, "POST", "/api/launch", body=order)
+                    control_request(signer, "POST", "/api/launch", body=order)
                 )
                 runs = {run.address: run for run in admission.runs}
                 train, evaluation = runs["demo/train@0"], runs["demo/eval@0"]
@@ -567,19 +637,19 @@ def test_dead_rental_recovers_its_delivered_exit_without_polling_bucket_receipts
     monkeypatch.setattr(provisioner, "open_bucket", lambda *args, **kwargs: bucket)
     monkeypatch.setenv("RUNPOD_API_KEY", "fixture-account-key")
     key = IssuerKey.generate()
-    create_key(postgres_database, key, owner="alice")
+    create_key(postgres_database, key, owner="alice", role="admin")
     with (
         live_server(postgres_database) as origin,
         psycopg.connect(postgres_database, autocommit=True) as db,
     ):
         store = PostgresLauncherStore(db)
         # No host joins in this fixture. The provisioner advertises the remote
-        # ingress while the operator makes its requests on the loopback socket.
+        # ingress while the client makes its requests on the loopback socket.
         monkeypatch.setenv("ETUDE_SERVER_URL", "https://etude.example")
         signer = ServerSigner(origin, key)
         _configure(signer, L4.model_copy(update={"data_center": "EU-RO-1"}))
         (run,) = LaunchAdmission.model_validate(
-            operator_request(signer, "POST", "/api/launch", body=_order(source=False))
+            control_request(signer, "POST", "/api/launch", body=_order(source=False))
         ).runs
         run_provisioner(postgres_database, once=True)
         (attempt,) = store.attempts(run=run.address)
@@ -622,7 +692,7 @@ def test_dead_rental_recovers_its_delivered_exit_without_polling_bucket_receipts
         assert receipt_reads() == 1 and provider.creates == 1
 
 
-def test_provisioner_delivers_source_retries_and_settles_browser_requests(
+def test_provisioner_prunes_after_source_delivery_retries_and_browser_requests(
     postgres_database: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     assert main(["server", "upgrade"]) == 0
@@ -654,7 +724,8 @@ def test_provisioner_delivers_source_retries_and_settles_browser_requests(
         Keys(access_key="fixture", secret_key="fixture", session_token="fixture-session"),
         request,
     )
-    key = IssuerKey.generate()
+    admin, key = IssuerKey.generate(), IssuerKey.generate()
+    create_key(postgres_database, admin, owner="alice", role="admin")
     create_key(postgres_database, key, owner="alice")
     decoy = IssuerKey.generate()
     create_key(postgres_database, decoy, owner="bob")
@@ -734,10 +805,10 @@ def test_provisioner_delivers_source_retries_and_settles_browser_requests(
     ):
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
         signer = ServerSigner(origin, key)
-        _configure(signer)
+        _configure(ServerSigner(origin, admin))
         with pytest.raises(EtudeError, match="no cached offer for on-demand 'gpu' yet"):
-            operator_request(signer, "POST", "/api/quote", body=_order())
-        store = PostgresLauncherStore(db)
+            control_request(signer, "POST", "/api/quote", body=_order())
+        store = PostgresLauncherStore(db, owner="alice", clock=clock)
         run_provisioner(postgres_database, once=True, clock=clock)
         assert any("RUNPOD_API_KEY_FILE" in note.message for note in store.diagnostics())
         assert cloud.offers == 0
@@ -747,14 +818,14 @@ def test_provisioner_delivers_source_retries_and_settles_browser_requests(
         def next_pass(seconds: float) -> None:
             nonlocal pass_number
             pass_number += 1
-            status = operator_request(signer, "GET", "/api/status")
+            status = control_request(signer, "GET", "/api/status")
             assert datetime.fromisoformat(str(status["provisioner_last_pass_at"])) == clock()
             if pass_number == 1:
                 assert cloud.credential == "initial-fixture-key" and cloud.offers == 1
                 assert (
-                    operator_request(signer, "POST", "/api/quote", body=_order())["ask_usd"] == "10"
+                    control_request(signer, "POST", "/api/quote", body=_order())["ask_usd"] == "10"
                 )
-                operator_request(
+                control_request(
                     signer,
                     "POST",
                     "/api/launch",
@@ -814,10 +885,26 @@ def test_provisioner_delivers_source_retries_and_settles_browser_requests(
         monkeypatch.setattr(provisioner, "sleep", next_pass)
         with pytest.raises(KeyboardInterrupt):
             run_provisioner(postgres_database, clock=clock)
+        run = store.run("demo/train@0")
+        assert run.launch.archive is not None
+        store.retain_transfer(
+            Transfer(
+                id="billed-run-result",
+                observed_at=clock() - timedelta(hours=1),
+                backend="s3",
+                key="result",
+                operation="PUT",
+                purpose="result",
+                run=run.id,
+                supplied_bytes=3,
+                completed=True,
+            )
+        )
         run_provisioner(postgres_database, once=True, clock=clock)
-        assert db.execute(
-            "SELECT run,sum(usd),bool_or(estimated) FROM billing_hours GROUP BY run"
-        ).fetchall() == [(store.run("demo/train@0").uid, Decimal("0.20"), False)]
+        bill_query = "SELECT run,sum(usd),bool_or(estimated) FROM billing_hours GROUP BY run"
+        assert db.execute(bill_query).fetchall() == [(run.uid, Decimal("0.20"), False)]
+        assert store.run(run.id).launch.archive is None
+        assert "billed-run-result" in {event.id for event in store.usage(run=run.id).events}
         (limit,) = store.experiment_spending("demo")
         assert limit.committed_usd == Decimal("0.20") and limit.reserved_usd == 0
         assert "$0.20 of $15.00 committed" in _get(origin + "/experiments/demo")
@@ -825,6 +912,31 @@ def test_provisioner_delivers_source_retries_and_settles_browser_requests(
         dump = _dump_postgres(postgres_database)
         assert b"initial-fixture-key" not in dump and b"rotated-fixture-key" not in dump
         assert b"fixture-session" not in dump
+
+        rentals = store.rentals()
+        clock.advance(timedelta(days=30, seconds=1).total_seconds())
+        run_provisioner(postgres_database, once=True, clock=clock)
+        assert not store.usage(run=run.id).events
+        assert db.execute(bill_query).fetchall() == [(run.uid, Decimal("0.20"), False)]
+        assert store.rentals() == rentals
+        resumed = store.submit_request(
+            LaunchOrder(
+                experiment="demo",
+                rent="gpu",
+                runs=(
+                    RunRequest(
+                        id=run.id,
+                        seed=run.seed,
+                        job=run.launch.spec.model_copy(update={"max_attempts": 3}),
+                        resume=True,
+                    ),
+                ),
+                source_archive=b64encode(archive).decode(),
+            )
+        )
+        assert isinstance(resumed, LaunchAdmission) and resumed.runs[0].uid == run.uid
+        run_provisioner(postgres_database, once=True, clock=clock)
+        assert cloud.creates == 3 and source_uploads == 1
 
 
 @pytest.mark.parametrize(
@@ -855,7 +967,7 @@ def test_terminate_cancels_running_rental_attempts(
     reach = ProviderService(lambda demand: cloud, Safeguards(), startup_seconds=0)
     monkeypatch.setattr(provisioner, "rental_services", lambda *a, **kw: {"runpod": reach})
     key = IssuerKey.generate()
-    create_key(postgres_database, key, owner="alice")
+    create_key(postgres_database, key, owner="alice", role="admin")
     with (
         live_server(postgres_database) as origin,
         psycopg.connect(postgres_database, autocommit=True) as db,
@@ -876,7 +988,7 @@ def test_terminate_cancels_running_rental_attempts(
             ],
         }
         admitted = LaunchAdmission.model_validate(
-            operator_request(signer, "POST", "/api/launch", body=order)
+            control_request(signer, "POST", "/api/launch", body=order)
         )
         run_provisioner(postgres_database, once=True, clock=clock)
         clock.advance(10)
@@ -899,7 +1011,7 @@ def test_terminate_cancels_running_rental_attempts(
         if via == "browser":
             assert _browser_ask(origin, route) == (303, "/machines", "")
         else:
-            assert operator_request(signer, "POST", "/api" + route) == {
+            assert control_request(signer, "POST", "/api" + route) == {
                 "cancel_requested_runs": sorted(run.uid for run in admitted.runs)
             }
         assert cloud.calls == calls
@@ -935,7 +1047,7 @@ def test_terminate_cancels_running_rental_attempts(
                 assert tuple(output.name for output in attempt.outputs) == ("weights.pt",)
             assert f">{outcome}</span>" in _get(origin + f"/runs/{run.uid}")
         assert cloud.creates == 1
-        assert operator_request(signer, "POST", "/api" + route) == {"cancel_requested_runs": []}
+        assert control_request(signer, "POST", "/api" + route) == {"cancel_requested_runs": []}
 
 
 @pytest.mark.parametrize("revoke", [True, False], ids=["revoked-owner", "cancelled-run"])
@@ -944,7 +1056,7 @@ def test_provisioner_settles_refused_dispatch_without_renting(
 ) -> None:
     assert main(["server", "upgrade"]) == 0
     key = IssuerKey.generate()
-    create_key(postgres_database, key, owner="alice")
+    create_key(postgres_database, key, owner="alice", role="admin")
     create_key(postgres_database, IssuerKey.generate(), owner="bob")
     cloud = FakeService(Clock())
 
@@ -961,7 +1073,7 @@ def test_provisioner_settles_refused_dispatch_without_renting(
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
         signer = ServerSigner(origin, key)
         _configure(signer, L4.model_copy(update={"image": None}))
-        operator_request(signer, "POST", "/api/launch", body=_order(source=False))
+        control_request(signer, "POST", "/api/launch", body=_order(source=False))
         assert main(["server", "provisioner", "--once"]) == 0
         store = PostgresLauncherStore(db)
         (planned,) = store.attempts(run="demo/train@0")
@@ -971,7 +1083,7 @@ def test_provisioner_settles_refused_dispatch_without_renting(
             revoke_key(postgres_database, key.kid)
         else:
             run = store.run(planned.run)
-            operator_request(signer, "POST", f"/api/runs/{quote_path(run.id, safe='')}/cancel")
+            control_request(signer, "POST", f"/api/runs/{quote_path(run.id, safe='')}/cancel")
 
         assert main(["server", "provisioner", "--once"]) == 0
         (attempt,) = store.attempts(run="demo/train@0")
@@ -984,7 +1096,7 @@ def test_provisioner_settles_refused_dispatch_without_renting(
             assert f">{attempt.outcome}</span>" in page
             assert f'action="{run_path}/cancel"' not in page
         if revoke:
-            reason = "run owner has no active operator key"
+            reason = "run owner has no active admin or member key"
             assert any(reason in d.message for d in store.diagnostics())
             page = _get(origin + run_path + "?tab=console")
             assert reason in page

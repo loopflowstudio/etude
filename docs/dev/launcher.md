@@ -3,7 +3,7 @@
 This reference is for maintainers changing launcher ownership and recovery; authors start with [the guide](../launcher.md).
 
 ```text
-author CLI (reconciler + thin HTTP client, OperatorGrant)
+author CLI (reconciler + thin HTTP client, ControlGrant)
   │  POST /api/launch (runs + staged git tar <= 32 MiB)
   ▼
 etude server run (Web; zero cloud/bucket keys) ──▶ Postgres
@@ -150,7 +150,7 @@ before queuing.
 All launcher state lives in Postgres and is accessed through Etude Server
 ([server architecture](server.md)):
 
-- **Thin CLI (`etude.launch.client`)** sends `OperatorGrant`-signed HTTP
+- **Thin CLI (`etude.launch.client`)** sends `ControlGrant`-signed HTTP
   requests (`GET`, `POST`, `PUT`, `DELETE`) to `ETUDE_SERVER_URL`. Every read
   command (`status`, `runs`, `logs`, `pools`, `ondemands`, `machines`,
   `providers`, `storages`, `availability`, `usage`, `limits`) is one HTTP
@@ -985,6 +985,9 @@ and pushes to git, then sends the frozen metadata and bounded tar (up to 32 MiB)
 to Etude Server (`source_archives`). The provisioner uploads it to storage for
 rentals, and joined machines fetch it via
 `GET /api/machines/{name}/sources/{sha256}` and cache it locally by SHA256.
+Once no unfinished run references an archive, the provisioner deletes its bytes
+from `source_archives`; finished runs keep their digest and `source_uploads`
+receipts stay.
 
 A run displayed by `etude status` includes a source line, for example:
 
@@ -1411,8 +1414,12 @@ in session evidence when publication succeeds. Laptop downloads, including
 `etude fetch`, are outside the retained totals. Hard kills, missing journals
 and truncated operational logs leave unknown intervals.
 
-Run totals include that run's events. Shared source/runtime traffic appears in
-`shared_events`, outside run totals; it has no fabricated per-run allocation.
+Run totals include that run's events and stay whole while the run is unfinished
+and for `--transfer-retention-hours` (default `720`, 30 days) after its latest
+attempt finishes. After that, each observation ages out in a batch once it is
+also older than the window. Shared source/runtime traffic appears in
+`shared_events`, outside run totals, and ages independently. `etude usage --run RUN`
+prints `no retained transfer observations` when neither kind remains.
 A session's files fetched for one run count as that run's. After its totals the
 command prints one line per purpose, so an input this machine already held reads
 apart from one it downloaded:
@@ -1421,8 +1428,10 @@ apart from one it downloaded:
 input: received 0 bytes, reused 19300000000 bytes
 ```
 Use `usage()` or `usage(machine=...)` for totals that include shared and
-unattributed launcher traffic once. Deduplicate exports by `Transfer.id` when
-combining scopes. Upload counts are body bytes supplied to urllib, including
+unattributed launcher traffic once. Open sessions do not pin it past the rolling
+window, though activity from unfinished and recently finished runs can reach
+further back. Deduplicate exports by `Transfer.id` when combining scopes.
+Upload counts are body bytes supplied to urllib, including
 multipart form framing, not confirmed socket bytes. Response counts are actual
 body reads, including partial responses and failures; object length is separate.
 

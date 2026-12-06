@@ -19,7 +19,7 @@ from etude.launch.errors import ProviderUnavailable
 from etude.launch.logging import publish
 from etude.launch.provisioner.providers.colab.http import execute_in_kernel
 from etude.launch.provisioner.providers.http import send_to_provider
-from etude.push import IssuerKey, ServerSigner, operator_request
+from etude.push import IssuerKey, ServerSigner, control_request
 from etude.s3 import Bucket
 from etude.storage import S3Storage
 from etude.storage_timeout import StorageUnavailable
@@ -73,7 +73,7 @@ def tls_server(
         tls_context.cache_clear()
 
 
-def test_operator_request_requires_tls_13_and_refuses_redirects(tls_server: ssl.SSLContext) -> None:
+def test_control_request_requires_tls_13_and_refuses_redirects(tls_server: ssl.SSLContext) -> None:
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             if self.path == "/api/status":
@@ -96,10 +96,10 @@ def test_operator_request_requires_tls_13_and_refuses_redirects(tls_server: ssl.
             signer = ServerSigner(f"https://127.0.0.1:{server.server_port}", IssuerKey.generate())
             if tls_server.maximum_version == ssl.TLSVersion.TLSv1_2:
                 with pytest.raises(ssl.SSLError):
-                    operator_request(signer, "GET", "/api/status", seconds=3)
+                    control_request(signer, "GET", "/api/status", seconds=3)
             else:
                 with pytest.raises(EtudeError) as refused:
-                    operator_request(signer, "GET", "/api/status", seconds=3)
+                    control_request(signer, "GET", "/api/status", seconds=3)
                 assert refused.value.status == 302
         finally:
             server.shutdown()

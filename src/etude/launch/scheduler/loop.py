@@ -59,7 +59,6 @@ from etude.launch.records import (
     HourlyRate,
     Image,
     LogProducer,
-    LogSelection,
     LogSnapshot,
     LogStream,
     Machine,
@@ -765,7 +764,7 @@ class Scheduler:
                 positions = {item.record.id: {} for item in runs if not item.status.done}
             consoles = {
                 item.record.id: self._run_console(
-                    item.status, offsets, now, resume_after=item.record.launch.resume_after
+                    item.status, offsets, resume_after=item.record.launch.resume_after
                 )
                 for item in runs
                 if (offsets := positions.get(item.record.id)) is not None
@@ -845,13 +844,8 @@ class Scheduler:
             self._store.run(run)
         return self._store.log_diagnostics(selection)
 
-    def _reserving(self, selection: LogSelection, now: datetime) -> set[str]:
-        return {
-            launch.id for launch in selection.launches if self._store.launch_reserves(launch, now)
-        }
-
     def _run_console(
-        self, status: Status, positions: Mapping[str, int], now: datetime, *, resume_after: int
+        self, status: Status, positions: Mapping[str, int], *, resume_after: int
     ) -> RunConsole:
         selection = self._store.log_selection((status.run,), None)
         attempts, sessions = selection.attempts, selection.sessions
@@ -878,9 +872,7 @@ class Scheduler:
                 chunks = ()
             updates.append(stream.model_copy(update={"chunks": chunks}))
         return RunConsole(
-            settled=status.done
-            and selection.sessions_ended
-            and not self._reserving(selection, now),
+            settled=status.done and selection.sessions_ended,
             streams=tuple(updates),
         )
 
@@ -909,8 +901,7 @@ class Scheduler:
             records = self._store.runs(experiment=experiment, job=job) if filtered else ()
             names = (run,) if run is not None else tuple(record.id for record in records)
             selection = self._store.log_selection(names, machine)
-            reserving = self._reserving(selection, observed_at)
-            settled = not reserving and selection.sessions_ended
+            settled = selection.sessions_ended
             if (
                 settled
                 and run is not None
@@ -933,11 +924,6 @@ class Scheduler:
             launches=selection.launches,
             diagnostics=self._store.log_diagnostics(selection),
             streams=streams,
-            expired_launches=frozenset(
-                launch.id
-                for launch in selection.launches
-                if launch.pending and launch.id not in reserving
-            ),
         )
 
     def _collect_logs(
@@ -1186,7 +1172,6 @@ class Scheduler:
                     except Stale:
                         self._trouble.pop(supply.name, None)
                         continue
-        self._store.expire_launches(self._clock)
 
     def _tick_supply(self, supply: Supply, now: datetime) -> None:
         for session in self._store.unsettled_sessions(supply=supply.name):

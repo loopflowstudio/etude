@@ -196,7 +196,7 @@ def test_public_mode_hides_ops_console_and_refuses_report_rebuilds(
             status, _, _ = _fetch(f"{origin}/machines/status")
             assert status == 404
             path = "/api/logs"
-            signed = ServerSigner(origin, _KEY).operator_grant("GET", path, b"")
+            signed = ServerSigner(origin, _KEY).control_grant("GET", path)
             status, headers, _ = _fetch(
                 origin + path, headers={"Authorization": f"Bearer {signed}"}
             )

@@ -54,10 +54,14 @@ failure recovery requires.
 - The Etude Server (`etude server run`) requires Postgres and an encryption key
   (`ETUDE_SERVER_ENCRYPTION_KEY`, which accepts one 256-bit key or a
   comma-separated `NEW,OLD` keyring during rotation). With Python 3.12 on
-  macOS and Linux x86_64, `etude server upgrade` can create a private
-  Unix-socket Postgres database at `$ETUDE_HOME/postgres`. Set
+  macOS and Linux x86_64, `etude server upgrade` (or `etude server up`) can
+  create a private Unix-socket Postgres database at `$ETUDE_HOME/postgres`. Set
   `ETUDE_SERVER_DATABASE_URL` to use external Postgres, including on platforms
-  without the bundled database.
+  without the bundled database. `etude server up` migrates whatever database it
+  is pointed at, stores keys in `$ETUDE_HOME/server/` (`0600`), and supervises
+  `web`, `provisioner` and optional `--join` as one single-user trust domain;
+  run `etude server run` and `etude server provisioner` separately when Web must
+  not share provider or bucket credentials.
   The UI has no login. Its default bind address is `127.0.0.1`. Put
   authentication or a private network in front of it when exposing it further.
   `uv add etude-sdk` gives terminal progress, local records, single-file HTML
@@ -111,12 +115,17 @@ failure recovery requires.
   request) are staged in Postgres: the provisioner uploads them to the target
   bucket before renting, or serves them to the assigned joined machine over
   authenticated HTTP, so neither laptops nor `etude server run` need bucket
-  write keys. When `ETUDE_SERVER_URL` is configured, dispatch fails before
-  starting work if the run owner has no active operator key.
+  write keys. Staged bytes expire when no unfinished run references them.
+  See [Postgres retention](dev/server.md#postgres-retention) for transfer
+  limits. When `ETUDE_SERVER_URL` is configured, dispatch fails before
+  starting work if the run owner has no active `admin` or `member` key.
   Browser **Cancel**, **Terminate**, **Off** and **On** buttons on
   `/experiments/NAME`, `/runs/UID` and `/machines` check same-origin headers.
-  On a shared deployment, anyone who passes the authentication proxy can use
-  them from the UI. Control-plane API routes require an `operator` issuer key.
+  Roles limit a key, not a person: on a shared deployment, anyone who passes
+  the authentication proxy can use them from the UI. Control-plane API routes
+  require a `ControlGrant` from an `admin` or `member` key (configuring
+  targets, spending limits and machine state requires `admin`; `member` keys
+  can cancel or resume only their own runs).
   Live CPU, GPU and memory utilization samples are unavailable.
   `/machines` shows static hardware detected by `etude machine join`, live
   heartbeat/run status, `off` state, pool assignment and active cloud rentals

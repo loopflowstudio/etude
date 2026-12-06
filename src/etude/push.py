@@ -238,24 +238,31 @@ class ExperimentGrant(_Grant):
     sha256: Digest
 
 
-type OperatorMethod = Literal["GET", "POST", "PUT", "DELETE"]
+type ControlMethod = Literal["GET", "POST", "PUT", "DELETE"]
 
 _ENCODED = r"(?:[A-Za-z0-9._~!$&'()*+,;=:@/-]|%[0-9A-F]{2})"
 
 
-def _operator_path(path: str) -> str:
+_KEY_REFUSAL_FIXES = {
+    "server_key_role_refused": "this key's role does not allow it: a member key reads, launches "
+    "and manages its own runs; an admin key also configures the server",
+    "server_key_revoked": "ETUDE_SERVER_KEY was revoked: ask whoever runs Etude Server for a new key",
+}
+
+
+def _control_path(path: str) -> str:
     # The grant signs the exact request target, so a read's filters are part of what it allows.
     if not re.fullmatch(rf"/api/{_ENCODED}+(?:\?(?:{_ENCODED}|\?)*)?", path):
         raise ValueError("expected an encoded API path and query without a fragment")
     return path
 
 
-class OperatorGrant(_Grant):
+class ControlGrant(_Grant):
     """Short-lived authority for one exact control-plane request."""
 
     _max_seconds = _PUSH_GRANT_SECONDS
-    method: OperatorMethod
-    path: Annotated[str, AfterValidator(_operator_path)]
+    method: ControlMethod
+    path: Annotated[str, AfterValidator(_control_path)]
     sha256: Digest
 
 
@@ -361,9 +368,9 @@ class ServerSigner:
             raise LauncherError("set ETUDE_SERVER_URL and ETUDE_SERVER_KEY together")
         return None
 
-    def operator_grant(self, method: OperatorMethod, path: str, body: bytes = b"") -> str:
+    def control_grant(self, method: ControlMethod, path: str, body: bytes = b"") -> str:
         now = int(time.time())
-        return OperatorGrant(
+        return ControlGrant(
             v=1,
             kid=self.key.kid,
             origin=self.origin,
@@ -647,9 +654,9 @@ def _join_exchange(origin: str, token: str, request: MachineJoinRequest) -> Mach
         raise LauncherError(f"Etude Server refused machine join (HTTP {response.status})")
 
 
-def operator_request(
+def control_request(
     signer: ServerSigner,
-    method: OperatorMethod,
+    method: ControlMethod,
     path: str,
     *,
     body: Mapping[str, object] | Record | None = None,
@@ -673,7 +680,7 @@ def operator_request(
     }.get(path)
     if limit is not None and len(data) > limit:
         raise EtudeError("payload_too_large", 413)
-    token = signer.operator_grant(method, path, data)
+    token = signer.control_grant(method, path, data)
 
     def exchange() -> dict[str, object]:
         with _response(
@@ -689,14 +696,16 @@ def operator_request(
                     code = "server_request_refused"
                 message = error.get("message") if isinstance(error, dict) else None
                 detail = " ".join(sanitize(message).split()) if isinstance(message, str) else None
-                raise EtudeError(code, response.status, detail=detail or None)
+                raise EtudeError(
+                    code, response.status, detail=detail or None, fix=_KEY_REFUSAL_FIXES.get(code)
+                )
             try:
                 result = json.loads(response.read())
                 if isinstance(result, dict):
                     return result
             except ValueError:
                 pass
-            raise LauncherError("Etude Server returned an invalid operator response")
+            raise LauncherError("Etude Server returned an invalid control-plane response")
 
     with limit_time(seconds):
         return call(exchange)
@@ -758,7 +767,7 @@ def _exchange(
         if response.status == 403 and code == "server_key_role_refused":
             raise EvidenceRefused(
                 f"Etude Server refused {route} (HTTP 403, {code}). "
-                "ETUDE_SERVER_KEY is a machine key; push runs with an operator key"
+                "ETUDE_SERVER_KEY cannot push runs. Use a member or admin key."
             )
         if response.status in (403, 409, 413, 422):
             suffix = f", {code}" if re.fullmatch(r"[a-z][a-z0-9_]*", code) else ""
@@ -772,7 +781,7 @@ def _exchange(
 
 @contextmanager
 def _response(
-    method: OperatorMethod,
+    method: ControlMethod,
     origin: str,
     token: str,
     route: str,

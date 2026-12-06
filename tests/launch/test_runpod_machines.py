@@ -61,7 +61,7 @@ from etude.launch.storage.files import write
 from etude.launch.worker import courier as courier_module
 from etude.launch.worker.courier import Courier
 from etude.launch.worker.courier import run as run_in_pod
-from etude.push import ServerSigner, operator_request
+from etude.push import ServerSigner, control_request
 from etude.records import ArtifactRef, Clock
 from etude.s3 import Bucket
 from etude.server import provisioner
@@ -773,7 +773,7 @@ def test_joined_history_keeps_its_storage_after_the_pool_moves(
 
         signer = ServerSigner.configured()
         assert signer is not None
-        operator_request(signer, "PUT", "/api/pools/mini", body={"storage": "west"})
+        control_request(signer, "PUT", "/api/pools/mini", body={"storage": "west"})
         assert cloud_fixture.store.machine("mini-host").storage == "west"
 
         def open_bucket(name: str, provider: str, *, region: str | None = None) -> Bucket:
