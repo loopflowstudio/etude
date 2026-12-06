@@ -50,4 +50,4 @@ Open, for a person (public API, fixed once released):
 ## Concept review, decision pass 1 (built)
 
 - Retired open question 1: `Resources.exclusive` stays a field, as the Task brief and settled decisions say. It becomes fixed public API at release.
-- Assumption for the next pass: provider-advertised GPU sizes are decimal gigabytes (RunPod `memoryInGb`, EC2 nominal `totalGpuMemoryInMiB`) and convert to GiB at the provider boundary. This is deliberately conservative for cards that measure their full binary size (a 4090 or A100 loses about 7% before boot and regains it at first heartbeat). Alternative not taken: a larger offer-only headroom in `effective_capacity`.
+- Pass 5 treats advertised RunPod GPU sizes and the nominal EC2 rating as decimal GB for pre-boot sizing. EC2 labels the response field MiB, so applying the decimal factor is a conservative estimate, not a claim about the API's units. A card that reports its full nominal size in GiB at boot can recover about 7% at first heartbeat. Alternative not taken: larger offer-only headroom in `effective_capacity`.

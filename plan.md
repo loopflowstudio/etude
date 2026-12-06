@@ -68,9 +68,9 @@ Acceptance scenario, covered by focused headless checks across Postgres, the sch
   - `vcpus: int | None = Field(default=None, ge=1)`
 - **`Pool` & `OnDemand`:** replace `slots: int` with `capacity: Capacity | None = None`.
 - **`GPU`:** add `vram_gb: float | None = Field(default=None, ge=0, allow_inf_nan=False)`, memory of **each** GPU, the same unit as observed `MachineGPU.memory_gb` (the machine total is `count * vram_gb` on both paths; `memory_gb` is taken on `GPU` by the host-RAM floor `min_memory_gb`):
-  - `providers/runpod/api.py`: `float(row["memoryInGb"])` when `"memoryInGb"` is present and `> 0`.
+  - `providers/runpod/api.py`: convert positive advertised `memoryInGb` from decimal GB to GiB.
   - `providers/vast/api.py`: optional `gpu_ram: Decimal | None = None` on `VastOffer` / `Instance` -> `float(self.gpu_ram) / 1024` when present and `> 0`.
-  - `providers/ec2/api.py`: `gpuInfo/totalGpuMemoryInMiB` -> `float(mib) / 1024 / count` when present and `> 0`.
+  - `providers/ec2/api.py`: read `gpuInfo/totalGpuMemoryInMiB / 1024 / count`, then treat that nominal rating as decimal GB and convert to GiB for pre-boot placement.
   - Colab offers carry only the accelerator name (`GPU(id="G4")`), so an unconfigured Colab on-demand has unknown capacity until its machine boots.
   - Optional on all providers so existing fixtures/offers without VRAM continue decoding cleanly.
 - **`Machine`:** add `observed_hardware: MachineHardware | None = None`. It owns the host's report: `Machine.accelerator` becomes a property reading `observed_hardware.accelerator`, and its separate `m.hardware ->> 'accelerator'` projection in `_MACHINES` is deleted.
@@ -164,17 +164,13 @@ Acceptance scenario, covered by focused headless checks across Postgres, the sch
 2. **Done · `065553c3`.** Live first-fit packing, tightest-fit consolidation, explicit capacity admission, the Postgres migration and row-locked fence, weighted Colab repricing, provider VRAM, CLI/listing cutover and uncapped dispatch. The ten-run fixture uses one rental and bills 6:1 with spend conserved. A concurrent heartbeat invalidates a stale reservation, and EXPLAIN confirms the open-attempt index. Unknown offer capacity remains exclusive until that reservation ends. The real worker ran two admitted attempts together. Focused tests, scoped types/lint/format and immutable migration checks passed.
 3. **Done · `b5703a55`.** Workers use the stored share for thread defaults and allocation variables. Real child processes verify author overrides, omitted dimensions, CPU/RAM lane caps (including explicit worker counts), and SIGTERM cleanup before session completion. Whole-machine eval overrides still work. Focused tests, scoped types and lint/format passed.
 4. **Done · `fd37d02`.** Status shows the selected queued run's wait beside committed spend and clears it after placement. Machines replaces offer hardware on the first rental heartbeat without adding a query. Six targeted tests, scoped types/lint/format, and the documented L40S quote ($0.50/$0.25/$0.25, no rental) passed. Repository-wide and wheel checks remain with CI.
+5. **Done · `648e68a`.** RunPod and EC2 use conservative GiB estimates at the provider boundary, leaving Vast and scheduler headroom unchanged. Five regressions failed on the old code and pass on the fix (L4 21.234 → 21.369 usable GiB and L40S 42.468 → 42.739). Scoped mypy, lint and format pass. No implementation targets remain.
 
 ---
 
 ## Review targets
 
-From the built concept review (`.lf/scratch/concept-review.page.html`), decision pass 1.
-
-1. **Advertised GPU size is a lower bound in GiB, so capacity never shrinks at boot.** `GPU.vram_gb` is documented as GiB but RunPod's `memoryInGb` (24 for an L4, 48 for an L40S) and EC2's nominal `totalGpuMemoryInMiB` (24576 for an L4) are advertised sizes. Today `effective_capacity(None, offer=...)` gives 22.8 GiB usable on an L4 that measures 22.49 GiB (23034 MiB) and 45.6 on an L40S that measures 44.99 (46068 MiB), so the pre-boot first wave can reserve more declared VRAM than the card has; the first heartbeat then drops capacity to 21.369 / 42.739 below what is already held.
-   - Convert at each provider boundary, where the unit is known: `providers/runpod/api.py` stores `memoryInGb * 10**9 / 2**30`; `providers/ec2/api.py` applies the same factor to its nominal figure. Vast's `gpu_ram` is measured MiB and stays. No second headroom constant and no change to `effective_capacity`.
-   - Check: for RunPod L4 and L40S and the EC2 L4 fixture, `effective_capacity(None, offer=offer).vram_gb <= effective_capacity(None, observed=booted).vram_gb`, with `booted` built from 23034 and 46068 MiB. Update `tests/launch/test_runpod_api.py`, `tests/launch/test_ec2.py` and any packing fixture that assumed the unconverted size.
-   - `docs/launcher.md` (usable capacity, source 3) and `docs/dev/providers.md` say offer sizes are advertised lower bounds and that capacity can grow at first heartbeat.
+The provider VRAM sizing target from `.lf/scratch/concept-review.page.html` was resolved in pass 5. The quote regressions in `tests/launch/test_runpod_api.py` and `tests/launch/test_ec2.py` compare effective offer capacity to heartbeat fixtures. See `docs/launcher.md` and `docs/dev/providers.md` for what changes at boot.
 
 ## Deferred findings
 
