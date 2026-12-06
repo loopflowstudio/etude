@@ -2,6 +2,7 @@
 
 from functools import partial
 from pathlib import Path
+from typing import cast
 
 from alembic import command
 from alembic.config import Config
@@ -53,13 +54,16 @@ def check(db: Connection[TupleRow]) -> None:
 
 
 def upgrade(url: str) -> None:
-    with connect(connection_string(url)) as db:
-        _refuse_unknown(_recorded(db))
     engine = create_engine(
         "postgresql+psycopg://", creator=partial(connect, connection_string(url))
     )
     try:
         with engine.begin() as connection:
+            # Lock before reading the schema revision, and release on commit or rollback.
+            connection.exec_driver_sql("SELECT pg_advisory_xact_lock(hashtext('etude:schema'))")
+            # The engine's creator supplies the psycopg connection read by check().
+            db = cast(Connection[TupleRow], connection.connection.driver_connection)
+            _refuse_unknown(_recorded(db))
             cfg = _migrations()
             cfg.attributes["connection"] = connection
             command.upgrade(cfg, "head")

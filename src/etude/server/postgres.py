@@ -95,9 +95,10 @@ def _open_local_postgres(pgdata: Path, *, create: bool) -> Iterator[ServerDataba
             created = False
             if create:
                 pgdata.parent.mkdir(parents=True, exist_ok=True)
-                # Serialize upgrades through migration, including the first initialization.
-                cluster.enter_context(lock_file(pgdata.with_suffix(".lock")))
-                created = _initialize_postgres(pgdata)
+                # Only initialization needs a filesystem lock. Once Postgres is
+                # running, the migration transaction owns schema serialization.
+                with lock_file(pgdata.with_suffix(".lock")):
+                    created = _initialize_postgres(pgdata)
             if not (pgdata / "PG_VERSION").is_file():
                 raise LauncherError(f"{pgdata} is not an initialized Postgres database")
 

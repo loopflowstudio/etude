@@ -321,11 +321,17 @@ the others and exits `1`.
 
 | Option | Effect |
 | --- | --- |
-| `--join` | Creates pool `local` (`slots=1`) if absent, sets it as the default target when none is set, and runs `etude machine join` (using `ETUDE_MACHINE` or hostname) with `[machine]` output so `etude launch FILE` or `etude run FILE --pool local` runs on this host. Refuses before starting if `$ETUDE_HOME/machine.json` is already joined to a different server origin (including another `--port`). |
+| `--join` | Creates pool `local` (`slots=1`) if absent, sets it as the default target when none is set, and runs `etude machine join` with `[machine]` output. A new membership uses `ETUDE_MACHINE` or the hostname. Use a fixed `--port` to reuse membership across restarts. Unset `ETUDE_SERVER_URL` if it points anywhere other than this listener. |
 | `--host HOST`, `--port PORT` | Listener address for `web` (defaults `127.0.0.1` and `8765`; `--port 0` picks a free port). |
 | `--database-url URL` | Postgres URL (overrides `ETUDE_SERVER_DATABASE_URL`; migrates that database on startup). |
 | `--owner OWNER` | Owner for the generated `operator` key (defaults to the OS user name). |
 | `--poll-seconds N` | Provisioner polling interval in seconds (default `5`). |
+| `--startup-seconds N` | Time for Web and optional machine readiness, after database setup (default `30`). |
+| `--shutdown-seconds N` | Total time for graceful child shutdown before forced cleanup (default `16`). |
+
+`--join` refuses to replace a membership for another server origin. It stops
+the local heartbeat process on shutdown. Work already dispatched to the host
+can finish independently and report back when the host rejoins.
 
 `etude server up` reuses the same database and keys across restarts:
 

@@ -172,19 +172,32 @@ def configured_encryption_keyring(url: str | None) -> EncryptionKeyring:
 def _missing_encryption_key(url: str | None) -> LauncherError:
     try:
         with _connect(url) as db:
-            has_keys = db.execute("SELECT 1 FROM issuer_keys LIMIT 1").fetchone() is not None
+            has_state = has_encrypted_state(db)
     except psycopg.OperationalError:
         return LauncherError(
             "set ETUDE_SERVER_ENCRYPTION_KEY to this server's encryption key. "
-            "Could not check for existing issuer keys in Postgres"
+            "Could not check for existing encrypted state in Postgres"
         )
-    if has_keys:
+    if has_state:
         return LauncherError(
             "set ETUDE_SERVER_ENCRYPTION_KEY to this server's encryption key. "
-            "A newly generated key cannot read existing issuer keys"
+            "A newly generated key cannot read existing issuer keys or open outboxes"
         )
     return LauncherError(
         "set ETUDE_SERVER_ENCRYPTION_KEY to a key from etude server encryption-key generate"
+    )
+
+
+def has_encrypted_state(db: Connection[TupleRow]) -> bool:
+    """A replacement wrapping key is safe only without issuers or open outboxes."""
+    return (
+        db.execute(
+            """SELECT 1 WHERE EXISTS (SELECT FROM issuer_keys) OR EXISTS (
+               SELECT FROM sessions WHERE outbox IS NOT NULL AND ended_at IS NULL
+               AND refused_at IS NULL
+           )"""
+        ).fetchone()
+        is not None
     )
 
 
@@ -225,10 +238,11 @@ def create_key(
     except ValidationError:
         raise LauncherError("use a valid machine name for --machine") from None
     with _connect(url) as db:
-        _insert_issuer(db, issuer, keyring)
+        insert_issuer(db, issuer, keyring)
 
 
-def _insert_issuer(db: Connection[TupleRow], issuer: Issuer, keyring: EncryptionKeyring) -> None:
+def insert_issuer(db: Connection[TupleRow], issuer: Issuer, keyring: EncryptionKeyring) -> None:
+    """Wrap and insert an issuer in the caller's transaction."""
     db.execute(
         """INSERT INTO issuer_keys(key_id,owner,role,machine_name,wrapped_key)
            VALUES (%s,%s,%s,%s,%s)""",
@@ -396,7 +410,7 @@ def redeem_join_token(
     if row.session is None and row.machine_name is not None:
         _revoke_machine_keys(db, machine)
     issuer = Issuer(key=IssuerKey.generate(), owner=row.owner, role="machine", machine_name=machine)
-    _insert_issuer(db, issuer, keyring)
+    insert_issuer(db, issuer, keyring)
     return issuer
 
 

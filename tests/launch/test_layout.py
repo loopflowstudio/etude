@@ -135,6 +135,7 @@ def test_folder_rules() -> None:
             for forbidden in (
                 "etude.server.secrets",
                 "etude.server.provisioner",
+                "etude.server.up",
                 "etude.launch.provisioner.providers",
                 "websockets",
             )

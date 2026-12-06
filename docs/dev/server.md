@@ -655,18 +655,19 @@ tests enforce that the Web modules (`http.py`, `store.py`, `pages.py`,
 `websockets`, and `etude.launch.client` never imports `up.py`.
 `server_database(url, *, create=...)` initializes `$ETUDE_HOME/postgres` with
 an owner-only socket during `etude server upgrade` (or `etude server up`).
-`up.py` migrates under `create=True` and releases that context so
-`postgres.lock` does not block `etude server upgrade`, then holds a plain
-`server_database(url)` handle until every child exits so `pg_ctl -w stop` sees
-no open connections. Other `etude server` commands never read
+`postgres.lock` covers local cluster initialization only. Schema changes
+serialize within the migration transaction. `up.py` holds a single
+`server_database` handle through migration and until every child exits so
+`pg_ctl -w stop` sees no open connections. Other `etude server` commands never read
 `$ETUDE_HOME/server/`. Each supervised child runs with `start_new_session=True`,
 receives secrets via environment variables only (never argv), and inherits the
 caller's environment minus `ETUDE_SERVER_KEY` and `ETUDE_JOIN_TOKEN` (`machine`
 also drops `ETUDE_SERVER_DATABASE_URL` and `ETUDE_SERVER_ENCRYPTION_KEY`; `up`
 runs as one trust domain with no provider-key denylist on `web`). On `SIGINT`
-or `SIGTERM`, `up` stops `machine` first (`SIGTERM`, 6 s) so its clean-stop
+or `SIGTERM`, `up` stops `machine` first (`SIGTERM`, up to 6 s) so its clean-stop
 heartbeat lands while `web` serves, then `provisioner` (`SIGINT`) and `web`
-(`SIGTERM`) together (10 s), escalating to `SIGKILL` on timeout or a second
+(`SIGTERM`) together for the remainder of `--shutdown-seconds` (16 s total by
+default), escalating to `SIGKILL` on timeout or a second
 signal before releasing Postgres. Each command holds a reference-counted
 `pgserver.get_server(pgdata, cleanup_mode="stop")` handle. On SIGTERM,
 `server run` finishes its HTTP request handoff and closes its connection pool before
