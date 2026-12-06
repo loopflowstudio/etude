@@ -235,8 +235,8 @@ def _admit(partial: Path, target: Path) -> None:
 
 
 @contextmanager
-def lock_file(path: Path) -> Iterator[None]:
-    """Hold an exclusive advisory lock within the caller's deadline."""
+def lock_file(path: Path, *, wait: bool = True) -> Iterator[None]:
+    """Hold an exclusive advisory lock, optionally refusing contention at once."""
     with path.open("a") as lock:
         while True:
             remaining()
@@ -244,6 +244,8 @@ def lock_file(path: Path) -> Iterator[None]:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
+                if not wait:
+                    raise
                 time.sleep(remaining(0.05) or 0.05)
         yield
 

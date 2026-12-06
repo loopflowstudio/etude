@@ -302,6 +302,26 @@ Returning-user checks explicitly read released config panels and multi-game
 records with their original keys and seeds. They do not teach those formats for
 new declarations. Use a disposable retained-data copy, never operational state.
 
+## Etude: `etude server up`
+
+Clone the committed checkout into a short `/tmp` folder, `uv sync --extra server`
+there, and give each scenario its own `ETUDE_HOME`. Signals matter, so run `up`
+in a real terminal: `tmux -L qa` (a private socket), `send-keys C-c`, and
+`kill-session` for a closed window. Group `SIGTERM` through `uv run` is its own
+case, since uv forwards it a second time. After each stop, require no process
+mentioning the lab (children and `postgres -D LAB/…`), an empty
+`HOME/postgres/.handle_pids.json` and a free port. `kill -9` of `up` leaves its
+children running: kill those you started. The printed key export reads
+`server/admin.key`; require that no capture contains an `etudekey_` value.
+
+With `--join`, a plain `train(config)` file launches nothing: append the
+getting-started `training_jobs()`, commit, then `etude launch`, `etude wait
+--experiment prototype`, and launch again with `--source HOME/machine/track` for
+the evals. Use a fixed `--port` to restart with the same membership. Screenshot
+run and report pages with headless Chrome (`--headless=new --screenshot=PNG
+--virtual-time-budget=8000` and a throwaway `--user-data-dir`); stop the process
+once the file exists.
+
 ## Etude: a joined pool on this Mac
 
 Every remote command talks to Etude Server; there is no local launcher database,

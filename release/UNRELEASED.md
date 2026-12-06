@@ -2,6 +2,23 @@
 
 These notes help existing Etude users upgrade their experiments to the next release.
 
+## One-command local Etude Server (`etude server up`)
+
+```sh
+uv run --extra server etude server up --join
+```
+
+Copy the printed URL and admin key exports into your client shell. Ctrl-C stops
+the local server. `up` migrates the selected Postgres database and reuses its
+owner-only keys across restarts. `--join` runs queued jobs on this host in pool
+`local`.
+
+For an existing database, follow the upgrade and key reissue steps below before
+starting `up`, which starts the provisioner automatically. For deployments with
+separate Web and provisioner credentials, keep running `etude server upgrade`,
+`etude server run` and `etude server provisioner` individually.
+See [Etude Server setup](../docs/tracking.md#etude-server).
+
 ## Provisioner prunes staged source archives and old transfers
 
 **Deletion starts on the first provisioner pass after upgrade.** The default
@@ -169,7 +186,7 @@ to `ETUDE_SERVER_URL`. Standalone local commands (`check`, `smoke`, `train`,
   launching, `DirectoryJournal`, and the `etude-sdk[controller]` extra are
   removed. Only base `etude-sdk` and `etude-sdk[server]` (which now includes
   Google Colab's `websockets` dependency) remain. When `ETUDE_SERVER_URL` is
-  unset, remote commands point to `etude server run` and name the URL and key
+  unset, remote commands point to `etude server up` and name the URL and key
   variables to set.
 
 ### Upgrade

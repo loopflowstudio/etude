@@ -311,10 +311,11 @@ its name or id as a plain `str`.
 
 Etude Server's Postgres schema changes through named Alembic revisions in
 `src/etude/server/migrations/versions/`. Merged revisions are immutable
-(`scripts/check_migrations.py`). Only `etude server upgrade` advances the
-schema. Expand before contracting and preserve old writer behavior when adding
-columns. Inserts name their columns. Migrations rewrite old row shapes. Give
-new journal fields defaults so a previous release's worker can still write them.
+(`scripts/check_migrations.py`). `etude server upgrade` and `etude server up`
+advance the schema. Expand before contracting and preserve old writer behavior
+when adding columns. Inserts name their columns. Migrations rewrite old row
+shapes. Give new journal fields defaults so a previous release's worker can
+still write them.
 
 Supported Python modules declare a literal `__all__` tuple of locally defined
 names. The author surface in `etude.__all__` lazily re-exports those names.
