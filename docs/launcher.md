@@ -634,6 +634,19 @@ split $0.50, $0.25 and $0.25. A fork alone would owe the full $1.00 and
 exceed its $0.30 cap. Use `etude launch` for timed runs that can fund their
 share together. A funded group can start while underfunded runs wait.
 
+Each attempt's time limit (`ETUDE_DEADLINE`) is sized at that shared rate,
+whether runs start together on a new rental or join free capacity beside active
+peers on a live rental. When a timed run's remaining `max_usd` covers its
+remaining `max_hours` (plus startup reserve and any whole-hour reservation on a
+new rental) at the shared rate, live placement gives the full `max_hours`
+(`out_of_time`), matching `--quote`. When remaining `max_usd` covers less than
+`max_hours` (for example, a generous `max_hours` ceiling with a tighter
+`max_usd`, or a retry after partial spend), `etude launch` shortens the attempt
+to what those dollars buy at the shared rate (`over_budget`), while `--quote`
+requires `max_usd` to cover the full `max_hours`. A timed run joining a live
+rental skips any machine whose remaining window is shorter than its funded
+work.
+
 If a run finishes early, fails or is cancelled, it keeps paying its share up
 to its attempt limit while peers are active. When the last active run
 finishes, all places end. A later batch pays from its own placement.
