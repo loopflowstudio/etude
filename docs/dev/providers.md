@@ -853,22 +853,27 @@ co-packs later placements once the runtime's heartbeat populates
 **Admission and packing.** Both new rentals and live sessions pack in queue
 order with first fit (skipping runs that do not fit). Live sessions are sorted
 tightest-fit first (highest dominant utilization) so emptier rentals drain and
-retire. For runs with `max_hours`, a new rental covers the startup reserve plus
-the longest placed attempt. For dollar-only runs (`max_hours=None`), `max_usd`
-pays for boot too. Etude sizes each attempt on a new rental by the weighted
-share it can fund, up to the storage grant window, using water-filling ordered
-by `dollars / weight` (`shared_limits`). The reserve uses the on-demand's
-`startup_seconds` when set and the provider default otherwise (30 minutes on
-Lium, 15 minutes on other providers). Providers such as Lium reserve whole
-hours. Etude spreads that reservation over the base window and splits each
-interval by the dominant-resource weights of the runs holding places
-(`weight = max(vram/cap_vram, ram/cap_ram, vcpus/cap_vcpus)`, `1` for
-exclusive). Each run must afford its weighted share. If one falls short, Etude
-drops the worst-shortfall run, releases its vector from the machine's usage,
-and keeps considering later candidates that fit. Oversized requests exceeding
-explicit capacity fail fast at admission/quote (`409`); requests exceeding
-offer/observed capacity block placement (`PlacementWait(blocked=True)`) without
-renting. After placement, waiting runs can extend the rental window using
+retire. `shared_limits` prices candidate places alongside those held by peers.
+Each interval is split by dominant-resource weight
+(`max(vram/cap_vram, ram/cap_ram, vcpus/cap_vcpus)`, or `1` for exclusive).
+
+On a new rental, timed runs reserve startup plus funded work. Dollar-only runs
+pay for boot within their funded time. The longest placed run sets the base
+rental window, bounded by the storage grant. The on-demand's `startup_seconds`
+overrides the provider default (30 minutes on Lium, 15 minutes elsewhere).
+Etude prorates whole-hour reservations over the base window.
+
+Timed quotes require funding for all requested hours. Live placement shortens
+attempts to the whole seconds their remaining dollars buy. If runs cannot fund
+one second, the scheduler drops the one with the fewest dollars per unit
+weight and repacks. If a quoted share exceeds its budget, it drops the largest
+shortfall. On an occupied rental, dollar-only attempts cap at the remaining
+window. A timed run that needs longer skips that machine, leaving capacity
+for shorter runs.
+
+Requests exceeding explicit capacity fail at admission or quote (`409`).
+Requests exceeding offered or observed capacity block placement
+(`PlacementWait(blocked=True)`). After placement, waiting runs can extend the rental window using
 dominant resource load (`sum(weight * seconds)`). The quote includes that
 extension in its first-wave total.
 
@@ -887,10 +892,7 @@ A run that finishes early keeps paying its weighted share while peers continue,
 including when their dollar caps fund the rental together. Its peers can use
 their admitted hours if setup stays within the allowance and the provider bills
 at the quoted rate. Run and experiment budgets use these shares. The
-`shared by K runs` status counts peak concurrent active runs. For queued
-dollar-only runs joining a live machine, `tick` sizes each attempt by the
-weighted share it can afford alongside the places held there and the other runs
-joining in that tick, up to the remaining rental window. See the
+`shared by K runs` status counts peak concurrent active runs. See the
 [mixed-size quote example](../launcher.md#sharing-a-machine).
 
 A group of compatible eval jobs is one run whose `resources` are shared across
