@@ -2,6 +2,45 @@
 
 These notes help existing Etude users upgrade their experiments to the next release.
 
+## Admin, member, and machine issuer key roles
+
+```sh
+# After upgrading, create an admin key first for setup and administration,
+# then default member keys for teammates:
+uv run --extra server etude server upgrade
+admin_key="$(uv run --extra server etude server key create --owner alice --role admin)"
+member_key="$(uv run --extra server etude server key create --owner bob)"
+```
+
+Etude Server replaces the former single-tier issuer key with three roles:
+
+| Role | Created with | Allowed actions |
+| --- | --- | --- |
+| `admin` | `--role admin` | Everything `member` can do, plus configuring storages, providers, pools, on-demands, defaults and spending limits; `rent`, `terminate`, `machine off`/`on`; cancelling or resuming any owner's run; heartbeats and source downloads for `joined` machines |
+| `member` (default) | `--role member` *(default)* | Reading status, runs, logs, outputs, usage, limits and machines; quoting, launching and continuing runs; pushing run evidence and experiment declarations; cancelling or resuming runs owned by the same owner (`403` on admin mutations, machine heartbeats or another owner's run) |
+| `machine` | `--role machine --machine NAME` | Heartbeats and assigned source downloads for `NAME` only (`403` on control-plane and evidence routes, or another machine's routes) |
+
+- **Upgrading revokes prior keys.** Running `etude server upgrade` to this
+  revision revokes every issuer key created before it. Create an admin key
+  first (`etude server key create --owner OWNER --role admin`) and new keys
+  for teammates; queued runs wait until their owner has an active `admin` or
+  `member` key.
+- **Roles limit a key, not a person.** Browser **Cancel**, **Terminate**,
+  **Off** and **On** controls act for anyone who passes the authentication
+  proxy, whatever key they hold.
+- **Changing roles with in-flight runs.** A launched worker's `AttemptGrant` is
+  signed with its run owner's active `admin` or `member` key. To rotate a key
+  or change someone's role, create the new key first and revoke the old one
+  after their in-flight runs finish, or those attempts stop delivering evidence.
+- **Cancelled-before-start UI.** Runs cancelled while queued now show
+  `cancelled` on `/` experiment cards (never `queued`), release their
+  reservation on `/experiments/NAME` Status, and display
+  `Cancelled before starting.` on Overview, Console, Config and Curves tabs.
+
+The control-plane grant and HTTP helpers in `etude.push` are named
+`ControlGrant`, `ControlMethod`, `ServerSigner.control_grant()` and
+`control_request()`.
+
 ## Cloud rentals join Etude Server over HTTPS
 
 ```sh
@@ -44,7 +83,7 @@ See [Running on machines](../docs/launcher.md),
 # 1. Start Etude Server and its provisioner on this machine
 export ETUDE_SERVER_ENCRYPTION_KEY="$(uv run --extra server etude server encryption-key generate)"
 uv run --extra server etude server upgrade
-export ETUDE_SERVER_KEY="$(uv run --extra server etude server key create --owner alice)"
+export ETUDE_SERVER_KEY="$(uv run --extra server etude server key create --owner alice --role admin)"
 export ETUDE_SERVER_URL="http://127.0.0.1:8765"
 uv run --extra server etude server run &
 uv run --extra server etude server provisioner &
@@ -70,7 +109,7 @@ Remote and pool CLI commands (`launch`, `run --pool/--rent/--gpu`,
 `terminate`, `limits`, `limit set|unset`, `pools`, `pool add|on|off|startup`,
 `ondemands`, `ondemand add|max|startup|image`, `providers`, `provider set`,
 `storages`, `storage add`, `default`, `rent`, `availability`, `usage`,
-`source`, `fetch`) are now stateless `OperatorGrant`-authenticated HTTP calls
+`source`, `fetch`) are now stateless `ControlGrant`-authenticated HTTP calls
 to `ETUDE_SERVER_URL`. Standalone local commands (`check`, `smoke`, `train`,
 `eval`, `report`, `guide`) work with zero server and zero database.
 
@@ -849,7 +888,7 @@ uses retained billed coverage; its unused alternate arithmetic switch is gone.
 # (Python 3.12 on macOS and Linux x86_64), or point it at a shared Postgres.
 export ETUDE_SERVER_ENCRYPTION_KEY="$(uv run --extra server etude server encryption-key generate)"
 uv run --extra server etude server upgrade
-issuer_key="$(uv run --extra server etude server key create --owner alice)"
+issuer_key="$(uv run --extra server etude server key create --owner alice --role admin)"
 # Save the encryption key and issuer_key in your secret store.
 uv run --extra server etude server run
 
@@ -869,8 +908,9 @@ database at `$ETUDE_HOME/postgres`. Other server commands attach after the first
 upgrade. The bundled database is available with Python 3.12 on macOS and Linux
 x86_64. Set `ETUDE_SERVER_DATABASE_URL` to use external Postgres.
 `etude server key create` prints a 384-bit issuer key once for the issuer's
-`ETUDE_SERVER_KEY`. Keys default to the `operator` role; pass
-`--role machine --machine NAME` for a heartbeat-only key pinned to `NAME`.
+`ETUDE_SERVER_KEY`. Keys default to the `member` role; pass `--role admin` for
+server administration or `--role machine --machine NAME` for a heartbeat-only
+key pinned to `NAME`.
 `etude server key list` shows each key's role and pinned machine.
 Postgres stores keys with AES-256-GCM
 encryption under `ETUDE_SERVER_ENCRYPTION_KEY`. The server validates that it can
@@ -887,7 +927,7 @@ setting `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` where you train or launch make
 and print `server:` links.
 
 Run `uv run --extra server etude server provisioner` in a separate process to
-advance rentals admitted through the operator API. It uploads staged sources,
+advance rentals admitted through the control-plane API. It uploads staged sources,
 dispatches workers, settles cancellations and terminations, and retains hourly
 bills in Postgres. Give that process the provider and bucket credentials and
 set `ETUDE_SERVER_URL` so it can sign worker grants for the run's owner. See

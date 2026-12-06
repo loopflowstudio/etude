@@ -656,8 +656,8 @@ freezes new commitments. `etude limit unset EXPERIMENT` restores unlimited
 admission.
 
 `etude run --gpu` requires a stored spending limit for the experiment label.
-`etude limit set` requires an `operator` key (`ETUDE_SERVER_KEY`), so an
-environment without one cannot raise the ceiling. See
+`etude limit set` requires an `admin` key (`ETUDE_SERVER_KEY`), so a `member`
+key or an environment without an `admin` key cannot raise the ceiling. See
 [Etude Server control plane](tracking.md#control-plane).
 
 ## Launch and wait
@@ -788,7 +788,11 @@ uv run etude status
 ```
 
 All remote, pool and rental commands are stateless HTTP calls authenticated with
-`OperatorGrant` against `ETUDE_SERVER_URL`. Standalone local commands
+`ControlGrant` against `ETUDE_SERVER_URL`. Configuring targets, defaults and
+spending limits and managing machines (`rent`, `terminate`, `machine off`/`on`)
+require an `admin` key; reading status, quoting, launching and cancelling or
+resuming your own runs work with a `member` key (the default from
+`etude server key create`). Standalone local commands
 (`etude check`, `etude smoke`, `etude train`, `etude eval`, `etude report`,
 `etude guide`) need no server and no database. A local loopback server
 (`http://127.0.0.1:8765`) works for local runs and same-host pools; remote owned
@@ -823,7 +827,7 @@ upgrade. See [Etude Server](dev/server.md) for deployment and migration details.
 
 Import `launch`, `status`, `wait`, `logs`, `cancel`, `quote`, `fetch`,
 `usage`, `standing`, `limit` and `limits` from `etude.launch.client`.
-They make the same `OperatorGrant`-signed HTTP calls to `ETUDE_SERVER_URL` as
+They make the same `ControlGrant`-signed HTTP calls to `ETUDE_SERVER_URL` as
 the CLI; `limit` and `limits` are read-only, while setting or unsetting limits
 uses `etude limit set`/`unset` or `PUT`/`DELETE /api/limits/{experiment}`.
 `standing()` returns `()` only when `ETUDE_SERVER_URL` is unset so
