@@ -16,20 +16,22 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Literal
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 from etude.cache import Artifact, Cache, Fetched, Source
 from etude.deadline import remaining
 from etude.errors import EtudeError
 from etude.eval.records import PinnedArtifact
 from etude.storage import storage_from_uri
-from etude.tls import open_http
+from etude.tls import loopback, open_http
 
 __all__ = ("HfRef", "parse_hf_uri", "resolve_hf_url", "stage_artifact", "stage_artifacts")
 
 type HfRepoType = Literal["model", "dataset", "space"]
 _HF_PREFIXES: dict[str, HfRepoType] = {"datasets": "dataset", "spaces": "space"}
 _DEFAULT_HF_ENDPOINT = "https://huggingface.co"
+_MAX_REDIRECTS = 5
+_REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
 
 
 @dataclass(frozen=True)
@@ -91,19 +93,69 @@ def parse_hf_uri(uri: str) -> HfRef:
 def resolve_hf_url(ref: HfRef, *, endpoint: str | None = None) -> str:
     """Build the Hugging Face Hub resolve HTTPS URL for a parsed `HfRef`."""
     base = (endpoint or os.environ.get("HF_ENDPOINT") or _DEFAULT_HF_ENDPOINT).rstrip("/")
+    parsed = urlsplit(base)
+    if parsed.scheme != "https" and not (parsed.scheme == "http" and loopback(base)):
+        raise EtudeError(
+            "insecure_hf_endpoint",
+            422,
+            detail="Hugging Face endpoint must use https:// (or loopback http:// for local tests)",
+        )
     prefix = "" if ref.repo_type == "model" else f"{ref.repo_type}s/"
     quoted_rev = quote(ref.revision, safe="")
     quoted_path = quote(ref.path, safe="/")
     return f"{base}/{prefix}{ref.owner}/{ref.repo}/resolve/{quoted_rev}/{quoted_path}"
 
 
+def _origin(url: str) -> tuple[str, str]:
+    parsed = urlsplit(url)
+    return parsed.scheme.lower(), parsed.netloc.lower()
+
+
 class _HttpSource:
-    """Download pinned bytes over HTTP/HTTPS (TLS 1.3 for HTTPS) without local caching."""
+    """Download pinned bytes over HTTP/HTTPS (TLS 1.3 for HTTPS) without leaking auth on redirects."""
 
     def __init__(self, url: str, *, headers: dict[str, str] | None = None) -> None:
         self._url = url
         self._headers = headers or {}
         self.reused_bytes = 0
+
+    def _get(self, headers: dict[str, str]) -> tuple[int, bytes, str | None]:
+        current_url = self._url
+        initial_origin = _origin(current_url)
+        current_headers = dict(headers)
+        for _ in range(_MAX_REDIRECTS + 1):
+            request = urllib.request.Request(current_url, headers=current_headers, method="GET")
+            try:
+                with open_http(request, timeout=remaining(), redirect=False) as response:
+                    return response.status, response.read(), response.headers.get("ETag")
+            except urllib.error.HTTPError as error:
+                if error.code in _REDIRECT_CODES and (location := error.headers.get("Location")):
+                    next_url = urljoin(current_url, location)
+                    next_origin = _origin(next_url)
+                    if next_origin[0] not in ("https", "http"):
+                        raise EtudeError(
+                            "artifact_redirect_refused",
+                            422,
+                            detail=f"unsupported redirect scheme for {self._url}",
+                        ) from None
+                    if initial_origin[0] == "https" and next_origin[0] != "https":
+                        raise EtudeError(
+                            "artifact_redirect_downgrade",
+                            422,
+                            detail=f"refused https->http redirect fetching {self._url}",
+                        ) from None
+                    if next_origin != initial_origin:
+                        current_headers = {
+                            k: v for k, v in current_headers.items() if k.lower() != "authorization"
+                        }
+                    current_url = next_url
+                    continue
+                raise
+        raise EtudeError(
+            "artifact_too_many_redirects",
+            502,
+            detail=f"too many redirects fetching {self._url}",
+        )
 
     def read(self, start: int, end: int | None, etag: str | None) -> Fetched:
         headers = dict(self._headers)
@@ -112,16 +164,13 @@ class _HttpSource:
             headers["Range"] = f"bytes={start}-{end_text}"
         if etag is not None:
             headers["If-Match"] = etag
-        request = urllib.request.Request(self._url, headers=headers, method="GET")
         try:
-            with open_http(request, timeout=remaining()) as response:
-                status = response.status
-                body = response.read()
-                if (start > 0 or end is not None) and status == 200:
-                    # Servers ignoring Range return the full body; slice to the requested span.
-                    stop = None if end is None else end + 1
-                    body = body[start:stop]
-                return Fetched(body=body, etag=response.headers.get("ETag"))
+            status, body, response_etag = self._get(headers)
+            if (start > 0 or end is not None) and status == 200:
+                # Servers ignoring Range return the full body; slice to the requested span.
+                stop = None if end is None else end + 1
+                body = body[start:stop]
+            return Fetched(body=body, etag=response_etag)
         except urllib.error.HTTPError as error:
             raise EtudeError(
                 "artifact_fetch_failed",
@@ -131,10 +180,9 @@ class _HttpSource:
 
     def changed(self, etag: str) -> Fetched | None:
         headers = {**self._headers, "If-None-Match": etag}
-        request = urllib.request.Request(self._url, headers=headers, method="GET")
         try:
-            with open_http(request, timeout=remaining()) as response:
-                return Fetched(body=response.read(), etag=response.headers.get("ETag"))
+            _, body, response_etag = self._get(headers)
+            return Fetched(body=body, etag=response_etag)
         except urllib.error.HTTPError as error:
             if error.code == 304:
                 return None

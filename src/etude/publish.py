@@ -24,7 +24,7 @@ from etude.errors import EtudeError
 from etude.eval.artifacts import HfRef, HfRepoType
 from etude.eval.records import PinnedArtifact
 from etude.storage import storage_from_uri
-from etude.tls import open_http
+from etude.tls import loopback, open_http
 
 __all__ = ("publish_checkpoint",)
 
@@ -104,7 +104,7 @@ def _http_json(
 ) -> dict[str, object]:
     request = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
-        with open_http(request, timeout=remaining()) as response:
+        with open_http(request, timeout=remaining(), redirect=False) as response:
             raw = response.read()
     except urllib.error.HTTPError as error:
         status = int(error.code)
@@ -187,7 +187,7 @@ def _upload_lfs(
             method="PUT",
         )
         try:
-            with open_http(req, timeout=remaining()):
+            with open_http(req, timeout=remaining(), redirect=False):
                 pass
         except urllib.error.HTTPError as error:
             raise EtudeError(
@@ -210,7 +210,7 @@ def _upload_lfs(
             method="POST",
         )
         try:
-            with open_http(verify_req, timeout=remaining()):
+            with open_http(verify_req, timeout=remaining(), redirect=False):
                 pass
         except urllib.error.HTTPError as error:
             raise EtudeError(
@@ -243,6 +243,15 @@ def _publish_hf(
             detail="set HF_TOKEN or pass token= to publish checkpoints to Hugging Face Hub",
         )
     endpoint = (hf_endpoint or os.environ.get("HF_ENDPOINT") or _DEFAULT_HF_ENDPOINT).rstrip("/")
+    parsed_endpoint = urlsplit(endpoint)
+    if parsed_endpoint.scheme != "https" and not (
+        parsed_endpoint.scheme == "http" and loopback(endpoint)
+    ):
+        raise EtudeError(
+            "insecure_hf_endpoint",
+            422,
+            detail="Hugging Face endpoint must use https:// (or loopback http:// for local tests)",
+        )
     auth = {"Authorization": f"Bearer {resolved_token}"}
     api_prefix = f"{endpoint}/api/{ref.repo_type}s/{ref.owner}/{ref.repo}"
     quoted_rev = quote(ref.revision, safe="")

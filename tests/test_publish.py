@@ -18,11 +18,12 @@ from etude.cache import Cache
 from etude.cli import main
 from etude.errors import EtudeError
 from etude.eval.artifacts import stage_artifact
+from etude.eval.records import PinnedArtifact
 from etude.hardware import sample_telemetry
+from etude.launch.schemas import MachineHeartbeat
 from etude.push import (
     MachineGPU,
     MachineHardware,
-    MachineHeartbeat,
     Telemetry,
 )
 from etude.server.machines import MachineRow, _JoinedMachine, render_machines
@@ -202,6 +203,83 @@ def test_publish_checkpoint_requires_hf_token_without_leaking_secrets(
         publish_checkpoint(ckpt, "hf://manabot/season1/weights.bin")
     assert exc_info.value.code == "hf_token_missing"
 
+    # Reject non-loopback plaintext HTTP endpoints so HF_TOKEN is never sent unencrypted.
+    with pytest.raises(EtudeError) as http_exc:
+        publish_checkpoint(
+            ckpt,
+            "hf://manabot/season1/weights.bin",
+            token="hf_secret",
+            hf_endpoint="http://hub.example.com",
+        )
+    assert http_exc.value.code == "insecure_hf_endpoint"
+
+
+def test_hf_stage_strips_authorization_on_cross_origin_redirect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = b"redirected-lfs-weights"
+    cdn_auth_seen: list[str | None] = []
+    hub_auth_seen: list[str | None] = []
+
+    class CdnHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+        def do_GET(self) -> None:  # noqa: N802
+            cdn_auth_seen.append(self.headers.get("Authorization"))
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    cdn = ThreadingHTTPServer(("127.0.0.1", 0), CdnHandler)
+    cdn_addr = cdn.server_address
+    assert isinstance(cdn_addr, tuple)
+    cdn_url = f"http://{cdn_addr[0]!s}:{int(cdn_addr[1])}/blob"
+
+    class HubHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+        def do_GET(self) -> None:  # noqa: N802
+            hub_auth_seen.append(self.headers.get("Authorization"))
+            self.send_response(302)
+            self.send_header("Location", cdn_url)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    hub = ThreadingHTTPServer(("127.0.0.1", 0), HubHandler)
+    hub_addr = hub.server_address
+    assert isinstance(hub_addr, tuple)
+    hub_endpoint = f"http://{hub_addr[0]!s}:{int(hub_addr[1])}"
+    cdn_thread = threading.Thread(target=cdn.serve_forever, daemon=True)
+    hub_thread = threading.Thread(target=hub.serve_forever, daemon=True)
+    cdn_thread.start()
+    hub_thread.start()
+    try:
+        monkeypatch.setenv("HF_TOKEN", "hf_never_leak_to_cdn")
+        pinned = PinnedArtifact(
+            name="weights.bin",
+            uri=f"hf://manabot/season1@{'a' * 40}/weights.bin",
+            sha256=sha256(payload).hexdigest(),
+            bytes=len(payload),
+        )
+        staged = stage_artifact(
+            pinned,
+            cache=Cache(tmp_path / "cache"),
+            holder="redirect-test",
+            staging_dir=tmp_path / "staged",
+            hf_endpoint=hub_endpoint,
+        )
+        assert staged.read_bytes() == payload
+        assert hub_auth_seen == ["Bearer hf_never_leak_to_cdn"]
+        assert cdn_auth_seen == [None]
+    finally:
+        hub.shutdown()
+        hub.server_close()
+        cdn.shutdown()
+        cdn.server_close()
+
 
 def test_publish_checkpoint_to_file_and_cli_json(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -258,7 +336,10 @@ def test_outbound_telemetry_sampling_and_private_machines_render() -> None:
             telemetry=telemetry,
             seen_at=now,
             ended_at=None,
+            off=False,
         ),
+        rental=None,
+        supply=None,
         runs=(),
     )
     html = render_machines([row], now)

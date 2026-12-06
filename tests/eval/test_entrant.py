@@ -342,6 +342,8 @@ def test_build_container_command_enforces_hardening() -> None:
     assert cmd[:6] == ["docker", "run", "--rm", "--init", "--name", "etude-entrant-test"]
     assert "--network=none" in cmd
     assert "--read-only" in cmd
+    assert "--cap-drop=ALL" in cmd
+    assert "--security-opt=no-new-privileges:true" in cmd
     assert "type=bind,source=/tmp/art,target=/entrant/artifacts,readonly" in cmd
     assert "type=bind,source=/tmp/sock,target=/run/etude" in cmd
     assert "--memory" in cmd and "4096m" in cmd

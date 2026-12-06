@@ -33,7 +33,9 @@ from etude.eval.records import (
     UvRuntime,
     panel_commitment,
 )
-from etude.page import build, render
+from etude.page import render
+from etude.reconciler.experiment import read_experiment
+from etude.reconciler.report import build_report_page
 from etude.storage import DirectoryStorage
 from tests.eval.ladder_game import play_ladder_match
 
@@ -336,7 +338,7 @@ def report() -> Report:
 """.strip()
         + "\n"
     )
-    page = build(DirectoryStorage(runs_dir), exp_file)
+    page = build_report_page(DirectoryStorage(runs_dir), read_experiment(exp_file))
     assert "0" in page.leaderboards
     html = render(page)
     assert "Season 0" in html

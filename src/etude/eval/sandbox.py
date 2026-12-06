@@ -609,6 +609,8 @@ def build_container_command(
         container_name,
         f"--network={limits.network}",
         "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges:true",
         "--tmpfs",
         "/tmp:rw,noexec,nosuid,size=256m",
         "--mount",
