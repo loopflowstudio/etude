@@ -3,38 +3,53 @@
     # ppo.py: experiment "ppo", beside its training_jobs() and eval_jobs(state)
     def report() -> Report:
         return Report(
+            verdict="promoted",
+            tags=("search", "tla"),
+            revisit=("value head Brier drops below 0.15",),
             score=Score(table="plays", value="won", reference=0.5),
-            evals=(
-                Curve(matches=Matches(tag="anchor")),
-                Matrix(rows="on_play", columns="deal", matches=Matches(tournament=LADDER.name)),
-                Anchors(),
+            lead=Curve(
+                title="Win rate vs native-v4",
+                caption="Loosening beta unlocks +12.5 points at matched latency.",
+                matches=Matches(tag="heuristic"),
+                opponent="native-v4",
+            ),
+            body=markdown_file(
+                "reports/ppo.md",
+                slots={"confirm": Curve(matches=Matches(tag="confirm"))},
             ),
         )
 
 `etude report ppo.py` exports a self-contained HTML file. `etude server` draws
-the same panels from a captured `ExperimentDeclaration`. The report starts with
-Evals from the experiment's eval runs, followed by Perf and ML details from
-training. A job groups its runs across seeds. Evaluated checkpoints with no
-training record draw a curve per learner line, including on eval-only pages.
+the same panels and narrative from a captured `ExperimentDeclaration`. A report
+can carry up to one `lead` figure at the top with a short explanation, followed
+by deeper `Markdown` prose, inline panels, and collapsible `Snippet` cells in
+`body`. `evals`, `perf`, and `ml` configure the experiment's interactive query
+explorer alongside or instead of a narrative write-up.
 
 Panels name data, never rendering, and draw; seatings say who plays whom
 (`etude.eval.records.Seating`). Eval panels name columns of the score's eval
 table (`Matrix(rows=..., columns=...)`, `Ranking(by=...)`, `Curve(split=...)`)
-and which matches they count (`Matches`): a tournament's, or one seating or
-tag of it, by the names `eval_jobs(state)` gives them. A curve of seatings draws
-each held checkpoint's seating value where that checkpoint stood. Matches
-held outside any tournament are offered by the Evals section's Matches control.
-Metric panels name logged metric keys. The defaults are reinforcement learning's:
-override `perf` or `ml` to name an experiment's own keys. The declarations
-can be imported without opening an evaluation database.
+and which matches they count (`Matches`). Metric panels name logged metric keys.
+The declarations can be imported without opening an evaluation database.
 """
 
 from __future__ import annotations
 
+import inspect
+import textwrap
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Annotated, Literal, Self
 
 from pydantic import Field, model_validator
 
+from etude.markdown import (
+    exclude_sections,
+    extract_lead_paragraph,
+    extract_section,
+    extract_title,
+    split_slots,
+)
 from etude.records import Record, TableIdentifier
 
 __all__ = (
@@ -57,7 +72,14 @@ __all__ = (
     "Pace",
     "Elapsed",
     "Attempts",
+    "Markdown",
+    "Snippet",
+    "markdown_file",
 )
+
+type Verdict = Literal["open", "promoted", "rejected", "inconclusive", "kept", "deferred"]
+type ReportTier = Literal["milestone", "digest", "experiment"]
+type FilterValue = str | int | float | bool
 
 
 class Include(Record):
@@ -118,15 +140,8 @@ class Curve(Record):
     """Scores over training, a line per job or external learner line; `split` draws one
     chart per column value. Set `score` to pin this curve to its own measure.
 
-    Where every one of its `matches` is a `Matches(seating=...)`, each point is
-    a held checkpoint's seating value, its first seat's score, where that
-    checkpoint stood; a held checkpoint whose relative seat has no checkpoint
-    is a gap that says why. A seating of two fixed models is held for its
-    first seat's checkpoint, so a pair of jobs' checkpoints is drawn once,
-    on the first seat's line.
-    Otherwise each point is a checkpoint's score against the opponent the
-    section's Opponent control picks. A tuple of `matches` unions their
-    matches before aggregation.
+    Optional `caption`, `opponent`, `filter`, `clock`, and `jobs` pin the view
+    when embedded as a report's `lead` or inside `body`.
     """
 
     kind: Literal["curve"] = "curve"
@@ -134,6 +149,11 @@ class Curve(Record):
     score: Score | None = None
     split: str | None = None
     matches: Matches | tuple[Matches, ...] | None = None
+    caption: str | None = None
+    opponent: str | None = None
+    filter: dict[str, FilterValue] = {}
+    clock: str | None = None
+    jobs: tuple[str, ...] = ()
 
     @model_validator(mode="after")
     def nonempty_matches(self) -> Self:
@@ -150,6 +170,11 @@ class Matrix(Record):
     columns: str
     title: str | None = None
     matches: Matches | None = None
+    caption: str | None = None
+    opponent: str | None = None
+    filter: dict[str, FilterValue] = {}
+    clock: str | None = None
+    jobs: tuple[str, ...] = ()
 
 
 class Scorecard(Record):
@@ -164,6 +189,11 @@ class Scorecard(Record):
     title: str | None = None
     score: Score | None = None
     matches: Matches | None = None
+    caption: str | None = None
+    opponent: str | None = None
+    filter: dict[str, FilterValue] = {}
+    clock: str | None = None
+    jobs: tuple[str, ...] = ()
 
 
 class Ranking(Record):
@@ -173,6 +203,11 @@ class Ranking(Record):
     by: str
     title: str | None = None
     matches: Matches | None = None
+    caption: str | None = None
+    opponent: str | None = None
+    filter: dict[str, FilterValue] = {}
+    clock: str | None = None
+    jobs: tuple[str, ...] = ()
 
 
 class Crosstable(Record):
@@ -185,6 +220,11 @@ class Crosstable(Record):
     kind: Literal["crosstable"] = "crosstable"
     title: str = "Head to head between checkpoints"
     matches: Matches | None = None
+    caption: str | None = None
+    opponent: str | None = None
+    filter: dict[str, FilterValue] = {}
+    clock: str | None = None
+    jobs: tuple[str, ...] = ()
 
 
 class Anchors(Record):
@@ -198,6 +238,11 @@ class Anchors(Record):
     kind: Literal["anchors"] = "anchors"
     title: str = "Anchors"
     matches: Matches | None = None
+    caption: str | None = None
+    opponent: str | None = None
+    filter: dict[str, FilterValue] = {}
+    clock: str | None = None
+    jobs: tuple[str, ...] = ()
 
 
 class BradleyTerry(Record):
@@ -227,6 +272,7 @@ class Leaderboard(Record):
     group_by_author: bool = True
     replay_blob: str | None = None
     replay_viewer_url: str | None = None
+    caption: str | None = None
 
     @model_validator(mode="after")
     def _default_matches(self) -> Self:
@@ -243,6 +289,9 @@ class Series(Record):
     keys: tuple[str, ...]
     unit: str = ""
     scale: Literal["linear", "log"] = "linear"
+    caption: str | None = None
+    clock: str | None = None
+    jobs: tuple[str, ...] = ()
 
 
 class Counters(Record):
@@ -251,6 +300,7 @@ class Counters(Record):
     kind: Literal["counters"] = "counters"
     title: str
     keys: tuple[str, ...]
+    caption: str | None = None
 
 
 class Flame(Record):
@@ -265,6 +315,7 @@ class Flame(Record):
     kind: Literal["flame"] = "flame"
     title: str = "Where the time went"
     prefix: str = "time/"
+    caption: str | None = None
 
 
 class Pace(Record):
@@ -272,6 +323,7 @@ class Pace(Record):
 
     kind: Literal["pace"] = "pace"
     title: str = "Pace"
+    caption: str | None = None
 
 
 class Elapsed(Record):
@@ -279,6 +331,7 @@ class Elapsed(Record):
 
     kind: Literal["elapsed"] = "elapsed"
     title: str = "Time to each checkpoint"
+    caption: str | None = None
 
 
 class Attempts(Record):
@@ -286,6 +339,92 @@ class Attempts(Record):
 
     kind: Literal["attempts"] = "attempts"
     title: str = "Writers"
+    caption: str | None = None
+
+
+def _resolve_author_path(path: str | Path, *, skip_frames: int = 1) -> Path:
+    """Resolve a relative Markdown path beside the calling author Python file when possible."""
+    candidate = Path(path)
+    if candidate.is_absolute():
+        return candidate
+    here = Path(__file__).resolve()
+    frame = inspect.currentframe()
+    try:
+        for _ in range(skip_frames):
+            if frame is not None:
+                frame = frame.f_back
+        while frame is not None:
+            filename = frame.f_code.co_filename
+            if filename and not filename.startswith("<"):
+                caller = Path(filename).resolve()
+                if caller != here:
+                    beside = caller.parent / candidate
+                    if beside.is_file():
+                        return beside
+                    break
+            frame = frame.f_back
+    finally:
+        del frame
+    return candidate
+
+
+class Markdown(Record):
+    """A frozen block of Markdown prose embedded directly in a report."""
+
+    kind: Literal["markdown"] = "markdown"
+    text: str
+
+    @classmethod
+    def file(
+        cls,
+        path: str | Path,
+        *,
+        section: str | None = None,
+        include_heading: bool = True,
+        exclude: tuple[str, ...] = (),
+    ) -> Markdown:
+        """Read a Markdown file (or one heading section of it) into a frozen block."""
+        resolved = _resolve_author_path(path, skip_frames=2)
+        text = resolved.read_text(encoding="utf-8")
+        if section is not None:
+            text = extract_section(text, section, include_heading=include_heading)
+        if exclude:
+            text = exclude_sections(text, exclude)
+        return cls(text=text.strip())
+
+    @classmethod
+    def section(
+        cls,
+        path: str | Path,
+        heading: str,
+        *,
+        include_heading: bool = True,
+    ) -> Markdown:
+        """Read one heading section of a Markdown file into a frozen block."""
+        resolved = _resolve_author_path(path, skip_frames=2)
+        text = extract_section(
+            resolved.read_text(encoding="utf-8"),
+            heading,
+            include_heading=include_heading,
+        )
+        return cls(text=text.strip())
+
+
+class Snippet(Record):
+    """A collapsible code or query cell embedded in a report and exported to notebooks."""
+
+    kind: Literal["snippet"] = "snippet"
+    label: str = Field(min_length=1)
+    source: str
+    language: str = "python"
+
+    @classmethod
+    def from_function(cls, fn: Callable[..., object], *, label: str | None = None) -> Snippet:
+        """Capture an authored function's source code into a frozen collapsible snippet."""
+        target = inspect.unwrap(fn)
+        source = textwrap.dedent(inspect.getsource(target)).strip()
+        name = getattr(target, "__name__", "code")
+        return cls(label=label or name.replace("_", " "), source=source, language="python")
 
 
 type EvalPanel = Annotated[
@@ -295,6 +434,86 @@ type EvalPanel = Annotated[
 type MetricPanel = Annotated[
     Series | Counters | Flame | Pace | Elapsed | Attempts, Field(discriminator="kind")
 ]
+type ReportPanel = Annotated[
+    Curve
+    | Matrix
+    | Scorecard
+    | Ranking
+    | Crosstable
+    | Anchors
+    | Leaderboard
+    | Series
+    | Counters
+    | Flame
+    | Pace
+    | Elapsed
+    | Attempts,
+    Field(discriminator="kind"),
+]
+type BodyBlock = Annotated[
+    Markdown
+    | Snippet
+    | Curve
+    | Matrix
+    | Scorecard
+    | Ranking
+    | Crosstable
+    | Anchors
+    | Leaderboard
+    | Series
+    | Counters
+    | Flame
+    | Pace
+    | Elapsed
+    | Attempts,
+    Field(discriminator="kind"),
+]
+
+
+def markdown_file(
+    path: str | Path,
+    *,
+    section: str | None = None,
+    include_heading: bool = True,
+    exclude: tuple[str, ...] = (),
+    slots: Mapping[str, BodyBlock | Sequence[BodyBlock]] = {},
+) -> tuple[BodyBlock, ...]:
+    """Read a Markdown file and splice typed Etude blocks at `<!-- etude:NAME -->` markers.
+
+    Fails immediately if any marker lacks a slot or any declared slot is unused.
+    """
+    resolved = _resolve_author_path(path, skip_frames=2)
+    text = resolved.read_text(encoding="utf-8")
+    if section is not None:
+        text = extract_section(text, section, include_heading=include_heading)
+    if exclude:
+        text = exclude_sections(text, exclude)
+    parts = split_slots(text)
+    used: set[str] = set()
+    blocks: list[BodyBlock] = []
+    for part in parts:
+        if part.kind == "markdown":
+            blocks.append(Markdown(text=part.value))
+        else:
+            name = part.value
+            if name not in slots:
+                raise ValueError(
+                    f"{resolved.name}: markdown slot <!-- etude:{name} --> has no matching entry in slots"
+                )
+            used.add(name)
+            entry = slots[name]
+            if isinstance(entry, Record):
+                blocks.append(entry)
+            else:
+                blocks.extend(entry)
+    unused = sorted(set(slots) - used)
+    if unused:
+        names = ", ".join(unused)
+        raise ValueError(
+            f"{resolved.name}: unused markdown slots ({names}); add <!-- etude:NAME --> markers"
+        )
+    return tuple(blocks)
+
 
 PERF: tuple[MetricPanel, ...] = (Pace(), Elapsed(), Attempts(), Flame())
 ML: tuple[MetricPanel, ...] = (
@@ -308,21 +527,25 @@ ML: tuple[MetricPanel, ...] = (
 
 
 class Report(Record):
-    """An experiment's report.
+    """An experiment's report and interactive dashboard configuration.
 
-    `score` None offers every numeric column of every eval table. `clock`
-    names the x axis each section starts on (default: the first declared
-    clock). `baseline` names the job drawn dotted. `baseline` and `labels`
-    name a job by its launch name, which covers every config
-    launched under it, or by its full name ("ppo 1a2b3c"), which covers one.
-    `labels` replaces displayed job names, keeping config digests, seed counts
-    and identity.
-    A build draws the metrics its panels name. If the report has no evaluated
-    curve or drawable ML series, its headline can use one ungrouped metric.
-    `other_metrics=True` also draws every other logged metric, last under ML
-    details, and so reads each training run's whole metric index; an
-    experiment without `report()` gets `Report(other_metrics=True)`.
+    Narrative fields (`title`, `summary`, `verdict`, `tags`, `revisit`, `lead`,
+    `body`, `colab_url`) render an editorial reading view with up to one `lead`
+    figure at the top followed by Markdown prose, inline figures, and
+    collapsible code snippets. `evals`, `perf`, and `ml` power the interactive
+    explorer dashboard.
     """
+
+    title: str | None = None
+    summary: str | None = None
+    tier: ReportTier = "experiment"
+    verdict: Verdict | None = None
+    tags: tuple[str, ...] = ()
+    sources: tuple[str, ...] = ()
+    revisit: tuple[str, ...] = ()
+    colab_url: str | None = None
+    lead: ReportPanel | None = None
+    body: tuple[BodyBlock, ...] = ()
 
     evals: tuple[EvalPanel, ...] = (Curve(), Anchors())
     score: Score | None = None
@@ -335,12 +558,83 @@ class Report(Record):
     perf: tuple[MetricPanel, ...] = PERF
     ml: tuple[MetricPanel, ...] = ML
 
+    @model_validator(mode="after")
+    def _clean_metadata(self) -> Self:
+        tags = tuple(dict.fromkeys(t.strip() for t in self.tags if t.strip()))
+        sources = tuple(dict.fromkeys(s.strip() for s in self.sources if s.strip()))
+        revisit = tuple(dict.fromkeys(item.strip() for item in self.revisit if item.strip()))
+        if tags != self.tags:
+            object.__setattr__(self, "tags", tags)
+        if sources != self.sources:
+            object.__setattr__(self, "sources", sources)
+        if revisit != self.revisit:
+            object.__setattr__(self, "revisit", revisit)
+        return self
+
+    def has_narrative(self) -> bool:
+        """Whether this report declares editorial prose, a lead figure, or synthesized sources."""
+        return self.lead is not None or bool(self.body) or bool(self.sources)
+
+    def resolved_title(self, experiment: str) -> str:
+        """Display title: explicit `title`, else first H1 in `body`, else `experiment`."""
+        if self.title:
+            return self.title
+        for block in self.body:
+            if isinstance(block, Markdown):
+                found = extract_title(block.text)
+                if found:
+                    return found
+        return experiment
+
+    def resolved_summary(self) -> str | None:
+        """Short takeaway: explicit `summary`, else first prose paragraph in `body`."""
+        if self.summary:
+            return self.summary
+        for block in self.body:
+            if isinstance(block, Markdown):
+                found = extract_lead_paragraph(block.text)
+                if found:
+                    return found
+        return None
+
+    def narrative_eval_panels(self) -> tuple[EvalPanel, ...]:
+        """Eval panels declared in `lead` and `body`, in display order."""
+        panels: list[EvalPanel] = []
+        if self.lead is not None and isinstance(
+            self.lead, Curve | Matrix | Scorecard | Ranking | Crosstable | Anchors | Leaderboard
+        ):
+            panels.append(self.lead)
+        for block in self.body:
+            if isinstance(
+                block, Curve | Matrix | Scorecard | Ranking | Crosstable | Anchors | Leaderboard
+            ):
+                panels.append(block)
+        return tuple(panels)
+
+    def all_eval_panels(self) -> tuple[EvalPanel, ...]:
+        """Every eval panel the page must compute: `evals` first, then `lead` and `body`."""
+        return (*self.evals, *self.narrative_eval_panels())
+
+    def all_metric_panels(self) -> tuple[MetricPanel, ...]:
+        """Every metric panel named in `lead`, `body`, `perf`, and `ml`."""
+        panels: list[MetricPanel] = []
+        if self.lead is not None and isinstance(
+            self.lead, Series | Counters | Flame | Pace | Elapsed | Attempts
+        ):
+            panels.append(self.lead)
+        for block in self.body:
+            if isinstance(block, Series | Counters | Flame | Pace | Elapsed | Attempts):
+                panels.append(block)
+        panels.extend(self.perf)
+        panels.extend(self.ml)
+        return tuple(panels)
+
     def scores(self, discovered: tuple[Score, ...] = ()) -> tuple[Score, ...]:
         """Page score order, with defaults first and each pinned measure once."""
         defaults = (self.score,) if self.score is not None else discovered
         pinned = (
             p.score
-            for p in self.evals
+            for p in self.all_eval_panels()
             if isinstance(p, Curve | Scorecard | Leaderboard) and p.score is not None
         )
         return tuple(dict.fromkeys((*defaults, *pinned)))
@@ -348,21 +642,23 @@ class Report(Record):
     def columns(self) -> tuple[str, ...]:
         """Every eval table column a panel names, in first-named order."""
         named: list[str | None] = []
-        for panel in self.evals:
+        for panel in self.all_eval_panels():
             if isinstance(panel, Curve):
                 named.append(panel.split)
             elif isinstance(panel, Matrix):
                 named += [panel.rows, panel.columns]
             elif isinstance(panel, Ranking):
                 named.append(panel.by)
+            if isinstance(panel, Curve | Matrix | Scorecard | Ranking | Crosstable | Anchors):
+                named.extend(panel.filter.keys())
         return tuple(dict.fromkeys(name for name in named if name is not None))
 
     def keys(self) -> tuple[str, ...]:
-        """Every metric key a Perf or ML panel names."""
+        """Every metric key named in `lead`, `body`, `perf`, or `ml`."""
         return tuple(
             dict.fromkeys(
                 key
-                for panel in (*self.perf, *self.ml)
+                for panel in self.all_metric_panels()
                 if isinstance(panel, Series | Counters)
                 for key in panel.keys
             )

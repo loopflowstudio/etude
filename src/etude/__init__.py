@@ -33,6 +33,7 @@ if TYPE_CHECKING:
         TrainingRunSummary,
         continue_from,
     )
+    from etude.notebook import build_notebook, open_experiment, publish_notebook
     from etude.publish import publish_checkpoint
     from etude.reconciler.declarations import push_experiment
     from etude.records import PinnedArtifact, Record
@@ -72,12 +73,15 @@ __all__ = (
     "TrainingJob",
     "TrainingRunSummary",
     "Until",
+    "build_notebook",
     "checkpoint_player",
     "compare",
     "compose",
     "continue_from",
     "environment",
+    "open_experiment",
     "publish_checkpoint",
+    "publish_notebook",
     "push_experiment",
     "restore",
     "statsdb",
@@ -115,12 +119,15 @@ _EXPORTS = {
     "TrainingJob": "etude.jobs",
     "TrainingRunSummary": "etude.jobs",
     "Until": "etude.spec",
+    "build_notebook": "etude.notebook",
     "checkpoint_player": "etude.eval.records",
     "compare": "etude.eval.query",
     "compose": "etude.eval.records",
     "continue_from": "etude.jobs",
     "environment": "etude.eval.match",
+    "open_experiment": "etude.notebook",
     "publish_checkpoint": "etude.publish",
+    "publish_notebook": "etude.notebook",
     "push_experiment": "etude.reconciler.declarations",
     "restore": "etude.eval.records",
     "statsdb": "etude.eval.query",

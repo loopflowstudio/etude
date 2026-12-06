@@ -13,15 +13,19 @@ __PAGE_CSS__
 <body>
 <div class="wrap">
   <!--page-heading-->
+  <nav class="mode-bar" id="report-mode-bar" hidden data-report-only aria-label="Report view"></nav>
+  <section id="article-view" class="report-article" hidden data-report-only></section>
+  <div id="explorer-view">
   <div class="head" data-report-only><h1 id="title"></h1><span class="pill" id="pill"></span></div>
   <div class="context" id="context" data-report-only></div>
   <div class="controls" data-report-only><div class="legend-jobs" id="jobs" role="group" aria-label="Jobs"></div><span id="chips" style="display:contents"></span></div>
   <nav class="tabs" id="tabs" data-report-only><a href="#evals" data-s="evals">Evals</a><!--metric-tabs--></nav>
-  <section class="sec" id="evals" data-report-only><h2>Evals <span id="evals-sub"></span><div class="sec-controls" id="evals-controls"></div></h2><div class="grid" id="evals-body"></div></section>
+  <section class="sec" id="evals" data-report-only><h2>Evals <span id="evals-sub"></span><div class="sec-controls" id="evals-controls"></div></h2><div class="query-bridge" id="query-bridge" hidden></div><div class="grid" id="evals-body"></div></section>
   <!--metric-sections-->
   <details id="runs-box" data-report-only><summary>Runs</summary><div class="scroll"><table id="runs"></table></div></details>
   <details id="coverage-box" data-report-only><summary>Evaluated checkpoints</summary><div class="scroll"><table id="coverage"></table></div></details>
   <details id="failures-box" open data-report-only><summary>Failed matches</summary><div class="scroll"><table id="failures"></table></div></details>
+  </div>
 </div>
 <dialog id="scorecard-items" class="score-drawer" aria-labelledby="scorecard-item-title" data-report-only></dialog>
 <script type="application/json" id="data">__DATA__</script>
@@ -47,7 +51,7 @@ const TRAINED = T.runs.length > 0;
 const ownClock = c => !BUILT_IN.includes(c);
 const clockNames = [...new Set([...T.clocks.map(c => c.name).filter(ownClock), ...M.atClocks.filter(ownClock), ...BUILT_IN.filter(c => TRAINED || !M.atClocks.length || M.atClocks.includes(c))])];
 const firstClock = clockNames.includes(R.clock) ? R.clock : clockNames[0];
-const defaults = {hide: "", filter: "{}", eclock: firstClock, pclock: firstClock, mlclock: firstClock, opp: "first", score: "0", sel: choices[0]?.[0] ?? "", lines: "on", mjob: "", mkey: "", xline: "", smooth: "on", fpath: "", fscale: "share", commit: ""};
+const defaults = {view: D.article ? "article" : "explore", hide: "", filter: "{}", eclock: firstClock, pclock: firstClock, mlclock: firstClock, opp: "first", score: "0", sel: choices[0]?.[0] ?? "", lines: "on", mjob: "", mkey: "", xline: "", smooth: "on", fpath: "", fscale: "share", commit: ""};
 const keys = D.run_charts ? ["mlclock", "pclock", "smooth", "fpath", "fscale"] : Object.keys(defaults);
 const params = new URLSearchParams(location.hash.slice(1));
 const S = {...defaults, ...Object.fromEntries(keys.filter(k => params.has(k)).map(k => [k, params.get(k)])), commit: COMMIT};
@@ -284,10 +288,357 @@ function render() {
   const hidden = new Set(S.hide ? S.hide.split("|") : []);
   const vis = JOBS.filter(j => !hidden.has(j.key));
 
-  if (!D.run_charts) renderReport(hidden, vis);
-  renderMetrics(vis);
+  if (!D.run_charts) {
+    renderModeBar();
+    const articleMode = Boolean(D.article) && S.view !== "explore";
+    const articleHost = document.getElementById("article-view");
+    const explorerHost = document.getElementById("explorer-view");
+    articleHost.hidden = !articleMode;
+    explorerHost.hidden = articleMode;
+    renderReport(hidden, vis);
+    renderMetrics(vis);
+    if (articleMode) renderArticle(vis);
+  } else {
+    renderMetrics(vis);
+  }
   writeHash();
   for (const draw of draws) draw();
+}
+
+function renderModeBar() {
+  const bar = document.getElementById("report-mode-bar");
+  if (!D.article) { bar.hidden = true; return; }
+  bar.hidden = false;
+  bar.replaceChildren();
+  const seg = segments("Report view", [["article", "Report"], ["explore", "Explore charts"]], S.view === "explore" ? "explore" : "article", value => { S.view = value; render(); });
+  bar.appendChild(seg);
+  const actions = node("div", "mode-actions");
+  if (D.article.colab_url) {
+    const colab = node("a", "jbtn", "Open in Colab");
+    colab.href = D.article.colab_url;
+    colab.target = "_blank";
+    colab.rel = "noopener noreferrer";
+    actions.appendChild(colab);
+  }
+  if (location.protocol === "http:" || location.protocol === "https:") {
+    const dl = node("a", "jbtn", "Download .ipynb");
+    dl.href = `/experiments/${encodeURIComponent(D.experiment)}/report.ipynb`;
+    actions.appendChild(dl);
+  }
+  if (actions.children.length) bar.appendChild(actions);
+}
+
+function evalPanelByIndex(index) {
+  if (index < R.evals.length) return R.evals[index];
+  const extras = [];
+  const isEval = p => p && ["curve", "matrix", "scorecard", "ranking", "crosstable", "anchors", "leaderboard"].includes(p.kind);
+  if (isEval(R.lead)) extras.push(R.lead);
+  for (const b of R.body || []) if (isEval(b)) extras.push(b);
+  return extras[index - R.evals.length] ?? null;
+}
+
+function metricPanelByIndex(index) {
+  const isMetric = p => p && ["series", "counters", "flame", "pace", "elapsed", "attempts"].includes(p.kind);
+  const extras = [];
+  if (isMetric(R.lead)) extras.push(R.lead);
+  for (const b of R.body || []) if (isMetric(b)) extras.push(b);
+  return extras[index] ?? null;
+}
+
+function resolvePinnedOpponent(E, sel, name) {
+  if (!name) return oppFor(E, sel);
+  const list = opponents(E, sel);
+  const byExact = list.find(([, label]) => label === name || label === `vs ${name}`);
+  if (byExact) return byExact[0];
+  const byPlayer = list.find(([v]) => v !== "" && D.players[+v]?.name === name);
+  return byPlayer ? byPlayer[0] : oppFor(E, sel);
+}
+
+function pythonSnippetFor(panel, opts = {}) {
+  const exp = JSON.stringify(D.experiment);
+  const origin = location.protocol === "http:" || location.protocol === "https:" ? `, server=${JSON.stringify(location.origin)}` : "";
+  const method = panel?.kind === "matrix" ? "matrix" : panel?.kind === "scorecard" ? "scorecard" : ["series", "counters", "flame", "pace", "elapsed", "attempts"].includes(panel?.kind) ? "series" : "curve";
+  const args = [];
+  if (opts.matches) args.push(`matches=${JSON.stringify(opts.matches)}`);
+  if (opts.score) args.push(`score=${JSON.stringify(opts.score)}`);
+  if (opts.opponent) args.push(`opponent=${JSON.stringify(opts.opponent)}`);
+  if (opts.clock) args.push(`clock=${JSON.stringify(opts.clock)}`);
+  if (opts.keys?.length) args.push(`keys=${JSON.stringify(opts.keys)}`);
+  if (opts.filter && Object.keys(opts.filter).length) args.push(`filter=${JSON.stringify(opts.filter)}`);
+  return `import etude\nexp = etude.open_experiment(${exp}${origin})\nexp.${method}(${args.join(", ")})`;
+}
+
+function copySnippet(text, btn) {
+  if (navigator.clipboard?.writeText) navigator.clipboard.writeText(text).catch(() => {});
+  const prev = btn.textContent;
+  btn.textContent = "Copied";
+  setTimeout(() => { btn.textContent = prev; }, 1400);
+}
+
+function renderArticle(vis) {
+  const host = document.getElementById("article-view");
+  host.replaceChildren();
+  const A = D.article;
+  if (!A) return;
+  const layout = node("div", "article-layout");
+  const main = node("article", "article-main");
+
+  const lineageEl = document.getElementById("lineage");
+  let liveLineage = null;
+  if (lineageEl) {
+    try { liveLineage = JSON.parse(lineageEl.textContent || "null"); } catch {}
+  }
+  const sources = liveLineage?.sources?.length ? liveLineage.sources : (A.sources || []);
+  const summarizedBy = liveLineage?.summarized_by?.length ? liveLineage.summarized_by : (A.summarized_by || []);
+
+  // Header
+  const head = node("header", "article-head");
+  if (summarizedBy.length) {
+    const crumbs = node("div", "article-parents");
+    crumbs.appendChild(node("span", "lbl", "Part of "));
+    summarizedBy.forEach((parent, i) => {
+      if (i > 0) crumbs.append(" · ");
+      const a = node("a", null, parent.title || parent.experiment);
+      a.href = parent.report_url || `/reports/${encodeURIComponent(parent.experiment)}`;
+      crumbs.appendChild(a);
+    });
+    head.appendChild(crumbs);
+  }
+  head.appendChild(node("h1", "article-title", A.title));
+  const meta = node("div", "article-meta");
+  if (A.tier && A.tier !== "experiment") {
+    const tb = node("span", "tier-badge", A.tier[0].toUpperCase() + A.tier.slice(1));
+    tb.setAttribute("data-tier", A.tier);
+    meta.appendChild(tb);
+  }
+  if (A.verdict) {
+    const v = node("span", "verdict", A.verdict[0].toUpperCase() + A.verdict.slice(1));
+    v.setAttribute("data-v", A.verdict);
+    meta.appendChild(v);
+  }
+  meta.appendChild(node("code", null, D.experiment));
+  for (const t of A.tags || []) meta.appendChild(node("span", "tag", t));
+  head.appendChild(meta);
+  main.appendChild(head);
+
+  // Unboxed editorial lede (no side-stripe callout box)
+  if (A.summary) main.appendChild(node("p", "article-lede", A.summary));
+
+  const section = evalState();
+  const mountBlock = (block, isHero) => {
+    if (block.kind === "markdown") {
+      const wrap = node("div", "prose");
+      wrap.innerHTML = block.html || "";
+      main.appendChild(wrap);
+      return;
+    }
+    if (block.kind === "snippet") {
+      const det = node("details", "code-cell");
+      const sum = node("summary", null, `Show code · ${block.label || "snippet"}`);
+      const pre = node("pre");
+      const code = node("code", null, block.source || "");
+      pre.appendChild(code);
+      const copy = node("button", "jbtn", "Copy");
+      copy.type = "button";
+      copy.onclick = () => copySnippet(block.source || "", copy);
+      const bar = node("div", "code-cell-bar"); bar.appendChild(copy);
+      det.append(sum, pre, bar);
+      main.appendChild(det);
+      return;
+    }
+    if (block.kind === "eval") {
+      const panel = evalPanelByIndex(block.panel_index);
+      if (!panel) return;
+      const plate = node("figure", isHero ? "hero-plate" : "figure-plate");
+      const panelJobs = panel.jobs?.length ? vis.filter(j => panel.jobs.includes(j.key) || panel.jobs.includes(j.label)) : vis;
+      const shownJobs = panelJobs.length ? panelJobs : vis;
+      const panelClock = panel.clock && clockNames.includes(panel.clock) ? panel.clock : S.eclock;
+      const panelFilter = {...F, ...(panel.filter || {})};
+      const number = panelScore(D, panel, section.score), E = {score: number, info: D.scores[number]};
+      const sel = M.panelSelection(block.panel_index, section.sel);
+      const opp = resolvePinnedOpponent(E, sel, panel.opponent);
+      const title = panel.title || (panel.kind === "matrix" ? `${panel.columns} × ${panel.rows}` : panel.kind === "ranking" ? `By ${panel.by}` : panel.kind === "scorecard" ? "Scenario scores" : "Score");
+      const where = sel == null ? "" : selName(D.selections[sel]);
+      const scoreName = E.info ? `${E.info.table}.${E.info.value}${E.info.per ? " per " + E.info.per : ""}` : "";
+      const headEl = node("div", "figure-head");
+      headEl.append(node("h3", null, title), node("span", "lbl", caption(where, scoreName, versusOf(sel, opp))));
+      plate.appendChild(headEl);
+      const chartHost = node("div");
+      plate.appendChild(chartHost);
+      if (sel == null) {
+        chartHost.appendChild(node("div", "na", "No eval matches recorded for this figure yet."));
+      } else if (panel.kind === "curve") {
+        const evalVal = M.evalValue(E.score, sel, panelFilter, opp);
+        const refs = M.references(E.score, sel, opp, panelFilter);
+        const opts = {xLabel: panelClock, yFormat: scoreFormat, ref: E.info?.reference, range: E.info?.range, height: isHero ? 290 : 250, refs: S.lines === "on" ? refs : []};
+        later(() => line(chartHost, series(shownJobs, j => jobPoints(j, panelClock, evalVal)), opts));
+      } else if (panel.kind === "scorecard") {
+        const view = D.scorecards.views.find(v => v.panel === block.panel_index && v.score === number && v.selection === sel && inView(v));
+        if (view) {
+          const {ranked, columns} = scorecardRows(D, M, E.info, view, panelClock, new Set(shownJobs.map(j => j.key)));
+          if (ranked.length) renderScorecard(chartHost, panel, block.panel_index, ranked, columns, E.info);
+          else chartHost.appendChild(node("div", "na", "No scores for the visible jobs"));
+        } else chartHost.appendChild(node("div", "na", "No scenarios declared for these matches"));
+      } else if (panel.kind === "leaderboard") {
+        const board = D.leaderboards?.[String(block.panel_index)];
+        if (board?.standings?.length) {
+          const tbl = node("table", "runs"), thead = node("thead"), hr = node("tr"), tbody = node("tbody");
+          for (const h of ["#", "Entrant", "Elo (95% CI)", "Games"]) hr.appendChild(node("th", "", h));
+          thead.appendChild(hr); tbl.append(thead, tbody);
+          board.standings.forEach((r, idx) => {
+            const tr = node("tr");
+            for (const text of [String(idx + 1), r.name, `${Math.round(r.rating)} [${Math.round(r.low)}, ${Math.round(r.high)}]`, String(r.games)]) tr.appendChild(node("td", "", text));
+            tbody.appendChild(tr);
+          });
+          chartHost.appendChild(tbl);
+        } else chartHost.appendChild(node("div", "na", "No complete rated matches yet"));
+      } else {
+        chartHost.appendChild(node("div", "na", "Open in Explorer for full interactive breakdown."));
+      }
+      const foot = node("figcaption", "figure-foot");
+      foot.appendChild(node("span", "figure-caption", block.caption || ""));
+      const footActs = node("span", "figure-foot-actions");
+      const copyBtn = node("button", "figure-link", "Copy Python");
+      copyBtn.type = "button";
+      copyBtn.onclick = () => copySnippet(pythonSnippetFor(panel, {matches: where || undefined, score: scoreName || undefined, opponent: panel.opponent || undefined, clock: panelClock, filter: panel.filter}), copyBtn);
+      const expBtn = node("button", "figure-link", "Explore →");
+      expBtn.type = "button";
+      expBtn.onclick = () => {
+        if (sel != null && choices.some(([v]) => v === String(sel))) S.sel = String(sel);
+        if (panel.clock && clockNames.includes(panel.clock)) S.eclock = panel.clock;
+        if (panel.filter && Object.keys(panel.filter).length) { F = {...panel.filter}; S.filter = JSON.stringify(F); }
+        S.view = "explore";
+        render();
+      };
+      footActs.append(copyBtn, expBtn);
+      foot.appendChild(footActs);
+      plate.appendChild(foot);
+      main.appendChild(plate);
+      return;
+    }
+    if (block.kind === "metric") {
+      const panel = metricPanelByIndex(block.metric_index);
+      if (!panel) return;
+      const plate = node("figure", isHero ? "hero-plate" : "figure-plate");
+      const panelClock = panel.clock && clockNames.includes(panel.clock) ? panel.clock : S.mlclock;
+      const panelJobs = panel.jobs?.length ? vis.filter(j => panel.jobs.includes(j.key) || panel.jobs.includes(j.label)) : vis;
+      const shownJobs = panelJobs.length ? panelJobs : vis;
+      const headEl = node("div", "figure-head");
+      headEl.append(node("h3", null, panel.title), node("span", "lbl", panel.unit || panelClock));
+      plate.appendChild(headEl);
+      const chartHost = node("div");
+      plate.appendChild(chartHost);
+      if (panel.kind === "series" && TRAINED) {
+        const present = panel.keys.filter(k => logged.has(k));
+        if (!present.length) chartHost.appendChild(node("div", "na", "Metrics not logged in these runs."));
+        else {
+          const log = panel.scale === "log";
+          const drawKey = (target, key, h) => {
+            const lines = shownJobs.map(j => {
+              const band = T.bands[panelClock]?.[key]?.find(t => t.owner === j.key);
+              const trace = band || (j.runs.length === 1 && T.series[panelClock]?.[key]?.find(t => t.owner === j.runs[0]));
+              if (!trace) return null;
+              return {label: j.label, color: color(j), dotted: j.baseline, points: trace.x.map((x, i) => ({x, y: trace.mean[i], missing: trace.mean[i] == null, lo: !log && band ? band.low[i] : null, hi: !log && band ? band.high[i] : null}))};
+            }).filter(Boolean);
+            later(() => line(target, lines, {xLabel: panelClock, height: h, log}));
+          };
+          if (present.length === 1) drawKey(chartHost, present[0], isHero ? 260 : 210);
+          else {
+            const grid = node("div", "grid multiples"); chartHost.appendChild(grid);
+            for (const k of present) { const m = node("div"), h = node("div"); m.append(node("div", "mini-title mono", k), h); grid.appendChild(m); drawKey(h, k, 150); }
+          }
+        }
+      } else if (panel.kind === "flame" && TRAINED) {
+        flame(chartHost, panel, shownJobs);
+      } else {
+        chartHost.appendChild(node("div", "na", "Open in Explorer for full metric view."));
+      }
+      const foot = node("figcaption", "figure-foot");
+      foot.appendChild(node("span", "figure-caption", block.caption || ""));
+      const footActs = node("span", "figure-foot-actions");
+      const copyBtn = node("button", "figure-link", "Copy Python");
+      copyBtn.type = "button";
+      copyBtn.onclick = () => copySnippet(pythonSnippetFor(panel, {keys: panel.keys, clock: panelClock}), copyBtn);
+      const expBtn = node("button", "figure-link", "Explore →");
+      expBtn.type = "button";
+      expBtn.onclick = () => { S.view = "explore"; render(); };
+      footActs.append(copyBtn, expBtn);
+      foot.appendChild(footActs);
+      plate.appendChild(foot);
+      main.appendChild(plate);
+    }
+  };
+
+  if (A.lead) mountBlock(A.lead, true);
+  for (const block of A.blocks || []) mountBlock(block, false);
+
+  if (sources.length) {
+    const sec = node("section", "sources-section");
+    sec.appendChild(node("h2", null, `Synthesized experiments (${sources.length})`));
+    const list = node("div", "sources-list");
+    for (const item of sources) {
+      const row = node("div", "source-row");
+      const top = node("div", "source-head");
+      const a = node("a", null, item.title || item.experiment);
+      a.href = item.report_url || `/reports/${encodeURIComponent(item.experiment)}`;
+      top.appendChild(a);
+      if (item.tier && item.tier !== "experiment") {
+        const tb = node("span", "tier-badge", item.tier[0].toUpperCase() + item.tier.slice(1));
+        tb.setAttribute("data-tier", item.tier);
+        top.appendChild(tb);
+      }
+      if (item.verdict) {
+        const v = node("span", "verdict", item.verdict[0].toUpperCase() + item.verdict.slice(1));
+        v.setAttribute("data-v", item.verdict);
+        top.appendChild(v);
+      }
+      if (item.headline) top.appendChild(node("span", "source-headline", item.headline));
+      row.appendChild(top);
+      if (item.summary) row.appendChild(node("p", "source-summary", item.summary));
+      list.appendChild(row);
+    }
+    sec.appendChild(list);
+    main.appendChild(sec);
+  }
+
+  if (A.revisit?.length) {
+    const rev = node("section", "revisit-section");
+    rev.appendChild(node("h2", null, "When to revisit"));
+    const ul = node("ul");
+    for (const item of A.revisit) ul.appendChild(node("li", null, item));
+    rev.appendChild(ul);
+    main.appendChild(rev);
+  }
+
+  layout.appendChild(main);
+
+  // Quiet sticky right-margin TOC + experiment card
+  const aside = node("aside", "article-aside");
+  if (A.toc?.length) {
+    const toc = node("nav", "toc-box");
+    toc.setAttribute("aria-label", "On this page");
+    toc.appendChild(node("div", "toc-title", "On this page"));
+    const ul = node("ul", "toc-list");
+    for (const h of A.toc) {
+      if (h.level > 3) continue;
+      const li = node("li"), a = node("a", h.level === 3 ? "sub" : null, h.text);
+      a.href = "#" + h.slug;
+      li.appendChild(a);
+      ul.appendChild(li);
+    }
+    toc.appendChild(ul);
+    aside.appendChild(toc);
+  }
+  const expCard = node("div", "aside-card");
+  expCard.appendChild(node("h4", null, D.experiment));
+  expCard.appendChild(node("p", null, TRAINED ? `${T.jobs.length} jobs · ${T.runs.length} runs` : "Evaluation only"));
+  const jump = node("button", "jbtn", "Explore all charts →");
+  jump.type = "button";
+  jump.onclick = () => { S.view = "explore"; render(); };
+  expCard.appendChild(jump);
+  aside.appendChild(expCard);
+  layout.appendChild(aside);
+  host.appendChild(layout);
 }
 
 function renderReport(hidden, vis) {
@@ -517,7 +868,7 @@ function renderReport(hidden, vis) {
       }
       rampLegend(c, ref, found, `· ${met.length} anchor${met.length > 1 ? "s" : ""}: code, or checkpoints with no position`);
     } else if (panel.kind === "leaderboard") {
-      const board = D.leaderboards?.[String(pi)];
+      const board = D.leaderboards?.[String(k)];
       const c = card(body, panel.title, caption(panel.tournament, `Bradley-Terry Elo · anchor ${panel.rating.anchor} = ${panel.rating.origin}`), "full");
       if (!board || !board.standings?.length) { c.appendChild(node("div", "na", "No complete rated matches yet")); continue; }
       const tbl = node("table", "runs");
@@ -555,6 +906,23 @@ function renderReport(hidden, vis) {
   }
   if (hasAnchors) control(ec, "Anchor lines", [["on", "On"], ["off", "Off"]], "lines");
   control(ec, "X axis", CLOCKS, "eclock");
+  const bridge = document.getElementById("query-bridge");
+  if (bridge && !D.run_charts) {
+    bridge.hidden = false;
+    bridge.replaceChildren();
+    const snippet = pythonSnippetFor(R.evals[0] || {kind: "curve"}, {
+      matches: section.sel != null ? selName(D.selections[section.sel]) : undefined,
+      score: nameOf(section.info) || undefined,
+      opponent: S.opp !== "" && D.players[+S.opp] ? D.players[+S.opp].name : undefined,
+      clock: S.eclock,
+      filter: F,
+    });
+    const code = node("code", "mono", snippet.replace(/\n/g, " ; "));
+    const copy = node("button", "jbtn", "Copy Python");
+    copy.type = "button";
+    copy.onclick = () => copySnippet(snippet, copy);
+    bridge.append(node("span", "lbl", "Query:"), code, copy);
+  }
   function absentNote(E, ...cols) {
     const gone = [...new Set(cols)].filter(col => D.absent.some(a => a.table === E.info?.table && a.column === col));
     return gone.length ? `${gone.join(", ")} ${gone.length > 1 ? "are not columns" : "is not a column"} of ${E.info.table}` : null;

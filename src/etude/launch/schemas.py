@@ -562,3 +562,33 @@ class ObservationRequest(Record):
 class LaunchAdmission(Record):
     id: str
     runs: tuple[ControlRun, ...]
+
+
+class ReportCatalogEntry(Record):
+    """One structured report record returned by `GET /api/reports` and public catalog reads."""
+
+    experiment: str
+    title: str
+    summary: str | None = None
+    tier: Literal["milestone", "digest", "experiment"] = "experiment"
+    verdict: str | None = None
+    tags: tuple[str, ...] = ()
+    sources: tuple[str, ...] = ()
+    summarized_by: tuple[str, ...] = ()
+    revisit: tuple[str, ...] = ()
+    has_narrative: bool = False
+    state: Literal["open", "completed"]
+    built_at: datetime | None = None
+    declared_at: datetime | None = None
+    owner: str | None = None
+    headline: str | None = None
+    runs_label: str | None = None
+    report_url: str
+    colab_url: str | None = None
+
+
+class ReportCatalog(Record):
+    """Structured query result across experiments' reports and revisit triggers."""
+
+    generated_at: datetime
+    reports: tuple[ReportCatalogEntry, ...]
