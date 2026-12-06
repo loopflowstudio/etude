@@ -886,6 +886,26 @@ secrets and runs the scheduler for both owned pools and rentals. `run`,
 
 ## Upgrading Etude
 
+```text
+$ uv run etude status
+etude: client_upgrade_required: Etude Server requires etude-sdk>=0.8.0; this client sent 0.7.0
+$ uv sync --upgrade-package etude-sdk
+```
+
+Etude Server can run ahead of laptops and joined machines: clients send
+`X-Etude-Client-Version` on every server request and ignore unfamiliar fields in
+server replies, so additive server updates do not require an immediate client
+upgrade. When a server raises its minimum client version floor, older CLI
+commands fail with `client_upgrade_required` naming the required version,
+`etude machine join` exits cleanly asking you to upgrade `etude-sdk` on that
+host, and running jobs log once and finish without retrying refused evidence
+pushes. When an older client sends a request field a newer server no longer
+accepts, the `422 invalid_request` error also notes the version mismatch and
+advises upgrading `etude-sdk`.
+
+For self-hosted servers, apply database migrations before restarting the server
+processes:
+
 ```sh
 uv sync --upgrade-package etude-sdk
 uv run --extra server etude server upgrade
@@ -894,10 +914,11 @@ uv run --extra server etude server upgrade
 Postgres holds all launcher and server state. `etude server up` migrates the
 selected database at startup and starts Web before the provisioner. For separate
 deployments, run `etude server upgrade` explicitly before starting a new release,
-then restart `etude server run` before `etude server provisioner`. Neither
-process migrates implicitly. Running workers and rental guardians keep working
-during an upgrade. See [Etude Server](dev/server.md) for deployment and migration
-details.
+then restart `etude server run`, any `etude server run --public` frontend, and
+`etude server provisioner` in order. Neither process migrates implicitly.
+Running workers and rental guardians keep working during an upgrade. See
+[Etude Server](dev/server.md#wire-compatibility-and-release-cadence) for
+wire-compatibility, floor, and deployment details.
 
 ## Launching from Python
 

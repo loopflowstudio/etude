@@ -85,6 +85,44 @@ and machine enrollment.
   authentication proxy can use them from the UI; `/api/*` routes still require a
   signed `ControlGrant` from an `admin` or `member` key.
 
+### Hosted Fly deployment
+
+```sh
+# Local image check (also run on pull requests touching deploy/server/ or lockfiles)
+docker build -f deploy/server/Dockerfile -t etude-server .
+docker run --rm etude-server etude server --help
+
+# Roll order across the three Fly apps sharing one Postgres database
+fly deploy --config deploy/server/fly.web.toml --dockerfile deploy/server/Dockerfile
+fly deploy --config deploy/server/fly.public.toml --dockerfile deploy/server/Dockerfile
+fly deploy --config deploy/server/fly.provisioner.toml --dockerfile deploy/server/Dockerfile
+curl --fail https://server.etude.gg/healthz
+curl --fail https://lab.manabot.gg/healthz
+```
+
+The hosted Etude Server runs three Fly apps against one Postgres database, built
+from `deploy/server/Dockerfile` (`python:3.12-slim-trixie`, system `libpq5`,
+`PSYCOPG_IMPL=python`, non-root user, and `etude-sdk[server]` installed from the
+frozen `uv.lock` with `--no-dev --no-editable` so `etude/_package/{pyproject.toml,uv.lock}`
+stays bundled):
+
+| App | Config | Role | Secrets held in Fly |
+| --- | --- | --- | --- |
+| `etude-server-web` (`server.etude.gg`) | `deploy/server/fly.web.toml` | Private Web/API/UI; `[deploy] release_command = "etude server upgrade"` | `ETUDE_SERVER_DATABASE_URL`, `ETUDE_SERVER_ENCRYPTION_KEY` |
+| `etude-server-public` (`lab.manabot.gg`) | `deploy/server/fly.public.toml` | Read-only public portal (`ETUDE_SERVER_PUBLIC=1`) | Read-only `ETUDE_SERVER_DATABASE_URL` |
+| `etude-server-provisioner` | `deploy/server/fly.provisioner.toml` | Headless `etude server provisioner` (no HTTP listener) | `ETUDE_SERVER_DATABASE_URL`, `ETUDE_SERVER_ENCRYPTION_KEY`, cloud and bucket secrets |
+
+`.github/workflows/deploy-server.yml` rolls the three apps in that order after
+`CI` succeeds on `main` (and supports manual `workflow_dispatch`), checking out
+the CI-proven commit (`github.event.workflow_run.head_sha || github.sha`) under
+a non-cancelling `deploy-server` concurrency group. Fly aborts a deploy when its
+release command or `/healthz` check fails, so a failed migration stops before
+Public or Provisioner updates. GitHub Actions holds only `FLY_API_TOKEN` in the
+`server` environment; database and cloud credentials stay in Fly. Pull requests
+touching `deploy/server/**`, `pyproject.toml`, `uv.lock`, or the workflow file
+run the image build and `etude server --help` check without pushing or using
+secrets.
+
 ## Roles
 
 - The **thin CLI** (`etude` / `etude.launch.client`, base `etude-sdk`) sends
@@ -386,7 +424,11 @@ digest, origin or expiry mismatches return `403 server_grant_refused`.
 Control-plane requests query Postgres and return JSON. Error responses carry a
 `code`. Validation refusals return `422 invalid_request` with a sanitized
 `message` when the server can name the problem without exposing database
-details. Quote and launch requests accept `pool`, `rent`, or both (resolving
+details (appending an upgrade hint when the client is older than the server),
+and clients below the server's minimum version floor receive
+`426 client_upgrade_required`; see
+[Wire compatibility and release cadence](#wire-compatibility-and-release-cadence).
+Quote and launch requests accept `pool`, `rent`, or both (resolving
 `default_target` when omitted), enforcing `max_hours` for pools and `max_usd`
 plus any spending ceiling for rentals. The request limits are 64 MiB for
 `/api/launch`, 1 MiB for `/api/quote` and 64 KiB for configuration and machine
@@ -498,8 +540,8 @@ admitted = control_request(
 
 A hosted quote previews placement now. A hosted launch queues admitted runs
 even when placement must wait. Both return `409 capacity_exceeded` for a
-request exceeding every target's explicit capacity. Pool and on-demand writes
-reject unknown fields, including the old `slots` field, with `422`.
+request exceeding every target's explicit capacity. Control-plane request reads
+reject unknown fields with `422 invalid_request`.
 
 An unfinished rental run commits the greater of its hourly ledger spend and
 its dollar cap. A finished run commits its retained spend. `reserved_usd`
@@ -525,6 +567,74 @@ receipts and settles the remaining allocations as cancelled. The cancellation
 request prevents retries. The session's end time comes from dated provider
 confirmation.
 The CLI `etude terminate MACHINE` records the same request.
+
+## Wire compatibility and release cadence
+
+```text
+# When the server's minimum client floor is above this client:
+$ uv run etude status
+etude: client_upgrade_required: Etude Server requires etude-sdk>=0.8.0; this client sent 0.7.0
+$ uv sync --upgrade-package etude-sdk
+
+# When an older client sends a field the server no longer accepts (floor unset):
+$ uv run etude pool add lab ...
+etude: invalid_request: ...; this client (etude-sdk 0.7.0) is older than the server (0.8.0); upgrade etude-sdk
+```
+
+Etude Server rolls forward on every green `main`, ahead of laptops and joined
+machines. Wire strictness is a property of each decode site rather than the
+model class:
+
+- **Tolerant reply reads (`extra="ignore"`):** `ServerClient` in
+  `etude.launch.client`, `MachineReply` in `etude.join`, and
+  `MachineCredential` in `etude.push` decode server replies with
+  `extra="ignore"`, so additive server fields do not break older clients.
+- **Strict request reads (`extra="forbid"`):** control-plane request decoders in
+  `etude.server.http` reject unknown fields with `422 invalid_request`. When a
+  control request fails validation and the caller's version is missing or older
+  than the server's own `etude-sdk` version, the server appends
+  `this client (etude-sdk <ver|before 0.7>) is older than the server (<ver>); upgrade etude-sdk`.
+- **Rolling worker tolerance and strict auth:** `MachineHeartbeat` and
+  `AttemptObservation` reads stay tolerant so a newer joined worker can talk to
+  a server one deploy behind during a roll. Grants, `MachineJoinRequest`, and
+  local declaration/record files keep their strict class configuration.
+
+Every request sent through `etude.push._response` (control routes, machine
+joins, heartbeats, source downloads, and evidence pushes) sends
+`X-Etude-Client-Version: <etude-sdk version>`.
+
+`MIN_CLIENT_VERSION: str | None = None` in `src/etude/server/http.py` is the
+single owner of the server's minimum client version floor (no CLI flag or
+environment variable). When set, the server compares release numbers only
+(`0.7.0` → `(0, 7, 0)`); a missing or unparseable header falls below any floor
+and is never echoed in responses. The check runs after authentication (`401`
+still wins without a valid grant or join token) and before reading the request
+body or burning a join token. It applies to authenticated control-plane, join,
+heartbeat, source download, and evidence routes, and never to browser pages,
+`/healthz`, static files, or `/api/public/v1/*`.
+
+| Route family | `426` response body | Client behavior |
+| --- | --- | --- |
+| Control-plane (`/api/*`) | `{"code": "client_upgrade_required", "message": "Etude Server requires etude-sdk>=<min>; this client sent <ver\|no version>"}` | Raises `EtudeError` and prints `code: message` (including on `0.6.0` clients) |
+| Join, heartbeat, source (`/api/machines/*`) | Plain text `client_upgrade_required` | Raises `EtudeError` with `fix="upgrade etude-sdk on this machine"` and stops instead of retrying |
+| Evidence (`/api/attempts`, `/api/files`, `/api/experiments`) | Plain text `client_upgrade_required` | Raises `EvidenceRefused` so a running job logs once and finishes |
+
+Headerless `0.6.0` joined workers treat an unknown heartbeat status as a retried
+transport error; upgrade and rejoin owned `0.6.0` hosts when raising the floor.
+
+**Release cadence and raising the floor.** Hosted Etude Server deploys from
+every green `main` commit; `etude-sdk` releases on PyPI remain explicit
+(`release/README.md`). Cut and publish an `etude-sdk` release when clients need
+a new feature, and always before committing a bump to `MIN_CLIENT_VERSION` in
+`src/etude/server/http.py`.
+
+**Known limit (whole-record upserts).** `ServerClient.turn_pool`, `set_startup`,
+`set_ondemand_max`, and `set_ondemand_image` read a full `Pool` or `OnDemand`
+from `GET /api/status`, change one field, and `PUT` the record back. An older
+client that tolerantly decoded a newer `Pool` or `OnDemand` drops unknown fields
+on `PUT`, resetting them. Adding a field to `Pool` or `OnDemand` is therefore
+not safe for older clients and requires raising `MIN_CLIENT_VERSION` until those
+four mutations become server-side partial operations.
 
 ## Provisioner and secrets
 
@@ -824,7 +934,8 @@ writer threads, so it can connect with a read-only Postgres role):
 
 ## Deferred
 
-Unifying or renaming `Pool` and `OnDemand`, evidence replay after a server
+Unifying or renaming `Pool` and `OnDemand`, partial server-side pool and
+on-demand update routes, evidence replay after a server
 outage, reading `machine.json` from
 `etude.identity.machine_name()`, standalone SDK push, evaluation rollup
 projections and replay serving, and built-in workspace/user authentication are

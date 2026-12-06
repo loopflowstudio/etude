@@ -2,6 +2,34 @@
 
 These notes help existing Etude users upgrade their experiments to the next release.
 
+## Server-ahead-of-client wire compatibility and Fly deployment
+
+```text
+$ uv run etude status
+etude: client_upgrade_required: Etude Server requires etude-sdk>=0.8.0; this client sent 0.7.0
+$ uv sync --upgrade-package etude-sdk
+```
+
+- **Tolerant server reply reads and `X-Etude-Client-Version`.** Every CLI,
+  joined-host, and worker request to Etude Server sends
+  `X-Etude-Client-Version: <etude-sdk version>`. Client and joined-host reply
+  decoders (`ServerClient`, `MachineReply`, `MachineCredential`) ignore unknown
+  fields in server responses, allowing Etude Server to roll forward ahead of
+  installed `etude-sdk` clients.
+- **Minimum client floor (`426`) and older-client validation hints (`422`).**
+  Etude Server rejects clients below `MIN_CLIENT_VERSION` (unset by default)
+  with HTTP `426 client_upgrade_required` after authentication and before
+  reading bodies or burning join tokens. Control routes print the required
+  version, `etude machine join` exits instead of retrying, and evidence pushes
+  raise `EvidenceRefused` so running jobs finish cleanly. Control-plane `422
+  invalid_request` refusals from clients older than the server also append an
+  upgrade hint naming both versions.
+- **Hosted Fly deployment.** `deploy/server/Dockerfile`, the Fly app configs
+  (`fly.web.toml`, `fly.public.toml`, `fly.provisioner.toml`), and
+  `.github/workflows/deploy-server.yml` roll Web (with `etude server upgrade`
+  as its release command), Public, and Provisioner in order after `CI` succeeds
+  on `main`. See [Etude Server](../docs/dev/server.md#wire-compatibility-and-release-cadence).
+
 ## Open-invite ladders, external entrants, public server mode, and checkpoint publishing
 
 ```python
