@@ -486,7 +486,7 @@ admitted = control_request(
 | `GET /api/runs` | `ControlGrant` (`admin`/`member`, read) | Filtered `RunStandings` (`experiment`, `job`, `done`, or repeated `run`) returning `Standing` (`RunRecord` + `Status`). `finishing=1` includes pending machine shutdowns for the named runs or for all work when no runs are named. |
 | `GET /api/logs` | `ControlGrant` (`admin`/`member`, read) | One `LogSnapshot` for a `run`, a `machine`, or the runs filtered by `experiment` and/or `job`. Uses retained journal streams, joined-job consoles and diagnostics. |
 | `GET /api/outputs` | `ControlGrant` (`admin`/`member`, read) | `RunFiles` for one `run`: its latest attempt, session, machine and the `Storage` it delivered to (`null` in a storage-less pool). `etude fetch` then reads the attempt's outputs or `out` members from that bucket with the laptop's own storage credentials and checks each digest; Web holds no bucket key. `404 run_not_found`, `409 run_not_started`. |
-| `GET /api/usage` | `ControlGrant` (`admin`/`member`, read) | Filtered `Usage` (`run`, `machine`) from Postgres `transfers`. |
+| `GET /api/usage` | `ControlGrant` (`admin`/`member`, read) | Filtered `Usage` (`run`, `machine`) from retained Postgres `transfers`. See [Postgres retention](#postgres-retention). |
 | `GET /api/limits` | `ControlGrant` (`admin`/`member`, read) | Stored spending ceilings and committed totals (optionally filtered by `experiment`). |
 | `GET /api/machines` | `ControlGrant` (`admin`/`member`, read) | Full machine status list (`all=0\|1`) covering joined hosts and active/ended rentals. |
 | `POST /api/runs/{uid}/cancel` | `ControlGrant` (`admin`/`member`, ask) | Record `launcher_runs.cancel_requested_at` for a managed run with zero provider calls (`404 run_not_found`, `409 run_not_managed`, `403 run_owner_mismatch` when a `member` targets another owner's run, `200` idempotently when already done). |
@@ -524,8 +524,8 @@ The CLI `etude terminate MACHINE` records the same request.
 ## Provisioner and secrets
 
 `etude server provisioner` runs headless with no HTTP listener and accepts
-`--database-url`, `--poll-seconds` (five seconds between passes by default) and
-`--once` (one pass, then exit). Each pass
+`--database-url`, `--poll-seconds` (five seconds between passes by default),
+`--transfer-retention-hours` and `--once` (one pass, then exit). Each pass
 updates the heartbeat in `launcher_settings` (`provisioner_last_pass_at`) so
 `/experiments/NAME`, `/machines` and `GET /api/status` warn `"work is waiting
 and no pass has completed in 30 seconds"` when queued or active work is waiting
@@ -599,11 +599,11 @@ stdlib deadline guardians. It uses supply placement `locks` and versioned
   and `confirm_ended` or `record_refusal` revokes the key and burns any unused
   tokens in the same transaction.
 - **Source archive staging** stages bounded source archives in Postgres
-  (`source_archives`). For rentals and storage-backed pools, the provisioner
-  uploads the archive to the target bucket before starting; runs sharing it
-  reuse the same upload receipt. For storage-less joined pools, the host
-  downloads the archive directly from Web via
-  `GET /api/machines/{name}/sources/{sha256}` and caches it by SHA256.
+  (`source_archives`) while unfinished runs reference them. For rentals and
+  storage-backed pools, the provisioner uploads the archive to the target
+  bucket before starting; runs sharing it reuse the same upload receipt. For
+  storage-less joined pools, the host downloads the archive directly from Web
+  via `GET /api/machines/{name}/sources/{sha256}` and caches it by SHA256.
 - **Claim before create**: uncertain create errors leave the session claimed
   and recover via `find(session.id)` on the next pass rather than creating a
   duplicate machine.
@@ -624,6 +624,26 @@ stdlib deadline guardians. It uses supply placement `locks` and versioned
   rental costs to individual runs in UTC hours, including startup and
   delivery time. Provider bills replace the covered portion of each estimate
   as they arrive.
+
+### Postgres retention
+
+Each pass, including `--once`, can delete up to 64 staged archives and 1,000
+transfer observations. Each table is swept again on the next pass after a full
+batch or after five minutes otherwise. Locked rows are skipped.
+
+- A staged archive expires once no unfinished run references its digest. The
+  run keeps `source_archive_sha256`, and its `launch.archive` reads `None`
+  after pruning. Resume stages fresh bytes. The upload receipt survives, so a
+  relaunch can reuse the bucket object.
+- A transfer expires when its `observed_at` is at least
+  `--transfer-retention-hours` old (default 720 hours, or 30 days). An
+  unfinished run keeps all its transfers, as does a finished run whose latest
+  attempt finished within the window. Shared and unknown-run transfers age
+  from observation alone. Set the window to `0` to keep only the unfinished-run
+  protection. Billing and rental records remain available.
+
+After `etude server upgrade`, restart Web before the provisioner. Web locks
+the archive row while admitting a run so pruning can safely skip it.
 
 ## Storage and reads
 

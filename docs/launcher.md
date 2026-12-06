@@ -706,7 +706,7 @@ explicitly lists that whole prefix so experiment-folder sources
 | `launch FILE.py --quote` | Previews placement against cached offers without submitting or renting. |
 | `status`, `runs`, `machines`, `pools`, `ondemands`, `providers`, `storages`, `limits` | Reads one Etude Server snapshot and prints its read time. |
 | `logs --run RUN`, `--machine MACHINE`, `--experiment EXPERIMENT` or `--job JOB` | Reads retained logs in one request, including finished runs. Prints the snapshot time and when each stream was collected. |
-| `availability`, `usage` | Reads retained offers or transfer observations in one request and prints when the evidence was observed. |
+| `availability`, `usage` | Reads retained offers or transfer observations in one request and prints when the evidence was observed. Run usage (`--run`) stays whole through the retention window after the run finishes. Machine (`--machine`) and unfiltered usage also include retained shared traffic. |
 | `wait` | Polls Etude Server until selected runs finish and the machines rented for them read `deleted`. |
 | `logs --run RUN --follow --timeout SECONDS` | Polls Etude Server for new logs and prints them incrementally. |
 | `server run`, `server upgrade`, `server provisioner` | Serves the Postgres-backed Etude Server (zero cloud/bucket keys), applies Alembic migrations, and runs the headless scheduler/provisioner for pools and rentals (`$ETUDE_HOME/postgres` locally, or `ETUDE_SERVER_DATABASE_URL`). |
@@ -740,6 +740,11 @@ One-shot CLI reads (`status`, `availability`, `limits`, `machines`) never call a
 provider. If background polling receives HTTP 429, the provisioner pauses for
 that provider account for one minute, doubling up to 30 minutes until a request
 succeeds.
+
+By default, the provisioner retains transfer observations for 30 days, longer
+for unfinished runs and runs whose latest attempt finished within that window.
+Set `--transfer-retention-hours` when starting the provisioner to change the
+window. [Postgres retention](dev/server.md#postgres-retention)
 
 ## Fetching a run's files
 
@@ -819,7 +824,8 @@ Postgres holds all launcher and server state. Package installation and database
 migration are separate actions: `etude server run` and
 `etude server provisioner` refuse to start against an unmigrated schema and
 never migrate implicitly. Run `etude server upgrade` explicitly before starting
-a new release; running workers and rental guardians keep working during an
+a new release, and restart `etude server run` before `etude server provisioner`;
+running workers and rental guardians keep working during an
 upgrade. See [Etude Server](dev/server.md) for deployment and migration details.
 
 ## Launching from Python
