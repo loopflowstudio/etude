@@ -49,6 +49,7 @@ from etude.push import (
     MachineHardware,
     MachineText,
     ServerGrantTarget,
+    Telemetry,
 )
 from etude.records import (
     Cause,
@@ -395,13 +396,14 @@ class SessionReport(Record):
 
 
 class MachineHeartbeat(Record):
-    """Current hardware, labels and sessions from a joined machine.
+    """Current hardware, labels, utilization and sessions from a joined machine.
 
     A final heartbeat marks a clean stop.
     """
 
     labels: tuple[MachineText, ...] = ()
     hardware: MachineHardware
+    telemetry: Telemetry | None = None
     ended: bool = False
     sessions: dict[str, SessionReport] = Field(default_factory=dict)
 

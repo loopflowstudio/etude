@@ -243,7 +243,7 @@ The server retains the submitted bytes and validates the fields it understands.
 | `POST /api/experiments` | Issuer-authorized `ExperimentDeclaration` JSON, up to 32 MiB. The signed body names the experiment. |
 | `POST /api/files` | Bounded binary run files, including `run.json`, outcomes, sealed metrics, checkpoint descriptors and evaluation Parquet tables and indexes. Headers give the run-relative key, SHA256 and modification time. |
 | `POST /api/machines/join` | `MachineJoinRequest` JSON (`name`, `ephemeral: bool = False`) up to 64 KiB, authorized by `Authorization: Bearer etudejoin_…`. Checks scope before burning (`403 join_token_scope_refused` if `ephemeral` disagrees with whether `join_tokens.session` is set). For owned-host join tokens (`session IS NULL`), binds `join_tokens.pool` onto `machines.pool` and rejects rentals (`409 machine_name_in_use`). For rental session tokens (`session IS NOT NULL`), verifies the session is open on `machines.kind='rented'` (`401 join_token_expired` otherwise) without altering `kind`, `ondemand` or `pool`. Returns a fresh `MachineCredential` with `Cache-Control: no-store`. |
-| `PUT /api/machines/{name}` | `MachineHeartbeat` JSON up to 64 KiB with labels, hardware, optional clean-stop marker and `sessions` mapping session IDs to `SessionReport` (including `outbox`, the SHA256 digest last applied). Accepts `kind='joined'` machines for `admin` or pinned `machine` keys, and accepts `kind='rented'` machines only when authenticated by a `role='machine'` key pinned to `name` (`admin` keys get `409 machine_name_in_use`; `member` keys get `403 server_key_role_refused`). Stores reports, stamps `sessions.outbox_sent_at` on first outbox delivery, and returns `MachineReply` (up to 4 MiB) with changed `Outbox` bodies in `sessions` and unchanged open session IDs in `unchanged`. |
+| `PUT /api/machines/{name}` | `MachineHeartbeat` JSON up to 64 KiB with labels, hardware, optional utilization telemetry, an optional clean-stop marker, and `sessions` mapping session IDs to `SessionReport` (including `outbox`, the SHA256 digest last applied). Accepts `kind='joined'` machines for `admin` or pinned `machine` keys, and accepts `kind='rented'` machines only when authenticated by a `role='machine'` key pinned to `name` (`admin` keys get `409 machine_name_in_use`; `member` keys get `403 server_key_role_refused`). Stores reports, stamps `sessions.outbox_sent_at` on first outbox delivery, and returns `MachineReply` (up to 4 MiB) with changed `Outbox` bodies in `sessions` and unchanged open session IDs in `unchanged`. |
 | `GET /api/machines/{name}/sources/{sha256}` | `MachineGrant` (`admin` or pinned `machine` key; `member` gets `403 server_key_role_refused`) with empty body. Streams `source_archives.body` only while `{name}` holds an open attempt referencing `sha256` (`403` otherwise, `404` if absent). |
 
 A one-time join token is `"etudejoin_" + base64url(os.urandom(48))` (384 bits);
@@ -667,7 +667,7 @@ Hosted reports stage Parquet from Postgres for sandboxed DuckDB reads.
 | `run_charts` | Projected training series |
 | `experiments` | Latest issuer-authorized report and wanted tournaments per experiment, with capture time and owner |
 | `reports` | Cached HTML, evaluation card chart and input revisions |
-| `machines` | Each joined or rented machine's `kind` (`joined`, `rented`), `off`, optional `pool` or `ondemand`, labels, hardware, join, heartbeat and end times |
+| `machines` | Each joined or rented machine's `kind` (`joined`, `rented`), `off`, optional `pool` or `ondemand`, labels, hardware, optional telemetry, join, heartbeat and end times |
 | `storages` | S3 and R2 bucket locations (provider, bucket, prefix, region; never credentials) |
 | `providers` | Cloud provider accounts (`kind`, `storage`, optional `registry` or `usd_per_unit`; never credentials) |
 | `pools` | Owned-machine pool definitions (`slots`, `off`, optional `storage`, timing allowances) |
@@ -781,6 +781,36 @@ directly:
 | `/runs/UID?observe=1` | Push/progress ages and the version of the run shown in the tab |
 | `/reports/status` | The reports index rows |
 | `/machines/status` or `/machines?observe=1` | The Machines table and experiment rail |
+
+## Public read-only mode
+
+Start a dedicated read-only frontend with `etude server run --public` (or
+`ETUDE_SERVER_PUBLIC=1`) pointing at the shared Postgres database to serve
+public experiments, cached reports, and leaderboards behind a CDN with zero
+secrets on the public host (`--public` opens Postgres read-only without
+`ETUDE_SERVER_ENCRYPTION_KEY`, issuer keys, provider keys, or background
+writer threads, so it can connect with a read-only Postgres role):
+
+- `/machines` and `/machines/status` return `404`, and the navigation rail omits
+  Machines. Machine hostnames and outbound telemetry are never rendered in public
+  HTML or JSON.
+- Raw console, config, and files tabs (`?tab=console`, `?tab=config`, `?tab=files`)
+  return `404`, and run overviews omit retained console tails and raw configs.
+- Browser requests to rebuild reports, cancel runs, or change machine state
+  return `403 server_public_read_only`.
+- All write, join, machine source, and operator API routes (`/api/files`,
+  `/api/attempts`, `/api/experiments`, `/api/machines/*`, `/api/launch`, etc.)
+  return `404` on the public listener. Keep workers and CLI commands pointed at
+  the private control-plane listener.
+- `GET /experiments/<name>/report` reads only pre-built HTML cached in Postgres
+  (`reports`), strips the refresh control, and never triggers a synchronous DuckDB
+  build.
+- Successful public `GET` views send `Cache-Control: public, max-age=30, stale-while-revalidate=300`
+  (while `/healthz`, error responses, and uncached waiting pages stay `no-store`).
+- `GET /api/public/v1/experiments` and `GET /api/public/v1/experiments/<name>/leaderboard`
+  serve CORS-enabled JSON (`Access-Control-Allow-Origin: *`) directly from committed
+  Postgres snapshots **only** when `--public` is enabled (private servers return
+  `404` with no CORS header).
 
 ## Deferred
 

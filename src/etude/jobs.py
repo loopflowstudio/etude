@@ -61,7 +61,9 @@ from etude.eval.records import (
     Code,
     Composition,
     Config,
+    Entrant,
     Environment,
+    Ladder,
     Line,
     Match,
     Opponent,
@@ -787,7 +789,7 @@ class EvalJob(Job):
         if self.tournament is not None:
             object.__setattr__(self, "name", self.tournament.name)
         _refuse_unused_extras(self.extras, self.prepare)
-        if not isinstance(self.tournament, RoundRobin) and self.enter:
+        if not isinstance(self.tournament, (RoundRobin, Ladder)) and self.enter:
             raise LauncherError(
                 "a benchmark takes checkpoints",
                 fix="replace enter= with checkpoints=",
@@ -797,11 +799,12 @@ class EvalJob(Job):
                 "give one checkpoint input, or the checkpoints an experiment chose",
                 fix="keep only one of checkpoint= and checkpoints=",
             )
-        if isinstance(self.tournament, RoundRobin) and (
+        if isinstance(self.tournament, (RoundRobin, Ladder)) and (
             self.checkpoint is not None or self.checkpoints or not self.enter
         ):
+            kind = "a ladder" if isinstance(self.tournament, Ladder) else "a round robin"
             raise LauncherError(
-                f"{self.tournament.name} is a round robin: give it entrants, no checkpoint",
+                f"{self.tournament.name} is {kind}: give it entrants, no checkpoint",
                 fix="enter=(player_a, player_b)",
             )
         _match_type(self._game(), batch=self.play_batch is not None)
@@ -925,6 +928,8 @@ def _seatings(
     for opponent in opponents:
         if isinstance(opponent, CheckpointPlayer):
             label = opponent.checkpoint.key
+        elif isinstance(opponent, Entrant):
+            label = opponent.label
         elif isinstance(opponent, (Code, Composition)):
             label = opponent.name
         elif isinstance(opponent, CheckpointSlot):

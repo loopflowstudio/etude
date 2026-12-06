@@ -616,6 +616,88 @@ Workers import game code in fresh interpreters. Define `play`, `play_batch`
 and wrapper records at module level in a `.py` file, and call `run.play` or
 `run.play_batch` under `if __name__ == "__main__":`.
 
+## Open-invite ladders and external entrants
+
+```python
+from etude.eval.match import environment
+from etude.eval.records import (
+    AdaptivePairing,
+    Code,
+    Entrant,
+    EntrantMetadata,
+    Ladder,
+    Panel,
+    Qualifying,
+    ResourceLimits,
+    UvRuntime,
+)
+from etude.records import PinnedArtifact
+from etude.report import BradleyTerry, Leaderboard, Report
+
+entrant = Entrant(
+    author="manabot",
+    name="manabot-v4",
+    release="v4",
+    runtime=UvRuntime(
+        source="git+https://example.org/manabot.git",
+        revision="a" * 40,
+        lock_sha256="b" * 64,
+        entrypoint="manabot.policy:make_policy",
+    ),
+    artifacts=(
+        PinnedArtifact(
+            name="weights",
+            uri="hf://manabot/season1@" + "c" * 40 + "/v4.safetensors",
+            sha256="d" * 64,
+            bytes=4096,
+        ),
+    ),
+    compute_class="raw-gpu",
+    metadata=EntrantMetadata(license="MIT"),
+)
+
+ladder = Ladder(
+    name="season-1",
+    environment=environment("duel"),
+    anchors=(Code(name="heuristic"),),
+    anchor_origin=("heuristic", 200.0),
+    qualifying=Qualifying(
+        opponents=(Code(name="heuristic"),),
+        games=4,
+        limits=ResourceLimits(max_memory_mb=4096, max_decision_seconds=0.5),
+    ),
+    panels=(Panel(name="public", visibility="public", config={"seed": 0}, games_per_pair=24),),
+    pairing=AdaptivePairing(anchor_games=16, target_ci_width=25.0, min_games_per_pair=4),
+)
+
+report = Report(
+    evals=(
+        Leaderboard(
+            tournament="season-1",
+            rating=BradleyTerry(anchor="heuristic", origin=200.0),
+        ),
+    )
+)
+```
+
+External entrants never execute inside the game worker process. Inside `play(match)`,
+call `with open_entrants(match) as channels:` to launch each `Entrant` in its isolated
+`UvRuntime` virtual environment or `--network=none --read-only` `ContainerRuntime`
+with verified read-only artifacts staged through `etude.cache` (`hf://`, `r2://`,
+`s3://`, `https://`, `file://`). Entrant identity hashes only execution inputs
+(runtime, entrypoint, and artifact digests), never mirror URLs or display metadata.
+
+Publish milestone checkpoints to Hugging Face Hub or object storage and get back a
+commit-pinned `PinnedArtifact`:
+
+```sh
+uv run etude publish checkpoint weights.safetensors --to hf://manabot/season1/v4.safetensors --json
+uv run etude ladder standings season-1
+```
+
+Operators drain pending qualifying and ladder matches explicitly with `drain_ladder(...)`;
+submissions never trigger unattended compute spend.
+
 ## Querying
 
 ```python

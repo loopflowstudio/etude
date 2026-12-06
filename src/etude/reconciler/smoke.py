@@ -29,7 +29,7 @@ from tempfile import TemporaryDirectory
 from typing import Literal
 
 from etude.errors import EtudeError, LauncherError
-from etude.eval.records import Benchmark, RoundRobin, TournamentDefinition
+from etude.eval.records import Benchmark, Ladder, RoundRobin, TournamentDefinition
 from etude.eval.tournament import played
 from etude.experiment import observe
 from etude.experiment_state import read_tournament_lines
@@ -231,6 +231,15 @@ def _tiny_tournament(tournament: TournamentDefinition) -> TournamentDefinition:
     """
     if isinstance(tournament, RoundRobin):
         return tournament.model_copy(update={"games": 1})
+    if isinstance(tournament, Ladder):
+        return tournament.model_copy(
+            update={
+                "qualifying": tournament.qualifying.model_copy(update={"games": 1}),
+                "panels": tuple(
+                    panel.model_copy(update={"games_per_pair": 1}) for panel in tournament.panels
+                ),
+            }
+        )
     seatings = tuple(each.model_copy(update={"games": 1}) for each in tournament.seatings)
     return tournament.model_copy(update={"seatings": seatings})
 

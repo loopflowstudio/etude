@@ -22,6 +22,8 @@ SHARED = (
     "storage",
     "records",
     "checkpoints",
+    "artifacts",
+    "publish",
     "push",
     "publisher",
     "hardware",

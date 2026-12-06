@@ -95,6 +95,157 @@ class Accelerator:
     gpus: tuple[GPU, ...]
 
 
+@dataclass(frozen=True)
+class HardwareTelemetry:
+    """Point-in-time CPU, RAM and GPU utilization without importing model libraries."""
+
+    cpu_load_1m: float | None = None
+    memory_used_mb: float | None = None
+    memory_total_mb: float | None = None
+    gpu_util_percent: float | None = None
+    gpu_memory_used_mb: float | None = None
+    gpu_memory_total_mb: float | None = None
+
+    def is_empty(self) -> bool:
+        return (
+            self.cpu_load_1m is None
+            and self.memory_used_mb is None
+            and self.memory_total_mb is None
+            and self.gpu_util_percent is None
+            and self.gpu_memory_used_mb is None
+            and self.gpu_memory_total_mb is None
+        )
+
+
+def _memory_usage_mb(
+    *, timeout: float | None = None, total_memory_mb: float | None = None
+) -> tuple[float | None, float | None]:
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        values: dict[str, int] = {}
+        try:
+            for line in meminfo.read_text().splitlines():
+                key, _, rest = line.partition(":")
+                parts = rest.split()
+                if parts and parts[0].isdecimal():
+                    values[key] = int(parts[0])
+        except OSError:
+            return None, total_memory_mb
+        total_kb = values.get("MemTotal")
+        available_kb = values.get("MemAvailable", values.get("MemFree"))
+        if total_kb is not None and total_kb > 0:
+            linux_total_mb = total_kb / 1024.0
+            used_mb = (
+                max(0.0, (total_kb - available_kb) / 1024.0) if available_kb is not None else None
+            )
+            return used_mb, linux_total_mb
+        return None, total_memory_mb
+    total_mb = total_memory_mb
+    if total_mb is None:
+        try:
+            total_bytes = memory_bytes(timeout=timeout)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None, None
+        total_mb = total_bytes / (1024.0 * 1024.0) if total_bytes > 0 else None
+    if sys.platform == "darwin" and total_mb is not None:
+        try:
+            out = subprocess.check_output(
+                ["vm_stat"], text=True, stderr=subprocess.DEVNULL, timeout=timeout
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None, total_mb
+        page_size = 4096
+        counts: dict[str, int] = {}
+        for line in out.splitlines():
+            if "page size of" in line:
+                digits = "".join(ch for ch in line if ch.isdigit())
+                if digits:
+                    page_size = int(digits)
+                continue
+            key, _, rest = line.partition(":")
+            num = rest.strip().rstrip(".")
+            if num.isdecimal():
+                counts[key.strip()] = int(num)
+        used_pages = (
+            counts.get("Pages active", 0)
+            + counts.get("Pages wired down", 0)
+            + counts.get("Pages occupied by compressor", 0)
+        )
+        if used_pages > 0:
+            return (used_pages * page_size) / (1024.0 * 1024.0), total_mb
+    return None, total_mb
+
+
+def _gpu_usage(*, timeout: float | None = None) -> tuple[float | None, float | None, float | None]:
+    command = shutil.which("nvidia-smi")
+    if command is None or os.environ.get("CUDA_VISIBLE_DEVICES") in ("", "-1"):
+        return None, None, None
+    try:
+        listed = subprocess.check_output(
+            [
+                command,
+                "--query-gpu=utilization.gpu,memory.used,memory.total",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None, None, None
+    utils: list[float] = []
+    used_sum = 0.0
+    total_sum = 0.0
+    has_mem = False
+    for row in listed.splitlines():
+        parts = [p.strip() for p in row.split(",")]
+        if len(parts) != 3:
+            continue
+        try:
+            util = float(parts[0])
+            used = float(parts[1])
+            total = float(parts[2])
+        except ValueError:
+            continue
+        if 0.0 <= util <= 100.0:
+            utils.append(util)
+        if used >= 0.0 and total > 0.0:
+            used_sum += used
+            total_sum += total
+            has_mem = True
+    mean_util = sum(utils) / len(utils) if utils else None
+    return (
+        mean_util,
+        used_sum if has_mem else None,
+        total_sum if has_mem else None,
+    )
+
+
+def sample_telemetry(
+    *, timeout: float | None = None, total_memory_mb: float | None = None
+) -> HardwareTelemetry:
+    """Read local CPU load, memory and CUDA GPU utilization without importing model libraries."""
+    cpu_load: float | None = None
+    getloadavg = getattr(os, "getloadavg", None)
+    if getloadavg is not None:
+        try:
+            load = float(getloadavg()[0])
+            if load >= 0.0:
+                cpu_load = round(load, 2)
+        except OSError:
+            pass
+    mem_used, mem_total = _memory_usage_mb(timeout=timeout, total_memory_mb=total_memory_mb)
+    gpu_util, gpu_used, gpu_total = _gpu_usage(timeout=timeout)
+    return HardwareTelemetry(
+        cpu_load_1m=cpu_load,
+        memory_used_mb=round(mem_used, 1) if mem_used is not None else None,
+        memory_total_mb=round(mem_total, 1) if mem_total is not None else None,
+        gpu_util_percent=round(gpu_util, 1) if gpu_util is not None else None,
+        gpu_memory_used_mb=round(gpu_used, 1) if gpu_used is not None else None,
+        gpu_memory_total_mb=round(gpu_total, 1) if gpu_total is not None else None,
+    )
+
+
 def detect_accelerator(*, timeout: float | None = None) -> Accelerator | _Unavailable:
     """Find hardware or explain its absence. A CUDA probe timeout propagates to the caller."""
     if sys.platform == "darwin" and platform.machine() == "arm64":
