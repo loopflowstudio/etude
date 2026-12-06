@@ -211,8 +211,10 @@ def funded_group(
                     if full_rate_for_timed
                     else (int(budget.seconds), "out_of_time")
                 )
-                if limit is None or limit[0] > work_window:
+                if limit is None:
                     unfunded_run = unfunded_run or candidate
+                    continue
+                if limit[0] > work_window:
                     continue
             yield _Candidate(candidate, allocation, limit)
 

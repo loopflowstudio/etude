@@ -1480,6 +1480,9 @@ class Scheduler:
                 wait = self._trouble.get(supply.name)
                 if (
                     capacity_wait is not None
+                    and capacity_wait.message.startswith(
+                        f"{supply.name} has insufficient free capacity"
+                    )
                     and wait is not None
                     and wait.message.startswith("at its machine limit")
                 ):
@@ -1864,6 +1867,8 @@ class Scheduler:
                 supply.capacity, observed=machine.observed_hardware, offer=session.hardware
             )
             used = self._store.machine_usage(session.machine)
+            if used.has_exclusive:
+                continue
             if (
                 isinstance(supply, Pool)
                 and not used.occupied
