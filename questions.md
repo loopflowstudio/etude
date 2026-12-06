@@ -8,3 +8,17 @@ All open design questions resolved with Jack Heart on 2026-12-05:
 4. **Multi-GPU (`gpu_count > 1`) in v1:** Aggregate machine vector `(vram_gb, ram_gb, vcpus)` in v1; per-GPU `CUDA_VISIBLE_DEVICES` packing deferred as optional follow-up.
 
 No open blockers remaining.
+
+## Concept review, 2026-12-05 (plan review, before code)
+
+Assumptions taken headlessly and applied to `plan.md`; each is reversible before release.
+
+- **Explicit capacity is bounded by the machine.** `--usable-*` replaces the default headroom but never exceeds a machine's raw observed hardware (`min(explicit, observed)` per dimension). Decision 2 said explicit wins outright; outright lets one supply-level number overcommit the smaller machines of a mixed pool.
+- **Unknown capacity means the whole machine.** A request naming a dimension the machine cannot size yet (unconfigured Colab before boot) is stored as an exclusive allocation at weight 1. The earlier plan stored it as a share at weight 1 and let neighbours join after boot, which billed it about ten times an identical later neighbour. Alternative not taken: re-resolve open allocations when hardware first arrives, as `_record_price` does for prices.
+- **One packing order.** First fit in queue order everywhere; largest-first sorting and a reservation for the queue head wait for a measured batch that needs them. A large run can wait behind small ones on a supply at its machine limit.
+- **`GPU.vram_gb` is per GPU**, matching observed `MachineGPU.memory_gb`.
+- **`Work.resources`** carries the stored allocation instead of four flat fields; an unreserved dimension stays `None` and exports no `ETUDE_ALLOCATED_*`.
+
+Open, for a person (public API, fixed once released):
+
+1. **Is `exclusive` a field or the absence of a request?** `resources=None` already means the whole machine. Without `Resources.exclusive`, `Resources` is a plain vector that could also type `Pool.capacity` and `OnDemand.capacity`, deleting `Capacity`. The cost is exclusive-with-floors (`Resources(vram_gb=40, exclusive=True)`): a benchmark could no longer demand both a large enough machine and no neighbours. The plan keeps the settled field; say so if the floors are not worth a second type.
