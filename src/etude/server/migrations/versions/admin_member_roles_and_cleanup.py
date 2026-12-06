@@ -1,4 +1,4 @@
-"""Scope Etude Server keys to people or machines."""
+"""Scope issuer keys and retire the old two-phase launch schema."""
 
 from alembic import op
 
@@ -20,4 +20,13 @@ def upgrade() -> None:
             ADD CONSTRAINT issuer_keys_role_check CHECK (role IN ('admin', 'member', 'machine'));
         CREATE INDEX active_user_keys_by_owner ON issuer_keys(owner, created_at DESC, key_id)
             WHERE role IN ('admin', 'member') AND revoked_at IS NULL;
+
+        DROP TABLE launcher_experiment_declarations, launch_sessions;
+        DROP INDEX pending_launches;
+        UPDATE launches SET body = CASE
+            WHEN body ->> 'state' IN ('preparing', 'admitting')
+                THEN jsonb_set(body - 'expires_at', '{state}', '"failed"')
+            ELSE body - 'expires_at'
+        END
+        WHERE body ? 'expires_at' OR body ->> 'state' IN ('preparing', 'admitting');
     """)

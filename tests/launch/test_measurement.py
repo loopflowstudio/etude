@@ -83,7 +83,7 @@ def test_live_session_costs(count: int, monkeypatch: pytest.MonkeyPatch) -> None
         "status": Counts(http=1, database=14 * count + 4),
         "runs": Counts(http=1, database=13 * count + 5),
         "logs": Counts(http=1, database=9),
-        "tick": Counts(provider=count, bucket=count, database=19 * count + 14),
+        "tick": Counts(provider=count, bucket=count, database=19 * count + 13),
     }
 
 
@@ -111,7 +111,7 @@ def test_ask_and_wait_have_no_provisioner_effects(monkeypatch: pytest.MonkeyPatc
             with pytest.raises(TimeoutError, match=run):
                 client.wait(run, timeout=0)
             wait = counting.snapshot()
-    assert (ask, wait) == (Counts(http=1, database=14), Counts(http=1, database=7))
+    assert (ask, wait) == (Counts(http=1, database=13), Counts(http=1, database=7))
 
 
 @pytest.mark.parametrize("history", [1, 128])
@@ -163,8 +163,8 @@ def test_refusal_status_and_pause_query_counts(history: int) -> None:
         "status": Counts(database=6),
         "pause": Counts(database=1),
         "waiting": Counts(database=1),
-        "before": Counts(database=29),
-        "after": Counts(provider=3, bucket=1, database=69),
+        "before": Counts(database=28),
+        "after": Counts(provider=3, bucket=1, database=68),
     }
     refusal = query_plan(b.store, lambda: b.store.recent_refusals("l4", since, limit=1))
     assert any("session_refusals" in step for step in refusal), refusal
@@ -195,7 +195,7 @@ def test_several_run_git_and_database_counts(
             )
             result = counting.snapshot()
     assert len(runs) == 3 and tuple(run.id for run in b.store.runs()) == runs
-    assert result == Counts(http=1, git=58, database=25)  # 19 git calls per run, one archive
+    assert result == Counts(http=1, git=58, database=22)  # 19 git calls per run, one archive
 
 
 _REMOTE_FORBIDDEN = (
@@ -448,7 +448,7 @@ def test_idle_tick_query_count_ignores_finished_run_history(history: int) -> Non
         assert counting.snapshot() == Counts(database=1)
     with counting.record():
         b.scheduler.tick()
-        assert counting.snapshot() == Counts(database=22)
+        assert counting.snapshot() == Counts(database=21)
     plan = query_plan(b.store, lambda: b.store.runs(unfinished=True))
     assert not any("Seq Scan on launcher_attempts" in step for step in plan), plan
 

@@ -645,8 +645,7 @@ whether the machine exists. It does not ask for the same machine twice.
   previews the same selection.
 - `--resume`, `etude continue`, and the Python functions `launch` and `quote`
   refuse the whole request. The refusal gives the limit, committed amount
-  and command to raise it. It suggests retrying if settling in-flight launches
-  could leave enough room. For a refused submission, `etude logs --run RUN`
+  and command to raise it. For a refused submission, `etude logs --run RUN`
   shows the reason. `etude launch FILE` labels runs with the file's stem; a
   `Job` or `TrainingJob` passed to Python `launch` counts only with
   `experiment="LABEL"` set, and is otherwise unlabelled.

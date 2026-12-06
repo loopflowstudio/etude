@@ -257,16 +257,15 @@ def test_unlimited_admission_and_limited_queries_use_bounded_reads() -> None:
     count = Counting(b.store, b.service)
     with count.record():
         submit(b.scheduler, _request("queued"), rent="l4")
-    assert count.snapshot() == Counts(database=12)
+    assert count.snapshot() == Counts(database=11)
     lookup = query_plan(b.store, lambda: b.store.limit("ppo"))
     runs = query_plan(b.store, lambda: b.store.runs(experiment="ppo"))
-    sweep = query_plan(b.store, lambda: b.store.expire_launches(b.clock))
     measured = query_plan(b.store, lambda: b.store.measured_limits(b.clock(), "ppo"))
     assert any("using limits_pkey" in step for step in lookup), lookup
     assert any("using experiment_runs" in step for step in runs), runs
-    for index in ("limits_pkey", "experiment_runs", "billing_hours_experiment", "pending_launches"):
+    for index in ("limits_pkey", "experiment_runs", "billing_hours_experiment"):
         assert any(index in step for step in measured), measured
-    assert sum("pending_launches" in step for step in sweep) == 1, sweep
+    assert not any("on launches" in step for step in measured), measured
 
 
 def test_unfinished_run_commits_its_spend_when_the_bill_exceeds_its_cap() -> None:

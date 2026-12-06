@@ -26,6 +26,7 @@ from etude.errors import EtudeError, LauncherError
 from etude.launch.executor import ProviderService
 from etude.launch.provisioner.machines import Safeguards
 from etude.launch.records import (
+    Diagnostic,
     ExperimentCeiling,
     Machine,
     Offer,
@@ -59,7 +60,7 @@ from etude.spec import Job, RunRequest
 from tests.launch.counting import query_plan
 from tests.launch.fake import L4, Clock, FakeService, submit
 from tests.postgres import fresh_database
-from tests.served import live_server
+from tests.served import live_server, operating
 from tests.test_server import _dump_postgres, _get
 from tests.test_server import postgres_database as postgres_database
 
@@ -205,6 +206,63 @@ def test_owned_dispatch_upgrade_keeps_the_original_rental_storage(postgres_datab
         store = PostgresLauncherStore(db)
         assert store.session("rental").storage == "west"
         assert store.session("mini").storage is None
+
+
+def test_upgrade_retires_launch_leases_but_keeps_admission_logs(
+    postgres_database: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    engine = create_engine(make_url(postgres_database).set(drivername="postgresql+psycopg"))
+    try:
+        with engine.begin() as connection:
+            cfg = _migrations()
+            cfg.attributes["connection"] = connection
+            command.upgrade(cfg, "ephemeral_rental_join")
+    finally:
+        engine.dispose()
+
+    at = datetime.now(UTC)
+    with psycopg.connect(postgres_database) as db:
+        for state in ("preparing", "admitting", "failed"):
+            body = {
+                "id": state,
+                "state": state,
+                "created_at": at.isoformat(),
+                "expires_at": (at + timedelta(hours=1)).isoformat(),
+                "requests": [
+                    {"run": "demo/train@0", "fingerprint": "fixture", "requested_revision": None}
+                ],
+            }
+            db.execute(
+                "INSERT INTO launches(id,body) VALUES (%s,%s::jsonb)", (state, json.dumps(body))
+            )
+            db.execute("INSERT INTO launch_runs(launch,run) VALUES (%s,'demo/train@0')", (state,))
+        PostgresLauncherStore(db).retain_diagnostic(
+            Diagnostic(
+                id="refusal",
+                observed_at=at,
+                operation="admission",
+                message="ceiling full",
+                launch="failed",
+            )
+        )
+
+    assert main(["server", "upgrade"]) == 0
+    with psycopg.connect(postgres_database) as db:
+        assert db.execute(
+            """SELECT to_regclass('launcher_experiment_declarations'),
+                      to_regclass('launch_sessions'), to_regclass('pending_launches')"""
+        ).fetchone() == (None, None, None)
+        assert db.execute("SELECT count(*) FROM launches WHERE body ? 'expires_at'").fetchone() == (
+            0,
+        )
+    with operating(postgres_database, monkeypatch):
+        capsys.readouterr()
+        assert main(["logs", "--run", "demo/train@0"]) == 0
+        output = capsys.readouterr().out
+    for launch in ("preparing", "admitting", "failed"):
+        assert f"launch {launch}: failed" in output
+    assert "admission: ceiling full" in output
+    assert "[snapshot complete;" in output
 
 
 def test_hourly_rental_cost_preserves_each_run_share() -> None:
