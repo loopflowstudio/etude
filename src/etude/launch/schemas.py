@@ -592,3 +592,83 @@ class ReportCatalog(Record):
 
     generated_at: datetime
     reports: tuple[ReportCatalogEntry, ...]
+
+
+type InquiryStatus = Literal["active", "answered", "parked"]
+type QueueStatus = Literal["queued", "running", "done", "dropped"]
+
+
+class InquiryView(Record):
+    model_config = ConfigDict(extra="ignore")
+
+    slug: str
+    title: str
+    statement: str = ""
+    parent: str | None = None
+    status: InquiryStatus = "active"
+    owner: str | None = None
+    compute_budget_usd: Decimal | None = None
+    agent_budget_usd: Decimal | None = None
+    compute_spent_usd: Decimal = Decimal("0.00")
+    agent_spent_usd: Decimal = Decimal("0.00")
+    queued_count: int = 0
+    running_count: int = 0
+    updated_at: datetime
+
+    @property
+    def total_spent_usd(self) -> Decimal:
+        return self.compute_spent_usd + self.agent_spent_usd
+
+
+class InquiryList(Record):
+    model_config = ConfigDict(extra="ignore")
+
+    generated_at: datetime
+    inquiries: tuple[InquiryView, ...] = ()
+
+
+class QueueEntry(Record):
+    model_config = ConfigDict(extra="ignore")
+
+    id: str
+    inquiry: str | None = None
+    title: str
+    hypothesis: str = ""
+    ref: str | None = None
+    est_usd: Decimal | None = None
+    rank: int
+    status: QueueStatus = "queued"
+    owner: str | None = None
+    compute: str | None = None
+    experiment: str | None = None
+    note: str = ""
+    created_by: str
+    created_at: datetime
+    updated_at: datetime
+    compute_spent_usd: Decimal = Decimal("0.00")
+    agent_spent_usd: Decimal = Decimal("0.00")
+
+    @property
+    def runnable(self) -> bool:
+        return self.ref is not None and bool(self.ref.strip())
+
+
+class QueueBoard(Record):
+    model_config = ConfigDict(extra="ignore")
+
+    generated_at: datetime
+    inquiries: tuple[InquiryView, ...] = ()
+    entries: tuple[QueueEntry, ...] = ()
+
+
+class AgentSpendReceipt(Record):
+    model_config = ConfigDict(extra="ignore")
+
+    id: int
+    inquiry: str | None = None
+    queue_entry_id: str | None = None
+    owner: str | None = None
+    usd: Decimal
+    tokens: int | None = None
+    note: str = ""
+    recorded_at: datetime

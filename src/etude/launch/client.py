@@ -48,13 +48,20 @@ from etude.launch.records import (
     refusal,
 )
 from etude.launch.schemas import (
+    AgentSpendReceipt,
     ControlQuote,
     ControlStatus,
+    InquiryList,
+    InquiryStatus,
+    InquiryView,
     LaunchAdmission,
     LaunchOrder,
     Limits,
     MachineStatuses,
     ObservationRequest,
+    QueueBoard,
+    QueueEntry,
+    QueueStatus,
     QuoteRequest,
     RentalOrder,
     RentalRequest,
@@ -412,6 +419,155 @@ class ServerClient:
         demand = self._ondemand(name)
         template = demand.template.model_copy(update={"image": image})
         self.add_ondemand(demand.model_copy(update={"template": template}))
+
+    def inquiries(self) -> InquiryList:
+        return InquiryList.model_validate(control_request(self.signer, "GET", "/api/inquiries"))
+
+    def set_inquiry(
+        self,
+        slug: str,
+        *,
+        title: str,
+        statement: str = "",
+        parent: str | None = None,
+        status: InquiryStatus = "active",
+        owner: str | None = None,
+        compute_budget_usd: Decimal | None = None,
+        agent_budget_usd: Decimal | None = None,
+    ) -> InquiryView:
+        body: dict[str, object] = {
+            "title": title,
+            "statement": statement,
+            "parent": parent,
+            "status": status,
+            "owner": owner,
+            "compute_budget_usd": (
+                str(compute_budget_usd) if compute_budget_usd is not None else None
+            ),
+            "agent_budget_usd": str(agent_budget_usd) if agent_budget_usd is not None else None,
+        }
+        return InquiryView.model_validate(
+            control_request(
+                self.signer, "PUT", f"/api/inquiries/{quote_path(slug, safe='')}", body=body
+            )
+        )
+
+    def queue_board(
+        self,
+        *,
+        inquiry: str | None = None,
+        status: QueueStatus | None = None,
+        runnable: bool = False,
+    ) -> QueueBoard:
+        params: list[tuple[str, str]] = []
+        if inquiry is not None:
+            params.append(("inquiry", inquiry))
+        if status is not None:
+            params.append(("status", status))
+        if runnable:
+            params.append(("runnable", "1"))
+        path = f"/api/queue?{urlencode(params)}" if params else "/api/queue"
+        return QueueBoard.model_validate(control_request(self.signer, "GET", path))
+
+    def queue_add(
+        self,
+        *,
+        title: str,
+        inquiry: str | None = None,
+        hypothesis: str = "",
+        ref: str | None = None,
+        est_usd: Decimal | None = None,
+        rank: int | None = None,
+        owner: str | None = None,
+        compute: str | None = None,
+        experiment: str | None = None,
+        note: str = "",
+    ) -> QueueEntry:
+        body: dict[str, object] = {
+            "title": title,
+            "inquiry": inquiry,
+            "hypothesis": hypothesis,
+            "ref": ref,
+            "est_usd": str(est_usd) if est_usd is not None else None,
+            "rank": rank,
+            "owner": owner,
+            "compute": compute,
+            "experiment": experiment,
+            "note": note,
+        }
+        return QueueEntry.model_validate(
+            control_request(self.signer, "POST", "/api/queue", body=body)
+        )
+
+    def queue_update(
+        self,
+        entry_id: str,
+        *,
+        inquiry: str | None = None,
+        title: str | None = None,
+        hypothesis: str | None = None,
+        ref: str | None = None,
+        clear_ref: bool = False,
+        est_usd: Decimal | None = None,
+        rank: int | None = None,
+        status: QueueStatus | None = None,
+        owner: str | None = None,
+        compute: str | None = None,
+        experiment: str | None = None,
+        note: str | None = None,
+    ) -> QueueEntry:
+        body: dict[str, object] = {}
+        if inquiry is not None:
+            body["inquiry"] = inquiry
+        if title is not None:
+            body["title"] = title
+        if hypothesis is not None:
+            body["hypothesis"] = hypothesis
+        if ref is not None:
+            body["ref"] = ref
+        if clear_ref:
+            body["clear_ref"] = True
+        if est_usd is not None:
+            body["est_usd"] = str(est_usd)
+        if rank is not None:
+            body["rank"] = rank
+        if status is not None:
+            body["status"] = status
+        if owner is not None:
+            body["owner"] = owner
+        if compute is not None:
+            body["compute"] = compute
+        if experiment is not None:
+            body["experiment"] = experiment
+        if note is not None:
+            body["note"] = note
+        return QueueEntry.model_validate(
+            control_request(
+                self.signer, "PUT", f"/api/queue/{quote_path(entry_id, safe='')}", body=body
+            )
+        )
+
+    def record_agent_spend(
+        self,
+        *,
+        usd: Decimal,
+        inquiry: str | None = None,
+        queue_entry_id: str | None = None,
+        owner: str | None = None,
+        tokens: int | None = None,
+        note: str = "",
+    ) -> AgentSpendReceipt:
+        body: dict[str, object] = {
+            "usd": str(usd),
+            "inquiry": inquiry,
+            "queue_entry_id": queue_entry_id,
+            "owner": owner,
+            "tokens": tokens,
+            "note": note,
+        }
+        return AgentSpendReceipt.model_validate(
+            control_request(self.signer, "POST", "/api/agent-spend", body=body)
+        )
 
 
 def _experiment(runs: Sequence[RunRequest]) -> str:

@@ -523,6 +523,284 @@ def server_upgrade(
 push_app = launch_cli._app(help="Send an experiment declaration to Etude Server.")
 app.add_typer(push_app, name="push")
 
+queue_app = launch_cli._app(help="Submit, rank, and dispatch experiments on the hosted queue.")
+app.add_typer(queue_app, name="queue")
+
+inquiry_app = launch_cli._app(help="Manage research areas, inquiries, and compute/agent budgets.")
+app.add_typer(inquiry_app, name="inquiry")
+
+
+@queue_app.command("add")
+@kind(Kind.ask)
+def queue_add(
+    title: Annotated[str, typer.Option(help="short title for the experiment")],
+    inquiry: Annotated[str | None, typer.Option(help="research inquiry slug")] = None,
+    hypothesis: Annotated[str, typer.Option(help="falsifiable claim or goal")] = "",
+    ref: Annotated[str | None, typer.Option(help="runnable commit:file once code is ready")] = None,
+    est_usd: Annotated[str | None, typer.Option("--est-usd", help="rough GPU cost in USD")] = None,
+    rank: Annotated[int | None, typer.Option(min=1, help="optional queue rank")] = None,
+    owner: Annotated[str | None, typer.Option(help="Loopflow wave or task handle")] = None,
+    compute: Annotated[str | None, typer.Option(help="pool or rental target")] = None,
+    experiment: Annotated[str | None, typer.Option(help="Etude experiment name")] = None,
+    note: Annotated[str, typer.Option(help="context or dependency note")] = "",
+    as_json: Annotated[bool, typer.Option("--json", help="print structured JSON")] = False,
+) -> None:
+    """Add an experiment to the hosted queue (unbuilt or runnable)."""
+    # Entry points load only the command being run.
+    from decimal import Decimal
+
+    from etude.launch.client import server
+
+    entry = server().queue_add(
+        title=title,
+        inquiry=inquiry,
+        hypothesis=hypothesis,
+        ref=ref,
+        est_usd=Decimal(est_usd) if est_usd is not None else None,
+        rank=rank,
+        owner=owner,
+        compute=compute,
+        experiment=experiment,
+        note=note,
+    )
+    if as_json:
+        print(entry.model_dump_json())
+    else:
+        ready = "runnable" if entry.runnable else "unbuilt"
+        print(f"{entry.id}  #{entry.rank}  {entry.status}  {ready}  {entry.title}")
+
+
+@queue_app.command("ready")
+@kind(Kind.ask)
+def queue_ready(
+    entry_id: Annotated[str, typer.Argument(help="queue entry id")],
+    ref: Annotated[str, typer.Option(help="runnable commit:file")],
+    note: Annotated[str | None, typer.Option(help="optional note")] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="print structured JSON")] = False,
+) -> None:
+    """Attach a runnable commit:file ref to a queued experiment."""
+    # Entry points load only the command being run.
+    from etude.launch.client import server
+
+    entry = server().queue_update(entry_id, ref=ref, note=note)
+    if as_json:
+        print(entry.model_dump_json())
+    else:
+        print(f"{entry.id}  runnable  {entry.ref}")
+
+
+@queue_app.command("move")
+@kind(Kind.ask)
+def queue_move(
+    entry_id: Annotated[str, typer.Argument(help="queue entry id")],
+    rank: Annotated[int, typer.Option(min=1, help="new 1-based queue rank")],
+    note: Annotated[str | None, typer.Option(help="reason for reordering")] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="print structured JSON")] = False,
+) -> None:
+    """Reorder an experiment in the queue."""
+    # Entry points load only the command being run.
+    from etude.launch.client import server
+
+    entry = server().queue_update(entry_id, rank=rank, note=note)
+    if as_json:
+        print(entry.model_dump_json())
+    else:
+        print(f"{entry.id}  #{entry.rank}  {entry.title}")
+
+
+@queue_app.command("dispatch")
+@kind(Kind.ask)
+def queue_dispatch(
+    entry_id: Annotated[str, typer.Argument(help="queue entry id")],
+    pool: Annotated[str | None, typer.Option(help="owned pool name")] = None,
+    rent: Annotated[str | None, typer.Option(help="cloud on-demand name")] = None,
+    experiment: Annotated[str | None, typer.Option(help="Etude experiment slug")] = None,
+    note: Annotated[str | None, typer.Option(help="dispatch note")] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="print structured JSON")] = False,
+) -> None:
+    """Assign a runnable queue entry to compute and mark it running."""
+    # Entry points load only the command being run.
+    from etude.launch.client import server
+
+    if bool(pool) == bool(rent):
+        raise ValueError("name exactly one of --pool or --rent")
+    compute = f"pool:{pool}" if pool else f"rent:{rent}"
+    entry = server().queue_update(
+        entry_id, status="running", compute=compute, experiment=experiment, note=note
+    )
+    if as_json:
+        print(entry.model_dump_json())
+    else:
+        print(f"{entry.id}  running  {entry.compute}  {entry.title}")
+
+
+@queue_app.command("done")
+@kind(Kind.ask)
+def queue_done(
+    entry_id: Annotated[str, typer.Argument(help="queue entry id")],
+    experiment: Annotated[str | None, typer.Option(help="Etude experiment / report slug")] = None,
+    note: Annotated[str | None, typer.Option(help="outcome note")] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="print structured JSON")] = False,
+) -> None:
+    """Mark a queue entry done."""
+    # Entry points load only the command being run.
+    from etude.launch.client import server
+
+    entry = server().queue_update(entry_id, status="done", experiment=experiment, note=note)
+    if as_json:
+        print(entry.model_dump_json())
+    else:
+        print(f"{entry.id}  done  {entry.title}")
+
+
+@queue_app.command("drop")
+@kind(Kind.ask)
+def queue_drop(
+    entry_id: Annotated[str, typer.Argument(help="queue entry id")],
+    note: Annotated[str | None, typer.Option(help="reason for dropping")] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="print structured JSON")] = False,
+) -> None:
+    """Drop a queue entry without running it."""
+    # Entry points load only the command being run.
+    from etude.launch.client import server
+
+    entry = server().queue_update(entry_id, status="dropped", note=note)
+    if as_json:
+        print(entry.model_dump_json())
+    else:
+        print(f"{entry.id}  dropped  {entry.title}")
+
+
+@queue_app.command("board")
+@kind(Kind.read)
+def queue_board(
+    inquiry: Annotated[str | None, typer.Option(help="filter to one inquiry slug")] = None,
+    status: Annotated[
+        Literal["queued", "running", "done", "dropped"] | None,
+        typer.Option(help="filter by status"),
+    ] = None,
+    runnable: Annotated[
+        bool, typer.Option("--runnable", help="show only entries with a runnable ref")
+    ] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="print structured JSON")] = False,
+) -> None:
+    """Show the ranked experiment queue and area budgets from Etude Server."""
+    # Entry points load only the command being run.
+    from etude.launch.client import server
+
+    board = server().queue_board(inquiry=inquiry, status=status, runnable=runnable)
+    if as_json:
+        print(board.model_dump_json())
+        return
+    if not board.entries:
+        print("no queued experiments")
+    for entry in board.entries:
+        ready = "runnable" if entry.runnable else "unbuilt"
+        area = entry.inquiry or "—"
+        owner = entry.owner or "—"
+        print(
+            f"#{entry.rank}  {entry.id}  {entry.status}  {ready}  {area}  {entry.title}  ({owner})"
+        )
+    launch_cli._print_read_time(board.generated_at)
+
+
+@inquiry_app.command("set")
+@kind(Kind.ask)
+def inquiry_set(
+    slug: Annotated[str, typer.Argument(help="inquiry slug")],
+    title: Annotated[str, typer.Option(help="display title")],
+    statement: Annotated[str, typer.Option(help="research question statement")] = "",
+    parent: Annotated[str | None, typer.Option(help="broader inquiry slug")] = None,
+    status: Annotated[
+        Literal["active", "answered", "parked"], typer.Option(help="inquiry status")
+    ] = "active",
+    owner: Annotated[str | None, typer.Option(help="Loopflow wave or task handle")] = None,
+    compute_usd: Annotated[
+        str | None, typer.Option("--compute-usd", help="optional GPU budget cap in USD")
+    ] = None,
+    agent_usd: Annotated[
+        str | None, typer.Option("--agent-usd", help="optional agent token budget cap in USD")
+    ] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="print structured JSON")] = False,
+) -> None:
+    """Create or update a research inquiry and its compute/agent budgets."""
+    # Entry points load only the command being run.
+    from decimal import Decimal
+
+    from etude.launch.client import server
+
+    view = server().set_inquiry(
+        slug,
+        title=title,
+        statement=statement,
+        parent=parent,
+        status=status,
+        owner=owner,
+        compute_budget_usd=Decimal(compute_usd) if compute_usd is not None else None,
+        agent_budget_usd=Decimal(agent_usd) if agent_usd is not None else None,
+    )
+    if as_json:
+        print(view.model_dump_json())
+    else:
+        print(f"{view.slug}  {view.status}  {view.title}")
+
+
+@inquiry_app.command("list")
+@kind(Kind.read)
+def inquiry_list(
+    as_json: Annotated[bool, typer.Option("--json", help="print structured JSON")] = False,
+) -> None:
+    """List research inquiries with compute and agent spend."""
+    # Entry points load only the command being run.
+    from etude.launch.client import server
+
+    listed = server().inquiries()
+    if as_json:
+        print(listed.model_dump_json())
+        return
+    if not listed.inquiries:
+        print("no inquiries")
+    for inq in listed.inquiries:
+        print(
+            f"{inq.slug}  {inq.status}  gpu=${inq.compute_spent_usd:.2f}  "
+            f"agent=${inq.agent_spent_usd:.2f}  {inq.title}"
+        )
+    launch_cli._print_read_time(listed.generated_at)
+
+
+@inquiry_app.command("spend")
+@kind(Kind.ask)
+def inquiry_spend(
+    usd: Annotated[str, typer.Option(help="agent LLM spend in USD")],
+    inquiry: Annotated[str | None, typer.Option(help="inquiry slug")] = None,
+    entry: Annotated[str | None, typer.Option(help="queue entry id")] = None,
+    owner: Annotated[str | None, typer.Option(help="Loopflow wave or task handle")] = None,
+    tokens: Annotated[int | None, typer.Option(min=0, help="token count")] = None,
+    note: Annotated[str, typer.Option(help="short note")] = "",
+    as_json: Annotated[bool, typer.Option("--json", help="print structured JSON")] = False,
+) -> None:
+    """Record agent token spend against an inquiry or queue entry."""
+    # Entry points load only the command being run.
+    from decimal import Decimal
+
+    from etude.launch.client import server
+
+    receipt = server().record_agent_spend(
+        usd=Decimal(usd),
+        inquiry=inquiry,
+        queue_entry_id=entry,
+        owner=owner,
+        tokens=tokens,
+        note=note,
+    )
+    if as_json:
+        print(receipt.model_dump_json())
+    else:
+        print(
+            f"spend#{receipt.id}  ${receipt.usd:.4f}  {receipt.inquiry or receipt.queue_entry_id or '—'}"
+        )
+
+
 ladder_app = launch_cli._app(help="Inspect open-invite ladder standings from retained runs.")
 app.add_typer(ladder_app, name="ladder")
 
