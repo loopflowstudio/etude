@@ -72,3 +72,36 @@ uv run --extra server etude server run --public
   from legacy tar files. The default `etude server run --request-timeout` is
   now 60 seconds for slower uploads. `etude server upgrade` applies the
   `source_archive_limit` migration so Postgres stages archives up to 64 MiB.
+
+## Granular VRAM, RAM and vCPU scheduling
+
+```python
+import etude
+
+job = etude.TrainingJob(
+    name="fork", train=train, config=config, max_hours=1, resources=etude.Resources(vram_gb=10)
+)
+```
+
+`TrainingJob`, `EvalJob` and `Job` can now share an owned or rented machine.
+Each run reserves its declared VRAM, RAM and vCPUs. When vCPUs are omitted,
+Etude derives them from the requested memory share. Each run's largest
+fractional reservation determines its share of the rental bill. Resizing a
+job preserves its scientific identity.
+
+Run `etude server upgrade` and update joined workers before scheduling shared
+jobs. Older workers ignore allocations and keep their old concurrency limits.
+Existing jobs without `resources` reserve the whole machine. Historical
+attempts retain a billing weight of 1.
+
+| Setting | Upgrade |
+| --- | --- |
+| `pool add` or `ondemand add` with `--slots N` | Remove `--slots`. Etude infers capacity from hardware. Override individual limits with `--usable-vram-gb`, `--usable-ram-gb` and `--usable-vcpus`. |
+| `Pool(slots=N)` or `OnDemand(slots=N)` | Omit `capacity` to infer it or pass `capacity=Capacity(...)`. |
+| `"slots"` in a pool or on-demand HTTP request | Omit the field or send a `"capacity"` object with `vram_gb`, `ram_gb` or `vcpus`. Requests containing `"slots"` return `422`. |
+
+The experiment Status tab shows why a selected run is waiting. The Machines
+page shows a rental's observed hardware after its first heartbeat. For a
+mixed-size quote and per-run thread and eval-worker sizing, see
+[Sharing a machine](../docs/launcher.md#sharing-a-machine) and
+[Workers and routing](../docs/evaluation.md#workers-and-routing).

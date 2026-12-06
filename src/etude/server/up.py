@@ -170,7 +170,7 @@ def _join_environment(
             )
     with connect(connection_string(url)) as db:
         store = PostgresLauncherStore(db)
-        store.add_pool(Pool(name=_POOL, slots=1), if_absent=True)
+        store.add_pool(Pool(name=_POOL), if_absent=True)
         store.set_default_target(Target(pool=_POOL), if_unset=True)
     env = {"ETUDE_SERVER_URL": origin, "ETUDE_MACHINE": name}
     if not joined:

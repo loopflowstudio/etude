@@ -284,7 +284,7 @@ def create_join_token(
             pool is not None
             and db.execute("SELECT FROM pools WHERE name=%s", (pool,)).fetchone() is None
         ):
-            raise LauncherError(f"no pool named {pool!r}", fix=f"etude pool add {pool} --slots 1")
+            raise LauncherError(f"no pool named {pool!r}", fix=f"etude pool add {pool}")
         return _insert_join_token(db, owner, machine_name, pool, expires_at)
 
 

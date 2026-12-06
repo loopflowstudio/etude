@@ -16,6 +16,7 @@ from etude.launch.executor import ProviderService
 from etude.launch.listing import show_machines, show_ondemands, show_runs
 from etude.launch.records import (
     GPU,
+    Capacity,
     Image,
     LogStream,
     MachineTemplate,
@@ -31,7 +32,7 @@ from etude.launch.records import (
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import Observation
 from etude.records import RunRecord
-from etude.spec import Job, RunRequest
+from etude.spec import Job, Resources, RunRequest
 from etude.storage_timeout import StorageUnavailable
 from tests.launch.counting import Counting, job_text, query_plan
 from tests.launch.fake import (
@@ -1305,12 +1306,14 @@ def test_cancelled_owned_session_observe_error_does_not_end_or_double_timeout(
     store = open_store()
     host = FakeService(clock, seconds=600)
     scheduler = Scheduler(store, {"joined": lambda held: host}, clock=clock)
-    scheduler.add_pool(Pool(name="lab", slots=2))
+    scheduler.add_pool(Pool(name="lab", capacity=Capacity(vcpus=2)))
     join(store, "mini", pool="lab")
 
     # Part 1: StorageUnavailable during observe on a cancelled owned session does not stamp
     # finish_requested_at or end the session; recovery settles cleanly via graceful stop.
-    (run,) = submit(scheduler, job(max_attempts=1), pool="lab", place=True)
+    (run,) = submit(
+        scheduler, job(max_attempts=1, resources=Resources(vcpus=1)), pool="lab", place=True
+    )
     session_id = scheduler.attempts(run)[0].session
     scheduler.tick()
     assert store.session(session_id).started_at is not None
@@ -1371,7 +1374,12 @@ def test_cancelled_owned_session_observe_error_does_not_end_or_double_timeout(
 
     # Part 3: Refused from stop escalates to _end_session only when every open attempt is cancelled.
     end_calls = 0
-    first, second = submit(scheduler, job(max_attempts=1).runs(1, 2), pool="lab", place=True)
+    first, second = submit(
+        scheduler,
+        job(max_attempts=1, resources=Resources(vcpus=1)).runs(1, 2),
+        pool="lab",
+        place=True,
+    )
     shared = scheduler.attempts(first)[0].session
     assert scheduler.attempts(second)[0].session == shared
     clock.advance(1)

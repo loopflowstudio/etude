@@ -631,7 +631,7 @@ def test_courier_publishes_a_live_tail_during_upload_and_flushes_a_reaped_attemp
         _wait_for(lambda: "setting up" in _get(url + "?observe=1"))
         (journal / "claim").write_text(datetime.now(UTC).isoformat())
 
-        second = _work("lab/coin@1", "b", "echo Second slot is live")
+        second = _work("lab/coin@1", "b", "echo Second attempt is live")
         expired = _work(address, "expired", "echo Unstarted replacement")
         courier.apply(
             Outbox(
@@ -670,10 +670,10 @@ def test_courier_publishes_a_live_tail_during_upload_and_flushes_a_reaped_attemp
             delivery = pool.submit(courier.carry_out)
             try:
                 assert uploading.wait(5)
-                _attempt(session, Packet(session="s", deadline=None, work=(), slots=2), second)
+                _attempt(session, Packet(session="s", deadline=None, work=()), second)
                 second_url = origin + "/runs/second-fixture"
                 _wait_for(lambda: "-finished" in _get(second_url + "?observe=1"))
-                assert "Second slot is live" in _get(second_url + "?tab=console")
+                assert "Second attempt is live" in _get(second_url + "?tab=console")
                 assert f"runs/{second.run}/attempts/b.json" not in transport.objects
                 run.log({"loss": 7}, steps=1)
                 assert tail_received.wait(5)

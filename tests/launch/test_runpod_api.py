@@ -25,6 +25,8 @@ from etude.launch.provisioner.providers.runpod.api import PodFact, RunPodAPI
 from etude.launch.provisioner.providers.runpod.machines import STOCK_IMAGE, RunPodMachines
 from etude.launch.records import CPU, GPU, MachineTemplate
 from etude.launch.records import Provider as Account
+from etude.launch.scheduler.resources import effective_capacity
+from etude.push import MachineGPU, MachineHardware
 from etude.s3 import Bucket
 from etude.transport import HTTPReply
 from tests.launch.counting import Counting, Counts
@@ -63,15 +65,31 @@ class Provider:
 
 
 @pytest.mark.parametrize("count", [1, 2])
-def test_a_quote_reads_price_and_positive_absence_of_stock(count: int) -> None:
+@pytest.mark.parametrize(
+    ("gpu", "advertised_gb", "observed_mib"),
+    [("NVIDIA L4", 24, 23034), ("NVIDIA L40S", 48, 46068)],
+)
+def test_a_quote_reads_price_stock_and_conservative_vram(
+    count: int, gpu: str, advertised_gb: int, observed_mib: int
+) -> None:
     gpus = [
-        {"id": "NVIDIA L4", "price": {"secure": 0.59}, "availability": "HIGH"},
+        {"id": gpu, "price": {"secure": 0.59}, "availability": "HIGH", "memoryInGb": advertised_gb},
         {"id": "NVIDIA A40", "price": {"secure": 0.4}, "availability": "NONE"},
     ]
-    api = RunPodAPI("key", Provider(replies={"GET catalog/gpus": (200, {"gpus": gpus})}))
-    l4 = api.quote(gpu="NVIDIA L4", vcpus=6, memory_gb=48, gpu_count=count)
-    assert l4.usd_per_hour == Decimal("0.59") * count and l4.available
-    assert l4.hardware == GPU(id="NVIDIA L4", count=count, min_vcpus=6, min_memory_gb=48)
+    provider = Provider(replies={"GET catalog/gpus": (200, {"gpus": gpus})})
+    api = RunPodAPI("key", provider)
+    quote = api.quote(gpu=gpu, vcpus=6, memory_gb=48, gpu_count=count)
+    assert len(provider.asked) == 1
+    assert quote.usd_per_hour == Decimal("0.59") * count and quote.available
+    booted = MachineHardware(
+        accelerator="cuda", gpus=(MachineGPU(name=gpu, count=count, memory_gb=observed_mib / 1024),)
+    )
+    before = effective_capacity(None, offer=quote.hardware).vram_gb
+    after = effective_capacity(None, observed=booted).vram_gb
+    assert before is not None and after is not None and 0 < before <= after
+    assert quote.hardware == GPU(
+        id=gpu, count=count, min_vcpus=6, min_memory_gb=48, vram_gb=advertised_gb * 10**9 / 2**30
+    )
     assert not api.quote(gpu="NVIDIA A40", vcpus=6, memory_gb=48).available
     with pytest.raises(ProviderUnavailable):
         api.quote(gpu="NVIDIA H100", vcpus=6, memory_gb=48)

@@ -1,7 +1,6 @@
 """A provider that exists only in memory and runs on a clock the test moves.
 
-Every attempt takes `seconds` of clock time from the moment its session was
-created, as many at once as its packet's slots, in the order they were given.
+Every attempt takes `seconds` of clock time from when it was dispatched.
 The session ends at its deadline whether or not anyone looks.
 """
 
@@ -28,6 +27,7 @@ from etude.launch.logs import snapshot_stream
 from etude.launch.provisioner.machines import Allocation, Bill, JoinBootstrap, Safeguards
 from etude.launch.records import (
     GPU,
+    Capacity,
     ExperimentCeiling,
     ExperimentLimit,
     Image,
@@ -286,8 +286,6 @@ class FakeService:
         session_id: str,
         work: Work,
         server_grant: ServerGrantTarget | None = None,
-        *,
-        finish: bool = False,
     ) -> None:
         self._call("bucket")
         held = self.sessions[session_id]
@@ -295,8 +293,6 @@ class FakeService:
             return  # its worker has stopped taking work
         if all(work.attempt != known.attempt for known, _ in held.work()):
             held.added.append((work, self.clock()))
-        if finish:
-            held.told_to_finish = True
 
     def find(self, session_id: str) -> str | None:
         self._call("provider")
@@ -360,13 +356,8 @@ class FakeService:
     def _progress(self, session: FakeSession, at: datetime | None = None) -> tuple[Progress, ...]:
         now = min(at or self.clock(), self._limit(session))
         at_deadline = session.packet.deadline is not None and now >= session.packet.deadline
-        # When each slot is next free; a running attempt holds its slot past now.
-        free = [session.created_at] * session.packet.slots
-        busy = datetime.max.replace(tzinfo=UTC)
         progress: list[Progress] = []
-        for work, arrived in session.work():
-            slot = min(range(len(free)), key=free.__getitem__)
-            cursor = max(free[slot], arrived)
+        for work, cursor in session.work():
             stop = session.stops.get(work.attempt)
             if stop is not None and stop <= cursor:
                 progress.append(self._finished(work, None, cursor, "cancelled"))
@@ -388,7 +379,6 @@ class FakeService:
                         exit_code=None,
                     )
                 )
-                free[slot] = busy
                 continue
             if end > now:
                 outcome: Outcome = "out_of_time"
@@ -400,7 +390,6 @@ class FakeService:
             else:
                 outcome = self.outcome(work)
             progress.append(self._finished(work, cursor, end, outcome))
-            free[slot] = end
         return tuple(progress)
 
     @staticmethod
@@ -461,7 +450,7 @@ def bench(
     *,
     max_machines: int = 4,
     usd_per_hour: str = "0.59",
-    slots: int = 1,
+    capacity: Capacity | None = None,
     startup_seconds: int = 0,
     reservation_hours: int = 0,
 ) -> Bench:
@@ -493,7 +482,7 @@ def bench(
             name="l4",
             template=L4,
             max_machines=max_machines,
-            slots=slots,
+            capacity=capacity,
             startup_seconds=startup_seconds or None,
         )
     )

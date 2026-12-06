@@ -1,10 +1,10 @@
 """The session side: runs one packet's attempts and journals each one.
 
-Attempts start in the order given, up to `Packet.slots` at once, each in its
-own thread with its own folder; they share the machine whole.
+The scheduler reserves the resources. Attempts start in the order given, each in its
+own thread with its own folder and resource environment.
 
 Installed separately from the job environment. Run as
-`etude session DIRECTORY`. The directory holds
+`etude worker DIRECTORY`. The directory holds
 `packet.json` going in and, coming back:
 
     pid                          this process's id, written by whoever started it
@@ -44,17 +44,18 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from types import FrameType
 from typing import BinaryIO, Literal
 from urllib.parse import unquote, urlsplit
 
 from etude.cache import Cache, Content
 from etude.errors import explain, sanitize
+from etude.hardware import ALLOCATED_RAM_GB, ALLOCATED_VCPUS, ALLOCATED_VRAM_GB, THREAD_VARIABLES
 from etude.launch.logging import LIMIT, Console, log_to
 from etude.launch.records import Output, Prepared
 from etude.launch.runtime import PROBE, find_python, select_runtime
@@ -165,6 +166,9 @@ def _lay_out(session: Path, home: Path, work: Work) -> tuple[dict[str, str], dic
         if name in ("PATH", "HOME", "LANG", "TMPDIR", "LD_LIBRARY_PATH")
         or name.startswith(("NVIDIA_", "CUDA_"))
     }
+    share = work.resources if work.resources is not None and not work.resources.exclusive else None
+    if share is not None and share.vcpus is not None:
+        environment.update(dict.fromkeys(THREAD_VARIABLES, str(share.vcpus)))
     # The job's own; Etude's names below win.
     environment.update(
         {
@@ -173,6 +177,15 @@ def _lay_out(session: Path, home: Path, work: Work) -> tuple[dict[str, str], dic
             if not variable.name.startswith("ETUDE_SERVER_")
         }
     )
+    for name, amount in (
+        (ALLOCATED_VCPUS, share.vcpus if share else None),
+        (ALLOCATED_RAM_GB, share.ram_gb if share else None),
+        (ALLOCATED_VRAM_GB, share.vram_gb if share else None),
+    ):
+        if amount is None:
+            environment.pop(name, None)
+        else:
+            environment[name] = str(amount)
     # The job may activate its own environment; never inherit the client's Python.
     client_bin = Path(sys.executable).parent
     environment["PATH"] = os.pathsep.join(
@@ -808,54 +821,71 @@ def _check_halt(stop: Path | None) -> None:
         raise SystemExit(128 + signal.SIGTERM)
 
 
-def _terminate(signum: int, frame: FrameType | None) -> None:
-    raise SystemExit(128 + signum)
-
-
 def run(directory: Path) -> int:
     session = directory.expanduser().resolve()
-    signal.signal(signal.SIGTERM, _terminate)
+    _halt.clear()
+    terminated = False
+
+    def terminate(signum: int, frame: FrameType | None) -> None:
+        nonlocal terminated
+        # Do not unwind through Thread.start before the thread can be joined.
+        terminated = True
+
+    signal.signal(signal.SIGTERM, terminate)
     packet = Packet.model_validate_json((session / "packet.json").read_text())
     (session / "stop").mkdir(exist_ok=True)
     (session / "work").mkdir(exist_ok=True)
-    _halt.clear()
-    running: dict[str, Future[None]] = {}  # by attempt: each is given to a thread once
+    running: dict[str, threading.Thread] = {}  # each assignment starts once
+    errors: SimpleQueue[BaseException] = SimpleQueue()
+
+    def execute(work: Work) -> None:
+        try:
+            _attempt(session, packet, work)
+        except BaseException as error:
+            errors.put(error)
 
     def check() -> None:
-        for future in running.values():
-            if future.done() and (error := future.exception()) is not None:
-                raise error  # what would have ended a sequential worker ends this one
+        if terminated:
+            raise SystemExit(128 + signal.SIGTERM)
+        try:
+            error = errors.get_nowait()
+        except Empty:
+            return
+        raise error
+
+    def start(work: Work) -> None:
+        check()
+        if work.attempt not in running:
+            thread = threading.Thread(target=execute, args=(work,), name=f"attempt-{work.attempt}")
+            running[work.attempt] = thread
+            thread.start()
 
     try:
-        with ThreadPoolExecutor(packet.slots, thread_name_prefix="attempt") as pool:
-            try:
-                for work in packet.work:
-                    running[work.attempt] = pool.submit(_attempt, session, packet, work)
-                while packet.kept and (packet.deadline is None or _now() < packet.deadline):
-                    # Checked before the work, which is handed over before it: what came first runs.
-                    finishing = (session / "finish").exists()
-                    # Work added later arrives as files, taken oldest first; each runs once.
-                    added = sorted(
-                        (session / "work").glob("*.json"), key=lambda p: p.stat().st_mtime
-                    )
-                    for path in added:
-                        if path.stem not in running:
-                            work = Work.model_validate_json(path.read_text())
-                            running[work.attempt] = pool.submit(_attempt, session, packet, work)
-                    check()
-                    if finishing:
-                        break
-                    time.sleep(0.2)
-                while not all(future.done() for future in running.values()):
-                    check()
-                    time.sleep(0.2)
-                check()
-            except BaseException:
-                # Nothing more starts; what runs stops, keeping its cleanup, before `ended`.
-                _halt.set()
-                pool.shutdown(wait=False, cancel_futures=True)
-                raise
+        for work in packet.work:
+            start(work)
+        while packet.kept and (packet.deadline is None or _now() < packet.deadline):
+            # Checked before the work, which is handed over before it.
+            finishing = (session / "finish").exists()
+            added = sorted((session / "work").glob("*.json"), key=lambda p: p.stat().st_mtime)
+            for path in added:
+                if path.stem not in running:
+                    start(Work.model_validate_json(path.read_text()))
+            check()
+            if finishing:
+                break
+            time.sleep(0.2)
+        while any(thread.is_alive() for thread in running.values()):
+            check()
+            time.sleep(0.2)
+        check()
+    except BaseException:
+        # Nothing more starts; what runs stops, keeping its cleanup, before `ended`.
+        _halt.set()
+        raise
     finally:
+        for thread in running.values():
+            if thread.ident is not None:
+                thread.join()
         if not (session / "courier-claim").exists():
             remove_tree(session / "sources")
         write(session / "ended", _now().isoformat())

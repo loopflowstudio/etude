@@ -276,6 +276,8 @@ class Pages:
                     for error in (found.error, found.dispatch_failure):
                         if error:
                             section += f'<p role="status">{escape(error)}</p>'
+                    if found.launcher_state == "queued" and found.placement_wait:
+                        section += f'<p role="status">Waiting · {escape(found.placement_wait)}</p>'
                 detail = _run_detail(
                     found,
                     pick,

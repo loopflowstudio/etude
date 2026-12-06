@@ -83,7 +83,7 @@ def test_live_session_costs(count: int, monkeypatch: pytest.MonkeyPatch) -> None
         "status": Counts(http=1, database=14 * count + 4),
         "runs": Counts(http=1, database=13 * count + 5),
         "logs": Counts(http=1, database=9),
-        "tick": Counts(provider=count, bucket=count, database=19 * count + 13),
+        "tick": Counts(provider=count, bucket=count, database=17 * count + 12),
     }
 
 
@@ -163,7 +163,7 @@ def test_refusal_status_and_pause_query_counts(history: int) -> None:
         "status": Counts(database=6),
         "pause": Counts(database=1),
         "waiting": Counts(database=1),
-        "before": Counts(database=28),
+        "before": Counts(database=27),
         "after": Counts(provider=3, bucket=1, database=68),
     }
     refusal = query_plan(b.store, lambda: b.store.recent_refusals("l4", since, limit=1))
@@ -223,7 +223,7 @@ _REMOTE_FORBIDDEN = (
         (["pools"], 36, _REMOTE_FORBIDDEN),
         (
             ["worker", "{directory}"],
-            35,
+            36,
             tuple(
                 prefix
                 for prefix in _REMOTE_FORBIDDEN
@@ -448,7 +448,7 @@ def test_idle_tick_query_count_ignores_finished_run_history(history: int) -> Non
         assert counting.snapshot() == Counts(database=1)
     with counting.record():
         b.scheduler.tick()
-        assert counting.snapshot() == Counts(database=21)
+        assert counting.snapshot() == Counts(database=19)
     plan = query_plan(b.store, lambda: b.store.runs(unfinished=True))
     assert not any("Seq Scan on launcher_attempts" in step for step in plan), plan
 

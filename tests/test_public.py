@@ -15,7 +15,7 @@ SURFACE: dict[str, tuple[str, ...]] = {
     "etude": tuple(
         "Benchmark CheckpointPlayer CheckpointRecord CheckpointRef CheckpointSlot Code "
         "Composition Emit Environment Estimate EvalJob ExperimentState Match PinnedArtifact "
-        "Record Report Result RetryRequested RoundRobin Scenario Scenarios Score Seat "
+        "Record Report Resources Result RetryRequested RoundRobin Scenario Scenarios Score Seat "
         "Seating Stopped Tables TrainingJob TrainingRunSummary Until checkpoint_player "
         "compare compose continue_from environment publish_checkpoint push_experiment "
         "restore statsdb track".split()
@@ -66,13 +66,13 @@ SURFACE: dict[str, tuple[str, ...]] = {
         "Series Counters Flame Pace Elapsed Attempts".split()
     ),
     "etude.spec": tuple(
-        "Job RunRequest Until Input Variable Runtime Preparation SmokeForm".split()
+        "Job RunRequest Resources Until Input Variable Runtime Preparation SmokeForm".split()
     ),
     "etude.launch.client": tuple(
         "launch quote status wait cancel logs fetch usage standing limit limits".split()
     ),
     "etude.launch.records": tuple(
-        "MachineTemplate OnDemand Provider Pool Storage Image GPU CPU Availability Offer Status "
+        "MachineTemplate OnDemand Provider Pool Capacity Storage Image GPU CPU Availability Offer Status "
         "Quote Diagnostic Machine MachineStatus RentalCost LogStream Standing ExperimentLimit".split()
     ),
     "etude.launch.provisioner.images": ("resolve_image",),

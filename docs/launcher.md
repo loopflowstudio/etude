@@ -137,7 +137,7 @@ Inside a declaration, `state.run("base@0").state` gives the training run's
 state. Its `status` holds the launcher's retained phase, allocation ID
 (`attempt`), machine, clocks and cost. Its `allocation_phase` gives a more
 specific phase when known, including setup and a confirmed stop while the
-launcher still holds the slot. A placement tick sets `status.blocked` on a
+launcher still holds the allocation. A placement tick sets `status.blocked` on a
 queued run when each of its targets needs a funding or configuration change.
 Its `last_write` gives the latest UTC
 modification time among its stored files, including copies. Evaluation runs
@@ -233,7 +233,7 @@ minimal experiment file and the current command list.
 
 ```sh
 # 1. Create the pool on Etude Server (add --storage west for durable S3/R2 outputs)
-uv run etude pool add mini --slots 1
+uv run etude pool add mini
 
 # 2. On the server host, mint a one-time join token bound to that pool
 join_token="$(uv run --extra server etude server token create --owner alice --machine mac-mini --pool mini)"
@@ -276,7 +276,7 @@ The host needs Python 3.12, `uv`, and the base `etude-sdk` install.
   `etude pool off NAME` and `etude pool on NAME` for the whole pool.
 - **Combining owned capacity with rentals.** `--pool lab --rent gpu` always
   places on free joined machines in `lab` first and rents from `gpu` only when
-  no eligible owned slot is available. Machine and rental facts stay separate
+  no eligible owned machine has capacity. Machine and rental facts stay separate
   from scientific run identity.
 - **Storage-less vs storage-backed pools.** A pool without `--storage` needs no
   bucket credentials anywhere: live metrics, console tails and inline evaluation
@@ -338,7 +338,8 @@ requests at the paid deadline, even if provider deletion is still pending.
   one line per matching provider, and picks the cheapest rentable now. Add
   `--provider KIND` to pin one provider or `--spot` for spot instances. When a
   matching provider has no on-demand for that GPU yet, Etude registers one
-  (`KIND-GPU[-spot]`, `max_machines=1`, one slot per machine) via
+  (`KIND-GPU[-spot]`, `max_machines=1`, automatic capacity from offer and
+  observed hardware) via
   `PUT /api/ondemands/{name}`. Active work keeps its target. A refused create or
   a lost spot machine follows the selected on-demand's rules. Colab bills in
   compute units and needs `--usd-per-unit`, so use `--rent NAME`.
@@ -355,7 +356,8 @@ requests at the paid deadline, even if provider deletion is still pending.
 ### Configuring a rental by hand
 
 Configure storage, provider and on-demand rows directly on Etude Server when you
-need custom CPU/memory/disk sizing, `--max > 1`, `--slots`, an hourly ceiling, a
+need custom CPU/memory/disk sizing, `--max > 1`, explicit usable capacity
+(`--usable-vram-gb`, `--usable-ram-gb`, `--usable-vcpus`), an hourly ceiling, a
 specific region or data center, CPU-only rentals, or Colab. Place cloud provider
 and bucket credentials in `etude server provisioner`'s secret directory or
 environment first:
@@ -534,59 +536,126 @@ Every attempt that ends with dollars left uses one of `max_attempts`
 (default 3). A later join can lower an earlier run's share, so the earlier
 run can reach its original limit with dollars left and restart on the same
 machine. Raise `max_attempts` for runs that share machines with later joins or
-span multiple rental windows. On a live rental, a dollar-only run can take a
-free slot for as much of the remaining window as its dollars cover, splitting
-the cost with the other runs that hold places there. Automatic rentals retire
-once the queue drains.
+span multiple rental windows. On a live rental, a dollar-only run can fit into remaining capacity for as much
+of the remaining window as its dollars cover, splitting the cost with the other
+runs that hold places there. Automatic rentals retire once the queue drains.
 
 ### Sharing a machine
 
+```python
+from decimal import Decimal
+
+import etude
+
+
+def training_jobs() -> list[etude.TrainingJob[Config]]:
+    return [
+        etude.TrainingJob(
+            name="large",
+            train=train,
+            config=Config(width=512),
+            seeds=(0,),
+            max_hours=1,
+            max_usd=Decimal("0.60"),
+            resources=etude.Resources(vram_gb=20, ram_gb=24, vcpus=6),
+        ),
+        etude.TrainingJob(
+            name="fork",
+            train=train,
+            config=Config(width=256),
+            seeds=(0, 1),
+            max_hours=1,
+            max_usd=Decimal("0.30"),
+            resources=etude.Resources(vram_gb=10),
+        ),
+    ]
+```
+
 ```text
-$ uv run etude ondemand add l4x3 --provider runpod --gpu "NVIDIA L4" \
-    --vcpus 6 --memory-gb 48 --disk-gb 40 --max 1 --max-usd-per-hour 0.80 --slots 3
-$ uv run etude launch sweep.py --rent l4x3 --quote
-sweep/base@0  rent NVIDIA L4 with at least 6 vCPUs, 48 GB at $0.72/hour, 3 slots with sweep/base@1, sweep/base@2  planned rental cost $0.30
-sweep/base@1  rent NVIDIA L4 with at least 6 vCPUs, 48 GB at $0.72/hour, 3 slots with sweep/base@0, sweep/base@2  planned rental cost $0.30
-sweep/base@2  rent NVIDIA L4 with at least 6 vCPUs, 48 GB at $0.72/hour, 3 slots with sweep/base@0, sweep/base@1  planned rental cost $0.30
-planned first-wave rental cost: $0.90; nothing rented
-job rental budget: $0.90
+$ uv run etude ondemand add l40s --provider runpod --gpu "NVIDIA L40S" \
+    --usable-vram-gb 40 --usable-ram-gb 60 --usable-vcpus 12 \
+    --max 2 --max-usd-per-hour 1.20
+$ uv run etude launch sweep.py --rent l40s --quote
+...
+sweep/large@0  rent NVIDIA L40S at $0.8/hour, reserves 20 GiB VRAM, 24 GiB RAM, 6 vCPUs with sweep/fork@0, sweep/fork@1  planned rental cost $0.50
+sweep/fork@0  rent NVIDIA L40S at $0.8/hour, reserves 10 GiB VRAM, 3 vCPUs with sweep/large@0, sweep/fork@1  planned rental cost $0.25
+sweep/fork@1  rent NVIDIA L40S at $0.8/hour, reserves 10 GiB VRAM, 3 vCPUs with sweep/large@0, sweep/fork@0  planned rental cost $0.25
+planned first-wave rental cost: $1.00; nothing rented
+job rental budget: $1.20
 Rental costs assume deletion on time. Provider delays can exceed the budget; external storage charges are excluded.
-$ uv run etude launch sweep.py --rent l4x3
+$ uv run etude launch sweep.py --rent l40s
 $ uv run etude status
-sweep/base@0  base  running, steps 1200, shared by 3 runs, ~$0.09, machine l4x3-41840a01c3b1 (NVIDIA L4 with at least 6 vCPUs, 48 GB), 1 of 3 attempts used
+sweep/large@0  large  running, steps 1200, shared by 3 runs, ~$0.15, machine l40s-41840a01c3b1 (NVIDIA L40S), 1 of 3 attempts used
 ...
 ```
 
-`--slots N` on `ondemand add` or `pool add` runs up to N runs at once on each
-machine (default 1). Runs share the machine's GPUs and CPUs whole; nothing is
-partitioned, so pick N for what the job leaves idle. Each run keeps its own
-outputs, log, record and delivery.
+Use `etude.Resources` on a `TrainingJob`, `EvalJob` or `Job` to share a
+machine. Each run keeps its own outputs, log and delivery. Resizing a job
+preserves its scientific identity. Eval jobs with different requests form
+separate groups.
 
-Runs placed together on a rental each fund only their share of it — split
-equally among the runs actually placed there, not the configured `--slots`. In
-the example above, three 1-hour seeds with `max_usd=Decimal("0.30")` each share
-one $0.72/hour machine (1.25 hours with RunPod's 15-minute startup reserve,
-$0.90 total) and all three launch for their full hour. One seed alone on the
-same 3-slot on-demand would need all $0.90 and is refused by `launch` and
-`--quote` for not covering the rental at `$0.72/hour`. When a full group fits and
-another underfunded run waits behind it, the funded group launches for its full
-window and the remaining run stays queued. Each quote line gives the placed
-run’s share. The first-wave total also includes any extra rental time funded by
-runs still waiting.
+| Job request | Reservation |
+| --- | --- |
+| Omit `resources` or pass `None` | The whole machine |
+| `Resources(vram_gb=40, exclusive=True)` | The whole machine, with at least 40 GiB usable VRAM when its size is known |
+| `Resources(vram_gb=10)` | 10 GiB VRAM and a proportional share of known vCPUs. On the machine above, `floor(12 × 10 / 40) = 3` vCPUs. |
 
-Each run placed on a rental holds a **place** on the machine until its
-attempt's time limit, while at least one run is still active on the machine.
-Occupied time is split equally among the runs holding a place then, so a peer
-that fails, is cancelled or finishes early never raises what the remaining runs
-pay. The trade-off: a run that leaves early keeps paying its share while peers
-are still working on the machine, so its dollars in `etude status` keep rising
-up to its planned share — including a short run with a loose `max_hours` (such
-as an eval beside training). When the last active attempt finishes, all places
-end. A later batch starts paying from its own placement.
+A shared request needs a positive quantity on at least one axis. Omitted
+vCPUs derive from the VRAM share, or the RAM share if VRAM is omitted, with a
+one-vCPU floor. Set `ram_gb` when runs compete for host memory. Omitted RAM
+and VRAM reserve nothing on those axes. On multi-GPU machines Etude sums the
+cards' VRAM. The job chooses its device.
 
-Use `etude launch` for seeds with `max_hours` whose `max_usd` covers only their
-share. See [Several runs on one machine](dev/providers.md#several-runs-on-one-machine)
-for window sizing, provider rounding and retries.
+**Capacity and placement.** Before boot, Etude uses the provider's offer.
+Once a heartbeat reports a dimension, the measurement takes precedence. Both
+sources leave 5% of VRAM and 10% of RAM free. RunPod and EC2 advertise
+conservative VRAM estimates, so usable VRAM can grow at boot. To override
+headroom on any axis, set `--usable-vram-gb`, `--usable-ram-gb` or
+`--usable-vcpus` on `pool add` or `ondemand add`. Each override is capped at
+the machine's observed hardware.
+
+If the offer omits a requested dimension, as on an unconfigured Colab rental,
+the first run holds the whole machine until it finishes. Later placements can
+share once the size is known. Both launch and quote refuse requests exceeding
+every target's explicit capacity. When an offer or heartbeat reveals a machine
+is too small, the scheduler skips it.
+
+The scheduler fills the busiest eligible machines first, ranked by their
+largest fraction of reserved VRAM, RAM or vCPUs. It considers runs in queue
+order and skips those that do not fit. A large run can wait behind smaller
+ones when the supply reaches its machine limit. Check `etude status` or select
+the queued run on the experiment's Status tab for the wait reason.
+
+**Rental cost.** A run's billing weight is its largest fraction of usable
+VRAM, RAM or vCPUs, or 1 for an exclusive reservation. In the example,
+`large@0` uses half the VRAM and half the vCPUs. Each fork uses a quarter of
+both. One hour of work plus 15 minutes of startup at $0.80/hour costs $1.00,
+split $0.50, $0.25 and $0.25. A fork alone would owe the full $1.00 and
+exceed its $0.30 cap. Use `etude launch` for timed runs that can fund their
+share together. A funded group can start while underfunded runs wait.
+
+If a run finishes early, fails or is cancelled, it keeps paying its share up
+to its attempt limit while peers are active. When the last active run
+finishes, all places end. A later batch pays from its own placement.
+[Rental windows, rounding and retries](dev/providers.md#several-runs-on-one-machine)
+
+**Thread and worker sizing.** On shared runs, Etude sets `OMP_NUM_THREADS`,
+`OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `NUMEXPR_NUM_THREADS`,
+`VECLIB_MAXIMUM_THREADS` and `BLIS_NUM_THREADS` to the reserved vCPUs when
+known. Override these defaults in `job.environment`. The job can read its
+reservations from `ETUDE_ALLOCATED_VCPUS`, `ETUDE_ALLOCATED_RAM_GB` and
+`ETUDE_ALLOCATED_VRAM_GB`. Etude exports only reserved dimensions. These
+values guide sizing. The OS does not enforce them.
+
+| Tune | When to raise it | What limits it |
+| --- | --- | --- |
+| Runs sharing a machine | One run leaves GPU compute and memory idle | Total VRAM, RAM, vCPUs and GPU bandwidth |
+| A run's vCPUs | Data loading or simulation is CPU-bound | Cores needed by other runs |
+| Eval workers | One worker leaves the accelerator idle | Pending matches, model copies and the run's CPU and RAM reservations, even with an explicit worker count |
+| BLAS threads | CPU math benefits from spare cores | The run's vCPUs, or each eval worker's share of them |
+
+For per-worker budgets and thread defaults on GPU and CPU, see
+[Workers and routing](evaluation.md#workers-and-routing).
 
 ## Spending limits
 
@@ -612,10 +681,10 @@ Server and covers every run with that label across all clients connected to the
 same server, including runs recorded before you set it. `etude limits` prints
 the totals and their read time in one HTTP request, with no provider keys or calls behind it. A `~`
 marks an estimated total. `in flight` shows the committed dollars beyond the
-spend already attributed. The experiment's Status tab on `/experiments/NAME`
-shows the stored ceiling and the same committed and in-flight totals, with spend
-attributed from the hourly ledger. See
-[Etude Server control plane](tracking.md#control-plane).
+spend already attributed. The Status tab on `/experiments/NAME` shows the
+ceiling and the same committed and in-flight totals. Select a queued run to
+see any active `Waiting · ...` reason. For more on the browser and CLI views,
+see [Etude Server control plane](tracking.md#control-plane).
 
 An unfinished paid run commits the greater of its attributed spend and its
 job's `max_usd`. A finished run commits its attributed spend. Training,
@@ -840,8 +909,10 @@ uses `etude limit set`/`unset` or `PUT`/`DELETE /api/limits/{experiment}`.
 `standing()` returns `()` only when `ETUDE_SERVER_URL` is unset so
 `etude.experiment.observe()` works offline; if `ETUDE_SERVER_URL` is set without
 a usable key or the server is unreachable, it raises.
-`etude.spec` defines `Job`, `RunRequest`, `Input`, `Variable`, `Until` and runtime
-preparation records. Machine configuration records live in `etude.launch.records`.
+`etude.spec` defines `Job`, `Resources`, `RunRequest`, `Input`, `Variable`,
+`Until` and runtime preparation records (`Resources` is also re-exported from
+`etude`). Machine configuration records, including `Capacity`, live in
+`etude.launch.records`.
 `etude.storage.Storage` is the tracking transport; the launcher's `Storage` is
 its named bucket configuration.
 

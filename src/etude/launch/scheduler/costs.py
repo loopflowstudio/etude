@@ -62,6 +62,7 @@ class Place(Record):
     start: datetime
     active_until: datetime
     held_until: datetime
+    weight: Decimal = Field(default=Decimal(1), gt=0, allow_inf_nan=False)
 
     @classmethod
     def from_attempt(
@@ -88,13 +89,19 @@ class Place(Record):
         if origin is not None:
             limit = origin + timedelta(seconds=attempt.limit_seconds)
             held = max(active, min(end, limit))
-        return cls(run=attempt.run, start=start, active_until=active, held_until=held)
+        return cls(
+            run=attempt.run,
+            start=start,
+            active_until=active,
+            held_until=held,
+            weight=attempt.cost_weight,
+        )
 
 
 def occupied_intervals(
     places: Collection[Place],
-) -> Iterator[tuple[datetime, datetime, Counter[str]]]:
-    """Yield each interval with its live share counts. Empty machines release every place."""
+) -> Iterator[tuple[datetime, datetime, dict[str, Decimal]]]:
+    """Yield each interval with its held weights. Empty machines release every place."""
     starts: dict[datetime, list[Place]] = defaultdict(list)
     finishes: Counter[datetime] = Counter()
     expiries: dict[datetime, list[Place]] = defaultdict(list)
@@ -107,36 +114,42 @@ def occupied_intervals(
 
     active = 0
     empty_at: datetime | None = None
-    counts: Counter[str] = Counter()
+    held: dict[str, Counter[Decimal]] = defaultdict(Counter)
     previous: datetime | None = None
     for moment in sorted(starts.keys() | finishes.keys() | expiries.keys()):
-        if previous is not None and counts:
-            yield previous, moment, counts
+        if previous is not None and held:
+            # A retry still holds one share, at the largest weight it holds.
+            yield previous, moment, {run: max(weights) for run, weights in held.items()}
         previous = moment
         active -= finishes[moment]
         if active == 0:
             empty_at = moment
-            counts.clear()
+            held.clear()
         else:
             for place in expiries.get(moment, ()):
                 if empty_at is None or place.start >= empty_at:
-                    counts[place.run] -= 1
-                    if not counts[place.run]:
-                        del counts[place.run]
+                    weights = held[place.run]
+                    weights[place.weight] -= 1
+                    if not weights[place.weight]:
+                        del weights[place.weight]
+                    if not weights:
+                        del held[place.run]
         arriving = starts.get(moment, [])
         active += sum(place.active_until > moment for place in arriving)
         if active:
-            counts.update(place.run for place in arriving)
+            for place in arriving:
+                held[place.run][place.weight] += 1
 
 
 def run_share(run: str, places: Collection[Place], rental: Rental, machine: Machine) -> Spend:
     rate = rental.units_per_hour if rental.unit != "usd" else None
     dollars = units = Decimal(0)
-    for start, end, counts in occupied_intervals(places):
-        if run in counts:
-            dollars += cost_between(rental, machine, start, end) / len(counts)
+    for start, end, weights in occupied_intervals(places):
+        if run in weights:
+            total = sum(weights.values())
+            dollars += cost_between(rental, machine, start, end) * weights[run] / total
             if rate is not None:
-                units += _metered(rate, start, end) / len(counts)
+                units += _metered(rate, start, end) * weights[run] / total
     return Spend(usd=dollars, unit=rental.unit, units=units if rate is not None else None)
 
 
@@ -148,16 +161,25 @@ def group_shares(
     *,
     reservation_hours: int,
     reservation_window: float | None = None,
+    weights: Mapping[str, Decimal],
 ) -> dict[str, Decimal]:
     """Price the overlapping places, prorating any fixed reservation over its window."""
     places = list(peers)
     for run, duration in seconds.items():
         end = now + timedelta(seconds=duration)
-        places.append(Place(run=run, start=now, active_until=end, held_until=end))
+        places.append(
+            Place(
+                run=run,
+                start=now,
+                active_until=end,
+                held_until=end,
+                weight=weights[run],
+            )
+        )
     window = reservation_window if reservation_window is not None else max(seconds.values())
     billed = rental_cost(price, window, reservation_hours)
     shares = dict.fromkeys(seconds, Decimal(0))
-    for start, end, counts in occupied_intervals(places):
+    for start, end, held in occupied_intervals(places):
         if end <= now:
             continue
         duration_seconds = Decimal(str((end - max(start, now)).total_seconds()))
@@ -166,9 +188,9 @@ def group_shares(
             if reservation_hours
             else price * duration_seconds / 3600
         )
-        share = cost / len(counts)
-        for run in shares.keys() & counts.keys():
-            shares[run] += share
+        total = sum(held.values())
+        for run in shares.keys() & held.keys():
+            shares[run] += cost * held[run] / total
     return shares
 
 
@@ -181,17 +203,20 @@ def shared_limits(
     *,
     window: float,
     reservation_hours: int,
+    weights: Mapping[str, Decimal],
 ) -> dict[str, int]:
     """Size dollar-only attempts by what they can afford alongside other places."""
     timed_end = max(timed.values(), default=0)
     peer_end = max(((p.held_until - now).total_seconds() for p in peers), default=0)
     # Beyond other places, only the new dollar-only caps can fund more time.
     bound = max(timed_end, peer_end) + affordable_seconds(price, sum(dollars.values(), Decimal(0)))
+    # The cheapest cap per unit weight expires first.
+    ratios = {run: cap / weights[run] for run, cap in dollars.items()}
 
     def fit(end: float, rounding: int = 0) -> dict[str, int]:
         limits: dict[str, int] = {}
         previous = 0
-        for cap, runs in groupby(sorted(dollars, key=dollars.__getitem__), dollars.__getitem__):
+        for _, runs in groupby(sorted(ratios, key=ratios.__getitem__), ratios.__getitem__):
             same_cap = tuple(runs)
             settled = {**timed, **limits}
             pending = dollars.keys() - limits.keys()
@@ -200,9 +225,15 @@ def shared_limits(
                 # Larger caps stay beside this run through the candidate limit.
                 occupied = settled | dict.fromkeys(pending, candidate)
                 shares = group_shares(
-                    occupied, price, now, peers, reservation_hours=rounding, reservation_window=end
+                    occupied,
+                    price,
+                    now,
+                    peers,
+                    reservation_hours=rounding,
+                    reservation_window=end,
+                    weights=weights,
                 )
-                return any(shares[run] > cap for run in same_cap)
+                return any(shares[run] > dollars[run] for run in same_cap)
 
             candidates = range(previous + 1, int(end) + 1)
             previous += bisect_left(candidates, True, key=exceeds_cap)

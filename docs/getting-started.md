@@ -141,7 +141,7 @@ workstation or Mac Mini behind NAT) with zero SSH and no cloud keys, create a
 pool, join the machine with a one-time token, and pass `--pool`:
 
 ```sh
-uv run etude pool add mini --slots 1
+uv run etude pool add mini
 # On the server host:
 join_token="$(uv run --extra server etude server token create --owner alice --machine mac-mini --pool mini)"
 # On the owned machine:

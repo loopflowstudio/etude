@@ -20,13 +20,27 @@ from etude.launch.records import GPU, MachineTemplate
 from etude.spec import Record
 
 
-class VastOffer(Record):
-    id: int = Field(gt=0)
+class _VastHardware(Record):
     gpu_name: str
     num_gpus: int
-    cpu_arch: str
+    gpu_ram: Decimal | None = Field(default=None, ge=0, allow_inf_nan=False)  # MiB per GPU
     cpu_cores_effective: Decimal = Field(ge=0, allow_inf_nan=False)
     cpu_ram: Decimal = Field(ge=0, allow_inf_nan=False)  # allocated MB; CLI uses 1000 MB/GB
+
+    @property
+    def hardware(self) -> GPU:
+        return GPU(
+            id=self.gpu_name,
+            count=self.num_gpus,
+            vram_gb=float(self.gpu_ram / 1024) if self.gpu_ram else None,
+            min_vcpus=int(self.cpu_cores_effective),
+            min_memory_gb=int(self.cpu_ram / 1000),
+        )
+
+
+class VastOffer(_VastHardware):
+    id: int = Field(gt=0)
+    cpu_arch: str
     disk_space: Decimal = Field(ge=0, allow_inf_nan=False)
     dph_total: Decimal = Field(gt=0, allow_inf_nan=False)  # includes allocated_storage
     storage_total_cost: Decimal = Field(ge=0, allow_inf_nan=False)
@@ -37,15 +51,6 @@ class VastOffer(Record):
     verification: str
     geolocation: str
     end_date: float | None = Field(default=None, allow_inf_nan=False)
-
-    @property
-    def hardware(self) -> GPU:
-        return GPU(
-            id=self.gpu_name,
-            count=self.num_gpus,
-            min_vcpus=int(self.cpu_cores_effective),
-            min_memory_gb=int(self.cpu_ram / 1000),
-        )
 
     @property
     def price(self) -> Decimal:
@@ -65,25 +70,13 @@ class InstanceIdentity(Record):
     label: str | None
 
 
-class Instance(InstanceIdentity):
+class Instance(InstanceIdentity, _VastHardware):
     actual_status: str | None
     start_date: float = Field(gt=0, allow_inf_nan=False)
     dph_total: Decimal = Field(ge=0, allow_inf_nan=False)
-    gpu_name: str
     num_gpus: int = 1  # previously published receipts represented exactly one GPU
-    cpu_cores_effective: Decimal = Field(ge=0, allow_inf_nan=False)
-    cpu_ram: Decimal = Field(ge=0, allow_inf_nan=False)
     ssh_host: str | None = None
     ssh_port: int | None = Field(default=None, gt=0, le=65535)
-
-    @property
-    def hardware(self) -> GPU:
-        return GPU(
-            id=self.gpu_name,
-            count=self.num_gpus,
-            min_vcpus=int(self.cpu_cores_effective),
-            min_memory_gb=int(self.cpu_ram / 1000),
-        )
 
     @property
     def created_at(self) -> datetime:
