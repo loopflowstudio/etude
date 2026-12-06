@@ -30,6 +30,7 @@ from etude.launch.records import (
     Machine,
     Offer,
     OnDemand,
+    Pool,
     Provider,
     Rental,
     RunStandings,
@@ -62,6 +63,7 @@ from etude.server.keys import (
 from etude.server.schema import _migrations, head
 from etude.server.secrets import read_secret
 from etude.spec import Job, RunRequest
+from tests.launch.counting import Counting, query_plan
 from tests.launch.fake import L4, Clock, FakeService, submit
 from tests.postgres import fresh_database
 from tests.served import live_server
@@ -219,6 +221,209 @@ def test_hourly_rental_cost_preserves_each_run_share() -> None:
         "demo/b": Decimal("0.375"),
     }
     assert {hour.hour_start for hour in hours} == {start}
+
+
+def test_prune_source_archives_keeps_finished_identity_and_receipts() -> None:
+    now = Clock()()
+    archive = b"source bytes"
+    digest = sha256(archive).hexdigest()
+    with psycopg.connect(fresh_database(), autocommit=True) as db:
+        store = PostgresLauncherStore(db, owner="fixture", clock=lambda: now)
+        store.add_pool(Pool(name="lab"))
+        storage = Storage(
+            name="primary", provider="s3", bucket="bucket", prefix="runs", region="us-east-1"
+        )
+        store.add_storage(storage)
+        job = Job(command="train", experiment="demo", repo="fixture", revision="ab123", max_hours=1)
+        order = LaunchOrder(
+            experiment="demo",
+            pool="lab",
+            runs=(RunRequest(id="first", job=job), RunRequest(id="second", job=job)),
+            source_archive=b64encode(archive).decode(),
+        )
+        admission = store.submit_request(order)
+        assert isinstance(admission, LaunchAdmission)
+        first, second = admission.runs
+        assert store.record_source_upload(digest, storage, storage.source_key(digest))
+
+        store.request_cancel(first.uid, now)
+        with Counting(store).record() as counts:
+            assert store.prune_source_archives(limit=1) == 0
+        assert counts.snapshot().database == 1
+        plan = query_plan(store, lambda: store.prune_source_archives(limit=1))
+        assert any("Index Scan using launcher_runs_by_source_archive" in row for row in plan), plan
+        assert store.run(second.address).launch.archive == Content.of(archive)
+
+        store.request_cancel(second.uid, now)
+        orphan = b"another staged archive"
+        db.execute(
+            "INSERT INTO source_archives(sha256,body) VALUES (%s,%s)",
+            (sha256(orphan).hexdigest(), orphan),
+        )
+        with Counting(store).record() as counts:
+            assert store.prune_source_archives(limit=1) == 1
+        assert counts.snapshot().database == 2
+        assert store.prune_source_archives(limit=1) == 1
+        assert store.prune_source_archives(limit=1) == 0
+        assert db.execute(
+            "SELECT DISTINCT source_archive_sha256 FROM launcher_runs"
+        ).fetchall() == [(digest,)]
+        readings = store.standings(now, done=True).runs
+        assert {reading.record.id for reading in readings} == {first.address, second.address}
+        assert all(reading.record.launch.archive is None for reading in readings)
+
+        resumed = store.submit_request(
+            order.model_copy(update={"runs": (RunRequest(id=first.address, job=job, resume=True),)})
+        )
+        assert isinstance(resumed, LaunchAdmission)
+        assert resumed.runs[0].uid == first.uid
+        assert store.run(first.address).launch.archive == Content.of(archive)
+        assert (
+            store.pending_source_archive(digest, storage.name, storage.source_key(digest)) is None
+        )
+
+
+def test_prune_source_archives_skips_a_digest_being_readmitted() -> None:
+    url = fresh_database()
+    with psycopg.connect(url, autocommit=True) as web, psycopg.connect(url, autocommit=True) as gc:
+        store = PostgresLauncherStore(web, owner="fixture")
+        store.add_pool(Pool(name="lab"))
+        job = Job(command="train", experiment="demo", repo="fixture", revision="ab123", max_hours=1)
+        order = LaunchOrder(
+            experiment="demo",
+            pool="lab",
+            runs=(RunRequest(id="first", job=job),),
+            source_archive=b64encode(b"source bytes").decode(),
+        )
+        admission = store.submit_request(order)
+        assert isinstance(admission, LaunchAdmission)
+        (first,) = admission.runs
+        store.request_cancel(first.uid, Clock()())
+        resumed = order.model_copy(
+            update={"runs": (RunRequest(id=first.address, job=job, resume=True),)}
+        )
+
+        sweeper = PostgresLauncherStore(gc)
+        gc.execute("SET lock_timeout = '2s'")
+        with web.transaction():
+            assert isinstance(store.submit_request(resumed), LaunchAdmission)
+            assert sweeper.prune_source_archives(limit=1) == 0
+        assert sweeper.prune_source_archives(limit=1) == 0
+        assert sweeper.run(first.address).launch.archive == Content.of(b"source bytes")
+
+
+def test_prune_transfers_preserves_unfinished_and_recent_run_usage() -> None:
+    now = Clock()()
+    window = timedelta(hours=24)
+    cutoff = now - window
+    older = cutoff - window
+    url = fresh_database()
+    with (
+        psycopg.connect(url, autocommit=True) as db,
+        psycopg.connect(url, autocommit=True) as writer,
+    ):
+        store = PostgresLauncherStore(db, owner="fixture", clock=lambda: now)
+        db.execute("SET lock_timeout = '2s'")
+        store.add_pool(Pool(name="lab"))
+        db.execute("INSERT INTO machines(name, pool) VALUES ('mini', 'lab')")
+        db.execute(
+            "INSERT INTO sessions(id,machine,planned_at,autorun) VALUES ('always','mini',%s,true)",
+            (older,),
+        )
+        job = Job(command="train", experiment="demo", max_hours=1, max_attempts=2)
+        admission = store.submit_request(
+            LaunchOrder(
+                experiment="demo",
+                pool="lab",
+                runs=tuple(
+                    RunRequest(id=id, job=job)
+                    for id in ("old", "recent", "queued", "retryable", "active")
+                ),
+            )
+        )
+        assert isinstance(admission, LaunchAdmission)
+        old, recent, queued, retryable, active = admission.runs
+        with db.cursor() as cursor:
+            cursor.executemany(
+                """INSERT INTO launcher_attempts
+                       (id,run,session,machine,number,position,limit_seconds,limit_kind,
+                        added,finished_at,outcome,cause)
+                   VALUES (%s,%s,'always','mini',1,%s,3600,'out_of_time',true,%s,%s,%s)""",
+                [
+                    ("old", old.address, 1, cutoff, "succeeded", None),
+                    ("recent", recent.address, 2, now, "succeeded", None),
+                    ("retryable", retryable.address, 3, older, "lost", "machine_lost"),
+                    ("active", active.address, 4, None, None, None),
+                ],
+            )
+        event = Transfer(
+            id="shared-old",
+            observed_at=older,
+            backend="s3",
+            key="result",
+            operation="PUT",
+            purpose="result",
+            session="always",
+            completed=True,
+            status=200,
+        )
+        store.retain_transfers(
+            (
+                event,
+                event.model_copy(update={"id": "unmatched", "run": "unknown"}),
+                event.model_copy(update={"id": "shared-recent", "observed_at": now}),
+                event.model_copy(
+                    update={"id": "recent-last", "run": recent.address, "observed_at": now}
+                ),
+                *(
+                    event.model_copy(update={"id": id, "run": run.address, "attempt": id})
+                    for id, run in zip(
+                        ("old", "recent", "queued", "retryable", "active"),
+                        admission.runs,
+                        strict=True,
+                    )
+                ),
+            )
+        )
+        with writer.transaction():
+            writer.execute("SELECT FROM transfers WHERE id='old' FOR UPDATE")
+            with Counting(store).record() as counts:
+                assert store.prune_transfers(now, retention=window, limit=1) == 1
+            assert counts.snapshot().database == 1
+            assert [transfer.id for transfer in store.usage(run=old.address).events] == ["old"]
+            assert [transfer.id for transfer in store.usage(run=old.address).shared_events] == [
+                "shared-recent"
+            ]
+
+        assert store.prune_transfers(now, retention=window, limit=1) == 1
+        assert store.prune_transfers(now, retention=window, limit=10) == 1
+        assert store.prune_transfers(now, retention=window, limit=10) == 0
+        plan = query_plan(store, lambda: store.prune_transfers(now, retention=window, limit=10))
+        for index in (
+            "transfers_by_observed_at",
+            "transfers_pkey",
+            "launcher_runs_pkey",
+            "launcher_attempts_run_number_key on launcher_attempts recent",
+        ):
+            assert any(index in row and "Index" in row for row in plan), "\n".join(plan)
+        assert store.usage(run=old.address).events == ()
+        assert [transfer.id for transfer in store.usage(run=recent.address).events] == [
+            "recent",
+            "recent-last",
+        ]
+        for run in (queued, retryable, active):
+            (retained,) = store.usage(run=run.address).events
+            assert retained.observed_at == older
+        assert store.last_delivery("active") == older
+        assert {transfer.id for transfer in store.usage(machine="mini").events} == {
+            "active",
+            "queued",
+            "recent",
+            "recent-last",
+            "retryable",
+            "shared-recent",
+        }
+        assert store.session("always").ended_at is None
 
 
 def test_postgres_admission_stages_source_and_termination_retains_the_rental(
