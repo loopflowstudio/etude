@@ -14,6 +14,7 @@ from shlex import split
 from socket import socket
 from tempfile import TemporaryFile
 from time import monotonic
+from urllib.error import URLError
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
@@ -99,8 +100,19 @@ def _running(
             diagnostics.seek(0)
             log = diagnostics.read().decode(errors="replace")
             assert result == expected, log
-            assert "[web]" in log
+            assert "external Postgres" not in log
             assert "etudeenc_" not in log and "etudejoin_" not in log
+
+
+def _children(parent_pid: int) -> dict[str, int]:
+    listed = subprocess.check_output(["ps", "-axo", "pid=,ppid=,command="], text=True)
+    return {
+        command.split("-m etude server ")[1].split()[0]: int(pid)
+        for line in listed.splitlines()
+        if line.strip()
+        for pid, parent, command in [line.split(maxsplit=2)]
+        if int(parent) == parent_pid and "-m etude server " in command
+    }
 
 
 def _health(origin: str) -> str:
@@ -186,6 +198,7 @@ def test_up_refuses_to_replace_a_membership_for_another_server(
     membership.write_text(original)
     assert main(["server", "up", "--join"]) == 1
     failure = capsys.readouterr()
+    assert "joined to team.example as owned" in failure.err
     assert "would replace that membership" in failure.err
     assert not failure.out
     assert membership.read_text() == original
@@ -257,17 +270,41 @@ def test_up_uses_configured_key_and_preserves_existing_pool_and_default(
 
 def test_up_exits_when_a_child_dies(local_home: Path) -> None:
     with _running("--port", "0", expected=1) as running:
-        children = subprocess.check_output(["ps", "-axo", "pid=,ppid=,command="], text=True)
-        provisioner = next(
-            int(pid)
-            for line in children.splitlines()
-            if line.strip()
-            for pid, parent, command in [line.split(maxsplit=2)]
-            if int(parent) == running.parent.pid and "-m etude server provisioner" in command
-        )
+        provisioner = _children(running.parent.pid)["provisioner"]
         os.kill(provisioner, signal.SIGKILL)
         assert running.parent.wait(timeout=20) == 1
     assert not (local_home / "postgres" / "postmaster.pid").exists()
+
+
+def test_up_stops_its_children_when_the_terminal_hangs_up(local_home: Path) -> None:
+    with _running("--port", "0", stop=signal.SIGHUP) as running:
+        origin = running.signer.origin
+    with pytest.raises(URLError):
+        _health(origin)
+    assert not (local_home / "postgres" / "postmaster.pid").exists()
+
+
+def test_up_releases_postgres_after_an_earlier_run_was_killed(local_home: Path) -> None:
+    postmaster = local_home / "postgres" / "postmaster.pid"
+    with _running("--port", "0", expected=-signal.SIGKILL) as killed:
+        children = _children(killed.parent.pid)
+        killed.parent.kill()
+        killed.parent.wait(timeout=10)
+        for pid in children.values():
+            os.kill(pid, signal.SIGKILL)
+    assert postmaster.is_file()
+    with _running("--port", "0"):
+        pass
+    assert not postmaster.exists()
+
+
+def test_up_reports_an_unreachable_database_without_a_traceback(
+    local_home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["server", "up", "--database-url", "postgresql://nobody@127.0.0.1:1/none"]) == 1
+    failure = capsys.readouterr().err
+    assert "could not connect to Etude Server Postgres" in failure
+    assert "Traceback" not in failure
 
 
 def test_up_refuses_a_web_bind_failure_without_leaving_postgres(local_home: Path) -> None:
@@ -281,6 +318,7 @@ def test_up_refuses_a_web_bind_failure_without_leaving_postgres(local_home: Path
             check=False,
         )
     assert result.returncode == 1
+    assert b"[web] " in result.stderr
     assert b"web exited unexpectedly" in result.stderr
     assert b"export ETUDE_SERVER_KEY" not in result.stdout
     assert not (local_home / "postgres" / "postmaster.pid").exists()

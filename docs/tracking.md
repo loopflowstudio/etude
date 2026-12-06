@@ -299,8 +299,9 @@ server: http://127.0.0.1:8765/runs/5f0c9e2a41d34b8f9a6e17c2d08b3e55
 Install `etude-sdk[server]` on the server host. Clients and workers use base
 `etude-sdk`. The `up` command migrates Postgres and runs Web (`etude server run`)
 and the scheduler (`etude server provisioner`) in the foreground. It prefixes
-each child's output with its name on stderr. Ctrl-C or SIGTERM stops the
-children and releases local Postgres. If a child exits unexpectedly, `up` stops
+each child's output with its name on stderr. Ctrl-C, SIGTERM or closing the
+terminal stops the children and releases local Postgres (under `nohup`, a
+closed terminal is ignored). A second Ctrl-C kills the children at once. If a child exits unexpectedly, `up` stops
 the others and exits with status 1. Only one `up` can run per `$ETUDE_HOME`.
 
 | Option | Effect |

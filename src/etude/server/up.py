@@ -22,6 +22,7 @@ from tempfile import NamedTemporaryFile
 from time import monotonic
 from types import FrameType
 from typing import cast
+from urllib.parse import urlsplit
 
 from psycopg import Connection, OperationalError, connect
 from psycopg.rows import TupleRow
@@ -139,8 +140,10 @@ def _operator_key(
 def _read_membership(listen: str) -> Membership | None:
     membership = Membership.read(home() / "machine.json")
     if membership is not None and membership.origin != listen:
+        # Shared error sanitizing redacts URLs, and the fix needs this address.
+        joined = urlsplit(membership.origin).netloc
         raise LauncherError(
-            f"this host is joined to {membership.origin} as {membership.name}; "
+            f"this host is joined to {joined} as {membership.name}; "
             "--join would replace that membership",
             fix="reuse the original --host and --port, run without --join, or use another ETUDE_HOME",
         )
@@ -199,18 +202,27 @@ class _Output:
             print(f"[{self._child.name}] {line}", file=sys.stderr, flush=True)
 
     def write(self, data: bytes) -> None:
-        # Only stdout can announce readiness. Read the marker before Console
-        # redacts URLs, but keep the original bytes out of diagnostics.
+        final = not data
+        # Only stdout announces readiness. The banner restates that line, so
+        # read it before Console redacts its URL and do not forward it.
         if self._ready is not None:
             *lines, self._pending = (self._pending + data).split(b"\n")
+            kept = []
             for line in lines:
-                if match := self._ready.match(line):
+                if self._ready is not None and (match := self._ready.match(line)):
                     self._child.ready = match
                     self._ready = None
-                    break
-            if len(self._pending) > 4096:
+                else:
+                    kept.append(line + b"\n")
+            if self._ready is None or final:
+                kept.append(self._pending)
+                self._pending = b""
+            elif len(self._pending) > 4096:
+                kept.append(self._pending)
                 self._pending = b" "  # The tail of an oversized line is not a marker.
-        self._console.write(data, final=not data)
+            data = b"".join(kept)
+        if data or final:
+            self._console.write(data, final=final)
 
 
 class _Supervisor:
@@ -227,14 +239,21 @@ class _Supervisor:
             "ETUDE_SERVER_ENCRYPTION_KEY",
         ):
             self._environment.pop(credential, None)
-        for signum in (signal.SIGINT, signal.SIGTERM):
+        stopping = [signal.SIGINT, signal.SIGTERM]
+        # Children run in their own sessions, so a closed terminal reaches only
+        # this process. Under nohup the hangup stays ignored.
+        if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
+            stopping.append(signal.SIGHUP)
+        for signum in stopping:
             previous = signal.signal(signum, self._stop)
             scope.callback(signal.signal, signum, previous)
         # Reap while the signal handlers, selector and all later-opened pipes are live.
         scope.callback(self._shutdown, shutdown_seconds)
 
     def _stop(self, signum: int, frame: FrameType | None) -> None:
-        self.stops += 1
+        # `uv run` forwards a SIGTERM or SIGHUP its process group already got, so
+        # one request can arrive twice. Only another interrupt forces the stop.
+        self.stops = self.stops + 1 if signum == signal.SIGINT else max(self.stops, 1)
 
     def start(
         self,

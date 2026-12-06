@@ -54,9 +54,9 @@ from etude.server.billing import billing_hours
 from etude.server.control import PostgresLauncherStore
 from etude.server.keys import (
     Issuer,
-    _insert_issuer,
     configured_encryption_keyring,
     create_key,
+    insert_issuer,
     revoke_key,
 )
 from etude.server.schema import _migrations, head
@@ -471,7 +471,7 @@ def test_operator_grants_bind_each_request_and_require_an_active_operator(
     create_key(postgres_database, revoked, owner="former")
     revoke_key(postgres_database, revoked.kid)
     with psycopg.connect(postgres_database) as db:
-        _insert_issuer(
+        insert_issuer(
             db,
             Issuer(key=attempt, owner="worker", role="attempt", machine_name=None),
             configured_encryption_keyring(postgres_database),

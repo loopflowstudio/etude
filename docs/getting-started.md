@@ -124,9 +124,19 @@ checkpoints land, and confirms the rentals were deleted. Repeat it to finish
 any remaining runs or matches; the experiment's report updates on the server as
 evaluations land.
 
-To try queued pool dispatch on the same host, pass `--join` to
-`etude server up` and run `uv run etude launch examples/prototype.py` (which
-targets the `local` pool it creates). For a separate machine you own (such as a
+To try queued pool dispatch on the same host, start the server with
+`uv run --extra server etude server up --join`, add the declaration and commit
+it, then submit and wait. The new `local` pool is the default target when none
+was set. It has no storage, so evaluate from the joined machine's records:
+
+```sh
+uv run etude launch examples/prototype.py
+uv run etude wait --experiment prototype
+uv run etude launch examples/prototype.py --source "${ETUDE_HOME:-$HOME/.etude}/machine/track"
+uv run etude wait --experiment prototype
+```
+
+For a separate machine you own (such as a
 workstation or Mac Mini behind NAT) with zero SSH and no cloud keys, create a
 pool, join the machine with a one-time token, and pass `--pool`:
 

@@ -656,7 +656,8 @@ serialize within the migration transaction. `up.py` holds the database open unti
 its children exit. Each child runs in its own process group. On shutdown, the
 machine gets up to six seconds to send its final heartbeat while Web still
 serves. The provisioner then receives SIGINT and Web receives SIGTERM. Expiry
-of the shared shutdown allowance or a second signal triggers SIGKILL.
+of the shared shutdown allowance or another SIGINT triggers SIGKILL. SIGTERM
+and SIGHUP request one stop however often they arrive.
 Each command holds a reference-counted
 `pgserver.get_server(pgdata, cleanup_mode="stop")` handle. On SIGTERM,
 `server run` finishes its HTTP request handoff and closes its connection pool before

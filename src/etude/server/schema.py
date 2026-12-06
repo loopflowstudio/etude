@@ -8,8 +8,10 @@ from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from psycopg import Connection, connect
+from psycopg import OperationalError as PostgresError
 from psycopg.rows import TupleRow
 from sqlalchemy import create_engine
+from sqlalchemy.exc import OperationalError
 
 from etude.server.postgres import connection_string
 
@@ -67,5 +69,8 @@ def upgrade(url: str) -> None:
             cfg = _migrations()
             cfg.attributes["connection"] = connection
             command.upgrade(cfg, "head")
+    except OperationalError as error:
+        # Callers report the driver's error. SQLAlchemy's wrapper would escape them.
+        raise cast(PostgresError, error.orig) from None
     finally:
         engine.dispose()
