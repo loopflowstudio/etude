@@ -122,6 +122,10 @@ def _one(query: dict[str, list[str]], name: str) -> str | None:
     return values[0]
 
 
+def listen_origin(host: str, port: int) -> str:
+    return f"http://{host if host not in ('', '0.0.0.0') else '127.0.0.1'}:{port}"
+
+
 class EtudeServer(ThreadingHTTPServer):
     def __init__(
         self,
@@ -145,8 +149,7 @@ class EtudeServer(ThreadingHTTPServer):
             raise ValueError(
                 "set ETUDE_SERVER_URL to the server's public HTTPS origin to bind publicly"
             )
-        host = address[0] if address[0] not in ("", "0.0.0.0") else "127.0.0.1"
-        self.listen_origin = f"http://{host}:{self.server_port}"
+        self.listen_origin = listen_origin(address[0], self.server_port)
 
     def process_request(
         self, request: socket.socket | tuple[bytes, socket.socket], client_address: object

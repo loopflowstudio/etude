@@ -60,10 +60,12 @@ the browser UI, evidence ingest and API with zero cloud or bucket keys, and
 `etude server provisioner` runs the scheduler that dispatches work to joined
 owned machines and rented GPUs (including Google Colab).
 
-Run `etude server upgrade`, `etude server run` and `etude server provisioner`
-against Postgres, then set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` where you
-train or launch. Each run prints a `server:` link to its curves, config,
-checkpoints and report.
+For a local server, run `uv run --extra server etude server up` (add `--join` to
+also enroll this host in a `local` pool) and export the printed
+`ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY`. For a shared deployment with isolated
+credentials, run `etude server upgrade`, `etude server run` and
+`etude server provisioner` separately. Each run prints a `server:` link to its
+curves, config, checkpoints and report.
 
 Start with [a complete runnable experiment](docs/getting-started.md). Continue
 with [training](docs/training.md), [evaluation](docs/evaluation.md),

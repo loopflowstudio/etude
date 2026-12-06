@@ -89,15 +89,19 @@ def _open_local_postgres(pgdata: Path, *, create: bool) -> Iterator[ServerDataba
         if active:
             raise SystemExit(128 + signum)
 
-    previous = {signum: signal.signal(signum, stop) for signum in (signal.SIGTERM, signal.SIGINT)}
+    stopping = [signal.SIGTERM, signal.SIGINT]
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
+        stopping.append(signal.SIGHUP)
+    previous = {signum: signal.signal(signum, stop) for signum in stopping}
     try:
         with ExitStack() as cluster:
             created = False
             if create:
                 pgdata.parent.mkdir(parents=True, exist_ok=True)
-                # Serialize upgrades through migration, including the first initialization.
-                cluster.enter_context(lock_file(pgdata.with_suffix(".lock")))
-                created = _initialize_postgres(pgdata)
+                # Only initialization needs a filesystem lock. Once Postgres is
+                # running, the migration transaction owns schema serialization.
+                with lock_file(pgdata.with_suffix(".lock")):
+                    created = _initialize_postgres(pgdata)
             if not (pgdata / "PG_VERSION").is_file():
                 raise LauncherError(f"{pgdata} is not an initialized Postgres database")
 
@@ -110,8 +114,18 @@ def _open_local_postgres(pgdata: Path, *, create: bool) -> Iterator[ServerDataba
                     PostgresServer._instances.pop(pgdata, None)
                     atexit.unregister(postgres._cleanup)
 
+            def drop_dead_handles() -> None:
+                # pgserver 0.1.4 keeps the PID of a holder that died without
+                # releasing, so no later release would ever stop Postgres.
+                with PostgresServer._lock:
+                    holders = postgres.global_process_id_list
+                    for pid in holders.get():
+                        if not _is_alive(pid):
+                            holders.get_and_remove(pid)
+
             cluster.callback(forget_closed_handle)
             cluster.enter_context(postgres)
+            cluster.callback(drop_dead_handles)
             info = postgres.get_postmaster_info()
             if info.socket_dir is None:
                 raise LauncherError(f"local Postgres at {pgdata} requires a Unix socket")
@@ -130,6 +144,16 @@ def _open_local_postgres(pgdata: Path, *, create: bool) -> Iterator[ServerDataba
     finally:
         for signum, handler in previous.items():
             signal.signal(signum, handler)
+
+
+def _is_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass  # It exists under another user.
+    return True
 
 
 def _initialize_postgres(pgdata: Path) -> bool:

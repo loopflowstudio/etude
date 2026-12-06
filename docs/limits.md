@@ -54,10 +54,14 @@ failure recovery requires.
 - The Etude Server (`etude server run`) requires Postgres and an encryption key
   (`ETUDE_SERVER_ENCRYPTION_KEY`, which accepts one 256-bit key or a
   comma-separated `NEW,OLD` keyring during rotation). With Python 3.12 on
-  macOS and Linux x86_64, `etude server upgrade` can create a private
-  Unix-socket Postgres database at `$ETUDE_HOME/postgres`. Set
+  macOS and Linux x86_64, `etude server upgrade` (or `etude server up`) can
+  create a private Unix-socket Postgres database at `$ETUDE_HOME/postgres`. Set
   `ETUDE_SERVER_DATABASE_URL` to use external Postgres, including on platforms
-  without the bundled database.
+  without the bundled database. `etude server up` migrates whatever database it
+  is pointed at, stores keys in `$ETUDE_HOME/server/` (`0600`), and supervises
+  `web`, `provisioner` and optional `--join` as one single-user trust domain;
+  run `etude server run` and `etude server provisioner` separately when Web must
+  not share provider or bucket credentials.
   The UI has no login. Its default bind address is `127.0.0.1`. Put
   authentication or a private network in front of it when exposing it further.
   `uv add etude-sdk` gives terminal progress, local records, single-file HTML

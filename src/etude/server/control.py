@@ -562,7 +562,7 @@ class PostgresLauncherStore(LauncherStore):
     def _supply_namespace(self, name: str) -> None:
         self._db.execute("SELECT pg_advisory_xact_lock(hashtext('etude:supply:' || %s))", (name,))
 
-    def add_pool(self, pool: Pool) -> None:
+    def add_pool(self, pool: Pool, *, if_absent: bool = False) -> None:
         with self._db.transaction():
             self._supply_namespace(pool.name)
             if (
@@ -577,7 +577,7 @@ class PostgresLauncherStore(LauncherStore):
                    VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(name) DO NOTHING""",
                 _pool_row(pool),
             )
-            if self.pool(pool.name) != pool:
+            if not if_absent and self.pool(pool.name) != pool:
                 raise LauncherError(f"pool {pool.name!r} already exists with other settings")
 
     def pool(self, name: str) -> Pool:
@@ -747,8 +747,13 @@ class PostgresLauncherStore(LauncherStore):
             pool=values.get("default_pool") or None, rent=values.get("default_rent") or None
         )
 
-    def set_default_target(self, target: Target) -> None:
+    def set_default_target(self, target: Target, *, if_unset: bool = False) -> None:
         with self._db.transaction():
+            # Bootstrap's read and both default rows form one choice, even when
+            # another operator writes a default concurrently.
+            self._db.execute("SELECT pg_advisory_xact_lock(hashtext('etude:default-target'))")
+            if if_unset and self.default_target() != Target():
+                return
             if target.pool is not None:
                 self.pool(target.pool)
             if target.rent is not None:

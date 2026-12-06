@@ -492,5 +492,5 @@ def server() -> ServerClient:
         return client
     raise LauncherError(
         "this command asks Etude Server; ETUDE_SERVER_URL is not set",
-        fix="set ETUDE_SERVER_URL and ETUDE_SERVER_KEY, or start one with etude server run",
+        fix="start one with etude server up, then set ETUDE_SERVER_URL and ETUDE_SERVER_KEY",
     )
