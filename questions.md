@@ -34,3 +34,7 @@ Open, for a person (public API, fixed once released):
 - The existing store boundary places one session at a time, so the fence locks one machine before its session, matching heartbeat lock order. Do not infer an already rented machine's capacity from the supply's later, possibly different offer. New sessions persist the offer they used. A legacy session without known hardware keeps the unknown-capacity exclusive rule.
 - Explicit oversize returns `409 capacity_exceeded` for launch and quote. A worker that was started as exclusive on an owned host can exit by itself. A later exclusive reservation on an already-kept session still excludes neighbors, and the normal idle cleanup closes the session.
 - The slot cap, CLI flags and their callers were removed in this pass because leaving them on the new placement path would strand admitted work. Thread hints and eval sizing are still the next pass.
+
+## Sync with main
+
+- Keep main's `ControlGrant` roles and the branch's capacity request fields. Put the unmerged resource migration after main's issuer-role migration to preserve one Alembic head without editing a merged revision.
