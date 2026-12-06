@@ -616,8 +616,9 @@ What appears in the browser:
 - **`/experiments/NAME` (Status tab)** shows committed and in-flight spending
   (`$3.00 of $5.00 committed ($3.00 in flight)` with a limit, or
   `$3.00 committed ($3.00 in flight), no limit`), lists queued runs
-  before any worker pushes evidence, and provides **Cancel** while a managed
-  run is queued or active.
+  before any worker pushes evidence, shows any active `Waiting · ...` limit or
+  resource-capacity wait reason for queued runs, and provides **Cancel** while a
+  managed run is queued or active.
 - **`/runs/UID`** shows the scheduler's state for a managed run, including
   dispatch failures before a worker starts. While the run is queued, it shows
   why its target is waiting as of the last completed provisioner pass
@@ -625,8 +626,9 @@ What appears in the browser:
   **Cancel** records a request for the provisioner to handle.
 - **`/machines`** lists each joined machine's pool, state (`online`, `off`,
   `busy`, `stale`, `offline`) and **Off**/**On** controls alongside active cloud
-  rentals and their **Terminate** controls. **Terminate** requests deletion and
-  shows how many managed runs it targets for cancellation. Runs that report
+  rentals (showing observed hardware once booted, falling back to offer hardware
+  before boot) and their **Terminate** controls. **Terminate** requests deletion
+  and shows how many managed runs it targets for cancellation. Runs that report
   success or failure before deletion keep their outcome. The rental stays
   listed until the provider confirms deletion.
 - **Provisioner liveness.** When queued or active work is waiting and no
@@ -643,7 +645,7 @@ a shared deployment, anyone who passes the proxy can use them from the UI, while
 
 ```bash
 # 1. Create the pool on Etude Server (add --storage NAME for S3/R2 bucket delivery)
-uv run etude pool add mini --slots 1
+uv run etude pool add mini
 
 # 2. On the server host, create a one-time join token pinned to that pool (default lifetime: 1 hour)
 join_token="$(uv run --extra server etude server token create --owner alice --machine mini --pool mini)"

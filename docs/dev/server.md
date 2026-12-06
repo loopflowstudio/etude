@@ -13,7 +13,7 @@ provisioner (no HTTP; sole Scheduler + secrets / etude.aws) ──┼──┼�
         ▼                                                     │  │  │
 owned host (`etude machine join`) or cloud rental (`--ephemeral`)│  │
   ├─Bearer etudejoin_…──────────▶ POST /api/machines/join ────┘  │  │ (owned: machine.json; rental: in-memory)
-  ├─MachineGrant (pinned name)──▶ PUT /api/machines/{name} ──────┘  │ (SessionReport + outbox digest; changed Outbox back)
+  ├─MachineGrant (pinned name)──▶ PUT /api/machines/{name} ──────┘  │ (MachineHardware + SessionReport + outbox digest; changed Outbox back)
   ├─MachineGrant────────────────▶ GET /api/machines/{name}/sources/{sha256} (storage-less owned pools)
   ├─local Courier (storage-backed)──▶ S3/R2 data plane (sources, restore, checkpoints, out/, outputs/, attempts/<id>.json)
   └─isolated `etude worker DIRECTORY` (ETUDE_SERVER_*/JOIN_TOKEN stripped; AttemptGrant in session/.server/<attempt>.json)
@@ -447,12 +447,12 @@ admitted = operator_request(
 | --- | --- | --- |
 | `PUT /api/storages/{name}` | `OperatorGrant` (ask) | Register or update S3/R2 storage metadata (bucket, prefix, region). Once a session uses a storage, its location cannot change (`409 storage_in_use`). Register a new name and change the pool or on-demand to use it. Updating an unused storage clears its upload receipts. |
 | `PUT /api/providers/{name}` | `OperatorGrant` (ask) | Register or update a cloud provider account (`kind`, `storage`, optional `registry` or `usd_per_unit`). Missing storage returns `404 storage_not_found`. On-demands that use the account prevent a change of kind (`409 provider_in_use`). |
-| `PUT /api/pools/{name}` | `OperatorGrant` (ask) | Create or update an owned `Pool` (`slots`, `off`, optional `storage`, timing allowances). Missing storage returns `404 storage_not_found`; an on-demand name clash returns `409`. |
-| `PUT /api/ondemands/{name}` | `OperatorGrant` (ask) | Register or update a cloud on-demand (`template`, `max_machines`, `max_usd_per_hour`, `slots`, timing allowances, optional `storage`). The template names a registered provider. Changed settings clear the cached offer and wait. Active rentals prevent moving the on-demand to another provider or storage (`409 ondemand_in_use`). |
+| `PUT /api/pools/{name}` | `OperatorGrant` (ask) | Create or update an owned `Pool` (optional `capacity` with `vram_gb`/`ram_gb`/`vcpus`, `off`, optional `storage`, timing allowances; unknown fields return `422`). Missing storage returns `404 storage_not_found`; an on-demand name clash returns `409`. |
+| `PUT /api/ondemands/{name}` | `OperatorGrant` (ask) | Register or update a cloud on-demand (`template`, `max_machines`, `max_usd_per_hour`, optional `capacity`, timing allowances, optional `storage`; unknown fields return `422`). The template names a registered provider. Changed settings clear the cached offer and wait. Active rentals prevent moving the on-demand to another provider or storage (`409 ondemand_in_use`). |
 | `PUT /api/default` | `OperatorGrant` (ask) | Set `default_pool` and/or `default_rent` (`Target`). |
 | `PUT /api/limits/{experiment}` | `OperatorGrant` (ask) | Store or update the shared spending ceiling (`max_usd`) for `experiment`. |
 | `DELETE /api/limits/{experiment}` | `OperatorGrant` (ask) | Remove the spending ceiling (`404 limit_not_found`). |
-| `POST /api/quote` | `OperatorGrant` (read) | Dry-run placement on `pool`, `rent`, or both using cached offers (`offer_observed_at`) and current pool availability. A missing offer returns `409 ondemand_offer_unavailable`; insufficient capacity or funding returns `409 quote_unavailable`. |
+| `POST /api/quote` | `OperatorGrant` (read) | Dry-run placement on `pool`, `rent`, or both using cached offers (`offer_observed_at`) and current pool availability. A missing offer returns `409 ondemand_offer_unavailable`; a request exceeding explicit supply capacity, insufficient room, or insufficient funding returns `409 quote_unavailable`. |
 | `POST /api/launch` | `OperatorGrant` (ask) | Queue structured runs on `pool`, `rent`, or both (with optional `declaration`, per-run `resume=True`, and base64 `source_archive` staged in `source_archives`). Requests over 32 MiB return `413 payload_too_large`. Admission checks any ceiling under a per-experiment lock and returns `409 experiment_limit_exceeded` if exceeded. |
 | `POST /api/ondemands/{name}/rent` | `OperatorGrant` (ask) | Store a `rental_requests` row (`hours`, optional `max_usd`) and return its `RentalRequest`; `404 ondemand_not_found`. The provisioner takes each request once and settles it with the kept machine or a refusal; `GET /api/status` lists waiting requests and those refused in the last day. A request taken by a provisioner that then stopped is refused, never retried. |
 | `GET /api/status` | `OperatorGrant` (read) | Return `default_target`, `pools` (with member machines & `off`), `machines` (joined + active rentals), `storages`, `providers`, `ondemands` (with cached `offer`, `offer_observed_at` and nullable `wait`), `spending`, `runs`, `rentals`, `observed_at`, the last completed pass, and up to 20 sanitized diagnostics ordered by `last_seen_at`. |
@@ -620,14 +620,14 @@ Hosted reports stage Parquet from Postgres for sandboxed DuckDB reads.
 | `machines` | Each joined or rented machine's `kind` (`joined`, `rented`), `off`, optional `pool` or `ondemand`, labels, hardware, join, heartbeat and end times |
 | `storages` | S3 and R2 bucket locations (provider, bucket, prefix, region; never credentials) |
 | `providers` | Cloud provider accounts (`kind`, `storage`, optional `registry` or `usd_per_unit`; never credentials) |
-| `pools` | Owned-machine pool definitions (`slots`, `off`, optional `storage`, timing allowances) |
-| `ondemands` | Cloud rental templates, machine/hourly limits, cached `offer` and `offer_observed_at`, and latest pass's `wait` |
+| `pools` | Owned-machine pool definitions (nullable `capacity` jsonb, `off`, optional `storage`, timing allowances; legacy `slots` column defaults to `1` during expand-before-contract) |
+| `ondemands` | Cloud rental templates, machine/hourly limits, optional `capacity`, cached `offer` and `offer_observed_at`, and latest pass's `wait` |
 | `limits` | Shared per-experiment dollar ceilings (`max_usd`) |
 | `source_archives`, `source_uploads` | Bounded launch archives keyed by SHA256, with upload receipts per storage and object key |
 | `launcher_runs` | Scheduler submissions linked 1:1 to the owner and identity in `runs(uid)`, with a target supply, optional staged archive and cancellation time |
-| `sessions` | Internal per-start execution sessions with provider IDs, the storage selected at placement, AES-256-GCM wrapped `outbox`, `outbox_sha256`, `outbox_sent_at`, `report`/`reported_at`, claim/start/refusal/end timestamps and `terminate_requested_at` |
+| `sessions` | Internal per-start execution sessions with provider IDs, offer `hardware` persisted at `plan()`, the storage selected at placement, AES-256-GCM wrapped `outbox`, `outbox_sha256`, `outbox_sent_at`, `report`/`reported_at`, claim/start/refusal/end timestamps and `terminate_requested_at` |
 | `rentals` | Paid cloud rental windows keyed by `machine`, with the rate, dollar cap, deadline and billed totals |
-| `launcher_attempts` | Scheduler `RunAttempt` lifecycle, separate from evidence ingest in `attempts` |
+| `launcher_attempts` | Scheduler `RunAttempt` lifecycle (`resources` jsonb, `cost_weight` numeric `> 0` default `1`), fenced atomically with `SELECT ... FROM machines ... FOR UPDATE` in `_place()` and separate from evidence ingest in `attempts` |
 | `billing_hours` | Attributed spend by rental, UTC hour and run UID, indexed by experiment |
 | `locks`, `launches`, `launcher_settings`, `diagnostics`, `log_streams`, `transfers`, `launcher_experiment_declarations` | Scheduler placement locks, launch records, provisioner pass heartbeat (`provisioner_last_pass_at`) and retained launcher evidence |
 
@@ -682,8 +682,12 @@ cached evaluation cards clears those charts. The next evaluation block or
 report visit rebuilds them from retained evidence.
 
 The Machines page joins recent heartbeats, `rentals` and `sessions` to active
-runs in `machines.py`. Join and the evaluation pool share the standard-library
-probes in `etude.hardware`. Join and local publishers resolve the same machine
+runs in `machines.py`, displaying observed `MachineHardware` for booted rentals
+when `machines.hardware != '{}'` (falling back to offer hardware pre-boot).
+`pages.py` renders `Waiting · <placement_wait>` on both `/runs/UID` and the
+`/experiments/NAME` Status tab (alongside `spend.format_committed()`) whenever
+a queued run has an active wait reason. Join and the evaluation pool share the
+standard-library probes in `etude.hardware`. Join and local publishers resolve the same machine
 name in `etude.identity`. Machine pages read the snapshot clock, open
 experiments, joined/rented machines and active runs in four selects; `/runs/UID`
 joins `launcher_runs` inside its detail snapshot to stay at three selects. The

@@ -52,7 +52,8 @@ uv run etude report experiment.py --open
   cloud and bucket write secrets stay on `etude server provisioner`. Use
   `etude push experiment FILE` to update a hosted report declaration.
 - To run on a machine you own behind NAT (zero SSH), add a pool with
-  `etude pool add NAME [--slots N] [--storage STORAGE]`, create a one-time join
+  `etude pool add NAME [--usable-vram-gb G] [--usable-ram-gb G] [--usable-vcpus N] [--storage STORAGE]`,
+  create a one-time join
   token on the server with
   `etude server token create --owner OWNER --pool NAME [--machine HOST] [--hours 1]`,
   then exchange it once on the host with
@@ -97,8 +98,12 @@ uv run etude report experiment.py --open
   and `run.save()` to survive retries and spot preemption, and
   `run.checkpoint(...)` to publish immutable models for evaluation. Set a finite
   `max_hours` for owned pools and `max_usd` for rentals. For a dollar-only rental
-  job, omit `max_hours` and let `max_usd` cover boot and execution. Add a
-  `smoke=` config for `etude smoke`.
+  job, omit `max_hours` and let `max_usd` cover boot and execution. Pass
+  `resources=etude.Resources(vram_gb=..., ram_gb=..., vcpus=...)` on
+  `TrainingJob` or `EvalJob` to pack mixed-size runs onto one machine (omitted
+  `resources` defaults to `exclusive=True`; omitted `vcpus` on a non-exclusive
+  request derives proportionally from VRAM or RAM share; rental cost splits by
+  dominant resource weight). Add a `smoke=` config for `etude smoke`.
 - **Evaluation.** Write a plain synchronous `def play(match: etude.Match[Rules]) -> etude.Tables`
   (or `def play_batch(matches: Sequence[etude.Match[Rules]], emit: etude.Emit[Rules]) -> None`
   for vectorized engines), never `async def play`. Use

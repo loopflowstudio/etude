@@ -2,6 +2,97 @@
 
 These notes help existing Etude users upgrade their experiments to the next release.
 
+## Granular VRAM, RAM and vCPU scheduling
+
+```python
+from decimal import Decimal
+
+import etude
+
+
+def training_jobs() -> list[etude.TrainingJob[Config]]:
+    return [
+        etude.TrainingJob(
+            name="large",
+            train=train,
+            config=Config(width=512),
+            seeds=(0,),
+            max_hours=1,
+            max_usd=Decimal("0.60"),
+            resources=etude.Resources(vram_gb=20, ram_gb=24, vcpus=6),
+        ),
+        etude.TrainingJob(
+            name="fork",
+            train=train,
+            config=Config(width=256),
+            seeds=(0, 1),
+            max_hours=1,
+            max_usd=Decimal("0.30"),
+            resources=etude.Resources(vram_gb=10),
+        ),
+    ]
+```
+
+```sh
+# One hardware-class on-demand packs mixed runs without -s2/-s4/-s8 template copies
+uv run etude ondemand add l40s --provider runpod --gpu "NVIDIA L40S" \
+    --usable-vram-gb 40 --usable-ram-gb 60 --usable-vcpus 12 \
+    --max 2 --max-usd-per-hour 1.20
+uv run etude launch sweep.py --rent l40s --quote
+```
+
+Fixed integer `--slots` is replaced with `(vram_gb, ram_gb, vcpus, exclusive)`
+resource-vector scheduling. One hardware-class on-demand or owned pool packs
+mixed-footprint `TrainingJob` and `EvalJob` runs in queue order (first fit),
+consolidates onto the tightest-fit live machines, splits rental costs by
+dominant resource weight, refuses oversized requests before renting, and
+isolates co-tenant CPU threads and eval pool lanes.
+
+### Upgrade
+
+Run `uv run --extra server etude server upgrade` before restarting Web and the
+provisioner. Historical queued runs without `resources` default to
+`exclusive=True`, historical attempts default to `cost_weight = 1`, and older
+workers ignore the new defaulted `Work.resources` field during rolling upgrades.
+
+| Before | Now |
+| --- | --- |
+| `etude ondemand add NAME ... --slots N` | `etude ondemand add NAME ... [--usable-vram-gb G] [--usable-ram-gb G] [--usable-vcpus N]` (optional; auto-inferred when omitted) |
+| `etude pool add NAME --slots N` | `etude pool add NAME [--usable-vram-gb G] [--usable-ram-gb G] [--usable-vcpus N]` |
+| `Pool(slots=N)`, `OnDemand(slots=N)` | `Pool(capacity=Capacity(...))`, `OnDemand(capacity=Capacity(...))` (`None` infers from hardware) |
+| `PUT /api/pools/{name}`, `PUT /api/ondemands/{name}` with `"slots"` | `"capacity": {"vram_gb": ..., "ram_gb": ..., "vcpus": ...}` (`"slots"` returns `422`) |
+| equal `1/N` cost split across co-tenants | dominant-resource weighted split (`max(vram/cap_vram, ram/cap_ram, vcpus/cap_vcpus)`) |
+
+- **Default behavior is exclusive.** Omitting `resources` (or passing
+  `resources=None`) defaults to `Resources(exclusive=True)` and reserves the
+  whole machine. Passing dimensions with `exclusive=True` sets minimum machine
+  floors while keeping the machine exclusive.
+- **Partial non-exclusive requests.** Omitted `vcpus` derives proportionally
+  from VRAM (or RAM if VRAM is omitted): `max(1, floor(usable_vcpus * share))`.
+  Omitted `ram_gb` or `vram_gb` reserves nothing. Changing `resources` never
+  changes `job_id`, while eval jobs with different `resources` run in separate
+  groups.
+- **Automatic usable capacity.** Precedence is explicit `--usable-*` flags
+  (capped per dimension by raw observed hardware once a machine reports) >
+  observed `MachineHardware` from heartbeats (5% VRAM, 10% RAM headroom) >
+  provider offer hardware (5% VRAM, 10% RAM headroom). Unconfigured supplies
+  whose offer reports no size before boot (such as Colab) allocate the pre-boot
+  run `exclusive=True` and co-pack later placements once the booted heartbeat
+  reports hardware.
+- **Worker thread isolation and Status visibility.** Non-exclusive attempts
+  receive `OMP_NUM_THREADS` / `OPENBLAS_NUM_THREADS` / `MKL_NUM_THREADS` /
+  `NUMEXPR_NUM_THREADS` / `VECLIB_MAXIMUM_THREADS` / `BLIS_NUM_THREADS` set to
+  allocated `vcpus` (overridable by `job.environment`), plus Etude-owned
+  `ETUDE_ALLOCATED_VCPUS`, `ETUDE_ALLOCATED_RAM_GB` and
+  `ETUDE_ALLOCATED_VRAM_GB` for reserved dimensions; `eval/pool.py` clamps
+  lanes to allocated vCPUs and RAM. `/experiments/NAME` Status tab now displays
+  active `Waiting · ...` capacity or machine-limit explanations alongside
+  committed spend, and `/machines` shows observed hardware for booted rentals.
+
+See [Sharing a machine](../docs/launcher.md#sharing-a-machine),
+[Workers and routing](../docs/evaluation.md#workers-and-routing) and
+[Several runs on one machine](../docs/dev/providers.md#several-runs-on-one-machine).
+
 ## Cloud rentals join Etude Server over HTTPS
 
 ```sh
@@ -50,7 +141,7 @@ uv run --extra server etude server run &
 uv run --extra server etude server provisioner &
 
 # 2. Create a pool and enroll this machine (zero SSH)
-uv run etude pool add mini --slots 1
+uv run etude pool add mini
 join_token="$(uv run --extra server etude server token create --owner alice --machine mac-mini --pool mini)"
 ETUDE_SERVER_URL="$ETUDE_SERVER_URL" uv run etude machine join --token "$join_token" --label m4 &
 
@@ -75,7 +166,8 @@ to `ETUDE_SERVER_URL`. Standalone local commands (`check`, `smoke`, `train`,
 `eval`, `report`, `guide`) work with zero server and zero database.
 
 - **Outbound pull-dispatch for owned machines (zero SSH).** Create a pool with
-  `etude pool add NAME [--slots N] [--storage STORAGE]`, mint a one-time token
+  `etude pool add NAME [--usable-vram-gb G] [--usable-ram-gb G] [--usable-vcpus N] [--storage STORAGE]`,
+  mint a one-time token
   with `etude server token create --owner OWNER --pool NAME [--machine HOST]`,
   and exchange it once on the host with
   `ETUDE_SERVER_URL=... etude machine join --token TOKEN [--label TAG]`.
@@ -540,7 +632,7 @@ cohorts, which sat between, are removed.
 | `Job(command=...)` returned from the file | `launch` from `etude.launch.client`, or a typed job |
 | `etude eval FILE --pool P`, `--rent R`, `--queue` | `etude launch FILE --pool P --rent R` |
 | `etude eval FILE --rent R --smoke` | `etude launch FILE --rent R --smoke` |
-| `--cohort NAME`, `--parallel N` | removed; room is the pool's machines, the on-demand's `--max` and `--slots` |
+| `--cohort NAME`, `--parallel N` | removed; room is the pool's machines, the on-demand's `--max` and each machine's usable capacity |
 | `launch_cohort(name, runs, ...)`, `queue_cohort(name, runs, ...)` | `launch(runs, ...)` returns a tuple of run addresses |
 | `etude status COHORT`, `wait`, `cancel`, `logs --cohort` | `--experiment E`, `--job J`, or run addresses |
 | `etude continue --run COHORT --cohort NEXT` | `etude continue --run RUN`, one run at a time |

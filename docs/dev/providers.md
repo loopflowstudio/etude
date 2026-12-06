@@ -4,7 +4,7 @@ This reference is for maintainers changing provider acquisition; authors start w
 
 ```text
 provisioner (Executor + PostgresJournal + BucketStorage)
-  │  1. seal Outbox(packet, grants, StorageDelivery) in Postgres sessions.outbox (<= 4 MiB)
+  │  1. seal Outbox(packet, Work.resources, grants, StorageDelivery) in Postgres sessions.outbox (<= 4 MiB)
   │  2. Startup.prepare(): mint one-time session join token, sign package + bootstrap.log URLs
   │  3. provider API create(Boot.env: ETUDE_SERVER_URL, ETUDE_JOIN_TOKEN, ETUDE_GUARDIAN, ...)
   ▼
@@ -12,9 +12,9 @@ rented machine (stdlib-only bootstrap.py)
   │  4. start independent deadline guardian (handshake) → SSH (RunPod) → ensure uv → install client
   │  5. spawn `etude machine join --ephemeral` (ETUDE_SERVER_URL + ETUDE_JOIN_TOKEN in env)
   │       ├── POST /api/machines/join ──▶ Web (in-memory MachineCredential, pinned to machine)
-  │       ├── PUT /api/machines/{name} ⇄ Web (SessionReport + outbox digest ⇄ changed Outbox)
+  │       ├── PUT /api/machines/{name} ⇄ Web (MachineHardware + SessionReport + outbox digest ⇄ changed Outbox)
   │       ├── local Courier (SESSION/.storage/outbox.json) ⇄ S3/R2 (sources, restore, checkpoints, out/, outputs/, attempts/<id>.json)
-  │       └── isolated `etude worker DIRECTORY` ──▶ Web (POST /api/attempts, POST /api/files)
+  │       └── isolated `etude worker DIRECTORY` (BLAS hints + ETUDE_ALLOCATED_*) ──▶ Web (POST /api/attempts, POST /api/files)
   │  6. outbox.finish=True → final delivery + final heartbeat (ended=True) → join exits 0
   │  7. bootstrap.py publishes final bootstrap.log (CLOSED) and calls delete_self() in finally
   ▼
@@ -819,51 +819,79 @@ storage, add another name. `ondemand image` affects future machines.
 ### Several runs on one machine
 
 ```sh
-etude ondemand add l4x3 --provider runpod --gpu "NVIDIA L4" --vcpus 6 --memory-gb 48 \
-    --max 1 --max-usd-per-hour 0.80 --slots 3
-etude launch sweep.py --rent l4x3 --quote                    # sweep/base@0  rent ... , 3 slots with sweep/base@1, sweep/base@2  planned rental cost $0.30
-etude status                                                 # running, steps 1200, shared by 3 runs, ~$0.09
+etude ondemand add l40s --provider runpod --gpu "NVIDIA L40S" \
+    --usable-vram-gb 40 --usable-ram-gb 60 --usable-vcpus 12 \
+    --max 2 --max-usd-per-hour 1.20
+etude launch sweep.py --rent l40s --quote                    # sweep/large@0  rent NVIDIA L40S at $0.80/hour, 20 GB VRAM, 24 GB RAM, 6 vCPUs with sweep/fork@0, sweep/fork@1  planned rental cost $0.50
+etude status                                                 # running, steps 1200, shared by 3 runs, ~$0.15
 ```
 
-Each machine takes up to `--slots` runs concurrently (default 1). The runs
-share its CPUs and GPUs. Each has its own attempt folder, outputs, log and
-delivery. Etude fills free slots before renting another machine. `--max`
-counts machines.
+Machines pack concurrent runs by `(vram_gb, ram_gb, vcpus, exclusive)` vector
+from each job's `Resources`. Each run has its
+own attempt folder, outputs, log, delivery and per-attempt thread in
+`etude worker`. `--max` counts machines.
 
-**Admission.** For runs with `max_hours`, a new rental covers the
-startup reserve plus the longest placed attempt. For dollar-only runs
-(`max_hours=None`), `max_usd` pays for boot too. Etude sizes each attempt on a
-new rental by the share it can fund, up to the storage grant window. The
-reserve uses the on-demand's `startup_seconds` when set and the provider
-default otherwise (30 minutes on Lium, 15 minutes on other providers).
-Providers such as Lium reserve whole hours.
-Etude spreads that reservation over the base window and splits each interval
-among the runs holding a place. Each run must afford its share. If one falls short, Etude replaces
-the run with the largest shortfall with the next waiting run and prices the
-group again. If no group fits, launch refuses with the job's `max_usd`, the
-quoted rate and any whole-hour minimum, and rents nothing. After placement, waiting runs can fund extra time
-on the rental. The quote includes that extension in its first-wave total.
+**Capacity sources.** `effective_capacity` resolves each usable dimension in
+order: explicit `--usable-vram-gb` / `--usable-ram-gb` / `--usable-vcpus` on
+the pool or on-demand (capped per dimension by raw observed hardware once the
+host reports), else observed `MachineHardware` from the host's heartbeat
+(applying 5% VRAM and 10% RAM headroom), else the provider's `Offer` hardware
+(5% VRAM and 10% RAM headroom). `GPU.vram_gb` carries per-GPU memory in GiB
+(matching `MachineGPU.memory_gb`, multiplied by `count` for machine total):
+RunPod reads `memoryInGb`, Vast reads `gpu_ram / 1024`, EC2 reads
+`gpuInfo/totalGpuMemoryInMiB / count`, and Colab offers omit VRAM so an
+unconfigured Colab template allocates its pre-boot run `exclusive=True`
+(weight `1`) and co-packs later placements once the booted runtime's heartbeat
+populates `machines.hardware`.
+
+**Admission and packing.** Both new rentals and live sessions pack in queue
+order with first fit (skipping runs that do not fit). Live sessions are sorted
+tightest-fit first (highest dominant utilization) so emptier rentals drain and
+retire. For runs with `max_hours`, a new rental covers the startup reserve plus
+the longest placed attempt. For dollar-only runs (`max_hours=None`), `max_usd`
+pays for boot too. Etude sizes each attempt on a new rental by the weighted
+share it can fund, up to the storage grant window, using water-filling ordered
+by `dollars / weight` (`shared_limits`). The reserve uses the on-demand's
+`startup_seconds` when set and the provider default otherwise (30 minutes on
+Lium, 15 minutes on other providers). Providers such as Lium reserve whole
+hours. Etude spreads that reservation over the base window and splits each
+interval by the dominant-resource weights of the runs holding places
+(`weight = max(vram/cap_vram, ram/cap_ram, vcpus/cap_vcpus)`, `1` for
+exclusive). Each run must afford its weighted share. If one falls short, Etude
+drops the worst-shortfall run, releases its vector from the machine's usage,
+and keeps considering later candidates that fit. Oversized requests exceeding
+explicit capacity fail fast at admission/quote (`409`); requests exceeding
+offer/observed capacity block placement (`PlacementWait(blocked=True)`) without
+renting. After placement, waiting runs can extend the rental window using
+dominant resource load (`sum(weight * seconds)`). The quote includes that
+extension in its first-wave total.
 
 **Accounting.** A place starts at placement or machine claim, whichever is
 later. It lasts through the attempt's time limit while any attempt remains
 active, bounded by session end and rental deadline. When the machine empties,
-all places end. Each occupied interval contributes its cost once, split among
-the distinct runs holding places. A retry on the same machine counts once.
-A resume on another machine must still fund its projected share on the first.
+all places end. Each occupied interval contributes its cost once, split across
+the distinct runs holding places in proportion to each `RunAttempt.cost_weight`
+(`occupied_intervals` and `billing_hours`), conserving 100% of the bill. On
+initially unquoted rentals such as Colab, `_record_price` reprices pending
+attempts by `price * weight / total_weight`. A retry on the same machine counts
+once. A resume on another machine must still fund its projected share on the
+first.
 
-A run that finishes early keeps paying for its place while peers continue,
-including when their dollar caps fund the rental together.
-Its peers can use their admitted hours if setup stays within the allowance and
-the provider bills at the quoted rate. Run and experiment budgets use these
-shares. The `shared by K runs` status counts peak concurrent active runs.
-For queued runs with `max_hours`, `tick` sizes attempts at the full hourly
-rate. For queued dollar-only runs joining a live machine, it sizes each attempt
-by the share it can afford alongside the places held there and the other runs
+A run that finishes early keeps paying its weighted share while peers continue,
+including when their dollar caps fund the rental together. Its peers can use
+their admitted hours if setup stays within the allowance and the provider bills
+at the quoted rate. Run and experiment budgets use these shares. The
+`shared by K runs` status counts peak concurrent active runs. For queued
+dollar-only runs joining a live machine, `tick` sizes each attempt by the
+weighted share it can afford alongside the places held there and the other runs
 joining in that tick, up to the remaining rental window. See the
-[three-seed quote example](../launcher.md#sharing-a-machine).
+[mixed-size quote example](../launcher.md#sharing-a-machine).
 
-A group of compatible eval jobs is one run and takes one slot. With
-`--slots 2`, the group can start beside training on its rental. Each group
-has its own pool of eval workers, each with its own model cache. Concurrent
-runs on a machine share its CPUs and accelerators. See
+A group of compatible eval jobs is one run whose `resources` are shared across
+the group (eval jobs with different `resources` run in separate groups). Each
+group has its own pool of eval workers, each with its own model cache. For
+non-exclusive runs, the worker exports BLAS thread hints (`OMP_NUM_THREADS`,
+etc., overridable by `job.environment`) and Etude-owned `ETUDE_ALLOCATED_*`
+variables; the eval pool clamps its CPU and host RAM budgets to
+`ETUDE_ALLOCATED_VCPUS` and `ETUDE_ALLOCATED_RAM_GB` when set. See
 [worker sizing](../evaluation.md#workers-and-routing).
