@@ -89,6 +89,7 @@ class _JoinToken(Record):
     pool: str | None
     used_at: datetime | None
     session: str | None
+    expired: bool
 
 
 class Issuer(_IssuerScope):
@@ -364,14 +365,13 @@ def list_join_tokens(url: str | None) -> list[JoinTokenInfo]:
             ).fetchall()
 
 
-def redeem_join_token(
-    db: Connection[TupleRow], keyring: EncryptionKeyring, token: str, request: MachineJoinRequest
-) -> Issuer:
-    """Burn a token and insert its issuer in the caller's transaction."""
+def read_join_token(db: Connection[TupleRow], token: str) -> _JoinToken:
+    """Authenticate an unused join token without binding a machine or burning it."""
     digest = _join_token_hash(token)
     with db.cursor(row_factory=class_row(_JoinToken)) as cursor:
         row = cursor.execute(
-            """SELECT token_hash,owner,machine_name,pool,used_at,session FROM join_tokens
+            """SELECT token_hash,owner,machine_name,pool,used_at,session,
+                      expires_at<=clock_timestamp() AS expired FROM join_tokens
                WHERE token_hash=%s""",
             (digest,),
         ).fetchone()
@@ -380,6 +380,16 @@ def redeem_join_token(
         raise EtudeError("invalid_join_token", 401)
     if row.used_at is not None:
         raise EtudeError("join_token_used", 401)
+    if row.expired:
+        raise EtudeError("join_token_expired", 401)
+    return row
+
+
+def redeem_join_token(
+    db: Connection[TupleRow], keyring: EncryptionKeyring, token: str, request: MachineJoinRequest
+) -> Issuer:
+    """Burn a token and insert its issuer in the caller's transaction."""
+    row = read_join_token(db, token)
     if request.ephemeral != (row.session is not None):
         raise EtudeError("join_token_scope_refused", 403)
     machine = row.machine_name or request.name
@@ -389,11 +399,11 @@ def redeem_join_token(
         """UPDATE join_tokens SET used_at=clock_timestamp()
            WHERE token_hash=%s AND used_at IS NULL AND expires_at>clock_timestamp()
            RETURNING expires_at>clock_timestamp()""",
-        (digest,),
+        (row.token_hash,),
     ).fetchone()
     if spent is None:
         state = db.execute(
-            "SELECT used_at FROM join_tokens WHERE token_hash=%s", (digest,)
+            "SELECT used_at FROM join_tokens WHERE token_hash=%s", (row.token_hash,)
         ).fetchone()
         code = (
             "join_token_used"

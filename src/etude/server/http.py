@@ -36,6 +36,8 @@ from etude.launch.schemas import (
 )
 from etude.page import read_font_asset
 from etude.push import (
+    CLIENT_UPGRADE_REQUIRED,
+    CLIENT_VERSION_HEADER,
     MACHINE_JOIN_ROUTE,
     MAX_FILE_BYTES,
     MAX_LAUNCH_REQUEST_BYTES,
@@ -51,6 +53,7 @@ from etude.push import (
     MachineJoinRequest,
     MachineName,
     run_path,
+    sdk_version,
     split_run_key,
 )
 from etude.server.control import PostgresLauncherStore, SpendingRefused
@@ -66,6 +69,13 @@ from etude.server.public_api import public_experiments, public_leaderboard
 from etude.server.store import ServerStore
 from etude.spec import Record
 from etude.storage_timeout import StorageUnavailable
+
+# Raise only after publishing a client that can speak the new contract.
+MIN_CLIENT_VERSION: str | None = None
+_SDK_VERSION = re.compile(
+    r"([0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9})(?:(?:a|b|rc)[0-9]+)?"
+    r"(?:\.post[0-9]+)?(?:\.dev[0-9]+)?(?:\+[a-z0-9]+(?:\.[a-z0-9]+)*)?"
+)
 
 _DISCONNECTED = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 _MACHINE_ROUTE = re.compile(r"/api/machines/([^/]+)")
@@ -127,6 +137,11 @@ def _one(query: dict[str, list[str]], name: str) -> str | None:
     if len(values) != 1 or not values[0]:
         raise ValueError(f"name {name} once")
     return values[0]
+
+
+def _release(version: str) -> tuple[int, ...] | None:
+    match = _SDK_VERSION.fullmatch(version) if len(version) <= 64 else None
+    return None if match is None else tuple(map(int, match[1].split(".")))
 
 
 def listen_origin(host: str, port: int) -> str:
@@ -262,6 +277,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
             grant = MachineGrant.verify(token, self.server.store.issuer_key, self.server.origin)
             if grant.name != machine:
                 raise EtudeError("server_grant_refused", 403)
+            self._check_client_version(grant)
             body = self.server.store.machine_source(grant, digest)
         except EtudeError as error:
             return self._reply(error.status, error.code)
@@ -517,6 +533,39 @@ class _ServerHandler(BaseHTTPRequestHandler):
             raise EtudeError(invalid or missing, 401)
         return token
 
+    def _client_version(self) -> str | None:
+        values = self.headers.get_all(CLIENT_VERSION_HEADER)
+        return values[0] if values and len(values) == 1 else None
+
+    def _check_client_version(
+        self,
+        credential: ControlGrant | MachineGrant | AttemptGrant | ExperimentGrant | str,
+        *,
+        admin: bool = False,
+    ) -> None:
+        minimum = MIN_CLIENT_VERSION
+        if minimum is None:
+            return
+        floor = _release(minimum)
+        assert floor is not None, "MIN_CLIENT_VERSION must be an etude-sdk release number"
+        sent = self._client_version()
+        release = _release(sent) if sent is not None else None
+        if release is not None and release >= floor:
+            return
+        # Refusing here skips the normal operation's authorization transaction.
+        store = self.server.store
+        if isinstance(credential, str):
+            store.check_join_token(credential)
+        else:
+            machine = credential.name if isinstance(credential, MachineGrant) else None
+            store.check_grant(credential.kid, admin=admin, machine=machine)
+        shown = sent if release is not None else "no version"
+        raise EtudeError(
+            CLIENT_UPGRADE_REQUIRED,
+            426,
+            detail=f"Etude Server requires etude-sdk>={minimum}; this client sent {shown}",
+        )
+
     def _content_length(self, limit: int, *, too_large: str = "server_file_too_large") -> int:
         sizes = self.headers.get_all("Content-Length")
         if (
@@ -582,6 +631,10 @@ class _ServerHandler(BaseHTTPRequestHandler):
                 grant = ControlGrant.verify(token, store.issuer_key, audience)
                 if (grant.method, grant.path) != (method, self.path):
                     raise EtudeError("server_grant_refused", 403)
+                # Quotes and observations carry structured questions, so they POST a read.
+                read = method == "GET" or action in ("quote", "observe")
+                admin = not read and action not in ("launch", "cancel_run")
+                self._check_client_version(grant, admin=admin)
                 size = 0
                 if limit or "Content-Length" in self.headers or "Transfer-Encoding" in self.headers:
                     size = self._content_length(limit, too_large="payload_too_large")
@@ -590,9 +643,6 @@ class _ServerHandler(BaseHTTPRequestHandler):
                     raise EtudeError("incomplete_server_request", 422)
                 if sha256(data).hexdigest() != grant.sha256:
                     raise EtudeError("server_grant_refused", 403)
-                # Quotes and observations carry structured questions, so they POST a read.
-                read = method == "GET" or action in ("quote", "observe")
-                admin = not read and action not in ("launch", "cancel_run")
                 with store.control(grant=grant, read=read, admin=admin) as control:
                     if limit and self.headers.get_content_type() != "application/json":
                         raise EtudeError("expected_json", 415)
@@ -620,7 +670,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
         except EtudeError as error:
             return self._control_error(error.status, error.code, error.detail)
         except (DataError, CheckViolation):
-            return self._reply(422, '{"code":"invalid_request"}', "application/json")
+            return self._control_error(422, "invalid_request", None)
         except (ValueError, LauncherError) as error:
             detail = validation_message(error) if isinstance(error, ValidationError) else str(error)
             return self._control_error(422, "invalid_request", detail)
@@ -640,6 +690,21 @@ class _ServerHandler(BaseHTTPRequestHandler):
         if detail is not None:
             # Bound the sanitized line to fit the client's 4 KiB error read, including escapes.
             body["message"] = " ".join(sanitize(detail).split())[:300]
+        if status == 422 and code == "invalid_request":
+            sent = self._client_version()
+            current = sdk_version()
+            release = _release(sent) if sent is not None else None
+            server_release = _release(current)
+            if server_release is not None and (
+                CLIENT_VERSION_HEADER not in self.headers
+                or (release is not None and release < server_release)
+            ):
+                older = sent or "before 0.7"
+                advice = (
+                    f"this client (etude-sdk {older}) is older than the server ({current}); "
+                    "upgrade etude-sdk"
+                )
+                body["message"] = f"{body['message']}; {advice}" if "message" in body else advice
         self._reply(status, json.dumps(body), "application/json")
 
     def _control(
@@ -679,12 +744,14 @@ class _ServerHandler(BaseHTTPRequestHandler):
             case "machines":
                 return control.machine_statuses(now, ended=_one(query, "all") == "1")
             case "observe":
-                return control.observe(now, ObservationRequest.model_validate_json(data))
+                return control.observe(
+                    now, ObservationRequest.model_validate_json(data, extra="forbid")
+                )
             case "unset_limit":
                 control.unset_limit(name)
                 return None
             case "default":
-                target = Target.model_validate_json(data)
+                target = Target.model_validate_json(data, extra="forbid")
                 control.set_default_target(target)
                 return target
             case "cancel":
@@ -696,16 +763,20 @@ class _ServerHandler(BaseHTTPRequestHandler):
                 control.request_cancel(control.run_uid(name), now)
                 return control.standings(now, runs=(name,))
             case "rent":
-                return control.request_rental(name, RentalOrder.model_validate_json(data), now)
+                return control.request_rental(
+                    name, RentalOrder.model_validate_json(data, extra="forbid"), now
+                )
             case "terminate":
                 return control.request_terminate(_MACHINE_NAME.validate_python(name), now)
             case "off" | "on":
                 control.turn_machine(_MACHINE_NAME.validate_python(name), off=action == "off")
                 return None
             case "quote":
-                return control.quote_request(QuoteRequest.model_validate_json(data), now)
+                return control.quote_request(
+                    QuoteRequest.model_validate_json(data, extra="forbid"), now
+                )
             case "launch":
-                return control.submit_request(LaunchOrder.model_validate_json(data))
+                return control.submit_request(LaunchOrder.model_validate_json(data, extra="forbid"))
         body = json.loads(data)
         if not SAFE_NAME.fullmatch(name) or not isinstance(body, dict):
             raise ValueError("invalid named configuration")
@@ -734,6 +805,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
     def _join(self) -> None:
         try:
             token = self._bearer("missing_join_token")
+            self._check_client_version(token)
             data = self._read_json_body(self._content_length(MAX_MACHINE_REQUEST_BYTES), "join")
             request = MachineJoinRequest.model_validate_json(data)
             membership = self.server.store.exchange_join_token(token, request)
@@ -756,6 +828,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
             grant = kind.verify(token, self.server.store.issuer_key, self.server.origin)
             if isinstance(grant, MachineGrant) and grant.name != machine:
                 raise EtudeError("server_grant_refused", 403)
+            self._check_client_version(grant)
             size = self._content_length(limit)
             if evidence != "file":
                 data = self._read_json_body(size, evidence)

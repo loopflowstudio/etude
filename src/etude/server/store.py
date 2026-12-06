@@ -71,6 +71,7 @@ from etude.server.keys import (
     IssuerKeys,
     configured_encryption_keyring,
     read_issuers,
+    read_join_token,
     redeem_join_token,
 )
 from etude.server.machines import MachineRow, read_machines
@@ -627,6 +628,16 @@ class ServerStore:
         name = issuer.machine_name
         assert name is not None
         return MachineCredential(name=name, key=issuer.key.text())
+
+    def check_join_token(self, token: str) -> None:
+        """Authenticate a join refused before the request body is read."""
+        with self.pool.connection(timeout=remaining()) as db:
+            read_join_token(db, token)
+
+    def check_grant(self, kid: str, *, admin: bool, machine: str | None) -> None:
+        """Check live authority when a request is refused before entering its transaction."""
+        with self.pool.connection(timeout=remaining()) as db:
+            self._authorize(db, kid, admin=admin, machine=machine)
 
     def record_heartbeat(self, grant: MachineGrant, heartbeat: MachineHeartbeat) -> MachineReply:
         """Keep the host's inventory and session reports; answer with its open sessions."""

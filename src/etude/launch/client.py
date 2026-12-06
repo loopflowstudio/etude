@@ -63,7 +63,7 @@ from etude.launch.schemas import (
 from etude.launch.source import freeze, source_archive
 from etude.launch.storage.bucket import BucketStorage
 from etude.launch.usage import Usage
-from etude.push import ExperimentCapture, ServerSigner, control_request
+from etude.push import ControlMethod, ExperimentCapture, ServerSigner, control_request
 from etude.s3 import open_bucket
 from etude.spec import Job, Record, RunRequest, expand_runs
 
@@ -93,7 +93,16 @@ class ServerClient:
         signer = ServerSigner.configured()
         return None if signer is None else cls(signer)
 
-    def _read(self, route: str, **query: str | Sequence[str] | None) -> dict[str, object]:
+    def _request[Reply: Record](
+        self, reply: type[Reply], method: ControlMethod, path: str, *, body: Record | None = None
+    ) -> Reply:
+        return reply.model_validate(
+            control_request(self.signer, method, path, body=body), extra="ignore"
+        )
+
+    def _read[Reply: Record](
+        self, reply: type[Reply], route: str, **query: str | Sequence[str] | None
+    ) -> Reply:
         fields = [
             (name, value)
             for name, values in query.items()
@@ -101,7 +110,7 @@ class ServerClient:
             for value in ((values,) if isinstance(values, str) else values)
         ]
         path = f"/api/{route}" + (f"?{urlencode(fields)}" if fields else "")
-        return control_request(self.signer, "GET", path)
+        return self._request(reply, "GET", path)
 
     def runs(
         self,
@@ -114,9 +123,10 @@ class ServerClient:
         """Named runs, or the selected ones; finished ones only when named or with `done`."""
         # Named runs answer finished or not; the server takes names or a selection.
         if runs:
-            return RunStandings.model_validate(self._read("runs", run=runs))
-        reply = self._read("runs", experiment=experiment, job=job, done="1" if done else None)
-        return RunStandings.model_validate(reply)
+            return self._read(RunStandings, "runs", run=runs)
+        return self._read(
+            RunStandings, "runs", experiment=experiment, job=job, done="1" if done else None
+        )
 
     def standing(
         self,
@@ -129,22 +139,21 @@ class ServerClient:
         return self.runs(experiment, job=job, runs=runs, done=done).runs
 
     def status(self, run: str) -> Status:
-        (standing,) = RunStandings.model_validate(self._read("runs", run=run)).runs
+        (standing,) = self._read(RunStandings, "runs", run=run).runs
         return standing.status
 
     def overview(self) -> ControlStatus:
         """Configuration, held machines, unfinished runs and spending in one snapshot."""
-        return ControlStatus.model_validate(self._read("status"))
+        return self._read(ControlStatus, "status")
 
     def machines(self, *, ended: bool = False) -> MachineStatuses:
-        return MachineStatuses.model_validate(self._read("machines", all="1" if ended else None))
+        return self._read(MachineStatuses, "machines", all="1" if ended else None)
 
     def observe_runs(
         self, experiment: str, positions: dict[str, dict[str, int]] | None = None
     ) -> RunObservation:
         request = ObservationRequest(experiment=experiment, positions=positions)
-        reply = control_request(self.signer, "POST", "/api/observation", body=request)
-        return RunObservation.model_validate(reply)
+        return self._request(RunObservation, "POST", "/api/observation", body=request)
 
     def logs(
         self,
@@ -154,19 +163,19 @@ class ServerClient:
         experiment: str | None = None,
         job: str | None = None,
     ) -> LogSnapshot:
-        return LogSnapshot.model_validate(
-            self._read("logs", run=run, machine=machine, experiment=experiment, job=job)
+        return self._read(
+            LogSnapshot, "logs", run=run, machine=machine, experiment=experiment, job=job
         )
 
     def usage(self, *, run: str | None = None, machine: str | None = None) -> Usage:
-        return Usage.model_validate(self._read("usage", run=run, machine=machine))
+        return self._read(Usage, "usage", run=run, machine=machine)
 
     def fetch(self, run: str, name: str, destination: Path) -> Path:
         """Ask where the run's files are, then copy one with this computer's bucket keys.
 
         Etude Server holds no bucket key, so the bytes never pass through it.
         """
-        files = RunFiles.model_validate(self._read("outputs", run=run))
+        files = self._read(RunFiles, "outputs", run=run)
         if files.storage is None:
             raise LauncherError(
                 f"run {run} ran on {files.machine} without bucket storage; "
@@ -183,9 +192,7 @@ class ServerClient:
     ) -> ControlQuote:
         """Price the runs from the provisioner's cached offer; nothing is frozen or rented."""
         order = QuoteRequest(experiment=_experiment(runs), pool=pool, rent=rent, runs=tuple(runs))
-        return ControlQuote.model_validate(
-            control_request(self.signer, "POST", "/api/quote", body=order)
-        )
+        return self._request(ControlQuote, "POST", "/api/quote", body=order)
 
     def launch(
         self,
@@ -214,12 +221,12 @@ class ServerClient:
             declaration=declaration,
             require_ceiling=require_ceiling,
         )
-        reply = control_request(self.signer, "POST", "/api/launch", body=order)
-        return tuple(run.address for run in LaunchAdmission.model_validate(reply).runs)
+        reply = self._request(LaunchAdmission, "POST", "/api/launch", body=order)
+        return tuple(run.address for run in reply.runs)
 
     def cancel(self, run: str) -> Status:
         path = f"/api/runs/{quote_path(run, safe='')}/cancel"
-        (standing,) = RunStandings.model_validate(control_request(self.signer, "POST", path)).runs
+        (standing,) = self._request(RunStandings, "POST", path).runs
         return standing.status
 
     def wait(
@@ -238,9 +245,7 @@ class ServerClient:
         with limit_time(None if timeout == 0 else timeout):
             while True:
                 try:
-                    found = RunStandings.model_validate(
-                        self._read("runs", run=runs or None, finishing="1")
-                    )
+                    found = self._read(RunStandings, "runs", run=runs or None, finishing="1")
                 except TimeoutError:
                     raise
                 except OSError as error:
@@ -265,7 +270,7 @@ class ServerClient:
                 time.sleep(remaining(delay) or 0.0)
 
     def limits(self, experiment: str | None = None) -> Limits:
-        return Limits.model_validate(self._read("limits", experiment=experiment))
+        return self._read(Limits, "limits", experiment=experiment)
 
     def set_default(self, target: Target) -> None:
         control_request(self.signer, "PUT", "/api/default", body=target)
@@ -281,11 +286,11 @@ class ServerClient:
         """Ask the provisioner to hold a machine from the on-demand; returns before it does."""
         path = f"/api/ondemands/{quote_path(ondemand, safe='')}/rent"
         order = RentalOrder(hours=hours, max_usd=max_usd)
-        return RentalRequest.model_validate(control_request(self.signer, "POST", path, body=order))
+        return self._request(RentalRequest, "POST", path, body=order)
 
     def terminate(self, machine: str) -> TerminationRequest:
         path = f"/api/machines/{quote_path(machine, safe='')}/terminate"
-        return TerminationRequest.model_validate(control_request(self.signer, "POST", path))
+        return self._request(TerminationRequest, "POST", path)
 
     def _put(self, kind: str, name: str, body: Record) -> None:
         # The route names the record; its body carries the rest.

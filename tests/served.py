@@ -62,6 +62,7 @@ def live_server(
     port: int = 0,
     request_timeout: float = 10,
     request_limit: int = 8,
+    public: bool = False,
 ) -> Iterator[str]:
     """A loopback server accepting grants from issuer keys, such as `KEY`."""
     with (
@@ -72,6 +73,7 @@ def live_server(
             audience,
             request_timeout=request_timeout,
             request_limit=request_limit,
+            public=public,
         ) as server,
     ):
         worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
