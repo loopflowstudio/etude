@@ -1,207 +1,208 @@
 <h1>Concept review: resource-vector scheduling (Task 7d3458)</h1>
 
 <p>
-  <strong>Area:</strong> how a machine's room is described, requested, held and billed, for one
-  operator running mixed Manabot work (20 GiB trainers, 10 GiB warm forks, 2 GiB evals) on a
-  Colab G4 on-demand and an owned pool, through one Etude Server.
-  <strong>Stage:</strong> plan review. No code exists on this branch, so the fixes below are already
-  applied to <code>.lf/scratch/plan.md</code>; nothing in <code>src/</code> changed.
+  <strong>Area:</strong> how a machine's room is sized, requested, held and billed, for one operator
+  running mixed Manabot work (20 GiB trainers, 10 GiB warm forks, 2 GiB evals) on rented L4, L40S and
+  G4 machines and an owned pool, through one Etude Server.
+  <strong>Stage:</strong> built review after four implementation passes (<code>9e616cdd</code>,
+  <code>065553c3</code>, <code>b5703a55</code>, <code>fd37d025</code>). <code>plan.md</code> had no
+  <code>## Review targets</code> going in.
 </p>
 
 <p>
-  <strong>Verdict:</strong> the plan's model is right: a job requests a vector, a machine has usable
-  capacity, an attempt holds an allocation, and cost follows dominant share. Five places where the
-  plan spelled one concept twice or left a state that could lie are fixed. One public-API question is
-  left for a person.
+  <strong>Verdict: iterate, one target.</strong> The model holds in code: a job requests a vector, a
+  machine has usable capacity, an attempt holds a frozen allocation and weight, and the Postgres
+  fence recomputes the same arithmetic under a machine lock. One input to that model is wrong. A
+  provider's advertised GPU size is read as measured GiB, so before a rental boots Etude believes an
+  L4 or L40S has more usable VRAM than the card physically has. Those are the two cards the Task
+  names as having OOM'd.
 </p>
 
-<h2>Domain concepts against the planned code</h2>
+<h2>What the passes set out to do, and what changed</h2>
 
 <table>
-  <thead>
-    <tr><th>Domain concept</th><th>Planned code</th><th>Aligned?</th></tr>
-  </thead>
+  <thead><tr><th>Pass</th><th>Set out to</th><th>Found in the code</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td>Author request, arithmetic, weighted costs</td>
+      <td>Present. <code>Resources</code> in <code>spec.py</code>, one arithmetic module, weights through <code>occupied_intervals</code>, <code>group_shares</code>, <code>shared_limits</code> and the hourly ledger.</td></tr>
+    <tr><td>2</td><td>Live packing, fence, migration, CLI cutover</td>
+      <td>Present. <code>slots</code> is gone from records, CLI, packet and worker. The fence re-resolves each request against fresh capacity and refuses a stale share.</td></tr>
+    <tr><td>3</td><td>Thread hints, allocation variables, eval lanes</td>
+      <td>Present. Hints go in before the job's environment, <code>ETUDE_ALLOCATED_*</code> after.</td></tr>
+    <tr><td>4</td><td>Status wait line, observed rental hardware</td>
+      <td>Present.</td></tr>
+  </tbody>
+</table>
+
+<p>
+  Checked here: <code>tests/launch/test_resources.py</code> and <code>tests/launch/test_packing.py</code>
+  pass on <code>fd37d025</code>. The repository-wide suite, mypy, ruff and the wheel smoke were left to
+  CI by pass 4 and are still deferred.
+</p>
+
+<h2>Domain concepts against the code</h2>
+
+<table>
+  <thead><tr><th>Domain concept</th><th>Code</th><th>Aligned?</th></tr></thead>
   <tbody>
     <tr>
       <td>What a run needs</td>
-      <td><code>Job.resources: Resources | None</code>, excluded from <code>job_id</code></td>
-      <td>Yes. Resizing a run does not change its science.</td>
+      <td><code>Job.resources: Resources | None</code>, outside <code>job_id</code>, inside the eval group key</td>
+      <td>Yes.</td>
     </tr>
     <tr>
-      <td>What a run holds on a machine</td>
-      <td><code>RunAttempt.resources</code> plus <code>cost_weight</code>, and four flat fields on <code>Work</code></td>
-      <td>Was split three ways. Fixed: <code>Work.resources</code> carries the stored allocation.</td>
+      <td>What a run holds</td>
+      <td><code>RunAttempt.resources</code> + <code>cost_weight</code>, carried verbatim on <code>Work.resources</code></td>
+      <td>Yes. One record from placement to the worker's environment.</td>
     </tr>
     <tr>
-      <td>How much of a machine can be given out</td>
-      <td><code>Capacity</code> on <code>Pool</code> / <code>OnDemand</code>, falling back to observed and offered hardware</td>
-      <td>Partly. Capacity is a fact about a machine, stored on its supply. Fixed by bounding it with what the machine reports.</td>
+      <td>How much room a machine has</td>
+      <td><code>effective_capacity(explicit, observed=, offer=)</code>, called by quote, planner and fence</td>
+      <td>One owner, yes. <strong>Its offer input is not the quantity it is treated as</strong> (below).</td>
     </tr>
     <tr>
-      <td>What a machine is</td>
-      <td><code>Machine.hardware</code> (asked of the provider), new <code>Machine.observed_hardware</code>, existing <code>Machine.accelerator</code></td>
-      <td><code>accelerator</code> is a second copy of one field of the report. Fixed: it reads <code>observed_hardware</code>.</td>
+      <td>What a provider says a GPU is</td>
+      <td><code>GPU.vram_gb</code>, "per GPU, in GiB", filled from RunPod <code>memoryInGb</code> and EC2 <code>totalGpuMemoryInMiB</code></td>
+      <td><strong>No.</strong> Those are advertised sizes. Observed <code>MachineGPU.memory_gb</code> is <code>nvidia-smi</code> MiB / 1024.</td>
     </tr>
     <tr>
-      <td>A GPU's memory</td>
-      <td>Planned <code>GPU.vram_gb</code> as machine total; existing <code>MachineGPU.memory_gb</code> per GPU</td>
-      <td>Two units for one quantity. Fixed: per GPU on both.</td>
+      <td>Whole machine</td>
+      <td><code>resources=None</code> on a job; <code>Resources(exclusive=True, …capacity snapshot)</code> on an attempt; <code>None</code> on a historical attempt</td>
+      <td>Works. <code>Resources</code> means floors on a request and a snapshot on an allocation. Deferred note.</td>
     </tr>
     <tr>
-      <td>Who pays for a shared machine</td>
-      <td><code>cost_weight</code> snapshot on the attempt, summed per interval</td>
-      <td>Yes, once every stored weight is true (see the biggest mismatch).</td>
+      <td>Is an owned session kept open</td>
+      <td>Derived twice from its attempts: <code>Packet.kept</code> at start, and a per-tick attempt scan in <code>_open_sessions</code></td>
+      <td>Consistent today, one fact in two places. Deferred.</td>
     </tr>
     <tr>
-      <td>Which run goes next</td>
-      <td>Largest-first on new machines, queue order with skipping on live ones</td>
-      <td>Two policies for one decision. Fixed: first fit in queue order everywhere.</td>
+      <td>Share of the bill</td>
+      <td><code>cost_weight</code> frozen at placement, normalised over the runs holding places</td>
+      <td>Yes. Spend is conserved when capacity is re-sized mid-rental.</td>
     </tr>
   </tbody>
 </table>
 
-<h2>Biggest mismatch: an allocation had three states and three spellings</h2>
+<h2>Biggest mismatch: an offer is a claim, and the code treats it as a measurement</h2>
 
 <p>
-  The plan resolved a request into one of three things: the whole machine, a share, or a share that is
-  treated as alone because the machine's size is not known yet (<code>unknown_requested</code>). The
-  third state stored a share's vector with a whole machine's weight. Colab offers carry only a name, so
-  this is the normal first run on an unconfigured Colab on-demand:
+  Capacity precedence is explicit, then observed, then offer, with 5% VRAM headroom on the last two.
+  That assumes the offer and the observation measure the same thing. Run through the real function:
 </p>
 
-<lf-file path="src/etude/launch/provisioner/providers/colab/api.py" lines="58-64"></lf-file>
+<pre><code data-no-check>card   physical GiB   pre-boot usable (offer)   post-boot usable (observed)
+L4        22.49              22.8                      21.369
+L40S      44.99              45.6                      42.739
+
+L4   pre-boot packs 2 x 11.4 GiB = 22.8   post-boot packs 1
+L40S pre-boot packs 4 x 11.4 GiB = 45.6   post-boot packs 3</code></pre>
 
 <p>
-  Trace it. A 10 GiB run is placed before boot at weight 1. The heartbeat reports 96 GiB. Nine more
-  10 GiB runs join at weight 0.11 each. The first run now pays 1 / (1 + 9 × 0.11) = half the machine;
-  each identical neighbour pays about 6%. The bill conserves dollars and is still wrong.
+  Physical figures are <code>nvidia-smi</code>'s 23034 MiB and 46068 MiB. The first wave on a fresh
+  rental is placed before boot, so on an on-demand without <code>--usable-vram-gb</code> Etude admits
+  declared VRAM beyond the whole card. The heartbeat then shrinks capacity below what is already
+  reserved; nothing is evicted. The Task's motivation is six runs OOMing a 44.4 GiB L40S and three
+  OOMing a 22.5 GiB L4.
 </p>
+
+<lf-diff path="src/etude/launch/provisioner/providers/runpod/api.py" lines="85-99">
+  <lf-note line="89">RunPod's catalogue size: 24 for an L4, 48 for an L40S. Decimal gigabytes at best.</lf-note>
+  <lf-note line="97">Stored unconverted into a field documented as GiB.</lf-note>
+</lf-diff>
+
+<lf-file path="src/etude/launch/scheduler/resources.py" lines="25-38"></lf-file>
 
 <lf-component name="before-after">
   <slot name="before">
-    <p><strong>Plan as written</strong></p>
-    <ul>
-      <li>Three states: exclusive, share, share-placed-alone.</li>
-      <li>The third stores <code>vram_gb=10</code> with <code>cost_weight=1</code>; neighbours join after boot.</li>
-      <li><code>Work</code> restates the allocation as <code>allocated_vcpus</code>, <code>allocated_ram_gb</code>, <code>allocated_vram_gb</code>, <code>exclusive</code>.</li>
-      <li>An omitted <code>ram_gb</code> is stored as <code>0.0</code>, so the worker would export <code>ETUDE_ALLOCATED_RAM_GB=0.0</code> and the eval pool would size its lanes from zero memory.</li>
-    </ul>
+    <p><strong>Now.</strong> <code>GPU.vram_gb</code> holds whatever the provider advertises.
+    <code>_usable_memory</code> applies the same 5% to an advertised 24 and a measured 22.49.</p>
+    <p>L4: 24 × 0.95 = 22.8 GiB usable before boot, on a 22.49 GiB card.</p>
+    <p>Capacity <em>shrinks</em> at first heartbeat, after the first wave is placed.</p>
   </slot>
   <slot name="after">
-    <p><strong>Plan now</strong></p>
-    <ul>
-      <li>Two states: the whole machine at weight 1, or a share at weight below 1.</li>
-      <li>A request the machine cannot size yet is allocated the whole machine and stored that way. Later placements on the supply co-pack once the heartbeat lands.</li>
-      <li><code>Work.resources: Resources | None</code> is the attempt's stored allocation, verbatim.</li>
-      <li>An unreserved dimension stays <code>None</code> and exports nothing.</li>
-    </ul>
+    <p><strong>Proposed.</strong> Each provider boundary converts its advertised size to a GiB lower
+    bound: RunPod <code>memoryInGb × 10⁹ / 2³⁰</code>, EC2 the same on its nominal figure. Vast already
+    reports measured MiB and stays.</p>
+    <p>L4: 22.35 × 0.95 = 21.23 ≤ 21.37. L40S: 44.70 × 0.95 = 42.47 ≤ 42.74.</p>
+    <p>Capacity only <em>grows</em> at first heartbeat. No new knob, no change in
+    <code>effective_capacity</code>.</p>
   </slot>
 </lf-component>
 
 <p>
-  What it costs: on an on-demand with no <code>--usable-*</code> flags and a provider that reports no
-  size, the first run on each new machine keeps it to itself until it ends. The remedy is the one the
-  plan's own demo uses, <code>--usable-vram-gb 90 --usable-ram-gb 140 --usable-vcpus 24</code>. The
-  alternative, re-resolving open allocations when hardware first arrives, is recorded in
-  <code>questions.md</code> and not taken.
+  The invariant worth pinning in a test: for a card's advertised size and its measured size,
+  pre-boot usable VRAM is at most post-boot usable VRAM. A larger offer-only headroom would also
+  satisfy it, but that is a second number guarding a unit the boundary can state correctly.
 </p>
 
-<p>The fence this replaces is one integer comparison today, which is why the plan is the size it is:</p>
+<h2>Review targets</h2>
 
-<lf-file path="src/etude/server/control.py" lines="1551-1559"></lf-file>
+<p>None existed before this pass. One is recorded in <code>plan.md</code> for the next implement pass:</p>
+
+<ol>
+  <li><strong>Unmet.</strong> An advertised GPU size never yields more pre-boot usable VRAM than the
+  booted card reports. RunPod L4 (<code>memoryInGb: 24</code>, observed 23034 MiB) and L40S
+  (<code>48</code>, 46068 MiB), and the EC2 L4 fixture (<code>24576</code> MiB), each satisfy
+  <code>effective_capacity(None, offer=…).vram_gb ≤ effective_capacity(None, observed=…).vram_gb</code>.
+  Docs state that offer sizes are advertised lower bounds.</li>
+</ol>
+
+<h2>Shared launch trace</h2>
+
+<p>
+  One teammate launches with an issuer key; Etude Server holds provider and bucket credentials and
+  records the run, its attempts, each reservation and weight in Postgres. A second teammate opens
+  <code>/experiments/NAME</code> on another machine and sees committed spend, the weighted hourly
+  ledger and any <code>Waiting ·</code> line. If the worker finishes while the server is down, the
+  journal and courier path is unchanged by this work, and the bill is recomputed from weights stored
+  at placement. Locally, <code>etude train</code> has no scheduler and ignores
+  <code>resources</code>; no separate mode is needed.
+</p>
 
 <h2>Findings</h2>
 
-<lf-component name="decision" id="f1" title="Explicit capacity could claim more than a machine has" recommendation="Fix here">
-  <p>
-    <em>This work, applied to the plan.</em> A pool is "a named set of machines you own", and they need
-    not match. With explicit capacity winning outright, <code>pool add lab --usable-vram-gb 90</code>
-    tells the scheduler a 24 GiB machine in the same pool has 90. The plan now takes
-    <code>min(explicit, observed raw)</code> per dimension: the flag replaces the default headroom and
-    never exceeds the report. This narrows settled decision 2 and is listed as an assumption.
-  </p>
+<lf-component name="decision" id="f1" title="1. Advertised GPU size is stored as measured GiB" recommendation="Fix here">
+  <p><em>This work.</em> Review target above. Two provider lines, two fixture assertions, one docs
+  sentence. Reversible.</p>
 </lf-component>
 
-<lf-component name="decision" id="f2" title="Two packing orders, and a starvation claim that does not hold" recommendation="Fix here">
-  <p>
-    <em>This work, applied to the plan.</em> The plan sorted largest-first on new machines and used
-    queue order with skipping on live ones, saying skipping avoids starving large runs. Skipping is
-    what starves them: on a supply at its machine limit, 2 GiB evals keep filling the gap a 20 GiB run
-    is waiting for. The plan now has one order (first fit in queue order), states the limit in
-    <code>docs/launcher.md</code>, and defers sorting and head-of-queue reservation to a measured need.
-  </p>
+<lf-component name="decision" id="f2" title="2. A share request on an unsized supply becomes a whole machine without saying so" recommendation="File Task">
+  <p><em>Separate outcome, small.</em> On an on-demand whose offer has no size (Colab, and VRAM on
+  Lambda and Lium, whose offers set no <code>vram_gb</code>), <code>Resources(vram_gb=10)</code>
+  resolves to an exclusive allocation. Ten such runs with <code>--max 2</code> rent two machines, one
+  run each, and the other eight wait for a run to end. This is the settled rule and the docs describe
+  it; the quote line and the wait message do not name the cause or <code>--usable-vram-gb</code>.
+  The quote does show the machine count and price before anything is rented.</p>
 </lf-component>
 
-<lf-component name="decision" id="f3" title="GPU memory in two units" recommendation="Fix here">
-  <p>
-    <em>This work, applied to the plan.</em> <code>GPU.vram_gb</code> is now per GPU like
-    <code>MachineGPU.memory_gb</code>; both paths compute the machine total as <code>count × memory</code>.
-    The name <code>vram_gb</code> stays because <code>GPU.min_memory_gb</code> already means host RAM.
-  </p>
-  <lf-file path="src/etude/launch/records.py" lines="234-242"></lf-file>
+<lf-component name="decision" id="f3" title="3. Vast host RAM is decimal GB read as GiB" recommendation="Drop">
+  <p><em>Note.</em> <code>int(cpu_ram / 1000)</code> overstates by about 7%; the 10% RAM headroom
+  covers it and the result stays below the physical host. Fold into finding 1 only if it is free.</p>
 </lf-component>
 
-<lf-component name="decision" id="f4" title="Machine.accelerator duplicates the observed report" recommendation="Fix here">
-  <p>
-    <em>This work, applied to the plan.</em> Once <code>Machine.observed_hardware</code> exists,
-    <code>accelerator</code> is one of its fields projected a second time. The plan makes it a property
-    and deletes the extra SQL projection.
-  </p>
-  <lf-file path="src/etude/server/control.py" lines="110-113"></lf-file>
+<lf-component name="decision" id="f4" title="4. An owned session's kept state is derived in two places" recommendation="File Task">
+  <p><em>Separate outcome.</em> <code>Packet.kept</code> is computed from the first packet's work,
+  and <code>_open_sessions</code> rescans a pool session's attempts every tick to guess whether its
+  worker is still listening (<code>loop.py:1875</code>). One stored fact on the session would replace
+  both and remove a query per idle pool session per tick.</p>
 </lf-component>
 
-<lf-component name="decision" id="f5" title="Jobs without resources drop from N at once to one at once on upgrade" recommendation="Drop">
-  <p>
-    <em>Note, settled.</em> The migration removes <code>slots</code> and an omitted
-    <code>resources</code> means the whole machine, so an on-demand that ran 8 at once runs 1 at once
-    until its jobs declare <code>resources=</code>. That follows decision 3 and the plan already
-    updates <code>release/UNRELEASED.md</code>; the release note should lead with it.
-  </p>
+<lf-component name="decision" id="f5" title="5. A wait reason is recognised by its text" recommendation="File Task">
+  <p><em>Separate outcome, small.</em> <code>_plan</code> appends the capacity wait only when the
+  rental wait's message starts with <code>"at its machine limit"</code> (<code>loop.py:1484</code>).
+  Rewording that message silently drops the explanation the Status tab promises.</p>
 </lf-component>
 
-<lf-component name="decision" id="f6" title="Summed VRAM on multi-GPU machines is only true if jobs spread themselves" recommendation="File Task">
-  <p>
-    <em>Separate outcome, already deferred as v3 (per-GPU device assignment; roughly the size of this
-    Task's worker pass).</em> On 4 × 24 GiB, four 20 GiB runs fit the 96 GiB sum and all default to
-    <code>cuda:0</code>. Fixed slots had the same property. The plan now says this in the docs rather
-    than leaving it to be found by OOM.
-  </p>
+<lf-component name="decision" id="f6" title="6. Exclusive floors are not rechecked after an unsized rental boots" recommendation="Drop">
+  <p><em>Note, speculative.</em> <code>Resources(vram_gb=40, exclusive=True)</code> on an unsized
+  offer is placed before the size is known and nothing checks the floor once hardware reports.</p>
 </lf-component>
 
-<lf-component name="decision" id="f7" title="Capacity already means provider stock in this codebase" recommendation="Drop">
-  <p>
-    <em>Note.</em> <code>capacity_refused</code> and <code>Scheduler._capacity</code> use the word for
-    whether a provider has machines. Kubernetes separates node <em>capacity</em> (raw) from
-    <em>allocatable</em> (after reserve); Slurm and Ray say resources for both. No exported type is
-    named <code>Capacity</code> today, so the record name is free; user text should always say "usable
-    capacity", as the flags do.
-  </p>
-</lf-component>
-
-<h2>Two teammates, one launch</h2>
+<h2>Open question, retired</h2>
 
 <p>
-  A launches with <code>--rent colab-g4</code>; B opens the run from another machine. Etude Server
-  holds the provider credentials and records the run, attempt, allocation and weight in Postgres. The
-  machine's size reaches the server on the heartbeat it already sends, so this change adds no bucket
-  or provider calls and no credential. If the worker finishes while the server is down, nothing here
-  changes: delivery to storage and the journal are as on <code>main</code>, and no placement happens
-  without the server. Locally the path is the same server with a joined machine; direct
-  <code>etude train</code> has no scheduler and ignores <code>resources</code>. No separate mode is
-  needed.
+  The plan review asked whether <code>Resources.exclusive</code> should exist as a field. The Task
+  brief asks for <code>exclusive=True</code> by name, the settled decisions keep it, and the stored
+  whole-machine allocation now depends on it. It no longer blocks; it is a public field once
+  released, and <code>Capacity</code> stays a separate record.
 </p>
-
-<h2>Open question</h2>
-
-<div data-choice="q1" data-label="1. Is exclusive a field, or the absence of a request?">
-  <p>
-    <strong>1.</strong> <code>resources=None</code> already means the whole machine. Dropping
-    <code>Resources.exclusive</code> would make <code>Resources</code> a plain vector that also types
-    the supply's capacity, deleting <code>Capacity</code>. It would also drop exclusive-with-floors
-    (<code>Resources(vram_gb=40, exclusive=True)</code>), so a benchmark could not ask for both a large
-    enough machine and no neighbours. This is public API and fixed once released. The plan keeps the
-    settled field.
-  </p>
-  <button data-value="a">1a. Keep exclusive and Capacity (plan as is)</button>
-  <button data-value="b">1b. Drop exclusive; one Resources type</button>
-</div>

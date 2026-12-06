@@ -167,6 +167,29 @@ Acceptance scenario, covered by focused headless checks across Postgres, the sch
 
 ---
 
+## Review targets
+
+From the built concept review (`.lf/scratch/concept-review.page.html`), decision pass 1.
+
+1. **Advertised GPU size is a lower bound in GiB, so capacity never shrinks at boot.** `GPU.vram_gb` is documented as GiB but RunPod's `memoryInGb` (24 for an L4, 48 for an L40S) and EC2's nominal `totalGpuMemoryInMiB` (24576 for an L4) are advertised sizes. Today `effective_capacity(None, offer=...)` gives 22.8 GiB usable on an L4 that measures 22.49 GiB (23034 MiB) and 45.6 on an L40S that measures 44.99 (46068 MiB), so the pre-boot first wave can reserve more declared VRAM than the card has; the first heartbeat then drops capacity to 21.369 / 42.739 below what is already held.
+   - Convert at each provider boundary, where the unit is known: `providers/runpod/api.py` stores `memoryInGb * 10**9 / 2**30`; `providers/ec2/api.py` applies the same factor to its nominal figure. Vast's `gpu_ram` is measured MiB and stays. No second headroom constant and no change to `effective_capacity`.
+   - Check: for RunPod L4 and L40S and the EC2 L4 fixture, `effective_capacity(None, offer=offer).vram_gb <= effective_capacity(None, observed=booted).vram_gb`, with `booted` built from 23034 and 46068 MiB. Update `tests/launch/test_runpod_api.py`, `tests/launch/test_ec2.py` and any packing fixture that assumed the unconverted size.
+   - `docs/launcher.md` (usable capacity, source 3) and `docs/dev/providers.md` say offer sizes are advertised lower bounds and that capacity can grow at first heartbeat.
+
+## Deferred findings
+
+For `ship-review`; none blocks the outcome.
+
+- **Silent whole-machine on an unsized supply.** A share request on an offer with no size (Colab; VRAM on Lambda and Lium, whose offers set no `vram_gb`) resolves exclusive, so ten shares with `--max 2` rent two machines and eight wait. Settled and documented; the quote line and `PlacementWait` do not name the cause or `--usable-vram-gb`. Small separate outcome.
+- **Vast host RAM** is decimal GB read as GiB (`int(cpu_ram / 1000)`); the 10% RAM headroom covers the 7%. Note.
+- **Owned session kept state is derived twice**: `Packet.kept` from the first packet, and a per-tick attempt scan in `Scheduler._open_sessions` (`loop.py`, "the exclusive owned packet exits on its own"). One stored fact would remove a query per idle pool session per tick. Separate outcome.
+- **Wait reason matched by text**: `_plan` appends the capacity wait only when the rental wait `startswith("at its machine limit")`. Small separate outcome.
+- **Exclusive floors on an unsized rental** are not rechecked when hardware reports. Speculative note.
+- **`Resources` carries two readings**: floors on an exclusive request, a capacity snapshot on a stored whole-machine allocation. Works; note.
+- **CI still owes** the repository-wide `uv run pytest`, `uv run mypy`, ruff and the wheel smoke (deferred by pass 4).
+
+---
+
 ## Docs Written Before Implementation
 
 Edited in place for the implementation passes to match. The `etude.Resources` export and inventory were verified in Pass 1.
@@ -181,5 +204,4 @@ Edited in place for the implementation passes to match. The `etude.Resources` ex
 - `docs/dev/server.md`
 - `release/UNRELEASED.md`
 
-Open public-API question (carried from `.lf/scratch/questions.md`):
-- **Is `Resources.exclusive` a field or the absence of a request?** Keeping `exclusive: bool = False` supports exclusive-with-floors (`Resources(vram_gb=40, exclusive=True)`) alongside a separate `Capacity` record; dropping it would let `Resources` type `Pool.capacity` and `OnDemand.capacity` directly and delete `Capacity`. Docs follow the settled plan (`exclusive` field + `Capacity`).
+Public-API question retired by the built review: `Resources.exclusive` stays a field. The Task brief names `exclusive=True`, the settled decisions keep it, and the stored whole-machine allocation depends on it; `Capacity` stays a separate record.

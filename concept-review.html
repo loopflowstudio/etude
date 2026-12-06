@@ -851,157 +851,217 @@ button.lf-btn-quiet[aria-pressed="true"] {
 <h1>Concept review: resource-vector scheduling (Task 7d3458)</h1>
 
 <p>
-  <strong>Area:</strong> how a machine's room is described, requested, held and billed, for one
-  operator running mixed Manabot work (20 GiB trainers, 10 GiB warm forks, 2 GiB evals) on a
-  Colab G4 on-demand and an owned pool, through one Etude Server.
-  <strong>Stage:</strong> plan review. No code exists on this branch, so the fixes below are already
-  applied to <code>.lf/scratch/plan.md</code>; nothing in <code>src/</code> changed.
+  <strong>Area:</strong> how a machine's room is sized, requested, held and billed, for one operator
+  running mixed Manabot work (20 GiB trainers, 10 GiB warm forks, 2 GiB evals) on rented L4, L40S and
+  G4 machines and an owned pool, through one Etude Server.
+  <strong>Stage:</strong> built review after four implementation passes (<code>9e616cdd</code>,
+  <code>065553c3</code>, <code>b5703a55</code>, <code>fd37d025</code>). <code>plan.md</code> had no
+  <code>## Review targets</code> going in.
 </p>
 
 <p>
-  <strong>Verdict:</strong> the plan's model is right: a job requests a vector, a machine has usable
-  capacity, an attempt holds an allocation, and cost follows dominant share. Five places where the
-  plan spelled one concept twice or left a state that could lie are fixed. One public-API question is
-  left for a person.
+  <strong>Verdict: iterate, one target.</strong> The model holds in code: a job requests a vector, a
+  machine has usable capacity, an attempt holds a frozen allocation and weight, and the Postgres
+  fence recomputes the same arithmetic under a machine lock. One input to that model is wrong. A
+  provider's advertised GPU size is read as measured GiB, so before a rental boots Etude believes an
+  L4 or L40S has more usable VRAM than the card physically has. Those are the two cards the Task
+  names as having OOM'd.
 </p>
 
-<h2>Domain concepts against the planned code</h2>
+<h2>What the passes set out to do, and what changed</h2>
 
 <table>
-  <thead>
-    <tr><th>Domain concept</th><th>Planned code</th><th>Aligned?</th></tr>
-  </thead>
+  <thead><tr><th>Pass</th><th>Set out to</th><th>Found in the code</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td>Author request, arithmetic, weighted costs</td>
+      <td>Present. <code>Resources</code> in <code>spec.py</code>, one arithmetic module, weights through <code>occupied_intervals</code>, <code>group_shares</code>, <code>shared_limits</code> and the hourly ledger.</td></tr>
+    <tr><td>2</td><td>Live packing, fence, migration, CLI cutover</td>
+      <td>Present. <code>slots</code> is gone from records, CLI, packet and worker. The fence re-resolves each request against fresh capacity and refuses a stale share.</td></tr>
+    <tr><td>3</td><td>Thread hints, allocation variables, eval lanes</td>
+      <td>Present. Hints go in before the job's environment, <code>ETUDE_ALLOCATED_*</code> after.</td></tr>
+    <tr><td>4</td><td>Status wait line, observed rental hardware</td>
+      <td>Present.</td></tr>
+  </tbody>
+</table>
+
+<p>
+  Checked here: <code>tests/launch/test_resources.py</code> and <code>tests/launch/test_packing.py</code>
+  pass on <code>fd37d025</code>. The repository-wide suite, mypy, ruff and the wheel smoke were left to
+  CI by pass 4 and are still deferred.
+</p>
+
+<h2>Domain concepts against the code</h2>
+
+<table>
+  <thead><tr><th>Domain concept</th><th>Code</th><th>Aligned?</th></tr></thead>
   <tbody>
     <tr>
       <td>What a run needs</td>
-      <td><code>Job.resources: Resources | None</code>, excluded from <code>job_id</code></td>
-      <td>Yes. Resizing a run does not change its science.</td>
+      <td><code>Job.resources: Resources | None</code>, outside <code>job_id</code>, inside the eval group key</td>
+      <td>Yes.</td>
     </tr>
     <tr>
-      <td>What a run holds on a machine</td>
-      <td><code>RunAttempt.resources</code> plus <code>cost_weight</code>, and four flat fields on <code>Work</code></td>
-      <td>Was split three ways. Fixed: <code>Work.resources</code> carries the stored allocation.</td>
+      <td>What a run holds</td>
+      <td><code>RunAttempt.resources</code> + <code>cost_weight</code>, carried verbatim on <code>Work.resources</code></td>
+      <td>Yes. One record from placement to the worker's environment.</td>
     </tr>
     <tr>
-      <td>How much of a machine can be given out</td>
-      <td><code>Capacity</code> on <code>Pool</code> / <code>OnDemand</code>, falling back to observed and offered hardware</td>
-      <td>Partly. Capacity is a fact about a machine, stored on its supply. Fixed by bounding it with what the machine reports.</td>
+      <td>How much room a machine has</td>
+      <td><code>effective_capacity(explicit, observed=, offer=)</code>, called by quote, planner and fence</td>
+      <td>One owner, yes. <strong>Its offer input is not the quantity it is treated as</strong> (below).</td>
     </tr>
     <tr>
-      <td>What a machine is</td>
-      <td><code>Machine.hardware</code> (asked of the provider), new <code>Machine.observed_hardware</code>, existing <code>Machine.accelerator</code></td>
-      <td><code>accelerator</code> is a second copy of one field of the report. Fixed: it reads <code>observed_hardware</code>.</td>
+      <td>What a provider says a GPU is</td>
+      <td><code>GPU.vram_gb</code>, "per GPU, in GiB", filled from RunPod <code>memoryInGb</code> and EC2 <code>totalGpuMemoryInMiB</code></td>
+      <td><strong>No.</strong> Those are advertised sizes. Observed <code>MachineGPU.memory_gb</code> is <code>nvidia-smi</code> MiB / 1024.</td>
     </tr>
     <tr>
-      <td>A GPU's memory</td>
-      <td>Planned <code>GPU.vram_gb</code> as machine total; existing <code>MachineGPU.memory_gb</code> per GPU</td>
-      <td>Two units for one quantity. Fixed: per GPU on both.</td>
+      <td>Whole machine</td>
+      <td><code>resources=None</code> on a job; <code>Resources(exclusive=True, …capacity snapshot)</code> on an attempt; <code>None</code> on a historical attempt</td>
+      <td>Works. <code>Resources</code> means floors on a request and a snapshot on an allocation. Deferred note.</td>
     </tr>
     <tr>
-      <td>Who pays for a shared machine</td>
-      <td><code>cost_weight</code> snapshot on the attempt, summed per interval</td>
-      <td>Yes, once every stored weight is true (see the biggest mismatch).</td>
+      <td>Is an owned session kept open</td>
+      <td>Derived twice from its attempts: <code>Packet.kept</code> at start, and a per-tick attempt scan in <code>_open_sessions</code></td>
+      <td>Consistent today, one fact in two places. Deferred.</td>
     </tr>
     <tr>
-      <td>Which run goes next</td>
-      <td>Largest-first on new machines, queue order with skipping on live ones</td>
-      <td>Two policies for one decision. Fixed: first fit in queue order everywhere.</td>
+      <td>Share of the bill</td>
+      <td><code>cost_weight</code> frozen at placement, normalised over the runs holding places</td>
+      <td>Yes. Spend is conserved when capacity is re-sized mid-rental.</td>
     </tr>
   </tbody>
 </table>
 
-<h2>Biggest mismatch: an allocation had three states and three spellings</h2>
+<h2>Biggest mismatch: an offer is a claim, and the code treats it as a measurement</h2>
 
 <p>
-  The plan resolved a request into one of three things: the whole machine, a share, or a share that is
-  treated as alone because the machine's size is not known yet (<code>unknown_requested</code>). The
-  third state stored a share's vector with a whole machine's weight. Colab offers carry only a name, so
-  this is the normal first run on an unconfigured Colab on-demand:
+  Capacity precedence is explicit, then observed, then offer, with 5% VRAM headroom on the last two.
+  That assumes the offer and the observation measure the same thing. Run through the real function:
 </p>
 
-<div class="lf-codeblock" data-path="src/etude/launch/provisioner/providers/colab/api.py"><div class="lf-codeblock-header"><span class="lf-codeblock-path">src/etude/launch/provisioner/providers/colab/api.py:58-64</span></div><div class="lf-codeblock-scroll"><table class="lf-code-table"><tbody>
-<tr class="lf-code-row" data-line="58"><td class="lf-ln lf-ln-single">58</td><td></td></tr>
-<tr class="lf-code-row" data-line="59"><td class="lf-ln lf-ln-single">59</td><td>    @property</td></tr>
-<tr class="lf-code-row" data-line="60"><td class="lf-ln lf-ln-single">60</td><td>    def hardware(self) -&gt; Hardware:</td></tr>
-<tr class="lf-code-row" data-line="61"><td class="lf-ln lf-ln-single">61</td><td>        if self.accelerator == &quot;NONE&quot;:</td></tr>
-<tr class="lf-code-row" data-line="62"><td class="lf-ln lf-ln-single">62</td><td>            return CPU(flavor=&quot;colab-high-ram&quot; if self.high_mem else &quot;colab-standard&quot;)</td></tr>
-<tr class="lf-code-row" data-line="63"><td class="lf-ln lf-ln-single">63</td><td>        return GPU(id=self.accelerator, flavor=&quot;High-RAM&quot; if self.high_mem else None)</td></tr>
-<tr class="lf-code-row" data-line="64"><td class="lf-ln lf-ln-single">64</td><td></td></tr>
+<pre><code data-no-check>card   physical GiB   pre-boot usable (offer)   post-boot usable (observed)
+L4        22.49              22.8                      21.369
+L40S      44.99              45.6                      42.739
+
+L4   pre-boot packs 2 x 11.4 GiB = 22.8   post-boot packs 1
+L40S pre-boot packs 4 x 11.4 GiB = 45.6   post-boot packs 3</code></pre>
+
+<p>
+  Physical figures are <code>nvidia-smi</code>'s 23034 MiB and 46068 MiB. The first wave on a fresh
+  rental is placed before boot, so on an on-demand without <code>--usable-vram-gb</code> Etude admits
+  declared VRAM beyond the whole card. The heartbeat then shrinks capacity below what is already
+  reserved; nothing is evicted. The Task's motivation is six runs OOMing a 44.4 GiB L40S and three
+  OOMing a 22.5 GiB L4.
+</p>
+
+<div class="lf-codeblock" data-path="src/etude/launch/provisioner/providers/runpod/api.py"><div class="lf-codeblock-header"><span class="lf-codeblock-path">src/etude/launch/provisioner/providers/runpod/api.py:85-99</span><button type="button" class="lf-btn-quiet" data-notes-toggle>Hide line notes</button></div><div class="lf-codeblock-scroll"><table class="lf-code-table"><tbody>
+<tr class="lf-hunk"><td colspan="4">@@ -85,7 +85,17 @@ class RunPodAPI(PodHTTP):</td></tr>
+<tr class="lf-ctx lf-code-row" data-old-line="85" data-line="85"><td class="lf-ln lf-ln-old">85</td><td class="lf-ln lf-ln-new">85</td><td class="lf-sign"> </td><td>            raise ProviderUnavailable(f&quot;no price for {gpu}&quot;) from None</td></tr>
+<tr class="lf-ctx lf-code-row" data-old-line="86" data-line="86"><td class="lf-ln lf-ln-old">86</td><td class="lf-ln lf-ln-new">86</td><td class="lf-sign"> </td><td>        if price &lt;= 0:</td></tr>
+<tr class="lf-ctx lf-code-row" data-old-line="87" data-line="87"><td class="lf-ln lf-ln-old">87</td><td class="lf-ln lf-ln-new">87</td><td class="lf-sign"> </td><td>            raise ProviderUnavailable(f&quot;no price for {gpu}&quot;)</td></tr>
+<tr class="lf-del lf-code-row" data-old-line="88"><td class="lf-ln lf-ln-old">88</td><td class="lf-ln lf-ln-new"></td><td class="lf-sign">-</td><td>        hardware = GPU(id=gpu, count=gpu_count, min_vcpus=vcpus, min_memory_gb=memory_gb)</td></tr>
+<tr class="lf-add lf-code-row" data-line="88"><td class="lf-ln lf-ln-old"></td><td class="lf-ln lf-ln-new">88</td><td class="lf-sign">+</td><td>        try:</td></tr>
+<tr class="lf-add lf-code-row" data-line="89"><td class="lf-ln lf-ln-old"></td><td class="lf-ln lf-ln-new">89</td><td class="lf-sign">+</td><td>            vram = float(row.get(&quot;memoryInGb&quot;) or 0)</td></tr>
+<tr class="lf-line-note" data-notes><td colspan="4">RunPod's catalogue size: 24 for an L4, 48 for an L40S. Decimal gigabytes at best.</td></tr>
+<tr class="lf-add lf-code-row" data-line="90"><td class="lf-ln lf-ln-old"></td><td class="lf-ln lf-ln-new">90</td><td class="lf-sign">+</td><td>        except (TypeError, ValueError):</td></tr>
+<tr class="lf-add lf-code-row" data-line="91"><td class="lf-ln lf-ln-old"></td><td class="lf-ln lf-ln-new">91</td><td class="lf-sign">+</td><td>            vram = 0</td></tr>
+<tr class="lf-add lf-code-row" data-line="92"><td class="lf-ln lf-ln-old"></td><td class="lf-ln lf-ln-new">92</td><td class="lf-sign">+</td><td>        hardware = GPU(</td></tr>
+<tr class="lf-add lf-code-row" data-line="93"><td class="lf-ln lf-ln-old"></td><td class="lf-ln lf-ln-new">93</td><td class="lf-sign">+</td><td>            id=gpu,</td></tr>
+<tr class="lf-add lf-code-row" data-line="94"><td class="lf-ln lf-ln-old"></td><td class="lf-ln lf-ln-new">94</td><td class="lf-sign">+</td><td>            count=gpu_count,</td></tr>
+<tr class="lf-add lf-code-row" data-line="95"><td class="lf-ln lf-ln-old"></td><td class="lf-ln lf-ln-new">95</td><td class="lf-sign">+</td><td>            min_vcpus=vcpus,</td></tr>
+<tr class="lf-add lf-code-row" data-line="96"><td class="lf-ln lf-ln-old"></td><td class="lf-ln lf-ln-new">96</td><td class="lf-sign">+</td><td>            min_memory_gb=memory_gb,</td></tr>
+<tr class="lf-add lf-code-row" data-line="97"><td class="lf-ln lf-ln-old"></td><td class="lf-ln lf-ln-new">97</td><td class="lf-sign">+</td><td>            vram_gb=vram if 0 &lt; vram &lt; float(&quot;inf&quot;) else None,</td></tr>
+<tr class="lf-line-note" data-notes><td colspan="4">Stored unconverted into a field documented as GiB.</td></tr>
+<tr class="lf-add lf-code-row" data-line="98"><td class="lf-ln lf-ln-old"></td><td class="lf-ln lf-ln-new">98</td><td class="lf-sign">+</td><td>        )</td></tr>
+<tr class="lf-ctx lf-code-row" data-old-line="89" data-line="99"><td class="lf-ln lf-ln-old">89</td><td class="lf-ln lf-ln-new">99</td><td class="lf-sign"> </td><td>        return Offer(hardware=hardware, usd_per_hour=price * gpu_count, available=available)</td></tr>
+<tr class="lf-ctx lf-code-row" data-old-line="90" data-line="100"><td class="lf-ln lf-ln-old">90</td><td class="lf-ln lf-ln-new">100</td><td class="lf-sign"> </td><td></td></tr>
+<tr class="lf-ctx lf-code-row" data-old-line="91" data-line="101"><td class="lf-ln lf-ln-old">91</td><td class="lf-ln lf-ln-new">101</td><td class="lf-sign"> </td><td>    def _cpu_quote(self, vcpus: int, memory_gb: int, data_center: str | None) -&gt; Offer:</td></tr>
 </tbody></table></div></div>
 
-<p>
-  Trace it. A 10 GiB run is placed before boot at weight 1. The heartbeat reports 96 GiB. Nine more
-  10 GiB runs join at weight 0.11 each. The first run now pays 1 / (1 + 9 × 0.11) = half the machine;
-  each identical neighbour pays about 6%. The bill conserves dollars and is still wrong.
-</p>
+<div class="lf-codeblock" data-path="src/etude/launch/scheduler/resources.py"><div class="lf-codeblock-header"><span class="lf-codeblock-path">src/etude/launch/scheduler/resources.py:25-38</span></div><div class="lf-codeblock-scroll"><table class="lf-code-table"><tbody>
+<tr class="lf-code-row" data-line="25"><td class="lf-ln lf-ln-single">25</td><td>def _usable_memory(</td></tr>
+<tr class="lf-code-row" data-line="26"><td class="lf-ln lf-ln-single">26</td><td>    explicit: float | None,</td></tr>
+<tr class="lf-code-row" data-line="27"><td class="lf-ln lf-ln-single">27</td><td>    observed: float | None,</td></tr>
+<tr class="lf-code-row" data-line="28"><td class="lf-ln lf-ln-single">28</td><td>    offered: float | None,</td></tr>
+<tr class="lf-code-row" data-line="29"><td class="lf-ln lf-ln-single">29</td><td>    headroom: float,</td></tr>
+<tr class="lf-code-row" data-line="30"><td class="lf-ln lf-ln-single">30</td><td>) -&gt; float | None:</td></tr>
+<tr class="lf-code-row" data-line="31"><td class="lf-ln lf-ln-single">31</td><td>    if explicit is not None:</td></tr>
+<tr class="lf-code-row" data-line="32"><td class="lf-ln lf-ln-single">32</td><td>        return min(explicit, observed) if observed is not None else explicit</td></tr>
+<tr class="lf-code-row" data-line="33"><td class="lf-ln lf-ln-single">33</td><td>    raw = observed if observed is not None else offered</td></tr>
+<tr class="lf-code-row" data-line="34"><td class="lf-ln lf-ln-single">34</td><td>    if raw is None:</td></tr>
+<tr class="lf-code-row" data-line="35"><td class="lf-ln lf-ln-single">35</td><td>        return None</td></tr>
+<tr class="lf-code-row" data-line="36"><td class="lf-ln lf-ln-single">36</td><td>    usable = raw * (1 - headroom)</td></tr>
+<tr class="lf-code-row" data-line="37"><td class="lf-ln lf-ln-single">37</td><td>    return round(usable, 3) or usable</td></tr>
+<tr class="lf-code-row" data-line="38"><td class="lf-ln lf-ln-single">38</td><td></td></tr>
+</tbody></table></div></div>
 
 <div class="lf-before-after">
   <div class="lf-before-after-pane">
     <div class="lf-before-after-label">Before</div>
     
-    <p><strong>Plan as written</strong></p>
-    <ul>
-      <li>Three states: exclusive, share, share-placed-alone.</li>
-      <li>The third stores <code>vram_gb=10</code> with <code>cost_weight=1</code>; neighbours join after boot.</li>
-      <li><code>Work</code> restates the allocation as <code>allocated_vcpus</code>, <code>allocated_ram_gb</code>, <code>allocated_vram_gb</code>, <code>exclusive</code>.</li>
-      <li>An omitted <code>ram_gb</code> is stored as <code>0.0</code>, so the worker would export <code>ETUDE_ALLOCATED_RAM_GB=0.0</code> and the eval pool would size its lanes from zero memory.</li>
-    </ul>
+    <p><strong>Now.</strong> <code>GPU.vram_gb</code> holds whatever the provider advertises.
+    <code>_usable_memory</code> applies the same 5% to an advertised 24 and a measured 22.49.</p>
+    <p>L4: 24 × 0.95 = 22.8 GiB usable before boot, on a 22.49 GiB card.</p>
+    <p>Capacity <em>shrinks</em> at first heartbeat, after the first wave is placed.</p>
   
   </div>
   <div class="lf-before-after-pane">
     <div class="lf-before-after-label">After</div>
     
-    <p><strong>Plan now</strong></p>
-    <ul>
-      <li>Two states: the whole machine at weight 1, or a share at weight below 1.</li>
-      <li>A request the machine cannot size yet is allocated the whole machine and stored that way. Later placements on the supply co-pack once the heartbeat lands.</li>
-      <li><code>Work.resources: Resources | None</code> is the attempt's stored allocation, verbatim.</li>
-      <li>An unreserved dimension stays <code>None</code> and exports nothing.</li>
-    </ul>
+    <p><strong>Proposed.</strong> Each provider boundary converts its advertised size to a GiB lower
+    bound: RunPod <code>memoryInGb × 10⁹ / 2³⁰</code>, EC2 the same on its nominal figure. Vast already
+    reports measured MiB and stays.</p>
+    <p>L4: 22.35 × 0.95 = 21.23 ≤ 21.37. L40S: 44.70 × 0.95 = 42.47 ≤ 42.74.</p>
+    <p>Capacity only <em>grows</em> at first heartbeat. No new knob, no change in
+    <code>effective_capacity</code>.</p>
   
   </div>
 </div>
 
 
 <p>
-  What it costs: on an on-demand with no <code>--usable-*</code> flags and a provider that reports no
-  size, the first run on each new machine keeps it to itself until it ends. The remedy is the one the
-  plan's own demo uses, <code>--usable-vram-gb 90 --usable-ram-gb 140 --usable-vcpus 24</code>. The
-  alternative, re-resolving open allocations when hardware first arrives, is recorded in
-  <code>questions.md</code> and not taken.
+  The invariant worth pinning in a test: for a card's advertised size and its measured size,
+  pre-boot usable VRAM is at most post-boot usable VRAM. A larger offer-only headroom would also
+  satisfy it, but that is a second number guarding a unit the boundary can state correctly.
 </p>
 
-<p>The fence this replaces is one integer comparison today, which is why the plan is the size it is:</p>
+<h2>Review targets</h2>
 
-<div class="lf-codeblock" data-path="src/etude/server/control.py"><div class="lf-codeblock-header"><span class="lf-codeblock-path">src/etude/server/control.py:1551-1559</span></div><div class="lf-codeblock-scroll"><table class="lf-code-table"><tbody>
-<tr class="lf-code-row" data-line="1551"><td class="lf-ln lf-ln-single">1551</td><td>        for attempt in attempts:</td></tr>
-<tr class="lf-code-row" data-line="1552"><td class="lf-ln lf-ln-single">1552</td><td>            slots = self._db.execute(</td></tr>
-<tr class="lf-code-row" data-line="1553"><td class="lf-ln lf-ln-single">1553</td><td>                &quot;&quot;&quot;SELECT coalesce(p.slots, (o.body -&gt;&gt; &#39;slots&#39;)::integer)</td></tr>
-<tr class="lf-code-row" data-line="1554"><td class="lf-ln lf-ln-single">1554</td><td>                   FROM machines m LEFT JOIN pools p ON p.name=m.pool</td></tr>
-<tr class="lf-code-row" data-line="1555"><td class="lf-ln lf-ln-single">1555</td><td>                   LEFT JOIN ondemands o ON o.name=m.ondemand WHERE m.name=%s&quot;&quot;&quot;,</td></tr>
-<tr class="lf-code-row" data-line="1556"><td class="lf-ln lf-ln-single">1556</td><td>                (attempt.machine,),</td></tr>
-<tr class="lf-code-row" data-line="1557"><td class="lf-ln lf-ln-single">1557</td><td>            ).fetchone()</td></tr>
-<tr class="lf-code-row" data-line="1558"><td class="lf-ln lf-ln-single">1558</td><td>            if slots is None or slots[0] is None or self.open_attempts(attempt.machine) &gt;= slots[0]:</td></tr>
-<tr class="lf-code-row" data-line="1559"><td class="lf-ln lf-ln-single">1559</td><td>                raise Stale(f&quot;machine {attempt.machine!r} has no free slot&quot;)</td></tr>
-</tbody></table></div></div>
+<p>None existed before this pass. One is recorded in <code>plan.md</code> for the next implement pass:</p>
+
+<ol>
+  <li><strong>Unmet.</strong> An advertised GPU size never yields more pre-boot usable VRAM than the
+  booted card reports. RunPod L4 (<code>memoryInGb: 24</code>, observed 23034 MiB) and L40S
+  (<code>48</code>, 46068 MiB), and the EC2 L4 fixture (<code>24576</code> MiB), each satisfy
+  <code>effective_capacity(None, offer=…).vram_gb ≤ effective_capacity(None, observed=…).vram_gb</code>.
+  Docs state that offer sizes are advertised lower bounds.</li>
+</ol>
+
+<h2>Shared launch trace</h2>
+
+<p>
+  One teammate launches with an issuer key; Etude Server holds provider and bucket credentials and
+  records the run, its attempts, each reservation and weight in Postgres. A second teammate opens
+  <code>/experiments/NAME</code> on another machine and sees committed spend, the weighted hourly
+  ledger and any <code>Waiting ·</code> line. If the worker finishes while the server is down, the
+  journal and courier path is unchanged by this work, and the bill is recomputed from weights stored
+  at placement. Locally, <code>etude train</code> has no scheduler and ignores
+  <code>resources</code>; no separate mode is needed.
+</p>
 
 <h2>Findings</h2>
 
 <div class="lf-decision" data-decision-id="f1">
   <div class="lf-decision-head">
-    <span class="lf-decision-title">Explicit capacity could claim more than a machine has</span>
+    <span class="lf-decision-title">1. Advertised GPU size is stored as measured GiB</span>
     <span class="lf-decision-rec">Recommended: Fix here</span>
   </div>
   <div class="lf-decision-body">
-  <p>
-    <em>This work, applied to the plan.</em> A pool is "a named set of machines you own", and they need
-    not match. With explicit capacity winning outright, <code>pool add lab --usable-vram-gb 90</code>
-    tells the scheduler a 24 GiB machine in the same pool has 90. The plan now takes
-    <code>min(explicit, observed raw)</code> per dimension: the flag replaces the default headroom and
-    never exceeds the report. This narrows settled decision 2 and is listed as an assumption.
-  </p>
+  <p><em>This work.</em> Review target above. Two provider lines, two fixture assertions, one docs
+  sentence. Reversible.</p>
 </div>
-  <div data-choice="f1" data-label="Explicit capacity could claim more than a machine has">
+  <div data-choice="f1" data-label="1. Advertised GPU size is stored as measured GiB">
     <button type="button" data-value="Fix here">Fix here</button>
     <button type="button" data-value="File Task">File Task</button>
     <button type="button" data-value="Drop">Drop</button>
@@ -1011,19 +1071,18 @@ button.lf-btn-quiet[aria-pressed="true"] {
 
 <div class="lf-decision" data-decision-id="f2">
   <div class="lf-decision-head">
-    <span class="lf-decision-title">Two packing orders, and a starvation claim that does not hold</span>
-    <span class="lf-decision-rec">Recommended: Fix here</span>
+    <span class="lf-decision-title">2. A share request on an unsized supply becomes a whole machine without saying so</span>
+    <span class="lf-decision-rec">Recommended: File Task</span>
   </div>
   <div class="lf-decision-body">
-  <p>
-    <em>This work, applied to the plan.</em> The plan sorted largest-first on new machines and used
-    queue order with skipping on live ones, saying skipping avoids starving large runs. Skipping is
-    what starves them: on a supply at its machine limit, 2 GiB evals keep filling the gap a 20 GiB run
-    is waiting for. The plan now has one order (first fit in queue order), states the limit in
-    <code>docs/launcher.md</code>, and defers sorting and head-of-queue reservation to a measured need.
-  </p>
+  <p><em>Separate outcome, small.</em> On an on-demand whose offer has no size (Colab, and VRAM on
+  Lambda and Lium, whose offers set no <code>vram_gb</code>), <code>Resources(vram_gb=10)</code>
+  resolves to an exclusive allocation. Ten such runs with <code>--max 2</code> rent two machines, one
+  run each, and the other eight wait for a run to end. This is the settled rule and the docs describe
+  it; the quote line and the wait message do not name the cause or <code>--usable-vram-gb</code>.
+  The quote does show the machine count and price before anything is rented.</p>
 </div>
-  <div data-choice="f2" data-label="Two packing orders, and a starvation claim that does not hold">
+  <div data-choice="f2" data-label="2. A share request on an unsized supply becomes a whole machine without saying so">
     <button type="button" data-value="Fix here">Fix here</button>
     <button type="button" data-value="File Task">File Task</button>
     <button type="button" data-value="Drop">Drop</button>
@@ -1033,28 +1092,14 @@ button.lf-btn-quiet[aria-pressed="true"] {
 
 <div class="lf-decision" data-decision-id="f3">
   <div class="lf-decision-head">
-    <span class="lf-decision-title">GPU memory in two units</span>
-    <span class="lf-decision-rec">Recommended: Fix here</span>
+    <span class="lf-decision-title">3. Vast host RAM is decimal GB read as GiB</span>
+    <span class="lf-decision-rec">Recommended: Drop</span>
   </div>
   <div class="lf-decision-body">
-  <p>
-    <em>This work, applied to the plan.</em> <code>GPU.vram_gb</code> is now per GPU like
-    <code>MachineGPU.memory_gb</code>; both paths compute the machine total as <code>count × memory</code>.
-    The name <code>vram_gb</code> stays because <code>GPU.min_memory_gb</code> already means host RAM.
-  </p>
-  <div class="lf-codeblock" data-path="src/etude/launch/records.py"><div class="lf-codeblock-header"><span class="lf-codeblock-path">src/etude/launch/records.py:234-242</span></div><div class="lf-codeblock-scroll"><table class="lf-code-table"><tbody>
-<tr class="lf-code-row" data-line="234"><td class="lf-ln lf-ln-single">234</td><td>class GPU(Record):</td></tr>
-<tr class="lf-code-row" data-line="235"><td class="lf-ln lf-ln-single">235</td><td>    &quot;&quot;&quot;An allocation of GPUs, with CPU/memory floors and disk when the provider quotes them.&quot;&quot;&quot;</td></tr>
-<tr class="lf-code-row" data-line="236"><td class="lf-ln lf-ln-single">236</td><td></td></tr>
-<tr class="lf-code-row" data-line="237"><td class="lf-ln lf-ln-single">237</td><td>    flavor: str | None = None</td></tr>
-<tr class="lf-code-row" data-line="238"><td class="lf-ln lf-ln-single">238</td><td>    id: str  # the provider&#39;s GPU type id, such as &quot;NVIDIA L4&quot;</td></tr>
-<tr class="lf-code-row" data-line="239"><td class="lf-ln lf-ln-single">239</td><td>    count: int = Field(default=1, ge=1)</td></tr>
-<tr class="lf-code-row" data-line="240"><td class="lf-ln lf-ln-single">240</td><td>    min_vcpus: int | None = None</td></tr>
-<tr class="lf-code-row" data-line="241"><td class="lf-ln lf-ln-single">241</td><td>    min_memory_gb: int | None = None</td></tr>
-<tr class="lf-code-row" data-line="242"><td class="lf-ln lf-ln-single">242</td><td>    disk_gb: int | None = None</td></tr>
-</tbody></table></div></div>
+  <p><em>Note.</em> <code>int(cpu_ram / 1000)</code> overstates by about 7%; the 10% RAM headroom
+  covers it and the result stays below the physical host. Fold into finding 1 only if it is free.</p>
 </div>
-  <div data-choice="f3" data-label="GPU memory in two units">
+  <div data-choice="f3" data-label="3. Vast host RAM is decimal GB read as GiB">
     <button type="button" data-value="Fix here">Fix here</button>
     <button type="button" data-value="File Task">File Task</button>
     <button type="button" data-value="Drop">Drop</button>
@@ -1064,23 +1109,16 @@ button.lf-btn-quiet[aria-pressed="true"] {
 
 <div class="lf-decision" data-decision-id="f4">
   <div class="lf-decision-head">
-    <span class="lf-decision-title">Machine.accelerator duplicates the observed report</span>
-    <span class="lf-decision-rec">Recommended: Fix here</span>
+    <span class="lf-decision-title">4. An owned session&#39;s kept state is derived in two places</span>
+    <span class="lf-decision-rec">Recommended: File Task</span>
   </div>
   <div class="lf-decision-body">
-  <p>
-    <em>This work, applied to the plan.</em> Once <code>Machine.observed_hardware</code> exists,
-    <code>accelerator</code> is one of its fields projected a second time. The plan makes it a property
-    and deletes the extra SQL projection.
-  </p>
-  <div class="lf-codeblock" data-path="src/etude/server/control.py"><div class="lf-codeblock-header"><span class="lf-codeblock-path">src/etude/server/control.py:110-113</span></div><div class="lf-codeblock-scroll"><table class="lf-code-table"><tbody>
-<tr class="lf-code-row" data-line="110"><td class="lf-ln lf-ln-single">110</td><td>    w.provider_id,</td></tr>
-<tr class="lf-code-row" data-line="111"><td class="lf-ln lf-ln-single">111</td><td>    w.started_at, w.hardware, w.refused_at, w.ended_at AS deleted_at, m.off,</td></tr>
-<tr class="lf-code-row" data-line="112"><td class="lf-ln lf-ln-single">112</td><td>    m.hardware -&gt;&gt; &#39;accelerator&#39; AS accelerator,</td></tr>
-<tr class="lf-code-row" data-line="113"><td class="lf-ln lf-ln-single">113</td><td>    (m.kind &lt;&gt; &#39;joined&#39; OR (m.ended_at IS NULL</td></tr>
-</tbody></table></div></div>
+  <p><em>Separate outcome.</em> <code>Packet.kept</code> is computed from the first packet's work,
+  and <code>_open_sessions</code> rescans a pool session's attempts every tick to guess whether its
+  worker is still listening (<code>loop.py:1875</code>). One stored fact on the session would replace
+  both and remove a query per idle pool session per tick.</p>
 </div>
-  <div data-choice="f4" data-label="Machine.accelerator duplicates the observed report">
+  <div data-choice="f4" data-label="4. An owned session&#39;s kept state is derived in two places">
     <button type="button" data-value="Fix here">Fix here</button>
     <button type="button" data-value="File Task">File Task</button>
     <button type="button" data-value="Drop">Drop</button>
@@ -1090,18 +1128,15 @@ button.lf-btn-quiet[aria-pressed="true"] {
 
 <div class="lf-decision" data-decision-id="f5">
   <div class="lf-decision-head">
-    <span class="lf-decision-title">Jobs without resources drop from N at once to one at once on upgrade</span>
-    <span class="lf-decision-rec">Recommended: Drop</span>
+    <span class="lf-decision-title">5. A wait reason is recognised by its text</span>
+    <span class="lf-decision-rec">Recommended: File Task</span>
   </div>
   <div class="lf-decision-body">
-  <p>
-    <em>Note, settled.</em> The migration removes <code>slots</code> and an omitted
-    <code>resources</code> means the whole machine, so an on-demand that ran 8 at once runs 1 at once
-    until its jobs declare <code>resources=</code>. That follows decision 3 and the plan already
-    updates <code>release/UNRELEASED.md</code>; the release note should lead with it.
-  </p>
+  <p><em>Separate outcome, small.</em> <code>_plan</code> appends the capacity wait only when the
+  rental wait's message starts with <code>"at its machine limit"</code> (<code>loop.py:1484</code>).
+  Rewording that message silently drops the explanation the Status tab promises.</p>
 </div>
-  <div data-choice="f5" data-label="Jobs without resources drop from N at once to one at once on upgrade">
+  <div data-choice="f5" data-label="5. A wait reason is recognised by its text">
     <button type="button" data-value="Fix here">Fix here</button>
     <button type="button" data-value="File Task">File Task</button>
     <button type="button" data-value="Drop">Drop</button>
@@ -1111,40 +1146,14 @@ button.lf-btn-quiet[aria-pressed="true"] {
 
 <div class="lf-decision" data-decision-id="f6">
   <div class="lf-decision-head">
-    <span class="lf-decision-title">Summed VRAM on multi-GPU machines is only true if jobs spread themselves</span>
-    <span class="lf-decision-rec">Recommended: File Task</span>
-  </div>
-  <div class="lf-decision-body">
-  <p>
-    <em>Separate outcome, already deferred as v3 (per-GPU device assignment; roughly the size of this
-    Task's worker pass).</em> On 4 × 24 GiB, four 20 GiB runs fit the 96 GiB sum and all default to
-    <code>cuda:0</code>. Fixed slots had the same property. The plan now says this in the docs rather
-    than leaving it to be found by OOM.
-  </p>
-</div>
-  <div data-choice="f6" data-label="Summed VRAM on multi-GPU machines is only true if jobs spread themselves">
-    <button type="button" data-value="Fix here">Fix here</button>
-    <button type="button" data-value="File Task">File Task</button>
-    <button type="button" data-value="Drop">Drop</button>
-  </div>
-</div>
-
-
-<div class="lf-decision" data-decision-id="f7">
-  <div class="lf-decision-head">
-    <span class="lf-decision-title">Capacity already means provider stock in this codebase</span>
+    <span class="lf-decision-title">6. Exclusive floors are not rechecked after an unsized rental boots</span>
     <span class="lf-decision-rec">Recommended: Drop</span>
   </div>
   <div class="lf-decision-body">
-  <p>
-    <em>Note.</em> <code>capacity_refused</code> and <code>Scheduler._capacity</code> use the word for
-    whether a provider has machines. Kubernetes separates node <em>capacity</em> (raw) from
-    <em>allocatable</em> (after reserve); Slurm and Ray say resources for both. No exported type is
-    named <code>Capacity</code> today, so the record name is free; user text should always say "usable
-    capacity", as the flags do.
-  </p>
+  <p><em>Note, speculative.</em> <code>Resources(vram_gb=40, exclusive=True)</code> on an unsized
+  offer is placed before the size is known and nothing checks the floor once hardware reports.</p>
 </div>
-  <div data-choice="f7" data-label="Capacity already means provider stock in this codebase">
+  <div data-choice="f6" data-label="6. Exclusive floors are not rechecked after an unsized rental boots">
     <button type="button" data-value="Fix here">Fix here</button>
     <button type="button" data-value="File Task">File Task</button>
     <button type="button" data-value="Drop">Drop</button>
@@ -1152,35 +1161,16 @@ button.lf-btn-quiet[aria-pressed="true"] {
 </div>
 
 
-<h2>Two teammates, one launch</h2>
+<h2>Open question, retired</h2>
 
 <p>
-  A launches with <code>--rent colab-g4</code>; B opens the run from another machine. Etude Server
-  holds the provider credentials and records the run, attempt, allocation and weight in Postgres. The
-  machine's size reaches the server on the heartbeat it already sends, so this change adds no bucket
-  or provider calls and no credential. If the worker finishes while the server is down, nothing here
-  changes: delivery to storage and the journal are as on <code>main</code>, and no placement happens
-  without the server. Locally the path is the same server with a joined machine; direct
-  <code>etude train</code> has no scheduler and ignores <code>resources</code>. No separate mode is
-  needed.
+  The plan review asked whether <code>Resources.exclusive</code> should exist as a field. The Task
+  brief asks for <code>exclusive=True</code> by name, the settled decisions keep it, and the stored
+  whole-machine allocation now depends on it. It no longer blocks; it is a public field once
+  released, and <code>Capacity</code> stays a separate record.
 </p>
-
-<h2>Open question</h2>
-
-<div data-choice="q1" data-label="1. Is exclusive a field, or the absence of a request?">
-  <p>
-    <strong>1.</strong> <code>resources=None</code> already means the whole machine. Dropping
-    <code>Resources.exclusive</code> would make <code>Resources</code> a plain vector that also types
-    the supply's capacity, deleting <code>Capacity</code>. It would also drop exclusive-with-floors
-    (<code>Resources(vram_gb=40, exclusive=True)</code>), so a benchmark could not ask for both a large
-    enough machine and no neighbours. This is public API and fixed once released. The plan keeps the
-    settled field.
-  </p>
-  <button data-value="a">1a. Keep exclusive and Capacity (plan as is)</button>
-  <button data-value="b">1b. Drop exclusive; one Resources type</button>
-</div>
 </main>
-<script type="application/json" id="lf-page">{"work":{"kind":"task","issue":"7d3458"},"directory":"/Users/jack/src/etude.7d3458-replace-fixed-slot","base":"99bd70c5f2c9427e7bef0a2715453d45a40a691a","head":"99bd70c5","path":".lf/scratch/concept-review.html","build_id":"9348419723de3499","protocol":{"revision":15,"min_revision":10}}</script>
+<script type="application/json" id="lf-page">{"work":{"kind":"task","issue":"7d3458"},"directory":"/Users/jack/src/etude.7d3458-replace-fixed-slot","base":"c2a8024bb13e078060419808e8c8d391d0b676a1","head":"fd37d025","path":".lf/scratch/concept-review.html","build_id":"8e351c23b37979f2","protocol":{"revision":15,"min_revision":10}}</script>
 <script>
 (function () {
   "use strict";
