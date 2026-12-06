@@ -20,7 +20,7 @@ from etude.page import (
     render_overview,
     render_run,
 )
-from etude.push import AttemptStatus, run_path
+from etude.push import run_path
 from etude.server.machines import render_machines
 from etude.server.markup import age, control_form, table
 from etude.server.projection import RunDetail, RunLink, RunRow
@@ -34,6 +34,7 @@ EXPERIMENT_ROUTE = re.compile(r"/experiments/([^/]+)(/status/?|/)?")
 _RUN_TABS = ("overview", "charts", "console", "config", "checkpoints", "files")
 _DETAIL_TABS = ("console", "curves", "config", "checkpoints")
 _WAITING_FOR_METRICS = "<p>Waiting for sealed metrics.</p>"
+_CANCELLED_BEFORE_START = "Cancelled before starting."
 
 
 class Pages:
@@ -119,8 +120,7 @@ class Pages:
         heading += _run_tabs(tab) + notice
         if tab in ("overview", "charts"):
             return _chart_page(
-                address,
-                chart.payload,
+                chart,
                 heading,
                 _overview_facts(chart, state) + _attempt_panel(chart, tab)
                 if tab == "overview"
@@ -150,7 +150,8 @@ class Pages:
                 version = _version((panel, [(r.uid, r.revision) for r in candidates]))
                 if not observe and (training := _training_card_chart(candidates)):
                     chart = training.model_dump_json(exclude_defaults=True)
-            versions.append((name, version))
+            placement = [(r.uid, r.display_state(now), r.machine) for r in runs]
+            versions.append((name, version, placement))
             cards = opened if name in self.open_experiments else completed
             cards.append(_card(name, chart, runs, now, version=version, report=report))
         body = (
@@ -245,11 +246,12 @@ class Pages:
                 evaluation = found.kind == "evaluation"
                 if tab == "curves":
                     generation = f"{found.uid}-{found.revision}"
-                    section = (
-                        _curves_section(found.kind, generation, found.payload)
-                        if evaluation or found.payload or curves == generation
-                        else _WAITING_FOR_METRICS
-                    )
+                    if found.cancelled_before_start and not found.payload:
+                        section = f"<p>{_CANCELLED_BEFORE_START}</p>"
+                    elif evaluation or found.payload or curves == generation:
+                        section = _curves_section(found.kind, generation, found.payload)
+                    else:
+                        section = _WAITING_FOR_METRICS
                 else:
                     section = _attempt_panel(found, tab)
                 for error in (found.error, found.dispatch_failure):
@@ -592,11 +594,13 @@ def _run_tabs(tab: str) -> str:
     return f'<nav class="tabs" aria-label="Run tabs">{links}</nav>'
 
 
-def _chart_page(address: str, payload: str | None, heading: str, side: str) -> str:
-    if payload:
-        return render_run(address, payload, heading, side)
+def _chart_page(chart: RunDetail, heading: str, side: str) -> str:
+    if chart.payload:
+        return render_run(chart.address, chart.payload, heading, side)
+    if chart.cancelled_before_start:
+        return _document(chart.address, heading + (side or f"<p>{_CANCELLED_BEFORE_START}</p>"))
     body = f'<section class="sec" id="charts"><h2>Charts</h2>{_WAITING_FOR_METRICS}</section>'
-    return _document(address, heading + (render_overview(body, side) if side else body))
+    return _document(chart.address, heading + (render_overview(body, side) if side else body))
 
 
 def _document(title: str, body: str) -> str:
@@ -648,13 +652,14 @@ def _attempt_panel(chart: RunDetail, tab: str) -> str:
     if tab == "checkpoints":
         return checkpoints
     if tab == "console":
-        return _attempt_console(attempt, dispatch_failed=chart.dispatch_failure is not None)
+        return _attempt_console(chart)
     if attempt is None:
-        waiting = (
-            "<p>No attempt observation received.</p>"
-            if chart.dispatch_failure
-            else "<p>Waiting for an attempt observation.</p>"
-        )
+        if chart.cancelled_before_start:
+            waiting = f"<p>{_CANCELLED_BEFORE_START}</p>"
+        elif chart.dispatch_failure:
+            waiting = "<p>No attempt observation received.</p>"
+        else:
+            waiting = "<p>Waiting for an attempt observation.</p>"
         return waiting + checkpoints if tab == "overview" else waiting
     context = attempt.context
     config = ""
@@ -666,21 +671,25 @@ def _attempt_panel(chart: RunDetail, tab: str) -> str:
         )
     if tab == "config":
         return config or "<p>No config received.</p>"
-    return config + checkpoints + _attempt_console(attempt)
+    return config + checkpoints + _attempt_console(chart)
 
 
-def _attempt_console(attempt: AttemptStatus | None, *, dispatch_failed: bool = False) -> str:
+def _attempt_console(chart: RunDetail) -> str:
+    attempt = chart.attempt
     console = attempt.console if attempt else None
-    label = "Waiting for retained console."
-    if dispatch_failed and attempt is None:
-        label = "No console retained for this attempt."
-    if attempt and attempt.phase == "done" and console is None:
-        # A local CLI run prints to its own terminal; only launched workers retain console.
-        label = "No console retained for this attempt."
     if console:
         label = "Final output" if console.complete else "Incomplete output"
         if not console.body:
             label += " · silent" if console.complete else " · no output yet"
+    elif attempt is None and chart.cancelled_before_start:
+        label = _CANCELLED_BEFORE_START
+    elif (attempt is not None and attempt.phase == "done") or (
+        attempt is None and chart.dispatch_failure is not None
+    ):
+        # A local CLI run prints to its own terminal; only launched workers retain console.
+        label = "No console retained for this attempt."
+    else:
+        label = "Waiting for retained console."
     output = _retained_output(console.body, console.gaps) if console else ""
     return f'<section class="sec" id="console"><h2>Console</h2><p>{label}</p>{output}</section>'
 

@@ -41,12 +41,12 @@ from etude.push import (
     CLOCK_SKEW_SECONDS,
     AttemptGrant,
     AttemptObservation,
+    ControlGrant,
     ExperimentGrant,
     IssuerKey,
     MachineCredential,
     MachineGrant,
     MachineJoinRequest,
-    OperatorGrant,
     evaluation_table,
     member_folder,
     split_run_key,
@@ -67,6 +67,7 @@ from etude.server.control import (
 from etude.server.journal import open_outbox
 from etude.server.keys import (
     EncryptionKeyring,
+    Issuer,
     configured_encryption_keyring,
     read_issuers,
     redeem_join_token,
@@ -546,35 +547,42 @@ class ServerStore:
                 raise EtudeError("server_keys_unavailable", 503)
             return issuer.key if issuer else None
 
-    def _authorize(self, db: Connection, kid: str, *, machine: str | None = None) -> str:
-        # The cached scope was authenticated when unwrapped. Check revocation on every write.
+    def _authorize(
+        self, db: Connection, kid: str, *, admin: bool = False, machine: str | None = None
+    ) -> Issuer:
+        # The cached scope was authenticated when unwrapped. Check revocation on every request.
         issuer = self._keys.active.get(kid)
         if issuer is None:
             raise EtudeError("server_key_revoked", 401)
         authority = db.execute(
-            """SELECT CASE WHEN k.role='machine' THEN EXISTS (
-                          SELECT FROM machines m LEFT JOIN rentals r ON r.machine=m.name
-                          WHERE m.name=k.machine_name AND m.kind='rented'
-                            AND (r.deadline>clock_timestamp()) IS NOT TRUE
-                      ) ELSE false END
-               FROM issuer_keys k WHERE k.key_id=%s AND k.revoked_at IS NULL""",
-            (kid,),
+            """SELECT m.name IS NOT NULL, (r.deadline>clock_timestamp()) IS NOT TRUE
+               FROM issuer_keys k
+               LEFT JOIN machines m ON m.name=%s AND m.kind='rented'
+               LEFT JOIN rentals r ON r.machine=m.name
+               WHERE k.key_id=%s AND k.revoked_at IS NULL""",
+            (machine, kid),
         ).fetchone()
         if authority is None:
             raise EtudeError("server_key_revoked", 401)
-        if issuer.role == "operator":
-            return issuer.owner
-        if issuer.role != "machine" or machine is None:
+        if machine is None:
+            if issuer.role == "machine" or (admin and issuer.role != "admin"):
+                raise EtudeError("server_key_role_refused", 403)
+            return issuer
+        rented, expired = authority
+        if issuer.role == "admin":
+            if rented:
+                raise EtudeError("machine_name_in_use", 409)
+        elif issuer.role != "machine":
             raise EtudeError("server_key_role_refused", 403)
-        if machine != issuer.machine_name:
+        elif machine != issuer.machine_name:
             raise EtudeError("server_machine_scope_refused", 403)
-        if authority[0]:
+        elif rented and expired:
             raise EtudeError("server_rental_expired", 401)
-        return issuer.owner
+        return issuer
 
     @contextmanager
     def control(
-        self, *, grant: OperatorGrant | None, read: bool = False
+        self, *, grant: ControlGrant | None, read: bool = False, admin: bool = False
     ) -> Iterator[PostgresLauncherStore]:
         """Keep one transaction for a signed call or an origin-checked browser ask."""
         with self.pool.connection(timeout=remaining()) as db:
@@ -585,8 +593,12 @@ class ServerStore:
                     "SELECT set_config('statement_timeout', %s, true)",
                     (f"{max(1, int(seconds * 1000))}ms",),
                 )
-            owner = self._authorize(db, grant.kid) if grant is not None else None
-            yield PostgresLauncherStore(db, owner=owner)
+            issuer = self._authorize(db, grant.kid, admin=admin) if grant is not None else None
+            yield PostgresLauncherStore(
+                db,
+                owner=issuer.owner if issuer is not None else None,
+                own_runs_only=issuer is not None and issuer.role == "member",
+            )
             remaining()
 
     def exchange_join_token(self, token: str, request: MachineJoinRequest) -> MachineCredential:
@@ -602,12 +614,6 @@ class ServerStore:
     def record_heartbeat(self, grant: MachineGrant, heartbeat: MachineHeartbeat) -> MachineReply:
         """Keep the host's inventory and session reports; answer with its open sessions."""
         with self.pool.connection() as db:
-            issuer = self._keys.active.get(grant.kid)
-            pinned = (
-                issuer is not None
-                and issuer.role == "machine"
-                and issuer.machine_name == grant.name
-            )
             # Lock the machine before checking revocation. A rejoin takes the same
             # lock before revoking old keys. An unauthorized upsert rolls back.
             saved = db.execute(
@@ -618,19 +624,16 @@ class ServerStore:
                      ended_at=excluded.ended_at,
                      joined_at=CASE WHEN machines.ended_at IS NOT NULL AND excluded.ended_at IS NULL
                                     THEN excluded.joined_at ELSE machines.joined_at END
-                   WHERE machines.kind = 'joined' OR (machines.kind = 'rented' AND %s)
                    RETURNING kind""",
                 (
                     grant.name,
                     list(heartbeat.labels),
                     Jsonb(heartbeat.hardware.model_dump(mode="json")),
                     heartbeat.ended,
-                    pinned,
                 ),
             ).fetchone()
             self._authorize(db, grant.kid, machine=grant.name)
-            if saved is None:
-                raise EtudeError("machine_name_in_use", 409)
+            assert saved is not None
             # The partial unique index bounds this to one open session per machine.
             # Leave a large unchanged outbox in TOAST rather than fetching or opening it.
             row = db.execute(
@@ -715,7 +718,7 @@ class ServerStore:
     @contextmanager
     def _attempt(self, grant: AttemptGrant) -> Iterator[tuple[Connection, int, str | None]]:
         with self.pool.connection() as db:
-            owner = self._authorize(db, grant.kid)
+            owner = self._authorize(db, grant.kid).owner
             number, kind, pending = _register_attempt(db, grant, owner)
             yield db, number, kind
         if pending:
@@ -906,7 +909,9 @@ class ServerStore:
         if declaration.declared_at.timestamp() > time.time() + CLOCK_SKEW_SECONDS:
             raise EtudeError("server_experiment_declaration_in_future", 422)
         with self.pool.connection() as db:
-            redraw = store_declaration(db, declaration, self._authorize(db, grant.kid), digest)
+            redraw = store_declaration(
+                db, declaration, self._authorize(db, grant.kid).owner, digest
+            )
         if redraw:
             self.redraw_experiment(declaration.experiment)
 
@@ -1172,27 +1177,23 @@ class Snapshot:
         headline = "headline" if experiment is None and not observe else "NULL AS headline"
         latest = "latest" if experiment is not None else "NULL AS latest"
         where = "" if experiment is None else "WHERE e.experiment=%s"
-        allocation = "" if experiment is None else RUN_PLACEMENT_JOIN
-        placement = (
-            "e.job,e.machine"
-            if experiment is None
-            else f"""coalesce(e.job,r.job) AS job,
-                CASE WHEN a.id IS NULL THEN e.machine
-                     WHEN a.outcome IS NULL OR a.started_at IS NOT NULL OR s.provider_id IS NOT NULL
-                         THEN a.machine
-                     WHEN a.number=e.latest_attempt_number THEN e.machine
-                END AS machine,{RUN_PLACEMENT_COLUMNS}"""
-        )
         with self.db.cursor(row_factory=dict_row) as cursor:
             rows = cursor.execute(
                 f"""SELECT e.uid,e.address,e.experiment,e.owner,e.first_push_at,e.kind,e.state,
                        e.last_push_at AS received,e.last_progress_at,e.reached,
                        e.attempt_progress AS progress,e.run_clock,e.latest_attempt_number AS attempt_number,
-                       (e.accepted_rev>0 OR e.latest_attempt_number>0) AS has_evidence,{placement},
+                       (e.accepted_rev>0 OR e.latest_attempt_number>0) AS has_evidence,
+                       coalesce(e.job,r.job) AS job,
+                       CASE WHEN a.id IS NULL THEN e.machine
+                            WHEN a.outcome IS NULL OR a.started_at IS NOT NULL OR s.provider_id IS NOT NULL
+                                THEN a.machine
+                            WHEN a.number=e.latest_attempt_number THEN e.machine
+                       END AS machine,{RUN_PLACEMENT_COLUMNS},
                        published_rev AS revision,panel_order AS "order",
                        panel_definition || ':' || run_clock AS definition,{headline},{latest}
-                    FROM runs e {allocation} {where} ORDER BY e.experiment,e.address,e.first_push_at,e.uid""",
-                () if experiment is None else (*RETRY_CAUSES, experiment),
+                    FROM runs e {RUN_PLACEMENT_JOIN} {where}
+                    ORDER BY e.experiment,e.address,e.first_push_at,e.uid""",
+                (*RETRY_CAUSES,) if experiment is None else (*RETRY_CAUSES, experiment),
             )
             return [RunRow.model_validate(row) for row in rows]
 

@@ -296,8 +296,9 @@ scheduler for owned pools and cloud rentals).
 $ export ETUDE_SERVER_ENCRYPTION_KEY="$(uv run --extra server etude server encryption-key generate)"
 $ uv run --extra server etude server upgrade
 created local Postgres at /Users/alice/.etude/postgres
-$ issuer_key="$(uv run --extra server etude server key create --owner alice)"
-# Save both keys in your secret store. Give the client only issuer_key.
+$ admin_key="$(uv run --extra server etude server key create --owner alice --role admin)"
+$ member_key="$(uv run --extra server etude server key create --owner bob)"
+# Save the encryption key and issuer keys in your secret store. Give clients only their own issuer key.
 $ uv run --extra server etude server run
 http://127.0.0.1:8765/  (local Postgres: /Users/alice/.etude/postgres)
 
@@ -307,7 +308,7 @@ $ uv run --extra server etude server provisioner
 
 # On your laptop
 $ export ETUDE_SERVER_URL=http://127.0.0.1:8765
-$ export ETUDE_SERVER_KEY=etudekey_...:...   # inject issuer_key from your secret store
+$ export ETUDE_SERVER_KEY=etudekey_...:...   # inject admin_key or member_key from your secret store
 $ uv run etude run examples/prototype.py
 ...
 server: http://127.0.0.1:8765/runs/5f0c9e2a41d34b8f9a6e17c2d08b3e55
@@ -339,21 +340,33 @@ client and Alembic, with DuckDB from the base package. Keep your project
 checkout where you run or submit experiments. Only the processes that
 write or replay the portable bucket record need bucket credentials.
 
-Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` together wherever you run or
-launch experiments. Each issuer signs its grants with its own 384-bit
-HMAC-SHA384 key. Run `etude server key create --owner OWNER` on the server host
-with `ETUDE_SERVER_ENCRYPTION_KEY` set (and `ETUDE_SERVER_DATABASE_URL` when
-using an external database). It prints the issuer key once and stores it in
-Postgres encrypted with AES-256-GCM. Keys default to the `operator` role, which
-authorizes control-plane API calls, run evidence, experiment declarations and
-machine heartbeats. Pass `--role machine --machine NAME` to create a key that
-may only heartbeat and fetch assigned sources for `NAME`. The server returns
-`403` for well-formed writes outside the key's scope. Inject the same 256-bit
-encryption key into every server and provisioner replica and keep it in your
-secret store alongside your database backup procedures.
+### Issuer keys
 
-A run belongs to the owner whose key created it. To rotate an issuer key, create
-a key with the same owner, switch the issuer to it, then revoke the old key.
+Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` together wherever you run or
+launch experiments. On the server host, `etude server key create --owner OWNER`
+prints a 384-bit HMAC-SHA384 signing key once. Postgres stores it encrypted
+with AES-256-GCM. Inject the same `ETUDE_SERVER_ENCRYPTION_KEY` into every Web
+and provisioner replica and key-management command. Keep it in your secret
+store for database recovery.
+
+| Create option | Access |
+| --- | --- |
+| `--role member` (default) | Read status, runs, logs, outputs, usage, limits and machines. Quote and launch jobs, push evidence and experiment declarations, and cancel or resume runs belonging to the key's owner. |
+| `--role admin` | All member actions, plus server configuration, spending limits, machine rental and controls, cancellation or resume for any owner, and heartbeats and source downloads for joined machines. |
+| `--role machine --machine NAME` | Send heartbeats and download assigned sources for that machine. |
+
+Upgrading to the three-role schema revokes all existing issuer keys. Create
+an admin key for setup and reissue keys for each run owner before restarting
+the provisioner. Dispatch needs an active admin or member key for that owner:
+a queued run whose owner has none fails with `run owner has no active admin or
+member key` (see `etude logs --run RUN`). Create the key, then relaunch the run
+with `--resume`. Rejoin owned machines with fresh join tokens.
+
+For routine rotation or a role change, create the replacement key first.
+The provisioner signs each new worker's grant with the owner's newest active
+admin or member key. Let workers using the old key finish before revoking it
+so they can deliver their evidence.
+
 `etude server key list` shows each key's ID, owner, role, pinned machine (if
 any) and status. `etude server key revoke KID` refuses its grants from the next
 request on, across replicas. Allow up to five seconds for a new key to be
@@ -600,29 +613,28 @@ environment variables, or the [AWS credential sources](#storage) Etude uses for
 S3 and EC2, and never stores them in Postgres. Replacing a mounted secret file
 takes effect automatically on the next pass without restarting.
 
-Operators configure pools, storages, providers, on-demands and spending limits,
-request quotes, submit runs with bounded source archives (staged in Postgres so
-laptops and `etude server run` need no bucket write keys) and inspect status
-through the `/api/*` control-plane routes authenticated by short-lived
-`OperatorGrant` tokens from an `operator` key; see the
-[control-plane API reference](dev/server.md#control-plane-api). When
-`ETUDE_SERVER_URL` is configured, the provisioner unwraps the run owner's active
-`operator` issuer key to sign worker `AttemptGrant`s. Dispatch fails if the
-run owner has no active operator key. Queued runs can use a replacement key
-issued to the same owner.
+The CLI sends bounded source archives to Web in a signed HTTP request. Web
+stages them in Postgres, so neither process needs bucket write keys.
+See the [control-plane API reference](dev/server.md#control-plane-api).
 
 What appears in the browser:
 
+- **`/`** shows experiment cards with live managed run states—including
+  `cancelled` when a queued run is cancelled before starting.
 - **`/experiments/NAME` (Status tab)** shows committed and in-flight spending
   (`$3.00 of $5.00 committed ($3.00 in flight)` with a limit, or
   `$3.00 committed ($3.00 in flight), no limit`), lists queued runs
   before any worker pushes evidence, and provides **Cancel** while a managed
-  run is queued or active.
+  run is queued or active. Cancelling a queued run before it starts releases
+  its reservation, marks it `cancelled` in the run table, and shows
+  `Cancelled before starting.` on its Console, Config and Curves tabs.
 - **`/runs/UID`** shows the scheduler's state for a managed run, including
   dispatch failures before a worker starts. While the run is queued, it shows
   why its target is waiting as of the last completed provisioner pass
   (`Waiting · at its machine limit`); the reason clears when the wait does.
-  **Cancel** records a request for the provisioner to handle.
+  A run cancelled before any attempt starts shows `Cancelled before starting.`
+  on Overview, Console and Config instead of waiting for output. **Cancel**
+  records a request for the provisioner to handle.
 - **`/machines`** lists each joined machine's pool, state (`online`, `off`,
   `busy`, `stale`, `offline`) and **Off**/**On** controls alongside active cloud
   rentals and their **Terminate** controls. **Terminate** requests deletion and
@@ -635,9 +647,8 @@ What appears in the browser:
   30 seconds`).
 
 Browser **Cancel**, **Terminate**, **Off** and **On** buttons check same-origin
-headers and rely on the deployment's authentication proxy or private network: on
-a shared deployment, anyone who passes the proxy can use them from the UI, while
-`/api/*` routes require an `operator` issuer key.
+headers. Anyone with access through the authentication proxy or private network
+can use these controls. Issuer roles apply to signed API requests.
 
 ### Machines
 
@@ -689,10 +700,10 @@ The command chooses credentials in this order.
    the prior membership. An unpinned token can only enroll an unused name.
    Reusing a token returns HTTP 401.
 3. With a saved membership, it polls under the joined name even when
-   the shell has an operator key. After a token replay on a joined host,
-   restart with plain `etude machine join`.
+   the shell has an `admin` or `member` key. After a token replay on a joined
+   host, restart with plain `etude machine join`.
 4. Otherwise, set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` together. Use an
-   operator key or a machine key pinned to the machine name.
+   `admin` key or a `machine` key pinned to the machine name.
 
 Use `etude machine off NAME` and `etude machine on NAME` (or **Off**/**On** on
 `/machines`) to stop a joined machine from taking new work while letting active

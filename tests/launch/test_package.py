@@ -167,7 +167,7 @@ def test_stock_boot_requires_guardian_before_download_and_install(
         "ETUDE_BOOTSTRAP_LOG_URL": log_url,
         "ETUDE_JOIN_TOKEN": token,
         "ETUDE_SERVER_URL": origin,
-        "ETUDE_SERVER_KEY": "fixture-operator-key",
+        "ETUDE_SERVER_KEY": "fixture-admin-key",
     }
     monkeypatch.setattr(bootstrap, "GUARDIAN_MARKER", marker)
     monkeypatch.setenv("RUNPOD_POD_ID", "own-pod")
