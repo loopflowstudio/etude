@@ -290,6 +290,16 @@ def test_hourly_rental_cost_preserves_each_run_share() -> None:
     assert {hour.hour_start for hour in hours} == {start}
 
 
+def test_postgres_stages_archives_up_to_the_launch_limit() -> None:
+    archive = b"\0" * (40 * 1024 * 1024)
+    digest = sha256(archive).hexdigest()
+    with psycopg.connect(fresh_database(), autocommit=True) as db:
+        store = PostgresLauncherStore(db, owner="fixture", clock=Clock())
+        assert store._stage_source_archive(archive) == digest
+        row = db.execute("SELECT size_bytes FROM source_archives").fetchone()
+        assert row == (len(archive),)
+
+
 def test_prune_source_archives_keeps_finished_identity_and_receipts() -> None:
     now = Clock()()
     archive = b"source bytes"

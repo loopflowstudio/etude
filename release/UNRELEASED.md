@@ -70,4 +70,5 @@ uv run --extra server etude server run --public
   JSON request. Oversized launches report the request size and limit before
   upload. Joined machines can fetch larger archives, and workers can still run
   from legacy tar files. The default `etude server run --request-timeout` is
-  now 60 seconds for slower uploads.
+  now 60 seconds for slower uploads. `etude server upgrade` applies the
+  `source_archive_limit` migration so Postgres stages archives up to 64 MiB.
