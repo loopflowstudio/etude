@@ -6,6 +6,7 @@ from datetime import datetime
 from decimal import Decimal
 from itertools import chain
 from math import ceil, inf, isinf
+from typing import Literal
 
 from etude.errors import LauncherError
 from etude.launch.records import (
@@ -26,6 +27,7 @@ from etude.launch.records import (
 from etude.launch.scheduler.costs import (
     Budget,
     Place,
+    PlaceBudget,
     group_shares,
     rental_cost,
     shared_limits,
@@ -112,7 +114,12 @@ class Placement(Record):
 class _Candidate:
     waiting: WaitingRun
     allocation: ResolvedAllocation
-    timed_limit: tuple[int, Limit] | None
+
+
+@dataclass(frozen=True)
+class _RejectedPlace:
+    run: str
+    reason: Literal["unfunded", "too_long"]
 
 
 def _price_group(
@@ -123,35 +130,66 @@ def _price_group(
     startup_reserve: float,
     reservation_hours: int,
     window: float,
-) -> tuple[PlannedRun, ...] | _Candidate:
+    *,
+    shorten_timed: bool,
+) -> tuple[PlannedRun, ...] | _RejectedPlace:
     """Return the funded group or the one candidate to drop before repacking."""
-    limits = {key: c.timed_limit for key, c in group.items() if c.timed_limit is not None}
-    occupied = {key: seconds + startup_reserve for key, (seconds, _) in limits.items()}
-    weights = {key: c.allocation.cost_weight for key, c in group.items()}
-    dollars = {key: c.waiting.budget.usd for key, c in group.items() if key not in limits}
-    if dollars:
-        shared = shared_limits(
-            occupied,
-            dollars,
-            price,
-            now,
-            peers,
-            window=window,
-            reservation_hours=reservation_hours,
-            weights=weights,
+    work_window = window - startup_reserve
+    budgets: dict[str, PlaceBudget] = {}
+    for key, candidate in group.items():
+        budget = candidate.waiting.budget
+        usd = budget.usd
+        if isinf(budget.seconds):
+            seconds = window
+        else:
+            cap = int(budget.seconds)
+            if not shorten_timed:
+                usd = Decimal("Infinity")  # A quote requires this full timed place.
+            elif not isinf(window):
+                # Price far enough to distinguish a time limit from a budget limit.
+                cap = min(cap, int(work_window) + 1)
+            seconds = cap + startup_reserve
+        budgets[key] = PlaceBudget(
+            seconds=seconds, usd=usd, weight=candidate.allocation.cost_weight
         )
-        if unfunded := [key for key, seconds in shared.items() if seconds == 0]:
-            return group[min(unfunded, key=lambda key: dollars[key] / weights[key])]
-        occupied.update(shared)
-        for key, seconds in shared.items():
-            limits[key] = seconds, "over_budget" if seconds + 1 <= window else "out_of_time"
+
+    settled = shared_limits(budgets, price, now, peers, reservation_hours=reservation_hours)
+    limits: dict[str, tuple[int, Limit]] = {}
+    occupied: dict[str, float] = {}
+    for key, duration in settled.items():
+        requested = group[key].waiting.budget.seconds
+        if isinf(requested):
+            work = int(duration)
+            limits[key] = work, "over_budget" if work + 1 <= window else "out_of_time"
+            occupied[key] = work
+        else:
+            requested_work = int(requested)
+            work = (
+                requested_work
+                if duration == requested_work + startup_reserve
+                else max(0, int(duration - startup_reserve))
+            )
+            limits[key] = work, "over_budget" if work < requested_work else "out_of_time"
+            occupied[key] = work + startup_reserve
+
+    if unfunded := [key for key, (work, _) in limits.items() if work == 0]:
+        worst = min(unfunded, key=lambda key: group[key].waiting.budget.usd / budgets[key].weight)
+        return _RejectedPlace(worst, "unfunded")
 
     shares = group_shares(
-        occupied, price, now, peers, reservation_hours=reservation_hours, weights=weights
+        occupied,
+        price,
+        now,
+        peers,
+        reservation_hours=reservation_hours,
+        weights={key: budget.weight for key, budget in budgets.items()},
     )
     worst = max(group, key=lambda key: shares[key] - group[key].waiting.budget.usd)
     if shares[worst] > group[worst].waiting.budget.usd:
-        return group[worst]
+        return _RejectedPlace(worst, "unfunded")
+    for key, (work, _) in limits.items():
+        if not isinf(group[key].waiting.budget.seconds) and work > work_window:
+            return _RejectedPlace(key, "too_long")
     return tuple(
         PlannedRun(
             run=c.waiting.run,
@@ -177,7 +215,7 @@ def funded_group(
     startup_reserve: float = 0,
     reservation_hours: int = 0,
     window: float = inf,
-    full_rate_for_timed: bool = False,
+    shorten_timed: bool = False,
 ) -> tuple[PlannedRun, ...] | PlacementWait:
     """Pack in queue order, reconsidering skipped runs when a reservation is dropped."""
     oversize: PlacementWait | None = None
@@ -196,27 +234,12 @@ def funded_group(
             budget = candidate.budget
             if min(budget.seconds, window) < 1:
                 continue
-            limit = None
-            if isinf(budget.seconds):
-                if budget.usd <= 0:
-                    unfunded_run = unfunded_run or candidate
-                    continue
-            else:
-                if not full_rate_for_timed and budget.seconds > work_window:
-                    continue
-                limit = (
-                    budget.timed_limit(
-                        price, reservation_hours=reservation_hours, startup_reserve=startup_reserve
-                    )
-                    if full_rate_for_timed
-                    else (int(budget.seconds), "out_of_time")
-                )
-                if limit is None:
-                    unfunded_run = unfunded_run or candidate
-                    continue
-                if limit[0] > work_window:
-                    continue
-            yield _Candidate(candidate, allocation, limit)
+            if budget.usd <= 0:
+                unfunded_run = unfunded_run or candidate
+                continue
+            if not shorten_timed and not isinf(budget.seconds) and budget.seconds > work_window:
+                continue
+            yield _Candidate(candidate, allocation)
 
     waiting = qualifying()
     eligible: dict[str, _Candidate] = {}
@@ -238,11 +261,21 @@ def funded_group(
                     message=f"{supply_name} has insufficient free capacity ({used.describe(capacity)})"
                 )
             break
-        priced = _price_group(group, price, now, peers, startup_reserve, reservation_hours, window)
-        if not isinstance(priced, _Candidate):
+        priced = _price_group(
+            group,
+            price,
+            now,
+            peers,
+            startup_reserve,
+            reservation_hours,
+            window,
+            shorten_timed=shorten_timed,
+        )
+        if not isinstance(priced, _RejectedPlace):
             return priced
-        unfunded_run = unfunded_run or priced.waiting
-        del eligible[priced.waiting.run.id]
+        rejected = eligible.pop(priced.run)
+        if priced.reason == "unfunded":
+            unfunded_run = unfunded_run or rejected.waiting
     if unfunded_run is not None:
         return PlacementWait(
             message=unfunded_run.funding_refusal(price, reservation_hours), blocked=True
@@ -266,7 +299,7 @@ def rental_wave(
     in_use: Callable[[], int],
     longest: float,
     reservation_hours: int,
-    full_rate_for_timed: bool = False,
+    shorten_timed: bool = False,
 ) -> RentalWave:
     """Place the first wave, funding extensions from those still waiting."""
     pending = dict(candidates)
@@ -287,7 +320,7 @@ def rental_wave(
             startup_reserve=startup_reserve,
             reservation_hours=reservation_hours,
             window=longest,
-            full_rate_for_timed=full_rate_for_timed,
+            shorten_timed=shorten_timed,
         )
         if isinstance(planned, PlacementWait):
             wait = planned

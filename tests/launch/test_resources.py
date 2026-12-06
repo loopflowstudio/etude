@@ -7,7 +7,7 @@ import pytest
 from pydantic import ValidationError
 
 from etude.launch.records import CPU, GPU, Capacity, Machine, PlacementWait, Rental
-from etude.launch.scheduler.costs import Place, group_shares, run_share, shared_limits
+from etude.launch.scheduler.costs import Place, PlaceBudget, group_shares, run_share, shared_limits
 from etude.launch.scheduler.resources import (
     ResolvedAllocation,
     UsageVector,
@@ -110,9 +110,10 @@ def test_exact_memory_fit_tolerates_float_representation() -> None:
 def test_dollar_limits_group_by_budget_per_weight() -> None:
     budgets = {"large": Decimal("1.50"), "small": Decimal("0.50"), "later": Decimal(2)}
     weights = {"large": Decimal("0.75"), "small": Decimal("0.25"), "later": Decimal("0.50")}
-    limits = shared_limits(
-        {}, budgets, Decimal(3), START, (), window=5000, reservation_hours=0, weights=weights
-    )
+    places = {
+        run: PlaceBudget(seconds=5000, usd=usd, weight=weights[run]) for run, usd in budgets.items()
+    }
+    limits = shared_limits(places, Decimal(3), START, (), reservation_hours=0)
     assert limits == {"large": 3600, "small": 3600, "later": 4800}
     assert (
         group_shares(limits, Decimal(3), START, (), reservation_hours=0, weights=weights) == budgets

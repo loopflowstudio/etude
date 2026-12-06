@@ -5,8 +5,7 @@ from collections import Counter, defaultdict
 from collections.abc import Collection, Iterator, Mapping
 from datetime import datetime, timedelta
 from decimal import ROUND_CEILING, Decimal
-from itertools import groupby
-from math import inf, isinf
+from math import ceil, inf, isinf
 
 from pydantic import Field
 
@@ -96,6 +95,14 @@ class Place(Record):
             held_until=held,
             weight=attempt.cost_weight,
         )
+
+
+class PlaceBudget(Record):
+    """One candidate's occupied time cap, available dollars and billing weight."""
+
+    seconds: float = Field(allow_inf_nan=True)
+    usd: Decimal = Field(allow_inf_nan=True)
+    weight: Decimal = Field(gt=0, allow_inf_nan=False)
 
 
 def occupied_intervals(
@@ -195,37 +202,35 @@ def group_shares(
 
 
 def shared_limits(
-    timed: Mapping[str, float],
-    dollars: Mapping[str, Decimal],
+    budgets: Mapping[str, PlaceBudget],
     price: Decimal,
     now: datetime,
     peers: Collection[Place],
     *,
-    window: float,
     reservation_hours: int,
-    weights: Mapping[str, Decimal],
-) -> dict[str, int]:
-    """Size dollar-only attempts by what they can afford alongside other places."""
-    timed_end = max(timed.values(), default=0)
+) -> dict[str, float]:
+    """Settle each place at its time cap or when its share exhausts its dollars."""
+    timed_end = max((b.seconds for b in budgets.values() if not isinf(b.seconds)), default=0)
     peer_end = max(((p.held_until - now).total_seconds() for p in peers), default=0)
-    # Beyond other places, only the new dollar-only caps can fund more time.
-    bound = max(timed_end, peer_end) + affordable_seconds(price, sum(dollars.values(), Decimal(0)))
-    # The cheapest cap per unit weight expires first.
-    ratios = {run: cap / weights[run] for run, cap in dollars.items()}
+    # Beyond every finite place, the remaining dollars must pay the whole bill.
+    usd = sum((b.usd for b in budgets.values() if b.usd.is_finite()), Decimal(0))
+    bound = max(timed_end, peer_end) + affordable_seconds(price, usd)
+    run_caps = {run: min(b.seconds, bound) for run, b in budgets.items()}
+    horizon = max(run_caps.values())
+    if isinf(horizon):
+        return dict.fromkeys(budgets, 0.0)
+    weights = {run: b.weight for run, b in budgets.items()}
 
-    def fit(end: float, rounding: int = 0) -> dict[str, int]:
-        limits: dict[str, int] = {}
-        previous = 0
-        for _, runs in groupby(sorted(ratios, key=ratios.__getitem__), ratios.__getitem__):
-            same_cap = tuple(runs)
-            settled = {**timed, **limits}
-            pending = dollars.keys() - limits.keys()
+    def fit(end: float, rounding: int = 0) -> dict[str, float]:
+        pending = {run: min(cap, end) for run, cap in run_caps.items()}
+        settled: dict[str, float] = {}
+        previous = 0.0
+        while pending:
+            next_cap = min(pending.values())
 
-            def exceeds_cap(candidate: int) -> bool:
-                # Larger caps stay beside this run through the candidate limit.
-                occupied = settled | dict.fromkeys(pending, candidate)
+            def over_budget_at(candidate: float) -> list[str]:
                 shares = group_shares(
-                    occupied,
+                    settled | dict.fromkeys(pending, candidate),
                     price,
                     now,
                     peers,
@@ -233,27 +238,39 @@ def shared_limits(
                     reservation_window=end,
                     weights=weights,
                 )
-                return any(shares[run] > dollars[run] for run in same_cap)
+                return [run for run in pending if shares[run] > budgets[run].usd]
 
-            candidates = range(previous + 1, int(end) + 1)
-            previous += bisect_left(candidates, True, key=exceeds_cap)
-            limits.update(dict.fromkeys(same_cap, previous))
-        return limits
+            if over_budget := over_budget_at(next_cap):
+                # Keep all pending places together until the first one cannot pay.
+                probes = range(int(previous) + 1, ceil(next_cap))
+                index = bisect_left(probes, True, key=lambda t: bool(over_budget_at(t)))
+                if index < len(probes):
+                    over_budget = over_budget_at(probes[index])
+                stop = float(probes[index - 1]) if index else previous
+                ending = over_budget
+            else:
+                stop = next_cap
+                ending = [run for run, cap in pending.items() if cap == next_cap]
+            for run in ending:
+                settled[run] = stop
+                del pending[run]
+            previous = stop
+        return settled
 
-    horizon = min(window, bound)
-    if isinf(horizon):
-        return dict.fromkeys(dollars, 0)
     limits = fit(horizon)
     if reservation_hours:
-        end = max(timed_end, max(limits.values()))
+        end = max(limits.values())
         increment = reservation_hours * 3600
-        reserved = max(timed_end, (end // increment) * increment)
-        if reserved == 0:
-            return dict.fromkeys(dollars, 0)
-        if reserved < end or reserved % increment:
-            # A timed place can still require a partial increment. Spread its
-            # rounded cost across that window, just as admission pricing does.
-            limits = fit(reserved, reservation_hours)
+        lower = (end // increment) * increment
+        if lower != end:
+            # A funded time cap can anchor a partial increment. Without one,
+            # shorten to the last whole increment rather than pricing a moving window.
+            windows = {cap for cap in run_caps.values() if lower < cap <= end}
+            for window in sorted(windows, reverse=True):
+                rounded = fit(window, reservation_hours)
+                if max(rounded.values()) == window:
+                    return rounded
+            return fit(lower, reservation_hours) if lower else dict.fromkeys(budgets, 0.0)
     return limits
 
 

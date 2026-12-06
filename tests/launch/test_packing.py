@@ -407,9 +407,7 @@ def test_group_includes_startup_reserve_and_provider_rounding(
         quote_runs(b.scheduler, short.runs(1, 2, 3), rent="l4")
     quote = quote_runs(b.scheduler, job.runs(1, 2, 3), rent="l4")
     assert [q.max_usd for q in quote.machines] == [Decimal(share)] * 3
-    # The live placer caps timed work at what its own dollars buy at full rate.
-    funded = job.model_copy(update={"max_usd": Decimal(share) * 3})
-    submit(b.scheduler, funded.runs(1, 2, 3), rent="l4", place=True)
+    submit(b.scheduler, job.runs(1, 2, 3), rent="l4", place=True)
     (rental,) = b.store.rentals()
     assert (rental.deadline - b.clock()).total_seconds() == 4500
     assert rental.cap_usd == quote.max_usd
@@ -429,7 +427,8 @@ def test_joining_a_manual_rental_prices_the_peer_time_remaining(tmp_path: Path) 
     assert q.machine == machine and q.max_usd == Decimal("0.40")
     (run,) = submit(b.scheduler, job.runs(3), rent="l4", place=True)
     (attempt,) = b.scheduler.attempts(run)
-    assert attempt.machine == machine and attempt.limit_seconds == 2400
+    assert attempt.machine == machine
+    assert (attempt.limit_seconds, attempt.limit_kind) == (3600, "out_of_time")
     assert b.service.creates == 1
 
 
