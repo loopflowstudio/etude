@@ -840,6 +840,7 @@ def list_reports(
     from etude.deadline import remaining
     from etude.launch.client import reports as query_signed_reports
     from etude.launch.schemas import ReportCatalog
+    from etude.push import CLIENT_VERSION_HEADER, sdk_version
     from etude.tls import open_http
 
     if server is not None:
@@ -861,10 +862,14 @@ def list_reports(
         base = server.rstrip("/")
         url = f"{base}/api/public/v1/reports" + (f"?{urlencode(fields)}" if fields else "")
         require_https_or_loopback(url, code="insecure_server_url", label="Etude Server URL")
-        request = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+        request = urllib.request.Request(
+            url,
+            headers={"Accept": "application/json", CLIENT_VERSION_HEADER: sdk_version()},
+            method="GET",
+        )
         try:
             with open_http(request, timeout=remaining()) as response:
-                catalog = ReportCatalog.model_validate_json(response.read().decode("utf-8"))
+                catalog = ReportCatalog.model_validate_json(response.read(), extra="ignore")
         except urllib.error.HTTPError as error:
             raise EtudeError(
                 "server_reports_unavailable",

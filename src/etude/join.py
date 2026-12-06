@@ -326,7 +326,8 @@ class _Host:
             else:
                 self._usage_position = end  # no valid records to acknowledge
         reply = MachineReply.model_validate_json(
-            put_heartbeat(self._signer, self._name, body, seconds=_EXCHANGE_SECONDS)
+            put_heartbeat(self._signer, self._name, body, seconds=_EXCHANGE_SECONDS),
+            extra="ignore",
         )
         if session is not None and reply.usage_accepted == session:
             self._usage_position = end
@@ -397,7 +398,7 @@ class _Host:
             self._open[name] = previous.get(name)
             try:
                 self._apply(outbox)
-            except (OSError, EtudeError) as error:
+            except OSError as error:
                 # The next heartbeat brings the same outbox again.
                 detail = sanitize(" ".join(str(error).splitlines()))
                 print(f"session {name}: {detail}", file=sys.stderr, flush=True)

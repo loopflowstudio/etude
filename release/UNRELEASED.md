@@ -2,6 +2,22 @@
 
 These notes help existing Etude users upgrade their experiments to the next release.
 
+## Upgrading clients of Etude Server
+
+```text
+$ uv run etude status
+etude: client_upgrade_required: Etude Server requires etude-sdk>=0.8.0; this client sent 0.7.0
+$ uv sync --upgrade-package etude-sdk
+```
+
+This SDK sends `X-Etude-Client-Version` and accepts new fields in server
+replies. Earlier clients may reject those fields. When a server raises its
+minimum version, upgrade the affected clients and rejoin their machines.
+An older client can also receive upgrade advice on a `422 invalid_request`.
+
+Web, Public and Provisioner deploy in order after CI passes on `main`.
+See [Hosted Fly deployment](../docs/dev/server.md#hosted-fly-deployment).
+
 ## Open-invite ladders, external entrants, public server mode, and checkpoint publishing
 
 ```python

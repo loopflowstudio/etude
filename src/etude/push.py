@@ -20,8 +20,10 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import cache
 from hashlib import sha256
 from http.client import HTTPConnection, HTTPException, HTTPResponse, HTTPSConnection
+from importlib.metadata import version
 from math import ceil
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -46,11 +48,23 @@ MAX_MACHINE_REPLY_BYTES = 4 * 1024 * 1024
 MAX_LAUNCH_REQUEST_BYTES = 64 * 1024 * 1024
 MAX_QUOTE_REQUEST_BYTES = 1024 * 1024
 MACHINE_JOIN_ROUTE = "/api/machines/join"
+CLIENT_VERSION_HEADER = "X-Etude-Client-Version"
+CLIENT_UPGRADE_REQUIRED = "client_upgrade_required"
 _WRITER_RECORD = re.compile(r"metrics/[0-9a-f]{12}\.json")
 _BLOCK = r"blocks/[0-9]{20}\.[0-9a-f]+/"
 _EVAL_INDEX = re.compile(_BLOCK + r"block\.json")
 _EVAL_TABLE = re.compile(_BLOCK + r"[A-Za-z0-9_]+\.parquet")
 _ARTIFACT = re.compile(r"artifacts/[0-9a-f]{64}\.json")
+
+
+@cache
+def sdk_version() -> str:
+    return version("etude-sdk")
+
+
+def _check_machine_upgrade(status: int) -> None:
+    if status == 426:
+        raise EtudeError(CLIENT_UPGRADE_REQUIRED, 426, fix="upgrade etude-sdk on this machine")
 
 
 def member_folder(name: str) -> bool:
@@ -488,8 +502,12 @@ class SupersededAttempt(Exception):
     """The server has accepted a newer attempt for this run."""
 
 
-class EvidenceRefused(ValueError):
-    """The server refused this file version and may accept a rewrite."""
+class EvidenceRefused(Exception):
+    """The server refused evidence, possibly for the lifetime of this publisher."""
+
+    def __init__(self, message: str, *, permanent: bool = False) -> None:
+        super().__init__(message)
+        self.permanent = permanent
 
 
 class KeyRefused(OSError):
@@ -596,6 +614,7 @@ def get_machine_source(
 
     def exchange() -> bytes:
         with _response("GET", signer.origin, token, route, b"", {}) as response:
+            _check_machine_upgrade(response.status)
             if response.status != 200:
                 code = response.read(128).decode("ascii", errors="replace")
                 raise OSError(
@@ -634,9 +653,10 @@ def _join_exchange(origin: str, token: str, request: MachineJoinRequest) -> Mach
         request.model_dump_json().encode(),
         {"Content-Type": "application/json"},
     ) as response:
+        _check_machine_upgrade(response.status)
         if response.status == 200:
             try:
-                return MachineCredential.model_validate_json(response.read(4096))
+                return MachineCredential.model_validate_json(response.read(4096), extra="ignore")
             except ValueError:
                 raise LauncherError("Etude Server returned an invalid machine membership") from None
         if 500 <= response.status < 600:
@@ -759,6 +779,7 @@ def _exchange(
                 permanent=refusal == b"server_key_revoked",
             )
         if method == "PUT":
+            _check_machine_upgrade(response.status)
             if response.status == 403:
                 code = response.read(128).decode("ascii", errors="replace")
                 if code == "server_machine_scope_refused":
@@ -770,6 +791,12 @@ def _exchange(
                     "and that this machine's clock is correct"
                 )
             raise OSError(f"HTTP {response.status} while sending a machine heartbeat")
+        if response.status == 426:
+            raise EvidenceRefused(
+                f"Etude Server refused {route} (HTTP 426, {CLIENT_UPGRADE_REQUIRED}). "
+                "Upgrade etude-sdk on this machine.",
+                permanent=True,
+            )
         code = response.read(128).decode("ascii", errors="replace")
         if response.status == 409 and code == "server_block_prerequisites_pending":
             raise EvidencePending(code)
@@ -811,7 +838,12 @@ def _response(
     else:
         client = HTTPConnection(url.hostname, url.port, timeout=remaining())
     try:
-        client.request(method, route, body, {**headers, "Authorization": "Bearer " + token})
+        client.request(
+            method,
+            route,
+            body,
+            {**headers, "Authorization": "Bearer " + token, CLIENT_VERSION_HEADER: sdk_version()},
+        )
         with client.getresponse() as response:
             yield response
     except HTTPException as error:

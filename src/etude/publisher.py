@@ -166,6 +166,9 @@ class AttemptPublisher:
                     pending, failure = self._publish(final)
             except SupersededAttempt:
                 return
+            except EvidenceRefused as error:
+                self._diagnose(explain(error))
+                return
             except (OSError, ValueError) as error:
                 failure = explain(error)
             self._diagnose(failure)
@@ -182,7 +185,9 @@ class AttemptPublisher:
         observation_failure = None
         try:
             self._observe(state)
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, EvidenceRefused) as error:
+            if isinstance(error, EvidenceRefused) and error.permanent:
+                raise
             observation_failure = explain(error)
         delivery = self._delivery
         if not final and delivery is self._acknowledged:
@@ -351,6 +356,8 @@ class AttemptPublisher:
                 self._record = RunRecord.model_validate_json(body)
             post_file(self._target(), key, body, datetime.fromtimestamp(info.st_mtime, UTC))
         except EvidenceRefused as error:
+            if error.permanent:
+                raise
             self._refused[key] = version
             print(f"Etude Server: skipped {key}: {explain(error)}", file=sys.stderr, flush=True)
             return False

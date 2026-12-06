@@ -896,6 +896,20 @@ secrets and runs the scheduler for both owned pools and rentals. `run`,
 
 ## Upgrading Etude
 
+```text
+$ uv run etude status
+etude: client_upgrade_required: Etude Server requires etude-sdk>=0.8.0; this client sent 0.7.0
+$ uv sync --upgrade-package etude-sdk
+```
+
+Starting with 0.7, laptops and joined machines accept new fields in server
+replies. If the server raises its minimum version, upgrade the SDK on each
+affected host and run `etude machine join` again. Workers already running jobs
+can finish after the server refuses their evidence. Older clients may also
+receive upgrade advice when the server rejects a request field.
+
+For self-hosted servers, apply database migrations before restarting Web.
+
 ```sh
 uv sync --upgrade-package etude-sdk
 uv run --extra server etude server upgrade
@@ -904,10 +918,11 @@ uv run --extra server etude server upgrade
 Postgres holds all launcher and server state. `etude server up` migrates the
 selected database at startup and starts Web before the provisioner. For separate
 deployments, run `etude server upgrade` explicitly before starting a new release,
-then restart `etude server run` before `etude server provisioner`. Neither
-process migrates implicitly. Running workers and rental guardians keep working
-during an upgrade. See [Etude Server](dev/server.md) for deployment and migration
-details.
+then restart `etude server run`, any `etude server run --public` frontend, and
+`etude server provisioner` in order. Neither process migrates implicitly.
+Running workers and rental guardians continue during compatible server upgrades. See
+[Etude Server](dev/server.md#wire-compatibility-and-release-cadence) for
+wire-compatibility, floor, and deployment details.
 
 ## Launching from Python
 

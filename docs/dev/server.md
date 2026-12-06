@@ -85,6 +85,53 @@ and machine enrollment.
   authentication proxy can use them from the UI; `/api/*` routes still require a
   signed `ControlGrant` from an `admin` or `member` key.
 
+### Hosted Fly deployment
+
+```sh
+# Local image check (also run on pull requests that change image inputs)
+docker build -f deploy/server/Dockerfile -t etude-server .
+docker run --rm etude-server etude server --help
+
+# Retry the roll for the current, CI-proven main commit
+gh workflow run deploy-server.yml --ref main
+
+# After the workflow succeeds
+curl --fail https://server.etude.gg/healthz
+curl --fail https://lab.manabot.gg/healthz
+```
+
+The three Fly apps share one Postgres database. Each builds the server image
+from the commit that passed CI. The image bundles the locked SDK for rentals.
+
+| App | Config | Role | Secrets held in Fly |
+| --- | --- | --- | --- |
+| `etude-server-web` (`server.etude.gg`) | `deploy/server/fly.web.toml` | Private Web/API/UI; `[deploy] release_command = "etude server upgrade"` | `ETUDE_SERVER_DATABASE_URL`, `ETUDE_SERVER_ENCRYPTION_KEY` |
+| `etude-server-public` (`lab.manabot.gg`) | `deploy/server/fly.public.toml` | Read-only public portal (`ETUDE_SERVER_PUBLIC=1`) | Read-only `ETUDE_SERVER_DATABASE_URL` |
+| `etude-server-provisioner` | `deploy/server/fly.provisioner.toml` | Headless `etude server provisioner` (no HTTP listener) | `ETUDE_SERVER_DATABASE_URL`, `ETUDE_SERVER_ENCRYPTION_KEY`, cloud and bucket secrets |
+
+`.github/workflows/deploy-server.yml` rolls the three apps in that order after
+`CI` succeeds on a push to `main`. Rolls queue and run one at a time without
+interrupting an active deploy. A queued run skips its rollout if `main` has
+moved, so a late CI result or rerun cannot roll the server back. Manual runs
+also require successful CI at the selected `main` commit. A failed migration or Fly HTTP
+health check stops the roll before subsequent apps update. After all three
+deploys, both public origins must answer `ok` on `/healthz`.
+
+Before the first roll, restrict the GitHub `server` environment to `main` and
+set one [app-scoped Fly deploy token](https://fly.io/docs/security/tokens/#create-deploy-tokens)
+per app. Set `FLY_API_TOKEN_WEB`, `FLY_API_TOKEN_PUBLIC` and
+`FLY_API_TOKEN_PROVISIONER` for the corresponding apps in the table. For example:
+
+```sh
+fly tokens create deploy -a etude-server-web --expiry 2160h |
+  gh secret set FLY_API_TOKEN_WEB --env server
+```
+
+Rotate each token before its expiry. Database and cloud credentials stay in
+Fly, including during migrations. Pull requests that change the image inputs,
+Fly config or workflow run the image build and help check without deploy
+credentials.
+
 ## Roles
 
 - The **thin CLI** (`etude` / `etude.launch.client`, base `etude-sdk`) sends
@@ -386,7 +433,11 @@ digest, origin or expiry mismatches return `403 server_grant_refused`.
 Control-plane requests query Postgres and return JSON. Error responses carry a
 `code`. Validation refusals return `422 invalid_request` with a sanitized
 `message` when the server can name the problem without exposing database
-details. Quote and launch requests accept `pool`, `rent`, or both (resolving
+details (appending an upgrade hint when the client is older than the server),
+and clients below the server's minimum version floor receive
+`426 client_upgrade_required`; see
+[Wire compatibility and release cadence](#wire-compatibility-and-release-cadence).
+Quote and launch requests accept `pool`, `rent`, or both (resolving
 `default_target` when omitted), enforcing `max_hours` for pools and `max_usd`
 plus any spending ceiling for rentals. The request limits are 64 MiB for
 `/api/launch`, 1 MiB for `/api/quote` and 64 KiB for configuration and machine
@@ -498,8 +549,8 @@ admitted = control_request(
 
 A hosted quote previews placement now. A hosted launch queues admitted runs
 even when placement must wait. Both return `409 capacity_exceeded` for a
-request exceeding every target's explicit capacity. Pool and on-demand writes
-reject unknown fields, including the old `slots` field, with `422`.
+request exceeding every target's explicit capacity. Control-plane request reads
+reject unknown fields with `422 invalid_request`.
 
 An unfinished rental run commits the greater of its hourly ledger spend and
 its dollar cap. A finished run commits its retained spend. `reserved_usd`
@@ -525,6 +576,58 @@ receipts and settles the remaining allocations as cancelled. The cancellation
 request prevents retries. The session's end time comes from dated provider
 confirmation.
 The CLI `etude terminate MACHINE` records the same request.
+
+## Wire compatibility and release cadence
+
+```text
+# When the server's minimum client floor is above this client:
+$ uv run etude status
+etude: client_upgrade_required: Etude Server requires etude-sdk>=0.8.0; this client sent 0.7.0
+$ uv sync --upgrade-package etude-sdk
+
+# When an older client sends a field the server no longer accepts (floor unset):
+$ uv run etude pool add lab ...
+etude: invalid_request: ...; this client (etude-sdk 0.7.0) is older than the server (0.8.0); upgrade etude-sdk
+```
+
+CLI clients and joined machines send their installed SDK version in
+`X-Etude-Client-Version` on every Etude Server request. Keep reply shapes
+compatible with pre-0.7 clients for as long as you support them.
+
+| Read site | Compatibility rule |
+| --- | --- |
+| Control, public report catalog, join and heartbeat replies | Decode with `extra="ignore"` at the client so added fields are safe, including in nested records. |
+| Control request bodies | Decode with `extra="forbid"`. On `422 invalid_request`, append upgrade advice when the caller is known to be older than the server. |
+| Heartbeats and attempt observations | Accept extra fields so a newer worker can reach a server one deploy behind. |
+| Grants and join requests | Keep strict validation. |
+
+A missing version header identifies a client from before 0.7, so a server on
+0.7.0 or later can give it upgrade advice. A malformed or repeated header
+supplies no version to compare or echo.
+
+**Raising the floor.** The hosted server deploys from green `main` commits.
+Publish an SDK release when clients need new behavior. Before deploying a
+breaking change, publish the compatible SDK and set `MIN_CLIENT_VERSION` in
+`src/etude/server/http.py`. The default is `None`. Rentals install the SDK
+bundled with the server, so its version must meet the floor.
+
+The floor compares three-part release numbers, ignoring version suffixes.
+Missing, malformed and repeated headers fall below any configured floor.
+The server checks credentials before refusing the request and sends the
+refusal before reading its body or consuming a join token. Browser pages,
+static assets, `/healthz` and the public API remain accessible.
+
+| Route | HTTP 426 response and caller behavior |
+| --- | --- |
+| Control | JSON with `code` and `message`. The CLI prints the required SDK version. |
+| Join, heartbeat and source download | Plain text `client_upgrade_required`. The joined host stops with an upgrade instruction. Headerless 0.6.0 hosts retry heartbeat refusals, so upgrade and rejoin them when raising the floor. |
+| Evidence | Plain text `client_upgrade_required`. The publisher logs the refusal once and the job can finish. |
+
+**Pool and on-demand updates.** `turn_pool`, `set_startup`,
+`set_ondemand_max` and `set_ondemand_image` read an entire record, edit one
+field and send it back. Older clients drop fields they do not recognize on
+that write. Adding a `Pool` or `OnDemand` field requires a floor bump until
+these updates change individual fields on the server.
 
 ## Provisioner and secrets
 
@@ -824,7 +927,8 @@ writer threads, so it can connect with a read-only Postgres role):
 
 ## Deferred
 
-Unifying or renaming `Pool` and `OnDemand`, evidence replay after a server
+Unifying or renaming `Pool` and `OnDemand`, partial server-side pool and
+on-demand update routes, evidence replay after a server
 outage, reading `machine.json` from
 `etude.identity.machine_name()`, standalone SDK push, evaluation rollup
 projections and replay serving, and built-in workspace/user authentication are
