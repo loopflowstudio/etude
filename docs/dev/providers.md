@@ -836,12 +836,19 @@ the pool or on-demand (capped per dimension by raw observed hardware once the
 host reports), else observed `MachineHardware` from the host's heartbeat
 (applying 5% VRAM and 10% RAM headroom), else the provider's `Offer` hardware
 (5% VRAM and 10% RAM headroom). `GPU.vram_gb` carries per-GPU memory in GiB
-(matching `MachineGPU.memory_gb`, multiplied by `count` for machine total):
-RunPod reads `memoryInGb`, Vast reads `gpu_ram / 1024`, EC2 reads
-`gpuInfo/totalGpuMemoryInMiB / count`, and Colab offers omit VRAM so an
-unconfigured Colab template allocates its pre-boot run `exclusive=True`
-(weight `1`) and co-packs later placements once the booted runtime's heartbeat
-populates `machines.hardware`.
+(matching `MachineGPU.memory_gb`, multiplied by `count` for machine total).
+RunPod converts advertised `memoryInGb` from decimal GB to GiB. EC2 reads
+`gpuInfo/totalGpuMemoryInMiB / 1024 / count` and treats that nominal rating as
+decimal GB before converting it to GiB. Both give a conservative lower bound
+for pre-boot placement, so usable VRAM can grow on the first heartbeat. For
+example, RunPod advertises the L4 at 24 GB, while AWS lists about 22 GiB per L4.
+[RunPod GPU catalog](https://www.runpod.io/gpu-models),
+[EC2 GPU specifications](https://docs.aws.amazon.com/ec2/latest/instancetypes/ac.html).
+
+Vast uses measured `gpu_ram / 1024`. Colab offers omit VRAM, so an unconfigured
+Colab template allocates its pre-boot run `exclusive=True` (weight `1`) and
+co-packs later placements once the runtime's heartbeat populates
+`machines.hardware`.
 
 **Admission and packing.** Both new rentals and live sessions pack in queue
 order with first fit (skipping runs that do not fit). Live sessions are sorted

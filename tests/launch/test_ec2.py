@@ -21,9 +21,11 @@ from etude.launch.provisioner.machines import MachineRequest
 from etude.launch.provisioner.providers.ec2.api import EC2API
 from etude.launch.provisioner.providers.ec2.machines import EC2Machines
 from etude.launch.provisioner.providers.host import fetch_boot, user_data
-from etude.launch.records import GPU, MachineTemplate, OnDemand, Provider
+from etude.launch.records import MachineTemplate, OnDemand, Provider
 from etude.launch.records import Storage as Place
 from etude.launch.scheduler.loop import Scheduler
+from etude.launch.scheduler.resources import effective_capacity
+from etude.push import MachineGPU, MachineHardware
 from etude.s3 import Bucket
 from etude.server.keys import EncryptionKeyring, generate_encryption_key
 from etude.server.provisioner import rental_services
@@ -178,7 +180,12 @@ def test_availability_quotes_a_gpu_and_explains_quota_without_creating(
     l4 = MachineTemplate(provider="aws", gpu="L4")
     scheduler.add_ondemand(OnDemand(name="l4", template=l4, max_machines=1))
     listing = scheduler.availability("l4")
-    assert isinstance(listing.offer.hardware, GPU) and listing.offer.hardware.vram_gb == 24
+    booted = MachineHardware(
+        accelerator="cuda", gpus=(MachineGPU(name="L4", memory_gb=23034 / 1024),)
+    )
+    before = effective_capacity(None, offer=listing.offer.hardware).vram_gb
+    after = effective_capacity(None, observed=booted).vram_gb
+    assert before is not None and after is not None and 0 < before <= after
     show_availability(listing)
     assert "g6.xlarge: L4 with at least 4 vCPUs, 16 GB at $0.8226/hour" in capsys.readouterr().out
     assert region.calls == {"DescribeInstanceTypes": 1, "GetProducts": 3, "GetServiceQuota": 1}

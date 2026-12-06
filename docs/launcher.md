@@ -616,6 +616,9 @@ Each run keeps its own outputs, log, record and delivery.
      owned hosts and booted rentals), applying default headroom of 5% VRAM and
      10% RAM.
   3. Provider offer hardware before boot (5% VRAM and 10% RAM headroom).
+     RunPod and EC2 offers use a conservative lower bound from the advertised
+     GPU size. Usable VRAM can grow when the first heartbeat reports the
+     measured hardware.
 
   When a supply's offer reports no machine size before boot (such as an
   unconfigured Colab on-demand) and a job requests a dimension the supply
