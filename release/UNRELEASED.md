@@ -5,41 +5,22 @@ These notes help existing Etude users upgrade their experiments to the next rele
 ## Admin, member, and machine issuer key roles
 
 ```sh
-# After upgrading, create an admin key first for setup and administration,
-# then default member keys for teammates:
 uv run --extra server etude server upgrade
 admin_key="$(uv run --extra server etude server key create --owner alice --role admin)"
 member_key="$(uv run --extra server etude server key create --owner bob)"
 ```
 
-Etude Server replaces the former single-tier issuer key with three roles:
+This upgrade revokes all existing issuer keys. Reissue a key for each owner
+with queued runs before restarting the provisioner. Members can launch jobs
+and cancel or resume their own runs. Admins can configure the server, set
+limits and manage any run or machine. Machine keys are pinned to one host.
+Browser controls remain available to anyone admitted by the proxy.
 
-| Role | Created with | Allowed actions |
-| --- | --- | --- |
-| `admin` | `--role admin` | Everything `member` can do, plus configuring storages, providers, pools, on-demands, defaults and spending limits; `rent`, `terminate`, `machine off`/`on`; cancelling or resuming any owner's run; heartbeats and source downloads for `joined` machines |
-| `member` (default) | `--role member` *(default)* | Reading status, runs, logs, outputs, usage, limits and machines; quoting, launching and continuing runs; pushing run evidence and experiment declarations; cancelling or resuming runs owned by the same owner (`403` on admin mutations, machine heartbeats or another owner's run) |
-| `machine` | `--role machine --machine NAME` | Heartbeats and assigned source downloads for `NAME` only (`403` on control-plane and evidence routes, or another machine's routes) |
+For later rotations, keep the old key active until workers using it finish
+delivering evidence. See [Issuer keys](../docs/tracking.md#issuer-keys).
 
-- **Upgrading revokes prior keys.** Running `etude server upgrade` to this
-  revision revokes every issuer key created before it. Create an admin key
-  first (`etude server key create --owner OWNER --role admin`) and new keys
-  for teammates; queued runs wait until their owner has an active `admin` or
-  `member` key.
-- **Roles limit a key, not a person.** Browser **Cancel**, **Terminate**,
-  **Off** and **On** controls act for anyone who passes the authentication
-  proxy, whatever key they hold.
-- **Changing roles with in-flight runs.** A launched worker's `AttemptGrant` is
-  signed with its run owner's active `admin` or `member` key. To rotate a key
-  or change someone's role, create the new key first and revoke the old one
-  after their in-flight runs finish, or those attempts stop delivering evidence.
-- **Cancelled-before-start UI.** Runs cancelled while queued now show
-  `cancelled` on `/` experiment cards (never `queued`), release their
-  reservation on `/experiments/NAME` Status, and display
-  `Cancelled before starting.` on Overview, Console, Config and Curves tabs.
-
-The control-plane grant and HTTP helpers in `etude.push` are named
-`ControlGrant`, `ControlMethod`, `ServerSigner.control_grant()` and
-`control_request()`.
+Cancelling a queued run releases its reservation. The experiment card and
+Status tab show `cancelled`, and run details show `Cancelled before starting.`
 
 ## Cloud rentals join Etude Server over HTTPS
 

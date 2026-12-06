@@ -73,21 +73,6 @@ _TURN_ROUTE = re.compile(r"/machines/([^/]+)/(off|on)")
 _RENT_ROUTE = re.compile(r"/api/ondemands/([^/]+)/rent")
 _CONFIG_ROUTE = re.compile(r"/api/(storages|providers|ondemands|limits|pools)/([^/]+)")
 _MACHINE_NAME = TypeAdapter(MachineName)
-_ADMIN_ACTIONS = frozenset(
-    {
-        "storages",
-        "providers",
-        "ondemands",
-        "limits",
-        "pools",
-        "unset_limit",
-        "default",
-        "terminate",
-        "off",
-        "on",
-        "rent",
-    }
-)
 # Each read answers one request from one snapshot; its query names its filters.
 _READS = {
     "/api/status": ("status", frozenset()),
@@ -525,9 +510,8 @@ class _ServerHandler(BaseHTTPRequestHandler):
                     raise EtudeError("server_grant_refused", 403)
                 # Quotes and observations carry structured questions, so they POST a read.
                 read = method == "GET" or action in ("quote", "observe")
-                with store.control(
-                    grant=grant, read=read, admin=action in _ADMIN_ACTIONS
-                ) as control:
+                admin = not read and action not in ("launch", "cancel_run")
+                with store.control(grant=grant, read=read, admin=admin) as control:
                     if limit and self.headers.get_content_type() != "application/json":
                         raise EtudeError("expected_json", 415)
                     result = self._control(control, action, name, data)

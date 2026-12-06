@@ -340,39 +340,29 @@ client and Alembic, with DuckDB from the base package. Keep your project
 checkout where you run or submit experiments. Only the processes that
 write or replay the portable bucket record need bucket credentials.
 
+### Issuer keys
+
 Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` together wherever you run or
-launch experiments. Each issuer signs its grants with its own 384-bit
-HMAC-SHA384 key. Run `etude server key create --owner OWNER` on the server host
-with `ETUDE_SERVER_ENCRYPTION_KEY` set (and `ETUDE_SERVER_DATABASE_URL` when
-using an external database). It prints the issuer key once and stores it in
-Postgres encrypted with AES-256-GCM. Keys default to the `member` role; pass
-`--role admin` for initial server setup and administration, or
-`--role machine --machine NAME` for a machine-only key. The server returns
-`403` for well-formed requests outside the key's role or ownership scope.
-Inject the same 256-bit encryption key into every server and provisioner
-replica and keep it in your secret store alongside your database backup
-procedures.
+launch experiments. On the server host, `etude server key create --owner OWNER`
+prints a 384-bit HMAC-SHA384 signing key once. Postgres stores it encrypted
+with AES-256-GCM. Inject the same `ETUDE_SERVER_ENCRYPTION_KEY` into every Web
+and provisioner replica and key-management command. Keep it in your secret
+store for database recovery.
 
-| Role | Created with | Allowed actions |
-| --- | --- | --- |
-| `admin` | `--role admin` | Everything `member` can do, plus configuring storages, providers, pools, on-demands, defaults and spending limits; `rent`, `terminate`, `machine off`/`on`; cancelling or resuming any owner's run; heartbeats and source downloads for `joined` machines |
-| `member` (default) | `--role member` *(default)* | Reading status, runs, logs, outputs, usage, limits and machines; quoting, launching and continuing runs; pushing run evidence and experiment declarations; cancelling or resuming runs owned by the same owner (`403` on admin mutations, machine heartbeats or another owner's run) |
-| `machine` | `--role machine --machine NAME` | Heartbeats and assigned source downloads for `NAME` only (`403` on control-plane and evidence routes, or another machine's routes) |
+| Create option | Access |
+| --- | --- |
+| `--role member` (default) | Read status, runs, logs, outputs, usage, limits and machines. Quote and launch jobs, push evidence and experiment declarations, and cancel or resume runs belonging to the key's owner. |
+| `--role admin` | All member actions, plus server configuration, spending limits, machine rental and controls, cancellation or resume for any owner, and heartbeats and source downloads for joined machines. |
+| `--role machine --machine NAME` | Send heartbeats and download assigned sources for that machine. |
 
-- **Roles limit a key, not a person.** Browser **Cancel**, **Terminate**,
-  **Off** and **On** controls act for anyone who passes the authentication
-  proxy (or reaches the server on a private network), whatever key they hold.
-- **Upgrading revokes prior keys.** Running `etude server upgrade` to the
-  three-role schema revokes every issuer key created before it. Create an admin
-  key first (`etude server key create --owner OWNER --role admin`) and issue
-  new keys for teammates; queued runs wait until their owner has an active
-  `admin` or `member` key.
-- **Rotating keys or changing roles with in-flight runs.** A run belongs to the
-  owner whose key created it, and the provisioner signs each launched worker's
-  `AttemptGrant` with that owner's newest active `admin` or `member` key. To
-  rotate a key or change someone's role, create the new key first and revoke
-  the old one after their in-flight runs finish, or those attempts stop
-  delivering evidence.
+Upgrading to the three-role schema revokes all existing issuer keys. Create
+an admin key for setup and reissue keys for each run owner before restarting
+the provisioner. Dispatch needs an active admin or member key for that owner.
+
+For routine rotation or a role change, create the replacement key first.
+The provisioner signs each new worker's grant with the owner's newest active
+admin or member key. Let workers using the old key finish before revoking it
+so they can deliver their evidence.
 
 `etude server key list` shows each key's ID, owner, role, pinned machine (if
 any) and status. `etude server key revoke KID` refuses its grants from the next
@@ -620,22 +610,14 @@ environment variables, or the [AWS credential sources](#storage) Etude uses for
 S3 and EC2, and never stores them in Postgres. Replacing a mounted secret file
 takes effect automatically on the next pass without restarting.
 
-Admins configure pools, storages, providers, on-demands, defaults and spending
-limits and manage machines (`rent`, `terminate`, `machine off`/`on`); members
-and admins request quotes, submit runs with bounded source archives (staged in
-Postgres so laptops and `etude server run` need no bucket write keys), inspect
-status and cancel or resume runs (members only their own) through the `/api/*`
-control-plane routes authenticated by short-lived `ControlGrant` tokens; see
-the [control-plane API reference](dev/server.md#control-plane-api). When
-`ETUDE_SERVER_URL` is configured, the provisioner unwraps the run owner's
-newest active `admin` or `member` key to sign worker `AttemptGrant`s. Dispatch
-fails if the run owner has no active `admin` or `member` key. Queued runs can
-use a replacement key issued to the same owner.
+The CLI sends bounded source archives to Web in a signed HTTP request. Web
+stages them in Postgres, so neither process needs bucket write keys.
+See the [control-plane API reference](dev/server.md#control-plane-api).
 
 What appears in the browser:
 
 - **`/`** shows experiment cards with live managed run states—including
-  `cancelled` when a queued run is cancelled before starting (never `queued`).
+  `cancelled` when a queued run is cancelled before starting.
 - **`/experiments/NAME` (Status tab)** shows committed and in-flight spending
   (`$3.00 of $5.00 committed ($3.00 in flight)` with a limit, or
   `$3.00 committed ($3.00 in flight), no limit`), lists queued runs
@@ -662,10 +644,8 @@ What appears in the browser:
   30 seconds`).
 
 Browser **Cancel**, **Terminate**, **Off** and **On** buttons check same-origin
-headers and rely on the deployment's authentication proxy or private network:
-roles limit a key, not a person, so on a shared deployment anyone who passes
-the proxy can use them from the UI, while `/api/*` routes enforce `ControlGrant`
-role and ownership checks.
+headers. Anyone with access through the authentication proxy or private network
+can use these controls. Issuer roles apply to signed API requests.
 
 ### Machines
 

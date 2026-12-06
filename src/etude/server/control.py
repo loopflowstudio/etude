@@ -910,11 +910,11 @@ class PostgresLauncherStore(LauncherStore):
                 run.job.require_hours()
             if demand is not None:
                 validate_rental_job(run.job, demand, longest, startup)
-        runs = address_runs(order.runs)
-        priors = {run.id: scheduler.resumed(run) for run in runs if run.resume}
         records = []
-        for run in runs:
-            prior = priors.get(run.id)
+        requests = []
+        for run in address_runs(order.runs):
+            prior = scheduler.resumed(run) if run.resume else None
+            requests.append(LaunchRequest.for_run(run, target, prior))
             if prior is None:
                 records.append(submitted_run(run, target, at))
                 continue
@@ -925,7 +925,7 @@ class PostgresLauncherStore(LauncherStore):
         return _Order(
             target=target,
             records=tuple(records),
-            requests=tuple(LaunchRequest.for_run(run, target, priors.get(run.id)) for run in runs),
+            requests=tuple(requests),
             demand=demand,
             account=account,
         )
@@ -989,19 +989,22 @@ class PostgresLauncherStore(LauncherStore):
                 state="admitted",
             )
             self._check_addresses(launch.requests)
-            if self._own_runs_only:
-                for run, request in zip(prepared.records, launch.requests, strict=True):
-                    if request.resume_version is not None:
-                        assert run.uid is not None
-                        self._require_own_run(run.uid)
             if order.require_ceiling:
                 require_spending_limit(order.experiment, self.limit(order.experiment))
             try:
                 self._check_spending(order.experiment, launch.requests)
             except SpendingRefused as error:
                 # Commit the failed admission, so logs can explain a run that never started.
-                self._record_admission_failure(launch, now, str(error))
-                self._link_run_addresses(launch)
+                self._save_launch(launch.model_copy(update={"state": "failed"}))
+                self.retain_diagnostic(
+                    Diagnostic(
+                        id=uuid4().hex,
+                        observed_at=now,
+                        operation="admission",
+                        message=bounded(str(error)),
+                        launch=launch.id,
+                    )
+                )
                 return error
             digest = None if archive is None else self._stage_source_archive(archive)
             for run, request in zip(prepared.records, launch.requests, strict=True):
@@ -1013,7 +1016,6 @@ class PostgresLauncherStore(LauncherStore):
             if order.declaration is not None:
                 self.retain_experiment(order.declaration)
             self._save_launch(launch)
-            self._link_run_addresses(launch)
         admitted = []
         for run in prepared.records:
             assert run.uid is not None
@@ -1034,16 +1036,25 @@ class PostgresLauncherStore(LauncherStore):
             self._db.execute(
                 "SELECT pg_advisory_xact_lock(hashtext('etude:run:' || %s))", (request.run,)
             )
-            if (
-                request.resume_version is None
-                and self._db.execute(
-                    "SELECT FROM launcher_runs WHERE id=%s", (request.run,)
-                ).fetchone()
-                is not None
-            ):
+            if request.resume_version is not None and not self._own_runs_only:
+                continue
+            row = self._db.execute(
+                "SELECT e.owner FROM launcher_runs r JOIN runs e ON e.uid=r.run_uid WHERE r.id=%s",
+                (request.run,),
+            ).fetchone()
+            if row is None:
+                if request.resume_version is not None:
+                    raise _missing_managed_run(request.run)
+            elif request.resume_version is None:
                 raise LauncherError(f"run {request.run!r} already admitted")
+            else:
+                self._require_run_owner(row[0])
 
-    def _link_run_addresses(self, launch: Launch) -> None:
+    def _save_launch(self, launch: Launch) -> None:
+        self._db.execute(
+            "INSERT INTO launches(id,body) VALUES (%s,%s)",
+            (launch.id, _json(launch)),
+        )
         with self._db.cursor() as cursor:
             cursor.executemany(
                 "INSERT INTO launch_runs(launch,run) VALUES (%s,%s)",
@@ -1060,12 +1071,12 @@ class PostgresLauncherStore(LauncherStore):
 
     def request_cancel(self, uid: str, at: datetime) -> None:
         row = self._db.execute(
-            "SELECT r.id FROM runs e LEFT JOIN launcher_runs r ON r.run_uid=e.uid WHERE e.uid=%s",
+            "SELECT r.id,e.owner FROM runs e LEFT JOIN launcher_runs r ON r.run_uid=e.uid WHERE e.uid=%s",
             (uid,),
         ).fetchone()
         if row is None:
             raise EtudeError("run_not_found", 404)
-        self._require_own_run(uid)
+        self._require_run_owner(row[1])
         if row[0] is None:
             raise EtudeError("run_not_managed", 409)
         self._db.execute(
@@ -1074,14 +1085,8 @@ class PostgresLauncherStore(LauncherStore):
             (at, row[0], *RETRY_CAUSES),
         )
 
-    def _require_own_run(self, uid: str) -> None:
-        if (
-            self._own_runs_only
-            and self._db.execute(
-                "SELECT FROM runs WHERE uid=%s AND owner=%s", (uid, self._owner)
-            ).fetchone()
-            is None
-        ):
+    def _require_run_owner(self, owner: str) -> None:
+        if self._own_runs_only and self._owner != owner:
             raise EtudeError("run_owner_mismatch", 403, detail="use a key for this run's owner")
 
     def control_status(self, at: datetime) -> ControlStatus:
@@ -1254,24 +1259,6 @@ class PostgresLauncherStore(LauncherStore):
             warning="work is waiting and no pass has completed in 30 seconds"
             if stale_work
             else None,
-        )
-
-    def _save_launch(self, launch: Launch) -> None:
-        self._db.execute(
-            "INSERT INTO launches(id,body) VALUES (%s,%s)",
-            (launch.id, _json(launch)),
-        )
-
-    def _record_admission_failure(self, launch: Launch, at: datetime, message: str) -> None:
-        self._save_launch(launch.model_copy(update={"state": "failed"}))
-        self.retain_diagnostic(
-            Diagnostic(
-                id=uuid4().hex,
-                observed_at=at,
-                operation="admission",
-                message=bounded(message),
-                launch=launch.id,
-            )
         )
 
     def launches(self, runs: Sequence[str]) -> tuple[Launch, ...]:
