@@ -602,6 +602,12 @@ def test_control_grants_bind_each_request_and_enforce_roles(
                     403,
                     {"code": "server_key_role_refused"},
                 )
+        with pytest.raises(EtudeError) as refused:
+            push.control_request(
+                ServerSigner(origin, member), "DELETE", "/api/limits/demo", seconds=5
+            )
+        assert refused.value.code == "server_key_role_refused"
+        assert refused.value.fix is not None and "admin key" in refused.value.fix
         signer = ServerSigner(origin, admin)
         route = "/api/quote"
         mismatches: tuple[tuple[ControlMethod, str, bytes], ...] = (

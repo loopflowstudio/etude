@@ -176,6 +176,8 @@ index `active_user_keys_by_owner` on
   `admin_member_roles_and_cleanup` revokes every key created before it. Create
   an admin key first (`etude server key create --owner OWNER --role admin`);
   reissue a key for each owner with queued work before restarting the provisioner.
+  Queued work whose owner has no active key fails at dispatch (`DispatchRefused`,
+  an `attempt dispatch refused` diagnostic); `--resume` relaunches it.
 - **Changing roles with in-flight runs:** a worker's `AttemptGrant` is signed
   with its run owner's key. To change someone's role or rotate a key, create
   the new key and revoke the old one after their in-flight runs finish, or

@@ -243,6 +243,13 @@ type ControlMethod = Literal["GET", "POST", "PUT", "DELETE"]
 _ENCODED = r"(?:[A-Za-z0-9._~!$&'()*+,;=:@/-]|%[0-9A-F]{2})"
 
 
+_KEY_REFUSAL_FIXES = {
+    "server_key_role_refused": "this key's role does not allow it: a member key reads, launches "
+    "and manages its own runs; an admin key also configures the server",
+    "server_key_revoked": "ETUDE_SERVER_KEY was revoked: ask whoever runs Etude Server for a new key",
+}
+
+
 def _control_path(path: str) -> str:
     # The grant signs the exact request target, so a read's filters are part of what it allows.
     if not re.fullmatch(rf"/api/{_ENCODED}+(?:\?(?:{_ENCODED}|\?)*)?", path):
@@ -677,7 +684,9 @@ def control_request(
                     code = "server_request_refused"
                 message = error.get("message") if isinstance(error, dict) else None
                 detail = " ".join(sanitize(message).split()) if isinstance(message, str) else None
-                raise EtudeError(code, response.status, detail=detail or None)
+                raise EtudeError(
+                    code, response.status, detail=detail or None, fix=_KEY_REFUSAL_FIXES.get(code)
+                )
             try:
                 result = json.loads(response.read())
                 if isinstance(result, dict):

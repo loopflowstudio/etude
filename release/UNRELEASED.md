@@ -11,7 +11,9 @@ member_key="$(uv run --extra server etude server key create --owner bob)"
 ```
 
 This upgrade revokes all existing issuer keys. Reissue a key for each owner
-with queued runs before restarting the provisioner. Members can launch jobs
+with queued runs before restarting the provisioner: a queued run whose owner
+has no active key fails at dispatch, and `--resume` relaunches it once a key
+exists. Members can launch jobs
 and cancel or resume their own runs. Admins can configure the server, set
 limits and manage any run or machine. Machine keys are pinned to one host.
 Browser controls remain available to anyone admitted by the proxy.
