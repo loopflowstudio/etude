@@ -63,7 +63,7 @@ from etude.launch.schemas import (
 from etude.launch.source import freeze, source_archive
 from etude.launch.storage.bucket import BucketStorage
 from etude.launch.usage import Usage
-from etude.push import ExperimentCapture, ServerSigner, operator_request
+from etude.push import ExperimentCapture, ServerSigner, control_request
 from etude.s3 import open_bucket
 from etude.spec import Job, Record, RunRequest, expand_runs
 
@@ -101,7 +101,7 @@ class ServerClient:
             for value in ((values,) if isinstance(values, str) else values)
         ]
         path = f"/api/{route}" + (f"?{urlencode(fields)}" if fields else "")
-        return operator_request(self.signer, "GET", path)
+        return control_request(self.signer, "GET", path)
 
     def runs(
         self,
@@ -143,7 +143,7 @@ class ServerClient:
         self, experiment: str, positions: dict[str, dict[str, int]] | None = None
     ) -> RunObservation:
         request = ObservationRequest(experiment=experiment, positions=positions)
-        reply = operator_request(self.signer, "POST", "/api/observation", body=request)
+        reply = control_request(self.signer, "POST", "/api/observation", body=request)
         return RunObservation.model_validate(reply)
 
     def logs(
@@ -184,7 +184,7 @@ class ServerClient:
         """Price the runs from the provisioner's cached offer; nothing is frozen or rented."""
         order = QuoteRequest(experiment=_experiment(runs), pool=pool, rent=rent, runs=tuple(runs))
         return ControlQuote.model_validate(
-            operator_request(self.signer, "POST", "/api/quote", body=order)
+            control_request(self.signer, "POST", "/api/quote", body=order)
         )
 
     def launch(
@@ -214,12 +214,12 @@ class ServerClient:
             declaration=declaration,
             require_ceiling=require_ceiling,
         )
-        reply = operator_request(self.signer, "POST", "/api/launch", body=order)
+        reply = control_request(self.signer, "POST", "/api/launch", body=order)
         return tuple(run.address for run in LaunchAdmission.model_validate(reply).runs)
 
     def cancel(self, run: str) -> Status:
         path = f"/api/runs/{quote_path(run, safe='')}/cancel"
-        (standing,) = RunStandings.model_validate(operator_request(self.signer, "POST", path)).runs
+        (standing,) = RunStandings.model_validate(control_request(self.signer, "POST", path)).runs
         return standing.status
 
     def wait(
@@ -268,31 +268,29 @@ class ServerClient:
         return Limits.model_validate(self._read("limits", experiment=experiment))
 
     def set_default(self, target: Target) -> None:
-        operator_request(self.signer, "PUT", "/api/default", body=target)
+        control_request(self.signer, "PUT", "/api/default", body=target)
 
     def unset_limit(self, experiment: str) -> None:
-        operator_request(self.signer, "DELETE", f"/api/limits/{quote_path(experiment, safe='')}")
+        control_request(self.signer, "DELETE", f"/api/limits/{quote_path(experiment, safe='')}")
 
     def turn_machine(self, name: str, *, off: bool) -> None:
         path = f"/api/machines/{quote_path(name, safe='')}/{'off' if off else 'on'}"
-        operator_request(self.signer, "POST", path)
+        control_request(self.signer, "POST", path)
 
     def rent(self, ondemand: str, hours: float, max_usd: Decimal | None = None) -> RentalRequest:
         """Ask the provisioner to hold a machine from the on-demand; returns before it does."""
         path = f"/api/ondemands/{quote_path(ondemand, safe='')}/rent"
         order = RentalOrder(hours=hours, max_usd=max_usd)
-        return RentalRequest.model_validate(operator_request(self.signer, "POST", path, body=order))
+        return RentalRequest.model_validate(control_request(self.signer, "POST", path, body=order))
 
     def terminate(self, machine: str) -> TerminationRequest:
         path = f"/api/machines/{quote_path(machine, safe='')}/terminate"
-        return TerminationRequest.model_validate(operator_request(self.signer, "POST", path))
+        return TerminationRequest.model_validate(control_request(self.signer, "POST", path))
 
     def _put(self, kind: str, name: str, body: Record) -> None:
         # The route names the record; its body carries the rest.
         fields = body.model_dump(mode="json", exclude={"name", "experiment"})
-        operator_request(
-            self.signer, "PUT", f"/api/{kind}/{quote_path(name, safe='')}", body=fields
-        )
+        control_request(self.signer, "PUT", f"/api/{kind}/{quote_path(name, safe='')}", body=fields)
 
     def set_provider(self, provider: Provider) -> None:
         self._put("providers", provider.name, provider)
@@ -308,7 +306,7 @@ class ServerClient:
         self._put("ondemands", ondemand.name, ondemand)
 
     def set_limit(self, experiment: str, max_usd: Decimal) -> ExperimentLimit:
-        operator_request(
+        control_request(
             self.signer,
             "PUT",
             f"/api/limits/{quote_path(experiment, safe='')}",

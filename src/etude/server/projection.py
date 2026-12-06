@@ -82,6 +82,10 @@ class _RunStatus(RunLink):
         return self.launcher_state in _UNFINISHED_STATES
 
     @property
+    def cancelled_before_start(self) -> bool:
+        return self.launcher_state == "cancelled" and self.launcher_attempt is None
+
+    @property
     def position(self) -> str:
         """Show the evaluation tally or the latest sealed clocks, falling back to live clocks."""
         live = self.progress

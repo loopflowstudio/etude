@@ -668,7 +668,7 @@ def test_usage_reports_collected_transfers_without_reaching_the_worker(
     assert {e.id for e in worker_events} <= {e.id for e in collected.events}
     assert all(e.machine == attempts[0].machine for e in collected.events)
 
-    # The worker no longer exists, but the operator can still read what was retained.
+    # The worker no longer exists, but the client can still read what was retained.
     b.service.sessions.clear()
     counting = Counting(b.store, b.service)
     before = (http.requests, http.posts, http.received)

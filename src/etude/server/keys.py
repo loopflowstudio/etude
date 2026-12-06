@@ -44,7 +44,7 @@ _JOIN_TOKEN_PREFIX = "etudejoin_"
 _JOIN_TOKEN = re.compile(_JOIN_TOKEN_PREFIX + r"[A-Za-z0-9_-]{64}")
 
 
-type KeyRole = Literal["operator", "machine", "attempt"]
+type KeyRole = Literal["admin", "member", "machine"]
 
 
 class _IssuerScope(Record):
@@ -57,9 +57,6 @@ class _IssuerScope(Record):
     machine_name: MachineName | None
 
     def _context(self, kid: str) -> bytes:
-        # The operator role keeps the context used before the role column existed.
-        if self.role == "operator":
-            return json.dumps((kid, self.owner)).encode()
         return json.dumps((kid, self.owner, self.role, self.machine_name)).encode()
 
 
@@ -229,7 +226,7 @@ def create_key(
     key: IssuerKey,
     *,
     owner: str,
-    role: Literal["operator", "machine"] = "operator",
+    role: KeyRole = "member",
     machine_name: str | None = None,
 ) -> None:
     keyring = configured_encryption_keyring(url)
@@ -493,17 +490,17 @@ def read_issuers(db: Connection[TupleRow], keyring: EncryptionKeyring) -> Issuer
 
 
 def run_issuer(db: Connection[TupleRow], keyring: EncryptionKeyring, uid: str) -> IssuerKey:
-    """Unwrap the run owner's newest active operator key for worker grants."""
+    """Unwrap the run owner's newest active user key for worker grants."""
     with db.cursor(row_factory=class_row(_WrappedKey)) as cursor:
         row = cursor.execute(
             """SELECT k.key_id AS kid,k.owner,k.role,k.machine_name,k.wrapped_key
                FROM runs r JOIN issuer_keys k ON k.owner=r.owner
-               WHERE r.uid=%s AND k.role='operator' AND k.revoked_at IS NULL
+               WHERE r.uid=%s AND k.role IN ('admin', 'member') AND k.revoked_at IS NULL
                ORDER BY k.created_at DESC,k.key_id LIMIT 1""",
             (uid,),
         ).fetchone()
     if row is None:
-        raise DispatchRefused("run owner has no active operator key")
+        raise DispatchRefused("run owner has no active admin or member key")
     return keyring.unwrap(row).key
 
 

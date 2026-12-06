@@ -103,35 +103,35 @@ def _read_key(path: Path) -> str | None:
             raise LauncherError(f"invalid key file at {display_path(path)}") from None
 
 
-def _operator_key(
+def _admin_key(
     db: Connection[TupleRow], path: Path, owner: str, keyring: EncryptionKeyring, keys: IssuerKeys
 ) -> IssuerKey:
     text = _read_key(path)
     if text is not None:
         shown = display_path(path)
         refusal = LauncherError(
-            f"{shown} is not an active operator key in this database",
-            fix=f"remove {shown} to create a new operator key",
+            f"{shown} is not an active admin key in this database",
+            fix=f"remove {shown} to create a new admin key",
         )
         try:
             key = IssuerKey.parse(text)
         except ValueError:
             raise refusal from None
         issuer = keys.authenticate(key)
-        if issuer and issuer.role == "operator":
+        if issuer and issuer.role == "admin":
             return key
         if keys.active or keys.revoked:
             raise refusal
-        insert_issuer(db, Issuer(key=key, owner=owner, role="operator", machine_name=None), keyring)
+        insert_issuer(db, Issuer(key=key, owner=owner, role="admin", machine_name=None), keyring)
         return key
 
     key = IssuerKey.generate()
     # Confirm the private file can be written before inserting its issuer. Never
-    # publish an operator key whose transaction did not commit.
-    with NamedTemporaryFile(dir=path.parent, prefix=".operator-", delete_on_close=False) as staged:
+    # publish an admin key whose transaction did not commit.
+    with NamedTemporaryFile(dir=path.parent, prefix=".admin-", delete_on_close=False) as staged:
         staged.write((key.text() + "\n").encode())
         staged.close()
-        insert_issuer(db, Issuer(key=key, owner=owner, role="operator", machine_name=None), keyring)
+        insert_issuer(db, Issuer(key=key, owner=owner, role="admin", machine_name=None), keyring)
         db.commit()
         Path(staged.name).replace(path)
     return key
@@ -352,7 +352,7 @@ def up(
     startup_seconds: float,
     shutdown_seconds: float,
 ) -> None:
-    """Migrate a server, supervise its children and print the operator's client exports."""
+    """Migrate a server, supervise its children and print the admin's client exports."""
     for flag, seconds in (
         ("poll", poll_seconds),
         ("startup", startup_seconds),
@@ -400,7 +400,7 @@ def up(
                         )
                     write(encryption_path, setting + "\n")
                 keys = read_issuers(db, keyring)
-                operator = _operator_key(db, directory / "operator.key", who, keyring, keys)
+                admin = _admin_key(db, directory / "admin.key", who, keyring, keys)
             if processes.stops:
                 return
             server_env = {
@@ -438,7 +438,7 @@ def up(
                 f"keys: {display_path(directory)}",
                 f"processes: {children}  (Ctrl-C to stop)",
                 f"export ETUDE_SERVER_URL={quote(origin)}",
-                f"export ETUDE_SERVER_KEY={quote(operator.text())}",
+                f"export ETUDE_SERVER_KEY={quote(admin.text())}",
                 sep="\n",
                 flush=True,
             )

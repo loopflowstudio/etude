@@ -49,8 +49,10 @@ uv run etude report experiment.py --open
   Set `ETUDE_SERVER_DATABASE_URL` for external Postgres. Set
   `ETUDE_SERVER_ENCRYPTION_KEY` on the server (comma-separated `NEW,OLD` plus
   `etude server encryption-key rewrap` for zero-downtime rotation) and run
-  `etude server key create --owner OWNER` there to create an `operator` issuer
-  key. Set `ETUDE_SERVER_URL` and that `ETUDE_SERVER_KEY` where you train or
+  `etude server key create --owner OWNER --role admin` there for initial setup
+  (the default `--role member` creates a key that can read, quote, launch and
+  cancel or resume its own runs; `admin` also configures targets, spending
+  limits and machines). Set `ETUDE_SERVER_URL` and that `ETUDE_SERVER_KEY` where you train or
   launch. Remote and pool CLI commands talk to `ETUDE_SERVER_URL` over HTTP;
   cloud and bucket write secrets stay on `etude server provisioner`. Use
   `etude push experiment FILE` to update a hosted report declaration.
