@@ -20,6 +20,7 @@ from pathlib import Path
 from threading import Lock
 from types import MappingProxyType
 from typing import Literal, Self
+from urllib.parse import quote
 
 from psycopg import Connection
 from psycopg.rows import dict_row
@@ -35,7 +36,12 @@ from etude.eval.block import Block
 from etude.eval.records import Environment, TournamentRun, find_line_experiments
 from etude.experiment_declaration import ExperimentDeclaration
 from etude.identity import resume_conflicts, run_address
-from etude.launch.schemas import MachineHeartbeat, MachineReply
+from etude.launch.schemas import (
+    MachineHeartbeat,
+    MachineReply,
+    ReportCatalog,
+    ReportCatalogEntry,
+)
 from etude.page import DEFAULT_REPORT, build_page, run_chart_data
 from etude.push import (
     CLOCK_SKEW_SECONDS,
@@ -1155,13 +1161,20 @@ class ServerStore:
         report = render_report(page, built=started)
         with self.pool.connection() as db:
             db.execute(
-                """INSERT INTO reports(experiment,html,built_at,declaration_sha256,headline,card_chart,runs_label,dependencies,evidence)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                   ON CONFLICT(experiment) DO UPDATE SET html=excluded.html,built_at=excluded.built_at,
-                   declaration_sha256=excluded.declaration_sha256,
-                   headline=excluded.headline,card_chart=excluded.card_chart,
-                   runs_label=excluded.runs_label,
-                   dependencies=excluded.dependencies,evidence=excluded.evidence
+                """INSERT INTO reports(
+                       experiment,html,built_at,declaration_sha256,headline,card_chart,runs_label,
+                       dependencies,evidence,title,summary,verdict,tags,revisit,has_narrative,colab_url
+                   )
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                   ON CONFLICT(experiment) DO UPDATE SET
+                       html=excluded.html,built_at=excluded.built_at,
+                       declaration_sha256=excluded.declaration_sha256,
+                       headline=excluded.headline,card_chart=excluded.card_chart,
+                       runs_label=excluded.runs_label,
+                       dependencies=excluded.dependencies,evidence=excluded.evidence,
+                       title=excluded.title,summary=excluded.summary,verdict=excluded.verdict,
+                       tags=excluded.tags,revisit=excluded.revisit,
+                       has_narrative=excluded.has_narrative,colab_url=excluded.colab_url
                    WHERE reports.built_at<=excluded.built_at""",
                 (
                     experiment,
@@ -1175,6 +1188,13 @@ class ServerStore:
                     report.runs_label,
                     list(evidence.experiments),
                     Jsonb(evidence.revisions),
+                    report.title,
+                    report.summary,
+                    report.verdict,
+                    list(report.tags),
+                    list(report.revisit),
+                    report.has_narrative,
+                    report.colab_url,
                 ),
             )
         return report.html
@@ -1241,23 +1261,156 @@ class Snapshot:
         }
 
     def report_index(self) -> dict[str, ReportSummary]:
-        return {
-            name: ReportSummary(built, declared_at, owner, headline, label)
-            for name, built, declared_at, owner, headline, label in self.db.execute(
-                """SELECT visible.experiment,built_at,declared_at,owner,headline,runs_label
-                   FROM (SELECT DISTINCT experiment FROM runs) AS visible
-                   LEFT JOIN experiments USING (experiment)
-                   LEFT JOIN reports USING (experiment)
-                   ORDER BY visible.experiment"""
+        out: dict[str, ReportSummary] = {}
+        rows = self.db.execute(
+            """SELECT visible.experiment,
+                      reports.built_at,
+                      experiments.declared_at,
+                      experiments.owner,
+                      reports.headline,
+                      reports.runs_label,
+                      reports.title,
+                      reports.summary,
+                      reports.verdict,
+                      reports.tags,
+                      reports.revisit,
+                      reports.has_narrative,
+                      reports.colab_url,
+                      experiments.report
+               FROM (
+                   SELECT DISTINCT experiment FROM runs
+                   UNION
+                   SELECT experiment FROM experiments
+                   WHERE report IS NOT NULL
+                     AND (coalesce(jsonb_array_length(report->'body'), 0) > 0
+                          OR report->'lead' IS NOT NULL)
+               ) AS visible
+               LEFT JOIN experiments USING (experiment)
+               LEFT JOIN reports USING (experiment)
+               ORDER BY visible.experiment"""
+        )
+        for (
+            name,
+            built,
+            declared_at,
+            owner,
+            headline,
+            label,
+            title,
+            summary,
+            verdict,
+            tags,
+            revisit,
+            has_narrative,
+            colab_url,
+            declared_report,
+        ) in rows:
+            if built is None and declared_report is not None:
+                parsed = Report.model_validate(declared_report)
+                title = parsed.resolved_title(name)
+                summary = parsed.resolved_summary()
+                verdict = parsed.verdict
+                tags = list(parsed.tags)
+                revisit = list(parsed.revisit)
+                has_narrative = parsed.has_narrative()
+                colab_url = parsed.colab_url
+            out[name] = ReportSummary(
+                built=built,
+                declared_at=declared_at,
+                owner=owner,
+                headline=headline,
+                runs_label=label,
+                title=title,
+                summary=summary,
+                verdict=verdict,
+                tags=tuple(tags or ()),
+                revisit=tuple(revisit or ()),
+                has_narrative=bool(has_narrative),
+                colab_url=colab_url,
             )
-        }
+        return out
+
+    def query_reports(
+        self,
+        *,
+        experiment: str | None = None,
+        query: str | None = None,
+        verdict: str | None = None,
+        tag: str | None = None,
+        revisit: str | None = None,
+        has_revisit: bool = False,
+        written: bool = False,
+    ) -> ReportCatalog:
+        """Query structured reports and revisit triggers from one committed snapshot."""
+        open_set = set(self.open_experiments())
+        needle = query.strip().lower() if query else None
+        rev_needle = revisit.strip().lower() if revisit else None
+        tag_want = tag.strip().lower() if tag else None
+        verdict_want = verdict.strip().lower() if verdict else None
+        items: list[ReportCatalogEntry] = []
+        for name, info in self.report_index().items():
+            if experiment is not None and name != experiment:
+                continue
+            if written and not info.has_narrative:
+                continue
+            if has_revisit and not info.revisit:
+                continue
+            if verdict_want is not None and (info.verdict or "").lower() != verdict_want:
+                continue
+            if tag_want is not None and not any(t.lower() == tag_want for t in info.tags):
+                continue
+            if rev_needle is not None and not any(rev_needle in r.lower() for r in info.revisit):
+                continue
+            display_title = info.title or name
+            if needle is not None:
+                haystack = " ".join(
+                    part
+                    for part in (
+                        name,
+                        display_title,
+                        info.summary or "",
+                        info.verdict or "",
+                        info.headline or "",
+                        " ".join(info.tags),
+                        " ".join(info.revisit),
+                    )
+                    if part
+                ).lower()
+                if needle not in haystack:
+                    continue
+            items.append(
+                ReportCatalogEntry(
+                    experiment=name,
+                    title=display_title,
+                    summary=info.summary,
+                    verdict=info.verdict,
+                    tags=info.tags,
+                    revisit=info.revisit,
+                    has_narrative=info.has_narrative,
+                    state="open" if name in open_set else "completed",
+                    built_at=info.built,
+                    declared_at=info.declared_at,
+                    owner=info.owner,
+                    headline=info.headline,
+                    runs_label=info.runs_label,
+                    report_url=f"/experiments/{quote(name, safe='')}/report",
+                    colab_url=info.colab_url,
+                )
+            )
+        return ReportCatalog(generated_at=self.now, reports=tuple(items))
 
     def report_ready(self, experiment: str) -> bool | None:
         row = self.db.execute(
             """SELECT CASE
                  WHEN EXISTS(SELECT 1 FROM runs WHERE experiment=%s AND job IS NOT NULL) THEN true
+                 WHEN EXISTS(
+                     SELECT 1 FROM experiments
+                     WHERE experiment=%s AND report IS NOT NULL
+                       AND (coalesce(jsonb_array_length(report->'body'), 0) > 0
+                            OR report->'lead' IS NOT NULL)
+                 ) THEN true
                  WHEN EXISTS(SELECT 1 FROM runs WHERE experiment=%s) THEN false END""",
-            (experiment, experiment),
+            (experiment, experiment, experiment),
         ).fetchone()
         assert row
         return None if row[0] is None else bool(row[0])

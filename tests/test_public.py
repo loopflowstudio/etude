@@ -16,9 +16,9 @@ SURFACE: dict[str, tuple[str, ...]] = {
         "Benchmark CheckpointPlayer CheckpointRecord CheckpointRef CheckpointSlot Code "
         "Composition Emit Environment Estimate EvalJob ExperimentState Match PinnedArtifact "
         "Record Report Resources Result RetryRequested RoundRobin Scenario Scenarios Score Seat "
-        "Seating Stopped Tables TrainingJob TrainingRunSummary Until checkpoint_player "
-        "compare compose continue_from environment publish_checkpoint push_experiment "
-        "restore statsdb track".split()
+        "Seating Stopped Tables TrainingJob TrainingRunSummary Until build_notebook "
+        "checkpoint_player compare compose continue_from environment open_experiment "
+        "publish_checkpoint publish_notebook push_experiment restore statsdb track".split()
     ),
     "etude.artifacts": tuple(
         "HfRef parse_hf_uri resolve_hf_url stage_artifact stage_artifacts".split()
@@ -63,13 +63,17 @@ SURFACE: dict[str, tuple[str, ...]] = {
     "etude.report": tuple(
         "Report Include Score Matches Curve Matrix Scorecard Ranking Anchors "
         "BradleyTerry Leaderboard ML Crosstable "
-        "Series Counters Flame Pace Elapsed Attempts".split()
+        "Series Counters Flame Pace Elapsed Attempts Markdown Snippet markdown_file".split()
+    ),
+    "etude.notebook": tuple(
+        "ExperimentView FigureView PublishedNotebook build_notebook open_experiment "
+        "publish_notebook".split()
     ),
     "etude.spec": tuple(
         "Job RunRequest Resources Until Input Variable Runtime Preparation SmokeForm".split()
     ),
     "etude.launch.client": tuple(
-        "launch quote status wait cancel logs fetch usage standing limit limits".split()
+        "launch quote status wait cancel logs fetch usage standing limit limits reports".split()
     ),
     "etude.launch.records": tuple(
         "MachineTemplate OnDemand Provider Pool Capacity Storage Image GPU CPU Availability Offer Status "
@@ -155,7 +159,18 @@ for module, names in {SURFACE!r}.items():
 
 
 def test_scorecard_fields() -> None:
-    assert set(Scorecard.model_fields) == {"kind", "details", "title", "score", "matches"}
+    assert set(Scorecard.model_fields) == {
+        "kind",
+        "details",
+        "title",
+        "score",
+        "matches",
+        "caption",
+        "opponent",
+        "filter",
+        "clock",
+        "jobs",
+    }
 
 
 def _authored_imports(source: str) -> list[ast.ImportFrom]:

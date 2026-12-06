@@ -182,35 +182,120 @@ class Pages:
         )
         return _live_status(body, version=_version((self.open_experiments, versions)))
 
-    def reports(self) -> str:
-        rows = []
-        for name, report in self.snapshot.report_index().items():
-            state = "Open" if name in self.open_experiments else "Completed"
-            built = _timestamp(report.built) if report.built else "Never"
+    def reports(self, query: dict[str, list[str]] | None = None) -> str:
+        params = query or {}
+        catalog = self.snapshot.query_reports(
+            experiment=params.get("experiment", [""])[0] or None,
+            query=params.get("q", params.get("query", [""]))[0] or None,
+            verdict=params.get("verdict", [""])[0] or None,
+            tag=params.get("tag", [""])[0] or None,
+            revisit=params.get("revisit", [""])[0] or None,
+            has_revisit=params.get("has_revisit") == ["1"],
+            written=params.get("written") == ["1"],
+        )
+        entries = catalog.reports
+        if not entries and not any(
+            params.get(k)
+            for k in ("q", "query", "verdict", "tag", "revisit", "has_revisit", "written")
+        ):
+            return _live_status("<p>No experiments yet.</p>")
+
+        items: list[str] = []
+        for entry in entries:
+            state = "Open" if entry.state == "open" else "Completed"
+            built = _timestamp(entry.built_at) if entry.built_at else "Never"
             declared = (
-                f"{_timestamp(report.declared_at)} · {escape(report.owner)}"
-                if report.declared_at is not None and report.owner is not None
+                f"{_timestamp(entry.declared_at)} · {escape(entry.owner)}"
+                if entry.declared_at is not None and entry.owner is not None
                 else "Default"
             )
-            headline = escape(report.headline or "—")
-            rows.append(
-                f'<tr><td><a href="/experiments/{quote(name)}/report">{escape(name)}</a></td>'
-                f"<td>{state}</td><td>{built}</td><td>{declared}</td>"
-                f"<td>{headline}</td><td>{escape(report.runs_label or '—')}</td></tr>"
+            verdict = (
+                f'<span class="verdict" data-v="{escape(entry.verdict)}">'
+                f"{escape(entry.verdict.title())}</span>"
+                if entry.verdict
+                else ""
             )
-        columns = (
-            "Experiment",
-            "State",
-            "Built at",
-            "Report from",
-            "Headline",
-            "Runs drawn",
+            tags = "".join(f'<span class="tag">{escape(t)}</span>' for t in entry.tags)
+            summary = (
+                f'<p class="ledger-summary">{escape(entry.summary)}</p>' if entry.summary else ""
+            )
+            revisit = (
+                '<p class="ledger-revisit"><b>Revisit when:</b> '
+                + " · ".join(escape(r) for r in entry.revisit)
+                + "</p>"
+                if entry.revisit
+                else ""
+            )
+            headline = escape(entry.headline or "—")
+            runs_label = escape(entry.runs_label or "—")
+            search_blob = escape(
+                " ".join(
+                    (
+                        entry.experiment,
+                        entry.title,
+                        entry.summary or "",
+                        entry.verdict or "",
+                        " ".join(entry.tags),
+                        " ".join(entry.revisit),
+                        entry.headline or "",
+                    )
+                ).lower(),
+                quote=True,
+            )
+            items.append(
+                f'<article class="ledger-item" data-search="{search_blob}" '
+                f'data-verdict="{escape(entry.verdict or "", quote=True)}" '
+                f'data-written="{"1" if entry.has_narrative else "0"}" '
+                f'data-revisit="{"1" if entry.revisit else "0"}">'
+                f'<div><div class="ledger-head">'
+                f'<a href="{escape(entry.report_url, quote=True)}">{escape(entry.title)}</a>'
+                f"{verdict}"
+                f'<span class="pill">{state}</span>'
+                f"</div>{summary}{revisit}"
+                f'<div class="ledger-meta"><code>{escape(entry.experiment)}</code>'
+                f"{tags}<span>Built {built}</span><span>Report from {declared}</span></div></div>"
+                f'<div class="ledger-right"><span class="ledger-headline">{headline}</span>'
+                f"<span>{runs_label}</span></div></article>"
+            )
+
+        q_val = escape((params.get("q") or params.get("query") or [""])[0], quote=True)
+        controls = (
+            '<div class="reports-controls">'
+            f'<input id="reports-filter" class="reports-search" type="search" value="{q_val}" '
+            'placeholder="Filter reports by title, finding, tag, or revisit trigger…" '
+            'aria-label="Filter reports">'
+            '<div class="seg" id="reports-scope" role="group" aria-label="Report filters">'
+            '<button type="button" data-filter="all" aria-pressed="true">All</button>'
+            '<button type="button" data-filter="written" aria-pressed="false">Written</button>'
+            '<button type="button" data-filter="revisit" aria-pressed="false">Has revisit</button>'
+            '<button type="button" data-filter="promoted" aria-pressed="false">Promoted</button>'
+            '<button type="button" data-filter="rejected" aria-pressed="false">Rejected</button>'
+            "</div></div>"
         )
-        return _live_status(
-            f'<div class="reports-index">{table(columns, rows)}</div>'
-            if rows
-            else "<p>No experiments yet.</p>",
+        body = (
+            f'<div class="report-ledger" id="report-ledger">{"".join(items)}</div>'
+            if items
+            else "<p>No reports match those filters.</p>"
         )
+        script = (
+            "<script>(function(){"
+            "const box=document.getElementById('reports-filter');"
+            "const scope=document.getElementById('reports-scope');"
+            "const rows=[...document.querySelectorAll('#report-ledger .ledger-item')];"
+            "if(!box||!scope)return;let mode='all';"
+            "function apply(){const q=box.value.trim().toLowerCase();"
+            "for(const r of rows){const okQ=!q||r.dataset.search.includes(q);"
+            "const okM=mode==='all'||(mode==='written'&&r.dataset.written==='1')"
+            "||(mode==='revisit'&&r.dataset.revisit==='1')||r.dataset.verdict===mode;"
+            "r.hidden=!(okQ&&okM);}}"
+            "box.addEventListener('input',apply);"
+            "for(const b of scope.querySelectorAll('button')){b.addEventListener('click',()=>{"
+            "mode=b.dataset.filter;"
+            "for(const x of scope.querySelectorAll('button'))x.setAttribute('aria-pressed',String(x===b));"
+            "apply();});}"
+            "})();</script>"
+        )
+        return _live_status(f'<div class="reports-index">{controls}{body}{script}</div>')
 
     def experiment_status(
         self,
@@ -328,7 +413,7 @@ class Pages:
         if route == "/":
             title, status = "Experiments", self.experiments(observe=observe)
         elif route == "/reports":
-            title, status = "Reports", self.reports()
+            title, status = "Reports", self.reports(query=query)
             section = route
         elif route == "/machines":
             if self.public:

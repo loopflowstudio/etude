@@ -23,6 +23,13 @@ class ReportSummary:
     owner: str | None
     headline: str | None
     runs_label: str | None
+    title: str | None = None
+    summary: str | None = None
+    verdict: str | None = None
+    tags: tuple[str, ...] = ()
+    revisit: tuple[str, ...] = ()
+    has_narrative: bool = False
+    colab_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -32,6 +39,13 @@ class ServedReport:
     card_chart: CardChart | None
     headline: str | None
     runs_label: str
+    title: str
+    summary: str | None
+    verdict: str | None
+    tags: tuple[str, ...]
+    revisit: tuple[str, ...]
+    has_narrative: bool
+    colab_url: str | None
 
 
 @dataclass(frozen=True)
@@ -125,4 +139,11 @@ def render_report(page: Page, *, built: datetime) -> ServedReport:
         runs_label="Eval only"
         if page.selections and not page.training.runs
         else str(len(page.training.runs)),
+        title=page.report.resolved_title(page.experiment),
+        summary=page.report.resolved_summary(),
+        verdict=page.report.verdict,
+        tags=page.report.tags,
+        revisit=page.report.revisit,
+        has_narrative=page.report.has_narrative(),
+        colab_url=page.report.colab_url,
     )

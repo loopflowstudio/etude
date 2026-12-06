@@ -105,3 +105,42 @@ page shows a rental's observed hardware after its first heartbeat. For a
 mixed-size quote and per-run thread and eval-worker sizing, see
 [Sharing a machine](../docs/launcher.md#sharing-a-machine) and
 [Workers and routing](../docs/evaluation.md#workers-and-routing).
+
+## Editorial Markdown reports, revisit queries, and Colab notebooks
+
+```python
+from etude.notebook import build_notebook, open_experiment, publish_notebook
+from etude.report import Curve, Markdown, Matches, Report, Score, Snippet, markdown_file
+```
+
+```sh
+# Query published reports and structured revisit triggers from Etude Server
+uv run etude reports --revisit "value head" --verdict rejected --json
+uv run etude reports --server https://lab.manabot.gg --has-revisit
+
+# Publish a Colab-ready .ipynb generated from report() to GitHub
+uv run etude publish notebook experiments/study.py --repo org/lab-notebooks --server https://lab.manabot.gg
+```
+
+- **Editorial reports (`Report.lead`, `Report.body`, `Markdown`, `markdown_file`, `Snippet`).**
+  `Report` now accepts `title`, `summary`, `verdict`, `tags`, `revisit`, `colab_url`,
+  up to one `lead` figure with a `caption` shown above the fold before deeper prose,
+  and an ordered `body` of Markdown prose, typed panels (with optional pinned
+  `opponent`, `filter`, `clock`, and `jobs`), and collapsible `Snippet` code cells.
+  `markdown_file(path, slots={...})` reads a Markdown file relative to the experiment
+  module, optionally slices or excludes sections, and splices typed Etude blocks at
+  `<!-- etude:NAME -->` anchors with strict validation. Markdown is rendered server-side
+  with strict HTML escaping and heading TOC extraction.
+- **Structured report database, searchable `/reports`, and `etude reports`.**
+  `etude server upgrade` applies the additive `report_metadata_and_revisit` migration
+  storing `title`, `summary`, `verdict`, `tags`, `revisit`, `has_narrative`, and
+  `colab_url` on `reports`. Query them via `GET /api/reports`, public
+  `GET /api/public/v1/reports`, the searchable `/reports` ledger page, or
+  `etude reports [--query TEXT] [--verdict V] [--tag T] [--revisit TEXT] [--has-revisit] [--written] [--json]`.
+- **Python / Colab-native exploration (`open_experiment`, `build_notebook`, `publish_notebook`).**
+  Public servers expose cached `Page` payloads at `GET /api/public/v1/experiments/<name>/page`
+  and generated notebooks at `GET /experiments/<name>/report.ipynb` without running DuckDB.
+  `etude.open_experiment(experiment, server=...)` returns an `ExperimentView` whose
+  `.curve()`, `.matrix()`, `.scorecard()`, `.series()`, and `.report()` views render
+  inline via `_repr_html_()`. `etude publish notebook FILE --repo OWNER/REPO` pushes
+  the generated `.ipynb` to GitHub and returns a direct one-click Google Colab URL.

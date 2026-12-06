@@ -24,9 +24,7 @@ from etude.train.cli import checkpoints, sync
 app = launch_cli.app
 server_app = launch_cli._app(help="Run and administer the shared Postgres server.")
 app.add_typer(server_app, name="server")
-publish_app = launch_cli._app(
-    help="Publish immutable checkpoints to Hugging Face Hub or object storage."
-)
+publish_app = launch_cli._app(help="Publish immutable checkpoints or Colab-ready report notebooks.")
 app.add_typer(publish_app, name="publish")
 
 
@@ -791,6 +789,123 @@ def report(
         webbrowser.open(written.resolve().as_uri())
 
 
+@app.command("reports")
+@kind(Kind.read)
+def list_reports(
+    experiment: ExperimentOption = None,
+    query: Annotated[
+        str | None,
+        typer.Option("--query", "-q", help="match text across title, summary, tags, and revisit"),
+    ] = None,
+    verdict: Annotated[
+        str | None,
+        typer.Option(
+            help="filter by verdict (open, promoted, rejected, inconclusive, kept, deferred)"
+        ),
+    ] = None,
+    tag: Annotated[str | None, typer.Option(help="filter by tag")] = None,
+    revisit: Annotated[
+        str | None,
+        typer.Option(help="match text in structured revisit triggers"),
+    ] = None,
+    has_revisit: Annotated[
+        bool,
+        typer.Option("--has-revisit", help="only show reports with revisit triggers"),
+    ] = False,
+    written: Annotated[
+        bool,
+        typer.Option("--written", help="only show reports with narrative prose or a lead figure"),
+    ] = False,
+    server: Annotated[
+        str | None,
+        typer.Option(help="public Etude Server origin to query without credentials"),
+    ] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="emit structured JSON")] = False,
+) -> None:
+    """Query structured reports, verdicts, tags, and revisit triggers from Etude Server."""
+    # Entry points import only what this command needs (AGENTS.md).
+    import urllib.error
+    import urllib.request
+    from urllib.parse import urlencode
+
+    from etude.artifacts import require_https_or_loopback
+    from etude.deadline import remaining
+    from etude.launch.client import reports as query_signed_reports
+    from etude.launch.schemas import ReportCatalog
+    from etude.tls import open_http
+
+    if server is not None:
+        fields = [
+            (name, value)
+            for name, value in (
+                ("experiment", experiment),
+                ("query", query),
+                ("verdict", verdict),
+                ("tag", tag),
+                ("revisit", revisit),
+                ("has_revisit", "1" if has_revisit else None),
+                ("written", "1" if written else None),
+            )
+            if value is not None
+        ]
+        base = server.rstrip("/")
+        url = f"{base}/api/public/v1/reports" + (f"?{urlencode(fields)}" if fields else "")
+        require_https_or_loopback(url, code="insecure_server_url", label="Etude Server URL")
+        request = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+        try:
+            with open_http(request, timeout=remaining()) as response:
+                catalog = ReportCatalog.model_validate_json(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as error:
+            raise EtudeError(
+                "server_reports_unavailable",
+                int(error.code),
+                detail=f"{url} returned HTTP {error.code}",
+            ) from None
+        except urllib.error.URLError as error:
+            raise EtudeError(
+                "server_unreachable",
+                503,
+                detail=f"could not reach {base}: {error.reason}",
+            ) from None
+    else:
+        catalog = query_signed_reports(
+            experiment=experiment,
+            query=query,
+            verdict=verdict,
+            tag=tag,
+            revisit=revisit,
+            has_revisit=has_revisit,
+            written=written,
+        )
+
+    if json_output:
+        print(catalog.model_dump_json())
+        return
+    if not catalog.reports:
+        print("No matching reports.")
+        launch_cli._print_read_time(catalog.generated_at)
+        return
+    for entry in catalog.reports:
+        bits = [entry.experiment]
+        if entry.verdict:
+            bits.append(f"[{entry.verdict}]")
+        if entry.headline:
+            bits.append(entry.headline)
+        if entry.tags:
+            bits.append("tags=" + ",".join(entry.tags))
+        print("  ".join(bits))
+        if entry.title != entry.experiment:
+            print(f"  title:   {entry.title}")
+        if entry.summary:
+            print(f"  summary: {entry.summary}")
+        if entry.revisit:
+            for trigger in entry.revisit:
+                print(f"  revisit: {trigger}")
+        if entry.colab_url:
+            print(f"  colab:   {entry.colab_url}")
+    launch_cli._print_read_time(catalog.generated_at)
+
+
 @app.command("eval")
 @kind(Kind.wait)
 def eval_experiment(
@@ -979,6 +1094,64 @@ def publish_checkpoint_cmd(
         print(f"uri: {artifact.uri}")
         print(f"sha256: {artifact.sha256}")
         print(f"bytes: {artifact.bytes}")
+
+
+@publish_app.command("notebook")
+@kind(Kind.wait)
+def publish_notebook_cmd(
+    ctx: typer.Context,
+    file: Annotated[
+        Path,
+        typer.Argument(help="Python experiment file defining report()"),
+    ],
+    repo: Annotated[
+        str,
+        typer.Option("--repo", help="GitHub repository in owner/repo form"),
+    ],
+    branch: Annotated[str, typer.Option(help="target branch in the GitHub repository")] = "main",
+    path: Annotated[
+        str | None,
+        typer.Option(help="path inside the repo, defaulting to EXPERIMENT.ipynb"),
+    ] = None,
+    experiment: ExperimentOption = None,
+    server: Annotated[
+        str | None,
+        typer.Option(
+            help="Etude Server origin embedded in generated etude.open_experiment() cells"
+        ),
+    ] = None,
+    message: Annotated[str | None, typer.Option(help="GitHub commit message")] = None,
+    json_output: Annotated[
+        bool, typer.Option("--json", help="emit the PublishedNotebook receipt as JSON")
+    ] = False,
+) -> None:
+    """Generate a Colab-ready .ipynb from report() and publish it to GitHub."""
+    # Entry points import only what this command needs (AGENTS.md).
+    from etude.notebook import publish_notebook
+    from etude.push import configured_origin
+    from etude.reconciler.experiment import read_experiment
+    from etude.report import Report
+
+    file = _experiment_file(ctx, file)
+    definition = read_experiment(file, experiment=experiment)
+    declared = definition.report() if definition.report is not None else Report()
+    if not isinstance(declared, Report):
+        raise EtudeError("invalid_report", 422, detail=f"{file}: report() must return etude.Report")
+    receipt = publish_notebook(
+        definition.name,
+        declared,
+        repo=repo,
+        branch=branch,
+        path=path,
+        server=server or configured_origin(),
+        message=message,
+    )
+    if json_output:
+        print(receipt.model_dump_json())
+    else:
+        print(f"colab:  {receipt.colab_url}")
+        print(f"github: {receipt.github_url}")
+        print(f"sha256: {receipt.sha256}")
 
 
 # Each may reach a bucket, so it is a wait rather than a read.
