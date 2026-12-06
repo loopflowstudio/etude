@@ -111,8 +111,8 @@ failure recovery requires.
   provisioner to an HTTPS origin reachable from rented machines (unset refuses
   before any provider call; an unreachable origin fails join and deletes the
   rental). A dispatch whose heartbeat reply would exceed 4 MiB is also refused
-  before any provider call. Bounded launch source archives (up to 32 MiB per `POST /api/launch`
-  request) are staged in Postgres: the provisioner uploads them to the target
+  before any provider call. Bounded launch source archives (gzip-compressed, up to 64 MiB per
+  `POST /api/launch` request) are staged in Postgres: the provisioner uploads them to the target
   bucket before renting, or serves them to the assigned joined machine over
   authenticated HTTP, so neither laptops nor `etude server run` need bucket
   write keys. Staged bytes expire when no unfinished run references them.
@@ -175,9 +175,14 @@ failure recovery requires.
   the later of the recorded session end and the end of the last published
   billing hour. Settlement stops billing polls for that rental, so rows
   published after settlement are omitted.
-- `etude launch` against Etude Server caps requests at 32 MiB (including base64
-  source archives) and rejects submissions exceeding the experiment spending
-  limit atomically before queuing.
+- `etude launch` against Etude Server sends gzip-compressed git source archives
+  and caps `POST /api/launch` JSON requests at 64 MiB (including base64
+  encoding; about 48 MiB raw compressed archive). Larger payloads fail before
+  upload with `413 payload_too_large` naming the actual size and limit in MiB
+  (for example, `etude: payload_too_large: launch request is 92.0 MiB (limit 64 MiB)`);
+  mark large files the job does not need `export-ignore` in `.gitattributes` to
+  keep archives under the limit. Submissions exceeding the experiment spending
+  limit are rejected atomically before queuing.
 - `availability` and `--quote` report cached offers refreshed by
   `etude server provisioner`, not a reservation. A provider can call hardware
   `rentable now` and refuse the create seconds later; the refusal records the

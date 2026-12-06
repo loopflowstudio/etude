@@ -4,7 +4,7 @@ This reference is for maintainers changing launcher ownership and recovery; auth
 
 ```text
 author CLI (reconciler + thin HTTP client, ControlGrant)
-  │  POST /api/launch (runs + staged git tar <= 32 MiB)
+  │  POST /api/launch (runs + gzipped git tar <= 64 MiB)
   ▼
 etude server run (Web; zero cloud/bucket keys) ──▶ Postgres
                                                      ▲  │
@@ -980,14 +980,22 @@ URL. A repository without origin is allowed and marked **local-only**; Etude
 keeps a local run ref, and recovery needs that repository. Local refs also keep
 origin-backed source available while runs wait to be sent to workers.
 
-Workers receive tars and never need git keys. The submitting client snapshots
-and pushes to git, then sends the frozen metadata and bounded tar (up to 32 MiB)
-to Etude Server (`source_archives`). The provisioner uploads it to storage for
-rentals, and joined machines fetch it via
-`GET /api/machines/{name}/sources/{sha256}` and cache it locally by SHA256.
-Once no unfinished run references an archive, the provisioner deletes its bytes
-from `source_archives`; finished runs keep their digest and `source_uploads`
-receipts stay.
+Workers receive archives and never need git keys. The submitting client
+snapshots and pushes to git, runs `git archive --format=tar`, compresses the
+stream with gzip (`mtime=0`, empty filename, RFC 1952 `OS=255`, level 6), and
+sends the frozen metadata and base64-encoded archive in `POST /api/launch` (up
+to 64 MiB for the full JSON request). Repeated launches of the same commit on
+the same client produce identical bytes and deduplicate on
+`source_archives.sha256` and `PREFIX/sources/SHA256.tar`; byte identity across
+different machines is best-effort only because the deflate stream depends on
+the host's zlib library. The `.tar` suffix stays unchanged across buckets and
+session directories because `tarfile.open()` detects gzip and legacy
+uncompressed tars transparently. The provisioner uploads staged archives to
+storage for rentals, and storage-less joined machines fetch them via
+`GET /api/machines/{name}/sources/{sha256}` (bounded by the 64 MiB launch
+limit) and cache them locally by SHA256. Once no unfinished run references an
+archive, the provisioner deletes its bytes from `source_archives`; finished runs
+keep their digest and `source_uploads` receipts stay.
 
 A run displayed by `etude status` includes a source line, for example:
 

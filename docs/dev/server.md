@@ -388,11 +388,14 @@ Control-plane requests query Postgres and return JSON. Error responses carry a
 `message` when the server can name the problem without exposing database
 details. Quote and launch requests accept `pool`, `rent`, or both (resolving
 `default_target` when omitted), enforcing `max_hours` for pools and `max_usd`
-plus any spending ceiling for rentals. The request limits are 32 MiB for
+plus any spending ceiling for rentals. The request limits are 64 MiB for
 `/api/launch`, 1 MiB for `/api/quote` and 64 KiB for configuration and machine
 writes. Cancel, off/on and terminate take an empty body. The launch cap covers
-the entire JSON request, including the base64 encoding of the source archive.
-Larger requests return `413 payload_too_large`.
+the entire JSON request, including the base64 encoding of the gzip-compressed
+source archive (about 48 MiB raw compressed archive). Larger requests return
+`413 payload_too_large`; the client rejects oversized `/api/launch` and
+`/api/quote` bodies before upload with the rounded-up request size and limit in
+MiB (for example, `etude: payload_too_large: launch request is 92.0 MiB (limit 64 MiB)`).
 
 Every run in an admission names the same experiment as the request. A launch
 with repository-backed jobs supplies one archive and one frozen repository and
@@ -456,7 +459,7 @@ quote = control_request(
 )
 # {"experiment": "exp-demo", "ask_usd": "3.00", "offer_observed_at": "...", ...}
 
-archive = source_archive(repo, commit)  # git tar archive, uploaded by the provisioner
+archive = source_archive(repo, commit)  # gzip-compressed git tar, uploaded by the provisioner
 admitted = control_request(
     signer,
     "POST",
@@ -481,7 +484,7 @@ admitted = control_request(
 | `PUT /api/limits/{experiment}` | `ControlGrant` (`admin`, ask) | Store or update the shared spending ceiling (`max_usd`) for `experiment`. |
 | `DELETE /api/limits/{experiment}` | `ControlGrant` (`admin`, ask) | Remove the spending ceiling (`404 limit_not_found`). |
 | `POST /api/quote` | `ControlGrant` (`admin`/`member`, read) | Dry-run placement on `pool`, `rent`, or both using cached offers (`offer_observed_at`) and current pool availability. A missing offer returns `409 ondemand_offer_unavailable`; insufficient capacity or funding returns `409 quote_unavailable`. |
-| `POST /api/launch` | `ControlGrant` (`admin`/`member`, ask) | Queue structured runs on `pool`, `rent`, or both (with optional `declaration`, per-run `resume=True`, and base64 `source_archive` staged in `source_archives`). Requests over 32 MiB return `413 payload_too_large`. Admission checks any ceiling under a per-experiment lock and returns `409 experiment_limit_exceeded` if exceeded. A `member` passing `resume=True` for another owner's run returns `403 run_owner_mismatch`. |
+| `POST /api/launch` | `ControlGrant` (`admin`/`member`, ask) | Queue structured runs on `pool`, `rent`, or both (with optional `declaration`, per-run `resume=True`, and base64 `source_archive` staged in `source_archives`). Requests over 64 MiB return `413 payload_too_large`. Admission checks any ceiling under a per-experiment lock and returns `409 experiment_limit_exceeded` if exceeded. A `member` passing `resume=True` for another owner's run returns `403 run_owner_mismatch`. |
 | `POST /api/observation` | `ControlGrant` (`admin`/`member`, read) | Return run standings for an experiment, with retained console updates after the supplied stream positions. |
 | `POST /api/ondemands/{name}/rent` | `ControlGrant` (`admin`, ask) | Store a `rental_requests` row (`hours`, optional `max_usd`) and return its `RentalRequest`; `404 ondemand_not_found`. The provisioner takes each request once and settles it with the kept machine or a refusal; `GET /api/status` lists waiting requests and those refused in the last day. A request taken by a provisioner that then stopped is refused, never retried. |
 | `GET /api/status` | `ControlGrant` (`admin`/`member`, read) | Return `default_target`, `pools` (with member machines & `off`), `machines` (joined + active rentals), `storages`, `providers`, `ondemands` (with cached `offer`, `offer_observed_at` and nullable `wait`), `spending`, `runs`, `rentals`, `observed_at`, the last completed pass, and up to 20 sanitized diagnostics ordered by `last_seen_at`. |
@@ -600,12 +603,13 @@ stdlib deadline guardians. It uses supply placement `locks` and versioned
   without recording provider deletion. A final heartbeat closes dispatch,
   and `confirm_ended` or `record_refusal` revokes the key and burns any unused
   tokens in the same transaction.
-- **Source archive staging** stages bounded source archives in Postgres
-  (`source_archives`) while unfinished runs reference them. For rentals and
-  storage-backed pools, the provisioner uploads the archive to the target
+- **Source archive staging** stages bounded, gzip-compressed source archives in
+  Postgres (`source_archives`) while unfinished runs reference them. For rentals
+  and storage-backed pools, the provisioner uploads the archive to the target
   bucket before starting; runs sharing it reuse the same upload receipt. For
   storage-less joined pools, the host downloads the archive directly from Web
-  via `GET /api/machines/{name}/sources/{sha256}` and caches it by SHA256.
+  via `GET /api/machines/{name}/sources/{sha256}` (up to the 64 MiB launch
+  bound) and caches it by SHA256.
 - **Claim before create**: uncertain create errors leave the session claimed
   and recover via `find(session.id)` on the next pass rather than creating a
   duplicate machine.
@@ -759,8 +763,11 @@ experiments. An active run makes a host busy regardless of its last heartbeat.
 
 Each connection takes one request slot through response or disconnect. The
 server returns `503` when all slots are occupied (`--request-limit`, default
-8). `--request-timeout` defaults to 10 seconds for socket idle I/O and caps
-the entire evidence body read, which returns `408` on expiry. Browser pages
+8). `--request-timeout` defaults to 60 seconds for socket idle I/O and caps
+each evidence body read and control-plane request, returning `408` on expiry.
+Raise `--request-timeout` when submitting large `/api/launch` source archives
+over slow uplinks (a 64 MiB upload inside 60 seconds needs roughly 9 Mbit/s),
+or tighten it when stricter slot bounds are preferred. Browser pages
 use the deployment's authentication proxy or private network. Responses carry
 `nosniff` and `SAMEORIGIN`, with HSTS for HTTPS. Control pages use the
 `same-origin` referrer policy so native form submissions carry an origin.

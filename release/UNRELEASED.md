@@ -66,3 +66,13 @@ uv run --extra server etude server run --public
   `hf://` (regular or LFS Hub Commit API over TLS 1.3), `r2://`, `s3://`, or
   `file://`. The returned `PinnedArtifact` pins the file's SHA-256 and byte length
   and includes the Hub commit for `hf://` destinations.
+- **Compressed source archives and 64 MiB launch limit.** `etude launch`
+  gzip-compresses git source archives (repeatable per client so repeated
+  launches deduplicate by digest, while workers continue to extract legacy
+  uncompressed `.tar` archives transparently), raises the `POST /api/launch`
+  JSON limit from 32 MiB to 64 MiB (with client-side `413 payload_too_large`
+  errors naming the request size and limit in MiB), lets storage-less joined
+  machines fetch archives up to the 64 MiB launch bound, and raises the default
+  `etude server run --request-timeout` from `10` to `60` seconds for large
+  source uploads over slower uplinks. Pushed evidence files (`/api/files`) stay
+  capped at 32 MiB.
