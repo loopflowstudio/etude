@@ -34,6 +34,7 @@ from etude.launch.schemas import (
     QuoteRequest,
     RentalOrder,
 )
+from etude.page import read_font_asset
 from etude.push import (
     MACHINE_JOIN_ROUTE,
     MAX_FILE_BYTES,
@@ -70,6 +71,8 @@ _DISCONNECTED = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 _MACHINE_ROUTE = re.compile(r"/api/machines/([^/]+)")
 _PUBLIC_LEADERBOARD_ROUTE = re.compile(r"/api/public/v1/experiments/([^/]+)/leaderboard")
 _PUBLIC_CACHE = "public, max-age=30, stale-while-revalidate=300"
+_FONT_CACHE = "public, max-age=31536000, immutable"
+_FONT_ROUTE = re.compile(r"/static/fonts/([^/]+)")
 _MACHINE_SOURCE_ROUTE = re.compile(r"/api/machines/([^/]+)/sources/([0-9a-f]{64})")
 _CANCEL_ROUTE = re.compile(r"/runs/([^/]+)/cancel")
 _TERMINATE_ROUTE = re.compile(r"/machines/([^/]+)/terminate")
@@ -241,6 +244,11 @@ class _ServerHandler(BaseHTTPRequestHandler):
             self.send_response(204)
             self.end_headers()
             return
+        if font := _FONT_ROUTE.fullmatch(path):
+            data = read_font_asset(unquote(font[1]))
+            if data is None:
+                return self._reply(404)
+            return self._reply(200, data, "font/woff2", cache_control=_FONT_CACHE)
         if match := _MACHINE_SOURCE_ROUTE.fullmatch(path):
             if self.server.public:
                 return self._reply(404)
@@ -277,7 +285,12 @@ class _ServerHandler(BaseHTTPRequestHandler):
         data = body.encode() if isinstance(body, str) else body
         self.send_response(status, referrer_policy=referrer_policy)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Content-Type", media + "; charset=utf-8")
+        content_type = (
+            media
+            if media.startswith(("font/", "application/octet-stream"))
+            else f"{media}; charset=utf-8"
+        )
+        self.send_header("Content-Type", content_type)
         self.send_header("Cache-Control", cache_control)
         if cors:
             self.send_header("Access-Control-Allow-Origin", "*")

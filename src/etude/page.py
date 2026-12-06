@@ -2722,10 +2722,30 @@ def _payload(data: dict[str, object]) -> str:
     return json.dumps(data | stamp, allow_nan=False).replace("<", "\\u003c")
 
 
+_FONT_ASSETS = frozenset(
+    {
+        "libre-baskerville-400.woff2",
+        "libre-baskerville-700.woff2",
+        "libre-baskerville-400-italic.woff2",
+        "atkinson-next.woff2",
+        "atkinson-next-italic.woff2",
+        "spline-sans-mono.woff2",
+    }
+)
+
+
 @cache
 def read_asset(name: str) -> str:
     """Read a packaged page asset once."""
     return (Path(__file__).with_name("page_assets") / name).read_text(encoding="utf-8")
+
+
+@cache
+def read_font_asset(name: str) -> bytes | None:
+    """Read a bundled OFL WOFF2 font asset by exact filename, or None if unknown."""
+    if name not in _FONT_ASSETS:
+        return None
+    return (Path(__file__).with_name("page_assets") / "fonts" / name).read_bytes()
 
 
 def _inline(

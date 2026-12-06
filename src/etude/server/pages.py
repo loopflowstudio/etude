@@ -48,9 +48,11 @@ class Pages:
         self.public = public
         self.open_experiments = snapshot.open_experiments()
 
-    def rail(self, section: str) -> str:
+    def rail(self, section: str, *, active_experiment: str | None = None) -> str:
         links = "".join(
-            f'<a href="/experiments/{quote(name)}">{escape(name)}</a>'
+            f'<a href="/experiments/{quote(name)}"'
+            + (' aria-current="page"' if name == active_experiment else "")
+            + f">{escape(name)}</a>"
             for name in self.open_experiments
         )
         items: tuple[tuple[str, str], ...] = (
@@ -61,12 +63,18 @@ class Pages:
             items = (*items, ("/machines", "Machines"))
         nav = []
         for path, label in items:
-            current = ' aria-current="location"' if path == section else ""
+            current = (
+                ' aria-current="location"' if path == section and active_experiment is None else ""
+            )
             nav.append(f'<a href="{path}"{current}>{label}</a>')
         return (
             f'<nav id="experiment-rail" aria-label="Etude Server" data-refresh="{_REFRESH * 1000}">'
+            '<div class="rail-brand"><a href="/">Etude</a></div>'
+            '<div class="rail-trim" aria-hidden="true"></div>'
             f'<div class="rail-pages">{"".join(nav)}</div>'
             f'<div class="rail-group"><h2>Open experiments</h2>{links or "<span>None</span>"}</div>'
+            '<div class="rail-footer"><button type="button" class="theme-toggle" '
+            'id="theme-toggle">Evening room</button></div>'
             "</nav>"
         )
 
@@ -313,6 +321,7 @@ class Pages:
         fragment = observe or path.endswith("/status")
         route = path.removesuffix("/status") or "/"
         section = "/"
+        active_experiment: str | None = None
         breadcrumbs = ""
         if route == "/":
             title, status = "Experiments", self.experiments(observe=observe)
@@ -338,6 +347,7 @@ class Pages:
                 return None
             fragment = observe or match[2] == "/status"
             title = match[1]
+            active_experiment = title
             allowed_detail_tabs = _PUBLIC_DETAIL_TABS if self.public else _DETAIL_TABS
             default_detail_tab = "curves" if self.public else "console"
             found = self.experiment_status(
@@ -355,7 +365,7 @@ class Pages:
                 status = _experiment_tabs(title, status)
         else:
             return None
-        rail = self.rail(section)
+        rail = self.rail(section, active_experiment=active_experiment)
         if fragment:
             return status + rail
         return _list_page(title, status, rail, section, breadcrumbs)
@@ -669,10 +679,15 @@ def _chart_page(chart: RunDetail, heading: str, side: str) -> str:
 
 def _document(title: str, body: str) -> str:
     css = read_asset("page.css")
+    theme_init = (
+        "<script>try{const t=localStorage.getItem('etude-theme');"
+        "if(t==='light'||t==='dark')document.documentElement.dataset.theme=t;}catch{}</script>"
+    )
     return (
         f'<!doctype html><html lang="en"><meta charset="utf-8">'
         f'<meta name="viewport" content="width=device-width, initial-scale=1">'
-        f'<title>{escape(title)} · Etude</title><style>{css}</style><body><main class="wrap">{body}</main></body></html>'
+        f"<title>{escape(title)} · Etude</title>{theme_init}<style>{css}</style>"
+        f'<body><main class="wrap">{body}</main></body></html>'
     )
 
 
