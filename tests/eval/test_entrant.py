@@ -14,7 +14,7 @@ from typing import cast
 import pytest
 from pydantic import JsonValue, ValidationError
 
-from etude.artifacts import PinnedArtifact, parse_hf_uri, resolve_hf_url, stage_artifacts
+from etude.artifacts import parse_hf_uri, resolve_hf_url, stage_artifacts
 from etude.cache import Cache, ContentMismatch
 from etude.call import Function
 from etude.errors import EtudeError
@@ -41,7 +41,7 @@ from etude.eval.sandbox import (
 )
 from etude.eval.schedule import Scheduled, bucket_matches, ordered
 from etude.eval.tournament import evaluating
-from etude.records import Record
+from etude.records import PinnedArtifact, Record
 from tests.eval.entrant_game import play_entrant_batch
 
 _LOCK_SHA = "a" * 64

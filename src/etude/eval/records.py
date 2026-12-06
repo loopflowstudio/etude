@@ -61,7 +61,6 @@ from pydantic import (
 )
 from typing_extensions import TypeVar
 
-from etude.artifacts import PinnedArtifact
 from etude.checkpoints import (
     CheckpointId,
     CheckpointRecord,
@@ -71,7 +70,7 @@ from etude.checkpoints import (
 )
 from etude.errors import EtudeError, LauncherError
 from etude.eval.source import digest_files, source_commit
-from etude.records import BUILT_IN_NAMES, Digest, Name, Record, TableIdentifier
+from etude.records import BUILT_IN_NAMES, Digest, Name, PinnedArtifact, Record, TableIdentifier
 
 __all__ = (
     "CheckpointPlayer",

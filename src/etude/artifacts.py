@@ -18,17 +18,14 @@ from pathlib import Path, PurePosixPath
 from typing import Literal
 from urllib.parse import quote, unquote, urljoin, urlsplit
 
-from pydantic import Field, field_validator
-
 from etude.cache import Artifact, Cache, Fetched, Source
 from etude.deadline import remaining
 from etude.errors import EtudeError
-from etude.records import Digest, Record
+from etude.records import PinnedArtifact
 from etude.storage import storage_from_uri
 from etude.tls import loopback, open_http
 
 __all__ = (
-    "PinnedArtifact",
     "HfRef",
     "parse_hf_uri",
     "resolve_hf_url",
@@ -39,36 +36,8 @@ __all__ = (
 type HfRepoType = Literal["model", "dataset", "space"]
 _HF_PREFIXES: dict[str, HfRepoType] = {"datasets": "dataset", "spaces": "space"}
 _DEFAULT_HF_ENDPOINT = "https://huggingface.co"
-_ARTIFACT_SCHEMES = frozenset({"hf", "r2", "s3", "https", "http", "file"})
 _MAX_REDIRECTS = 5
 _REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
-
-
-class PinnedArtifact(Record):
-    """Immutable external file verified by SHA-256 and byte length before read-only staging."""
-
-    name: str = Field(min_length=1, max_length=200)
-    uri: str = Field(min_length=1)
-    sha256: Digest
-    bytes: int = Field(ge=0)
-
-    @field_validator("name")
-    @classmethod
-    def _relative_name(cls, value: str) -> str:
-        if "\\" in value or value.startswith("/"):
-            raise ValueError("artifact_name_must_be_relative_posix_path")
-        parts = PurePosixPath(value).parts
-        if not parts or any(part in ("", ".", "..") for part in parts):
-            raise ValueError("artifact_name_must_not_traverse")
-        return "/".join(parts)
-
-    @field_validator("uri")
-    @classmethod
-    def _supported_scheme(cls, value: str) -> str:
-        scheme = urlsplit(value).scheme.lower()
-        if scheme not in _ARTIFACT_SCHEMES:
-            raise ValueError(f"unsupported_artifact_scheme:{scheme or 'none'}")
-        return value
 
 
 @dataclass(frozen=True)

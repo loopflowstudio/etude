@@ -20,17 +20,26 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager, suppress
 from datetime import datetime
 from hashlib import sha256
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal, Self
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StringConstraints, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    FiniteFloat,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 from etude.cache import Content
 from etude.carriage import OUTCOME_FILES, open_directory, within
 from etude.errors import EtudeError
 from etude.spec import Job, Param, Smoke, SourcePosition
 
-__all__ = ("Record", "ArtifactRef", "Clock", "SourceKey")
+__all__ = ("Record", "ArtifactRef", "PinnedArtifact", "Clock", "SourceKey")
 
 
 Name = Annotated[str, StringConstraints(min_length=1, max_length=200, pattern=r"^\S+$")]
@@ -74,6 +83,36 @@ type TableValue = bool | int | float | str | None
 
 class Record(BaseModel):
     model_config = ConfigDict(defer_build=True, frozen=True, extra="forbid", allow_inf_nan=False)
+
+
+_ARTIFACT_SCHEMES = frozenset({"hf", "r2", "s3", "https", "http", "file"})
+
+
+class PinnedArtifact(Record):
+    """Immutable external file verified by SHA-256 and byte length before read-only staging."""
+
+    name: str = Field(min_length=1, max_length=200)
+    uri: str = Field(min_length=1)
+    sha256: Digest
+    bytes: int = Field(ge=0)
+
+    @field_validator("name")
+    @classmethod
+    def _relative_name(cls, value: str) -> str:
+        if "\\" in value or value.startswith("/"):
+            raise ValueError("artifact_name_must_be_relative_posix_path")
+        parts = PurePosixPath(value).parts
+        if not parts or any(part in ("", ".", "..") for part in parts):
+            raise ValueError("artifact_name_must_not_traverse")
+        return "/".join(parts)
+
+    @field_validator("uri")
+    @classmethod
+    def _supported_scheme(cls, value: str) -> str:
+        scheme = urlsplit(value).scheme.lower()
+        if scheme not in _ARTIFACT_SCHEMES:
+            raise ValueError(f"unsupported_artifact_scheme:{scheme or 'none'}")
+        return value
 
 
 class SourceKey(Record):

@@ -4,7 +4,6 @@ from importlib import import_module
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from etude.artifacts import PinnedArtifact
     from etude.checkpoints import CheckpointRecord, CheckpointRef
     from etude.errors import RetryRequested
     from etude.eval.match import environment
@@ -36,7 +35,7 @@ if TYPE_CHECKING:
     )
     from etude.publish import publish_checkpoint
     from etude.reconciler.declarations import push_experiment
-    from etude.records import Record
+    from etude.records import PinnedArtifact, Record
     from etude.report import Report, Score
     from etude.spec import Until
     from etude.stopping import Stopped
@@ -98,7 +97,7 @@ _EXPORTS = {
     "EvalJob": "etude.jobs",
     "ExperimentState": "etude.jobs",
     "Match": "etude.eval.records",
-    "PinnedArtifact": "etude.artifacts",
+    "PinnedArtifact": "etude.records",
     "Record": "etude.records",
     "Report": "etude.report",
     "Result": "etude.eval.result",

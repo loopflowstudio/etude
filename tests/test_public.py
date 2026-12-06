@@ -21,7 +21,7 @@ SURFACE: dict[str, tuple[str, ...]] = {
         "restore statsdb track".split()
     ),
     "etude.artifacts": tuple(
-        "PinnedArtifact HfRef parse_hf_uri resolve_hf_url stage_artifact stage_artifacts".split()
+        "HfRef parse_hf_uri resolve_hf_url stage_artifact stage_artifacts".split()
     ),
     "etude.reconciler.declarations": ("push_experiment",),
     "etude.jobs": tuple(
@@ -33,7 +33,7 @@ SURFACE: dict[str, tuple[str, ...]] = {
     "etude.train.records": ("Time",),
     "etude.train.read": tuple("read read_all RunData Points buckets Buckets lines".split()),
     "etude.checkpoints": tuple("CheckpointRef CheckpointRecord PolicyKey".split()),
-    "etude.records": tuple("Record ArtifactRef Clock SourceKey".split()),
+    "etude.records": tuple("Record ArtifactRef PinnedArtifact Clock SourceKey".split()),
     "etude.storage": tuple(
         "default_root storage_from_uri Storage DirectoryStorage S3Storage ObjectVersion".split()
     ),

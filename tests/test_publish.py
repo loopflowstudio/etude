@@ -14,7 +14,7 @@ from typing import Literal
 import pytest
 
 from etude import publish_checkpoint
-from etude.artifacts import PinnedArtifact, stage_artifact
+from etude.artifacts import stage_artifact
 from etude.cache import Cache
 from etude.cli import main
 from etude.errors import EtudeError
@@ -25,6 +25,7 @@ from etude.push import (
     MachineHardware,
     Telemetry,
 )
+from etude.records import PinnedArtifact
 from etude.server.machines import MachineRow, _JoinedMachine, render_machines
 
 

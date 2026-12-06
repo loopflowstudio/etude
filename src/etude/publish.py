@@ -20,9 +20,10 @@ from urllib.parse import quote, unquote, urlsplit
 
 from pydantic import JsonValue
 
-from etude.artifacts import HfRef, HfRepoType, PinnedArtifact, require_https_or_loopback
+from etude.artifacts import HfRef, HfRepoType, require_https_or_loopback
 from etude.deadline import remaining
 from etude.errors import EtudeError
+from etude.records import PinnedArtifact
 from etude.storage import storage_from_uri
 from etude.tls import open_http, tls_context
 

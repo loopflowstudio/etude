@@ -225,7 +225,6 @@ report. `etude smoke` checks report rendering in memory.
 
 ```python
 import etude
-from etude.artifacts import PinnedArtifact
 from etude.eval.ladder import drain_ladder
 from etude.eval.records import (
     AdaptivePairing,
@@ -239,6 +238,7 @@ from etude.eval.records import (
 )
 from etude.eval.sandbox import open_entrants
 from etude.publish import publish_checkpoint
+from etude.records import PinnedArtifact
 from etude.report import BradleyTerry, Leaderboard, Report
 ```
 
