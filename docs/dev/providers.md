@@ -201,7 +201,7 @@ self-deletion key. Completion, failure and cancellation rely on the scheduler's 
 without its loop, on the provider timer. Boot delays, the gap before exact
 scheduling, and undocumented removal processing delays can exceed the reservation.
 Keep the scheduler's loop running for reconciliation and cleanup retries. Optional
-per-key spending caps are operator-managed additional protection; Etude never
+per-key spending caps on your Lium account add protection; Etude never
 changes account settings.
 
 Deletion is complete only after confirmed absence. The provider's ledger statement

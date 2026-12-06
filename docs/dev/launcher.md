@@ -3,7 +3,7 @@
 This reference is for maintainers changing launcher ownership and recovery; authors start with [the guide](../launcher.md).
 
 ```text
-author CLI (reconciler + thin HTTP client, OperatorGrant)
+author CLI (reconciler + thin HTTP client, ControlGrant)
   │  POST /api/launch (runs with Job.resources + staged git tar <= 32 MiB)
   ▼
 etude server run (Web; zero cloud/bucket keys) ──▶ Postgres (machines.hardware, sessions, launcher_attempts)
@@ -151,7 +151,7 @@ before queuing.
 All launcher state lives in Postgres and is accessed through Etude Server
 ([server architecture](server.md)):
 
-- **Thin CLI (`etude.launch.client`)** sends `OperatorGrant`-signed HTTP
+- **Thin CLI (`etude.launch.client`)** sends `ControlGrant`-signed HTTP
   requests (`GET`, `POST`, `PUT`, `DELETE`) to `ETUDE_SERVER_URL`. Every read
   command (`status`, `runs`, `logs`, `pools`, `ondemands`, `machines`,
   `providers`, `storages`, `availability`, `usage`, `limits`) is one HTTP

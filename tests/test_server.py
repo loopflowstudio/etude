@@ -224,7 +224,7 @@ def _dump_postgres(url: str) -> bytes:
 @pytest.fixture
 def postgres(postgres_database: str) -> str:
     assert main(["server", "upgrade"]) == 0
-    create_key(postgres_database, KEY, owner="fixture")
+    create_key(postgres_database, KEY, owner="fixture", role="admin")
     return postgres_database
 
 
@@ -1987,8 +1987,8 @@ def test_local_postgres_serves_and_releases_the_database_after_the_last_command(
     assert main(["server", "key", "revoke", first.kid]) == 0
     assert main(["server", "key", "list"]) == 0
     listed = capsys.readouterr().out
-    assert f"{first.kid}  alice  operator  —  revoked" in listed
-    assert f"{second.kid}  bob  operator  —  active" in listed
+    assert f"{first.kid}  alice  member  —  revoked" in listed
+    assert f"{second.kid}  bob  member  —  active" in listed
     assert not postmaster.exists()
 
 
@@ -2089,7 +2089,7 @@ def test_server_key_creation_prints_the_issuer_key_once(
     assert not created.err
     assert main(["server", "key", "list"]) == 0
     listed = capsys.readouterr().out
-    assert f"{key.kid}  alice  operator  —  active" in listed and key.text() not in listed
+    assert f"{key.kid}  alice  member  —  active" in listed and key.text() not in listed
 
     dump = _dump_postgres(postgres)
     assert key.kid.encode() in dump
@@ -2184,12 +2184,14 @@ def test_server_refuses_to_start_with_an_active_key_it_cannot_unwrap(
         create_key(postgres, key, owner="fixture", role="machine", machine_name="mini")
         with psycopg.connect(postgres) as db:
             db.execute("UPDATE issuer_keys SET machine_name='other' WHERE key_id=%s", (key.kid,))
+    elif change == "role":
+        member = _create_issuer_key("member")
+        with psycopg.connect(postgres) as db:
+            db.execute("UPDATE issuer_keys SET role='admin' WHERE key_id=%s", (member.kid,))
     else:
         with psycopg.connect(postgres) as db:
             if change == "owner":
                 db.execute("UPDATE issuer_keys SET owner='other' WHERE key_id=%s", (KEY.kid,))
-            elif change == "role":
-                db.execute("UPDATE issuer_keys SET role='attempt' WHERE key_id=%s", (KEY.kid,))
             else:
                 db.execute(
                     "UPDATE issuer_keys SET key_id=%s WHERE key_id=%s",

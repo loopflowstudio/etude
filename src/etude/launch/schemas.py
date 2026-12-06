@@ -425,7 +425,7 @@ class MachineReply(Record):
     usage_accepted: str | None = None  # session whose transfer batch Web retained
 
 
-# Operator requests and replies of Etude Server's launch, quote, cancel and limit routes.
+# Control-plane requests and replies of Etude Server's launch, quote, cancel and limit routes.
 
 _Name = Annotated[str, Field(pattern=SAFE_NAME.pattern)]
 

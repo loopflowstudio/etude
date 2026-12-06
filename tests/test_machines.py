@@ -85,16 +85,16 @@ from etude.push import (
     AttemptContext,
     AttemptObservation,
     ConsoleObservation,
+    ControlMethod,
     IssuerKey,
     MachineCredential,
     MachineGrant,
     MachineHardware,
     MachineJoinRequest,
-    OperatorMethod,
     ServerGrantTarget,
     ServerSigner,
+    control_request,
     decode_base64url,
-    operator_request,
     post_observation,
     put_heartbeat,
 )
@@ -106,6 +106,7 @@ from etude.server.journal import PostgresJournal
 from etude.server.keys import (
     configured_encryption_keyring,
     create_join_token,
+    create_key,
     create_rental_join_token,
     generate_encryption_key,
     outbox_context,
@@ -320,8 +321,8 @@ def test_machines_page_joins_inventory_and_active_runs(postgres: str, tmp_path: 
         assert "s ago</time>" in returned and "/runs/" not in returned
 
 
-def test_machines_upgrade_preserves_existing_evidence_and_key(
-    postgres_database: str, monkeypatch: pytest.MonkeyPatch
+def test_machines_upgrade_preserves_existing_evidence_and_revokes_old_keys(
+    postgres_database: str,
 ) -> None:
     engine = create_engine(make_url(postgres_database).set(drivername="postgresql+psycopg"))
     try:
@@ -354,21 +355,13 @@ def test_machines_upgrade_preserves_existing_evidence_and_key(
         assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (head(),)
         assert db.execute("SELECT uid, experiment FROM runs").fetchall() == [("one", "lab")]
         assert db.execute(
-            "SELECT key_id,owner,role,machine_name,wrapped_key FROM issuer_keys"
-        ).fetchall() == [(KEY.kid, owner, "operator", None, wrapped)]
+            "SELECT key_id,owner,role,machine_name,wrapped_key,revoked_at IS NOT NULL FROM issuer_keys"
+        ).fetchall() == [(KEY.kid, owner, "admin", None, wrapped, True)]
         assert db.execute("SELECT name FROM machines").fetchall() == [("mini",)]
 
-    new = generate_encryption_key()
-    monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", f"{new},{old}")
     with live_server(postgres_database) as url:
         token = _claims(url).sign(KEY)
-        assert _post(url, token, "run.json", _DECLARATION.encode()) == 200
-        assert main(["server", "encryption-key", "rewrap"]) == 0
-        assert _post(url, token, "run.json", _DECLARATION.encode()) == 200
-
-    monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", new)
-    with live_server(postgres_database) as url:
-        assert _post(url, _claims(url).sign(KEY), "run.json", _DECLARATION.encode()) == 200
+        assert _post(url, token, "run.json", _DECLARATION.encode()) == 401
 
 
 def test_machine_upsert_replaces_the_heartbeat_and_recovers_after_deletion(
@@ -495,6 +488,8 @@ def test_machine_key_only_accepts_heartbeats_for_its_pin(
     assert main(["server", "key", "list"]) == 0
     listed = capsys.readouterr().out
     assert f"{key.kid}  alice  machine  mini  active" in listed and key.text() not in listed
+    member = IssuerKey.generate()
+    create_key(postgres, member, owner="bob")
 
     now = datetime.now(UTC)
     heartbeat = MachineHeartbeat(hardware=HARDWARE).model_dump_json().encode()
@@ -517,11 +512,38 @@ def test_machine_key_only_accepts_heartbeats_for_its_pin(
     pinned = _grant("mini", key=key).sign(key)
     other = _grant("other", key=key).sign(key)
     with live_server(postgres, audience=_ORIGIN) as url:
+        assert _put(
+            url, "mini", _grant("mini").sign(KEY), heartbeat, length=str(len(heartbeat))
+        ) == (
+            200,
+            _IDLE,
+        )
         assert _put(url, "mini", pinned, heartbeat, length=str(len(heartbeat))) == (200, _IDLE)
+        assert _put(
+            url,
+            "mini",
+            _grant("mini", key=member).sign(member),
+            heartbeat,
+            length=str(len(heartbeat)),
+        ) == (403, "server_key_role_refused")
         assert _put(url, "other", other, heartbeat, length=str(len(heartbeat))) == (
             403,
             "server_machine_scope_refused",
         )
+        # A missing archive distinguishes passing authorization from role refusal.
+        route = "/api/machines/mini/sources/" + "a" * 64
+        host = urlsplit(url)
+        assert host.hostname is not None
+        for issuer, refusal in (
+            (KEY, "HTTP 404, source_not_found"),
+            (key, "HTTP 404, source_not_found"),
+            (member, "HTTP 403, server_key_role_refused"),
+        ):
+            token = _grant("mini", key=issuer).sign(issuer)
+            with closing(HTTPConnection(host.hostname, host.port, timeout=5)) as client:
+                client.request("GET", route, headers={"Authorization": "Bearer " + token})
+                with client.getresponse() as response:
+                    assert f"HTTP {response.status}, {response.read().decode()}" == refusal
 
         grant = _claims(_ORIGIN, key=key).sign(key)
         assert _post(url, grant, "run.json", _DECLARATION.encode()) == 403
@@ -1294,7 +1316,7 @@ def test_machine_join_saves_restarts_and_replaces_membership(
             assert "run etude machine join without --token" in replay
             assert join.Membership.read(path) == saved
 
-            # Even with an active operator key in the environment the revoked membership wins.
+            # Even with an active admin key in the environment the revoked membership wins.
             assert main(["server", "key", "revoke", IssuerKey.parse(saved.key).kid]) == 0
             capsys.readouterr()
             db.execute("DELETE FROM machines")
@@ -1857,26 +1879,26 @@ def test_machine_off_keeps_new_work_away_until_it_is_on(
         signer = ServerSigner.configured()
         assert signer is not None
         with pytest.raises(EtudeError) as missing:
-            operator_request(signer, "POST", "/api/machines/nowhere/off")
+            control_request(signer, "POST", "/api/machines/nowhere/off")
         assert (missing.value.status, missing.value.code) == (404, "machine_not_found")
 
 
-def test_operators_create_and_change_pools_over_http(
+def test_admins_create_and_change_pools_over_http(
     postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
         signer = ServerSigner.configured()
         assert signer is not None
-        assert operator_request(
+        assert control_request(
             signer, "PUT", "/api/pools/mini", body={"capacity": {"vcpus": 2}}
         ) == {**Pool(name="mini", capacity=Capacity(vcpus=2)).model_dump(mode="json")}
-        operator_request(signer, "PUT", "/api/pools/spare", body={"off": True})
+        control_request(signer, "PUT", "/api/pools/spare", body={"off": True})
         assert {p.name: (p.capacity, p.off) for p in pool.scheduler.pools()} == {
             "mini": (Capacity(vcpus=2), False),
             "spare": (None, True),
         }
         with pytest.raises(EtudeError) as unknown:
-            operator_request(signer, "PUT", "/api/pools/mini", body={"storage": "nowhere"})
+            control_request(signer, "PUT", "/api/pools/mini", body={"storage": "nowhere"})
         assert (unknown.value.status, unknown.value.code) == (404, "storage_not_found")
 
 
@@ -1904,9 +1926,9 @@ def test_a_pool_with_storage_runs_its_work_through_a_courier(
     with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
         signer = ServerSigner.configured()
         assert signer is not None
-        operator_request(signer, "PUT", "/api/storages/bucket", body=storage.model_dump())
+        control_request(signer, "PUT", "/api/storages/bucket", body=storage.model_dump())
         set_pool = {"storage": "bucket"}
-        assert operator_request(signer, "PUT", "/api/pools/mini", body=set_pool) == {
+        assert control_request(signer, "PUT", "/api/pools/mini", body=set_pool) == {
             **Pool(name="mini", storage="bucket").model_dump(mode="json")
         }
         job = Job(
@@ -1926,7 +1948,7 @@ def test_a_pool_with_storage_runs_its_work_through_a_courier(
             source_archive=b64encode(archive.getvalue()).decode(),
         )
         (admitted,) = LaunchAdmission.model_validate(
-            operator_request(signer, "POST", "/api/launch", body=order)
+            control_request(signer, "POST", "/api/launch", body=order)
         ).runs
         run_provisioner(postgres, once=True)
         assert [k for k in objects.objects if "/sources/" in k] == [storage.source_key(digest)]
@@ -1943,7 +1965,7 @@ def test_a_pool_with_storage_runs_its_work_through_a_courier(
         assert digest in outbox.storage.fetch.sources
         assert not any(key.endswith(("bootstrap.json", "inbox.json")) for key in objects.objects)
         with pytest.raises(EtudeError) as busy:
-            operator_request(signer, "PUT", "/api/pools/mini", body={})
+            control_request(signer, "PUT", "/api/pools/mini", body={})
         assert (busy.value.status, busy.value.code) == (409, "pool_in_use")
 
         # Use the actual local outbox and subprocess, with the fixture bucket transport.
@@ -1982,7 +2004,7 @@ def test_a_pool_with_storage_runs_its_work_through_a_courier(
         exchange = push._response
 
         def counted(
-            method: OperatorMethod, origin: str, token: str, route: str, *rest: Any
+            method: ControlMethod, origin: str, token: str, route: str, *rest: Any
         ) -> AbstractContextManager[HTTPResponse]:
             requests.append(f"{method} {route}")
             return exchange(method, origin, token, route, *rest)
@@ -1992,7 +2014,7 @@ def test_a_pool_with_storage_runs_its_work_through_a_courier(
         assert requests == [f"GET /api/outputs?run={quote(run, safe='')}"]
 
 
-def test_operators_quote_launch_and_resume_pool_runs_over_http(
+def test_control_api_quotes_launches_and_resumes_pool_runs(
     postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
@@ -2002,20 +2024,20 @@ def test_operators_quote_launch_and_resume_pool_runs_over_http(
         failing = Job(command="exit 3", max_hours=1, max_attempts=1, experiment="demo")
         order = QuoteRequest(experiment="demo", pool="mini", runs=(RunRequest(job=failing),))
         quote = ControlQuote.model_validate(
-            operator_request(signer, "POST", "/api/quote", body=order)
+            control_request(signer, "POST", "/api/quote", body=order)
         )
         assert [m.machine for m in quote.machines] == ["mini-host"]
         assert quote.ask_usd == 0 and quote.offer_observed_at is None
         unbounded = RunRequest(job=Job(command="true", experiment="demo"))
         with pytest.raises(EtudeError, match="needs max_hours"):
-            operator_request(
+            control_request(
                 signer, "POST", "/api/quote", body=order.model_copy(update={"runs": (unbounded,)})
             )
 
         declared = ExperimentDeclaration(experiment="demo", declared_at=datetime.now(UTC))
         launch = LaunchOrder(**dict(order), declaration=declared.capture())
         (admitted,) = LaunchAdmission.model_validate(
-            operator_request(signer, "POST", "/api/launch", body=launch)
+            control_request(signer, "POST", "/api/launch", body=launch)
         ).runs
         assert (admitted.pool, admitted.rent, admitted.state) == ("mini", None, "queued")
         run = admitted.address
@@ -2027,7 +2049,7 @@ def test_operators_quote_launch_and_resume_pool_runs_over_http(
         fixed = Job(command="true", max_hours=1, max_attempts=2, experiment="demo")
         resume = RunRequest(job=fixed, id=run, resume=True)
         (again,) = LaunchAdmission.model_validate(
-            operator_request(
+            control_request(
                 signer, "POST", "/api/launch", body=order.model_copy(update={"runs": (resume,)})
             )
         ).runs
@@ -2114,7 +2136,7 @@ def test_thin_client_reads_each_answer_with_one_request(
         job = Job(command="echo hello", max_hours=1, experiment="demo", name="greet")
         order = LaunchOrder(experiment="demo", pool="mini", runs=(RunRequest(job=job),))
         (admitted,) = LaunchAdmission.model_validate(
-            operator_request(signer, "POST", "/api/launch", body=order)
+            control_request(signer, "POST", "/api/launch", body=order)
         ).runs
         run = admitted.address
         # The run finishes before its session ends and the logs settle.
@@ -2124,7 +2146,7 @@ def test_thin_client_reads_each_answer_with_one_request(
         exchange = push._response
 
         def counted(
-            method: OperatorMethod, origin: str, token: str, route: str, *rest: Any
+            method: ControlMethod, origin: str, token: str, route: str, *rest: Any
         ) -> AbstractContextManager[HTTPResponse]:
             requests.append(f"{method} {route}")
             return exchange(method, origin, token, route, *rest)
@@ -2158,7 +2180,7 @@ def test_thin_client_reads_each_answer_with_one_request(
             client.status("demo/missing@0")
         assert (absent.value.status, absent.value.code) == (404, "run_not_found")
         # A signed query is exact: another filter under the same grant is refused.
-        token = signer.operator_grant("GET", "/api/runs?experiment=demo")
+        token = signer.control_grant("GET", "/api/runs?experiment=demo")
         origin = urlsplit(pool.url)
         assert origin.hostname is not None
         with closing(HTTPConnection(origin.hostname, origin.port)) as http:
@@ -2170,7 +2192,7 @@ def test_thin_client_reads_each_answer_with_one_request(
         server = client.server()
         server.set_default(Target(pool="mini"))
         assert pool.scheduler.target(None, None) == Target(pool="mini")
-        operator_request(signer, "PUT", "/api/limits/demo", body={"max_usd": "2"})
+        control_request(signer, "PUT", "/api/limits/demo", body={"max_usd": "2"})
         server.unset_limit("demo")
         with pytest.raises(EtudeError) as missing:
             server.unset_limit("demo")
@@ -2183,7 +2205,7 @@ def test_thin_client_launches_cancels_waits_and_reads_limits(
     with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
         signer = ServerSigner.configured()
         assert signer is not None
-        operator_request(signer, "PUT", "/api/limits/demo", body={"max_usd": "2"})
+        control_request(signer, "PUT", "/api/limits/demo", body={"max_usd": "2"})
         greet = Job(command="echo hello", max_hours=1, experiment="demo", name="greet")
         idle = Job(command="sleep 60", max_hours=1, experiment="demo", name="idle")
 
@@ -2191,7 +2213,7 @@ def test_thin_client_launches_cancels_waits_and_reads_limits(
         exchange = push._response
 
         def counted(
-            method: OperatorMethod, origin: str, token: str, route: str, *rest: Any
+            method: ControlMethod, origin: str, token: str, route: str, *rest: Any
         ) -> AbstractContextManager[HTTPResponse]:
             requests.append(f"{method} {route.partition('?')[0]}")
             return exchange(method, origin, token, route, *rest)
@@ -2248,7 +2270,7 @@ def test_thin_cli_configures_and_lists_through_etude_server(
         exchange = push._response
 
         def counted(
-            method: OperatorMethod, origin: str, token: str, route: str, *rest: Any
+            method: ControlMethod, origin: str, token: str, route: str, *rest: Any
         ) -> AbstractContextManager[HTTPResponse]:
             requests.append(f"{method} {route}")
             return exchange(method, origin, token, route, *rest)
@@ -2334,7 +2356,7 @@ def test_thin_cli_reads_and_asks_about_runs_through_etude_server(
         exchange = push._response
 
         def counted(
-            method: OperatorMethod, origin: str, token: str, route: str, *rest: Any
+            method: ControlMethod, origin: str, token: str, route: str, *rest: Any
         ) -> AbstractContextManager[HTTPResponse]:
             requests.append(f"{method} {route}")
             return exchange(method, origin, token, route, *rest)
@@ -2427,7 +2449,7 @@ def test_thin_rent_is_an_ask_the_provisioner_settles_once(
         exchange = push._response
 
         def counted(
-            method: OperatorMethod, origin: str, token: str, route: str, *rest: Any
+            method: ControlMethod, origin: str, token: str, route: str, *rest: Any
         ) -> AbstractContextManager[HTTPResponse]:
             requests.append(f"{method} {route}")
             return exchange(method, origin, token, route, *rest)
@@ -2504,7 +2526,7 @@ def test_thin_continue_reads_its_parent_and_queues_its_child_through_etude_serve
         exchange = push._response
 
         def counted(
-            method: OperatorMethod, origin: str, token: str, route: str, *rest: Any
+            method: ControlMethod, origin: str, token: str, route: str, *rest: Any
         ) -> AbstractContextManager[HTTPResponse]:
             requests.append(f"{method} {route}")
             return exchange(method, origin, token, route, *rest)
@@ -2550,7 +2572,7 @@ def test_thin_gpu_launches_through_a_stored_ondemand_from_one_status_read(
         exchange = push._response
 
         def counted(
-            method: OperatorMethod, origin: str, token: str, route: str, *rest: Any
+            method: ControlMethod, origin: str, token: str, route: str, *rest: Any
         ) -> AbstractContextManager[HTTPResponse]:
             requests.append(f"{method} {route}")
             return exchange(method, origin, token, route, *rest)

@@ -88,7 +88,7 @@ def operating(postgres: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
     """Serve an existing migrated database, such as a bench's, to the CLI as `KEY`'s owner."""
     if not os.environ.get("ETUDE_SERVER_ENCRYPTION_KEY"):
         monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", generate_encryption_key())
-    create_key(postgres, KEY, owner="fixture")
+    create_key(postgres, KEY, owner="fixture", role="admin")
     with live_server(postgres) as url:
         monkeypatch.setenv("ETUDE_SERVER_URL", url)
         monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
