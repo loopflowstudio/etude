@@ -477,6 +477,32 @@ every five seconds to watch live refresh. After clicking **Refresh report**, wai
 for the navigation before reading text. Stop the server's Python child too: killing
 the `uv run` wrapper can leave it serving. Stop Postgres with `pg_ctl -m fast stop`.
 
+## Etude: a server upgrade with existing data
+
+Export the base release with `git archive BASE | tar -x -C LAB/old`, `uv sync
+--all-extras` it, and give both builds a wrapper `oe|ne ROLE ARGS` that sets
+`ETUDE_HOME=LAB/ROLE`, the shared encryption key, server URL and issuer key.
+Don't name a wrapper after the export folder. Run the old Web, provisioner and
+joins, finish some work, leave one long run going with another queued behind it,
+then `ne server server upgrade`. When crossing `admin_member_roles_and_cleanup`,
+verify that old keys are revoked, reissue owner keys before restarting the
+provisioner, and rejoin owned machines with fresh tokens. Restart Web before
+the provisioner. The bundled database answers `psql -h LAB/server/postgres -U
+postgres`.
+
+A storage-less pool records no `transfers` and no upload receipts. For those,
+add an R2 pool (storage on an isolated `manabot` prefix) and run its provisioner
+and join under the Doppler `manabot/prd` R2 variables; delete the prefix after
+(`uv run --no-project --with boto3`; the venv has no `boto3`). Use a
+`training_jobs()` file: `etude run FILE --pool P` on the plain-`train(config)`
+prototype submitted no training (seen on 99bd70c5), though local `run` trains it.
+
+For retention, `server provisioner --once --transfer-retention-hours 0` sweeps
+now; a small fraction such as `0.02` (72 s) checks the window in real time. A
+looping provisioner re-sweeps a caught-up table only every five minutes. Then
+fetch from, continue and `--resume` runs whose archives are gone, and empty a
+join's `JOIN_HOME/machine/sources` to force a fresh source download.
+
 ## Etude: the hosted control plane (control-plane API and provisioner)
 
 Run both processes from wrapper scripts that start with `env -i` so the

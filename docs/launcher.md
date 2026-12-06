@@ -706,10 +706,10 @@ explicitly lists that whole prefix so experiment-folder sources
 | `launch FILE.py --quote` | Previews placement against cached offers without submitting or renting. |
 | `status`, `runs`, `machines`, `pools`, `ondemands`, `providers`, `storages`, `limits` | Reads one Etude Server snapshot and prints its read time. |
 | `logs --run RUN`, `--machine MACHINE`, `--experiment EXPERIMENT` or `--job JOB` | Reads retained logs in one request, including finished runs. Prints the snapshot time and when each stream was collected. |
-| `availability`, `usage` | Reads retained offers or transfer observations in one request and prints when the evidence was observed. |
+| `availability`, `usage` | Reads retained offers or transfer observations in one request and prints when the evidence was observed. Run usage (`--run`) stays whole through the retention window after the run finishes. Machine (`--machine`) and unfiltered usage also include retained shared traffic. |
 | `wait` | Polls Etude Server until selected runs finish and the machines rented for them read `deleted`. |
 | `logs --run RUN --follow --timeout SECONDS` | Polls Etude Server for new logs and prints them incrementally. |
-| `server up [--join]` | Bootstraps and runs Postgres (`$ETUDE_HOME/postgres` or `--database-url`), `server run` and `server provisioner` in the foreground, printing `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY`. With `--join`, also creates pool `local` and runs `machine join`. |
+| `server up [--join]` | Migrates Postgres (`$ETUDE_HOME/postgres` or `--database-url`), runs `server run` and `server provisioner` in the foreground, and prints client export commands. With `--join`, also creates pool `local` if needed and runs `machine join`. |
 | `server run`, `server upgrade`, `server provisioner` | Serves the Postgres-backed Etude Server (zero cloud/bucket keys), applies Alembic migrations, and runs the headless scheduler/provisioner for pools and rentals (`$ETUDE_HOME/postgres` locally, or `ETUDE_SERVER_DATABASE_URL`). |
 | `machine join [NAME] [--token TOKEN] [--label TAG] [--ephemeral]` | Joins a machine to Etude Server over outbound HTTPS, polls for assigned work, and runs jobs in isolated child workers. `--token` (or `ETUDE_JOIN_TOKEN`) exchanges a one-time join token; owned hosts save `$ETUDE_HOME/machine.json`, while `--ephemeral` holds a single-session rental credential in memory and exits when the session closes. |
 | `machine off NAME`, `machine on NAME` | Stops or restores new run placement on a joined machine. |
@@ -741,6 +741,11 @@ One-shot CLI reads (`status`, `availability`, `limits`, `machines`) never call a
 provider. If background polling receives HTTP 429, the provisioner pauses for
 that provider account for one minute, doubling up to 30 minutes until a request
 succeeds.
+
+By default, the provisioner retains transfer observations for 30 days, longer
+for unfinished runs and runs whose latest attempt finished within that window.
+Set `--transfer-retention-hours` when starting the provisioner to change the
+window. [Postgres retention](dev/server.md#postgres-retention)
 
 ## Fetching a run's files
 
@@ -817,14 +822,13 @@ uv sync --upgrade-package etude-sdk
 uv run --extra server etude server upgrade
 ```
 
-Postgres holds all launcher and server state. For separated deployments, package
-installation and database migration are separate actions: `etude server run` and
-`etude server provisioner` refuse to start against an unmigrated schema and
-never migrate implicitly. Run `etude server upgrade` explicitly before starting
-a new release (`etude server up` is the local bootstrap command and migrates the
-database it is pointed at on startup). Running workers and rental guardians keep
-working during an upgrade. See [Etude Server](dev/server.md) for deployment and
-migration details.
+Postgres holds all launcher and server state. `etude server up` migrates the
+selected database at startup and starts Web before the provisioner. For separate
+deployments, run `etude server upgrade` explicitly before starting a new release,
+then restart `etude server run` before `etude server provisioner`. Neither
+process migrates implicitly. Running workers and rental guardians keep working
+during an upgrade. See [Etude Server](dev/server.md) for deployment and migration
+details.
 
 ## Launching from Python
 

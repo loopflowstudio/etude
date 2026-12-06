@@ -460,9 +460,13 @@ def server_run(
 def server_provisioner(
     database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
     poll_seconds: Annotated[float, typer.Option(help="seconds between completed passes")] = 5,
+    transfer_retention_hours: Annotated[
+        float,
+        typer.Option(min=0, help="hours to keep transfers after observation and run completion"),
+    ] = 720,
     once: Annotated[bool, typer.Option(help="complete one pass and exit")] = False,
 ) -> None:
-    """Advance hosted launches and rentals."""
+    """Advance hosted launches and rentals and prune expired Postgres data."""
     # This command loads the optional server dependencies.
     try:
         from etude.server.provisioner import run_provisioner
@@ -470,7 +474,12 @@ def server_provisioner(
         raise ValueError("install etude-sdk[server] to run the Etude Provisioner") from error
 
     try:
-        run_provisioner(database_url, poll_seconds=poll_seconds, once=once)
+        run_provisioner(
+            database_url,
+            poll_seconds=poll_seconds,
+            transfer_retention_hours=transfer_retention_hours,
+            once=once,
+        )
     except KeyboardInterrupt:
         raise typer.Exit(130) from None
 

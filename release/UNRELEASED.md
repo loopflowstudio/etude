@@ -10,12 +10,35 @@ uv run --extra server etude server up --join
 
 Copy the printed URL and admin key exports into your client shell. Ctrl-C stops
 the local server. `up` migrates the selected Postgres database and reuses its
-owner-only keys across restarts. Add `--join` to run queued jobs on this host in
-pool `local`.
+owner-only keys across restarts. `--join` runs queued jobs on this host in pool
+`local`.
 
-For deployments with separate Web and provisioner credentials, keep running
-`etude server upgrade`, `etude server run` and `etude server provisioner`
-individually. See [Etude Server setup](../docs/tracking.md#etude-server).
+For an existing database, follow the upgrade and key reissue steps below before
+starting `up`, which starts the provisioner automatically. For deployments with
+separate Web and provisioner credentials, keep running `etude server upgrade`,
+`etude server run` and `etude server provisioner` individually.
+See [Etude Server setup](../docs/tracking.md#etude-server).
+
+## Provisioner prunes staged source archives and old transfers
+
+**Deletion starts on the first provisioner pass after upgrade.** The default
+transfer window is 720 hours (30 days). An observation expires once it reaches
+that age and any associated run has been finished for at least that long.
+Unfinished runs keep all their observations. Billing and rental records stay.
+
+Run `etude server upgrade`, reissue keys as described below, then restart every
+`etude server run` process before starting the upgraded provisioner. The new
+Web code locks a staged archive during admission so a concurrent sweep cannot
+remove bytes the run needs.
+Set the window at startup, as shown here for 90 days of transfers.
+
+```sh
+uv run --extra server etude server provisioner --transfer-retention-hours 2160
+```
+
+The provisioner also deletes staged source bytes once no unfinished run
+references them. Finished runs keep their digest, and relaunches can reuse
+the bucket upload receipt. [Postgres retention](../docs/dev/server.md#postgres-retention)
 
 ## Admin, member, and machine issuer key roles
 
