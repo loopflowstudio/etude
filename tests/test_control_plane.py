@@ -296,7 +296,7 @@ def test_postgres_admission_stages_source_and_termination_retains_the_rental(
     archive = b"opaque archive"
     digest = sha256(archive).hexdigest()
     key = IssuerKey.generate()
-    create_key(postgres_database, key, owner="fixture")
+    create_key(postgres_database, key, owner="fixture", role="admin")
     with (
         psycopg.connect(postgres_database, autocommit=True) as db,
         psycopg.connect(postgres_database, autocommit=True) as independent,
