@@ -1,0 +1,21 @@
+at: 102d65ac894279452a2e2b520dcb5163427a3565
+first:
+  - path: docs/
+    why: user-facing resource-vector scheduling docs
+  - path: src/etude/spec.py
+    why: public Resources and Capacity types
+  - path: src/etude/launch/scheduler/resources.py
+    why: capacity inference and fit/weight arithmetic
+  - path: src/etude/launch/scheduler/placement.py
+    why: packing of runs onto machines
+  - path: src/etude/launch/scheduler/costs.py
+    why: dominant-resource cost weighting
+  - path: src/etude/server/
+    why: Postgres fence, migration, quote and Web
+  - path: src/etude/launch/worker/attempts.py
+    why: worker concurrency and thread hints
+  - path: tests/
+    why: packing, resources, cost and worker coverage
+hide:
+  - path: uv.lock
+    why: lock file
