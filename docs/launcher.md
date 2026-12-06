@@ -742,18 +742,10 @@ provider. If background polling receives HTTP 429, the provisioner pauses for
 that provider account for one minute, doubling up to 30 minutes until a request
 succeeds.
 
-To keep Postgres bounded, `etude server provisioner` deletes staged source
-archives once no unfinished run references them (finished runs keep their
-digest and bucket upload receipts stay). Transfers are eligible once they are at
-least `--transfer-retention-hours` old (default `720`, 30 days) and any associated
-run has been finished for at least that long. `0` removes the age delay but still
-protects unfinished runs. `billing_hours` and `rentals` are never pruned.
-Backlogs drain in bounded batches per tick, then sweeps pause for 5 minutes once
-caught up.
-
-```sh
-uv run --extra server etude server provisioner --transfer-retention-hours 720
-```
+By default, the provisioner retains transfer observations for 30 days, longer
+for unfinished runs and runs whose latest attempt finished within that window.
+Set `--transfer-retention-hours` when starting the provisioner to change the
+window. [Postgres retention](dev/server.md#postgres-retention)
 
 ## Fetching a run's files
 

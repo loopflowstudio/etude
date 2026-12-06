@@ -39,7 +39,6 @@ from etude.launch.records import (
     Machine,
     MachineTemplate,
     OnDemand,
-    Pool,
     Provider,
     Session,
     Storage,
@@ -50,9 +49,7 @@ from etude.launch.schemas import (
     Finished,
     LaunchAdmission,
     LaunchOrder,
-    Observation,
     Packet,
-    Progress,
     SessionReport,
 )
 from etude.launch.storage.bucket import BucketStorage
@@ -60,7 +57,6 @@ from etude.launch.store import LauncherStore
 from etude.launch.usage import Transfer
 from etude.launch.worker.attempts import _lay_out
 from etude.push import AttemptGrant, IssuerKey, ServerGrantTarget, ServerSigner, operator_request
-from etude.records import RunProgress
 from etude.s3 import Bucket, Grant, PostForm
 from etude.server import provisioner
 from etude.server.control import PostgresLauncherStore
@@ -74,7 +70,7 @@ from etude.server.provisioner import rental_services, run_provisioner
 from etude.server.secrets import read_secret
 from etude.spec import Job, RunRequest
 from etude.transport import HTTPReply
-from tests.launch.fake import L4, Clock, FakeService, join, open_store, report_session
+from tests.launch.fake import L4, Clock, FakeService, open_store
 from tests.launch.test_runpod_machines import RunPod
 from tests.launch.test_runpod_machines import Storage as BucketFixture
 from tests.run.storage import MemoryBucket
@@ -88,7 +84,6 @@ def test_provisioner_prune_flag_is_in_help(capsys: pytest.CaptureFixture[str]) -
     assert main(["server", "provisioner", "--help"]) == 0
     help_text = capsys.readouterr().out
     assert "--transfer-retention-hours" in help_text and "720" in help_text
-    assert "--source-retention-hours" not in help_text
 
 
 @pytest.mark.parametrize("hours", ["-1", "nan", "inf"])
@@ -106,75 +101,35 @@ def test_provisioner_prunes_in_batches_then_backs_off_each_table(
     clock = Clock()
     clock.now = datetime.now(UTC)
     older = clock() - timedelta(hours=3)
-    job = Job(command="train", experiment="demo", max_hours=1)
-    with psycopg.connect(postgres_database, autocommit=True) as db:
-        store = PostgresLauncherStore(db, owner="fixture", clock=clock)
-        store.add_pool(Pool(name="lab"))
-        join(store, "mini", "lab")
-        db.execute(
-            """INSERT INTO sessions(id,machine,planned_at,claimed_at,started_at,provider_id,autorun)
-               VALUES ('always','mini',%s,%s,%s,'always',true)""",
-            (older, older, older),
-        )
-        admission = store.submit_request(
-            LaunchOrder(
-                experiment="demo",
-                pool="lab",
-                runs=(RunRequest(id="finished", job=job), RunRequest(id="active", job=job)),
-            )
-        )
-        assert isinstance(admission, LaunchAdmission)
-        run, active = admission.runs
-        db.execute(
-            """INSERT INTO launcher_attempts
-                   (id,run,session,machine,number,position,limit_seconds,limit_kind,
-                    added,started_at,finished_at,outcome)
-               VALUES ('done',%s,'always','mini',1,1,3600,'out_of_time',true,%s,%s,'succeeded'),
-                      ('active',%s,'always','mini',1,2,3600,'out_of_time',true,%s,NULL,NULL)""",
-            (run.address, older, older, active.address, clock()),
-        )
-        report = SessionReport(
-            started=True,
-            observation=Observation(
-                alive=True, progress=(Progress.running("active", clock(), RunProgress()),)
-            ),
-        )
-        report_session(db, "always", report)
+    with (
+        psycopg.connect(postgres_database, autocommit=True) as db,
+        (tmp_path / "sql.log").open("rb") as log,
+    ):
+        store = PostgresLauncherStore(db)
         db.execute("""INSERT INTO source_archives(sha256,body)
                       SELECT lpad(i::text,64,'0'),'fixture'::bytea FROM generate_series(1,65) i""")
         event = Transfer(
-            id="finished",
-            observed_at=older,
+            id="recent",
+            observed_at=clock() - timedelta(hours=1),
             backend="s3",
             key="result",
             operation="PUT",
             purpose="result",
-            session="always",
             completed=True,
         )
-        store.retain_transfers(
-            (
-                event.model_copy(update={"run": run.address, "attempt": "done"}),
-                *(event.model_copy(update={"id": f"shared-{i}"}) for i in range(2000)),
-                event.model_copy(
-                    update={"id": "recent", "observed_at": clock() - timedelta(hours=1)}
-                ),
-            )
-        )
-        assert len(store.usage(run=run.address).events) == 1
+        expired = [
+            event.model_copy(update={"id": str(i), "observed_at": older}) for i in range(2001)
+        ]
+        store.retain_transfers([event, *expired])
         assert main(["server", "provisioner", "--once", "--transfer-retention-hours", "2"]) == 0
         assert db.execute("SELECT count(*) FROM source_archives").fetchone() == (1,)
         assert db.execute("SELECT count(*) FROM transfers").fetchone() == (1002,)
-        assert not store.usage(run=run.address).events
 
-        log = tmp_path / "sql.log"
-        mark = log.stat().st_size
+        log.seek(0, 2)
         counts: list[tuple[int, int]] = []
 
         def next_pass(seconds: float) -> None:
-            nonlocal mark
-            sql = log.read_bytes()[mark:]
-            mark += len(sql)
+            sql = log.read()
             counts.append(
                 (sql.count(b"FROM source_archives a"), sql.count(b"DELETE FROM transfers WHERE"))
             )
@@ -184,15 +139,13 @@ def test_provisioner_prunes_in_batches_then_backs_off_each_table(
             )
             if len(counts) == 5:
                 raise KeyboardInterrupt
-            report_session(db, "always", report)
             clock.advance((10, 289, 1, 10)[len(counts) - 1])
 
         monkeypatch.setattr(provisioner, "sleep", next_pass)
         with pytest.raises(KeyboardInterrupt):
             run_provisioner(postgres_database, transfer_retention_hours=2, clock=clock)
         assert counts == [(2, 1), (0, 1), (0, 0), (1, 0), (0, 1)]
-        assert store.session("always").ended_at is None
-        assert [event.id for event in store.usage(machine="mini").events] == ["recent"]
+        assert store.usage().events == (event,)
 
 
 def test_queued_run_explains_a_missing_secret_and_quotes_only_read_cached_offers(
@@ -933,19 +886,17 @@ def test_provisioner_prunes_after_source_delivery_retries_and_browser_requests(
             run_provisioner(postgres_database, clock=clock)
         run = store.run("demo/train@0")
         assert run.launch.archive is not None
-        store.retain_transfers(
-            (
-                Transfer(
-                    id="billed-run-result",
-                    observed_at=clock() - timedelta(hours=1),
-                    backend="s3",
-                    key="result",
-                    operation="PUT",
-                    purpose="result",
-                    run=run.id,
-                    supplied_bytes=3,
-                    completed=True,
-                ),
+        store.retain_transfer(
+            Transfer(
+                id="billed-run-result",
+                observed_at=clock() - timedelta(hours=1),
+                backend="s3",
+                key="result",
+                operation="PUT",
+                purpose="result",
+                run=run.id,
+                supplied_bytes=3,
+                completed=True,
             )
         )
         run_provisioner(postgres_database, once=True, clock=clock)

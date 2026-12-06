@@ -1993,9 +1993,8 @@ class PostgresLauncherStore(LauncherStore):
             ),
         )
 
-    def prune_transfers(self, at: datetime, *, retention: timedelta, limit: int) -> int:
+    def prune_transfers(self, cutoff: datetime, *, limit: int) -> int:
         """Delete old events unless their run is unfinished or recently finished."""
-        cutoff = at - retention
         # Probe the selected run's recent attempts without hashing all attempt history.
         return self._db.execute(
             f"""DELETE FROM transfers WHERE id=ANY(ARRAY(

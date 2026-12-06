@@ -4,54 +4,23 @@ These notes help existing Etude users upgrade their experiments to the next rele
 
 ## Provisioner prunes staged source archives and old transfers
 
+**Deletion starts on the first provisioner pass after upgrade.** The default
+transfer window is 720 hours (30 days). An observation expires once it reaches
+that age and any associated run has been finished for at least that long.
+Unfinished runs keep all their observations. Billing and rental records stay.
+
+Run `etude server upgrade`, then restart every `etude server run` process before
+starting the upgraded provisioner. The new Web code locks a staged archive
+during admission so a concurrent sweep cannot remove bytes the run needs.
+Set the window at startup, as shown here for 90 days of transfers.
+
 ```sh
-# 1. Apply the schema migration
-uv run --extra server etude server upgrade
-
-# 2. Restart Web before the provisioner
-uv run --extra server etude server run
-
-# 3. Start the provisioner (default transfer retention is 720 hours / 30 days)
 uv run --extra server etude server provisioner --transfer-retention-hours 2160
 ```
 
-**Deletion is on by default.** On its first pass after upgrade,
-`etude server provisioner` begins deleting transfer observations at least 30
-days old if they have no known run or their run has been finished for at least
-30 days. It also deletes staged
-`source_archives` bytes no unfinished run references. Pass
-`--transfer-retention-hours HOURS` before starting the provisioner to keep a
-longer or shorter transfer window. `0` removes the age delay, leaving only
-unfinished runs protected.
-
-1. Run `uv run --extra server etude server upgrade` first.
-2. Upgrade and restart `etude server run` (Web) **before**
-   `etude server provisioner`. An older Web process stages archives without
-   locking the existing row, so a same-digest relaunch racing a prune can fail
-   at staging with `no staged archive`.
-
-What the provisioner prunes and keeps:
-
-- **Staged archives (`source_archives`)** live in Postgres only while an
-  unfinished run references them. Finished runs keep their
-  `source_archive_sha256` digest (`etude source RUN` uses git and `--resume`
-  re-stages fresh bytes), and `source_uploads` receipts remain so relaunching
-  the same archive to the same storage does not re-upload. Bucket source
-  objects are untouched (managed by bucket lifecycle rules).
-- **Transfer observations (`transfers`)** for a run stay whole while the run is
-  unfinished and for `--transfer-retention-hours` after its latest attempt
-  finishes (the same rule for owned-pool and rented runs). After that, old
-  observations age out in batches. `etude usage --run RUN` prints
-  `no retained transfer observations` when neither run nor shared events remain.
-  Shared traffic ages independently, even on always-on machines.
-- **Never pruned:** `billing_hours`, `rentals`, `runs`, `launcher_runs`,
-  `source_uploads`, `diagnostics` and `log_streams`.
-
-Sweeps run in bounded batches (up to 64 archives and 1,000 transfers per tick)
-while a backlog remains, then back off for 5 minutes once caught up.
-
-See [Etude Server](../docs/dev/server.md#provisioner-and-secrets) and
-[Running on machines](../docs/launcher.md).
+The provisioner also deletes staged source bytes once no unfinished run
+references them. Finished runs keep their digest, and relaunches can reuse
+the bucket upload receipt. [Postgres retention](../docs/dev/server.md#postgres-retention)
 
 ## Cloud rentals join Etude Server over HTTPS
 

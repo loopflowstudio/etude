@@ -330,15 +330,13 @@ def test_prune_transfers_preserves_unfinished_and_recent_run_usage() -> None:
             "INSERT INTO sessions(id,machine,planned_at,autorun) VALUES ('always','mini',%s,true)",
             (older,),
         )
+        names = ("old", "recent", "queued", "retryable", "active")
         job = Job(command="train", experiment="demo", max_hours=1, max_attempts=2)
         admission = store.submit_request(
             LaunchOrder(
                 experiment="demo",
                 pool="lab",
-                runs=tuple(
-                    RunRequest(id=id, job=job)
-                    for id in ("old", "recent", "queued", "retryable", "active")
-                ),
+                runs=tuple(RunRequest(id=name, job=job) for name in names),
             )
         )
         assert isinstance(admission, LaunchAdmission)
@@ -377,28 +375,24 @@ def test_prune_transfers_preserves_unfinished_and_recent_run_usage() -> None:
                 ),
                 *(
                     event.model_copy(update={"id": id, "run": run.address, "attempt": id})
-                    for id, run in zip(
-                        ("old", "recent", "queued", "retryable", "active"),
-                        admission.runs,
-                        strict=True,
-                    )
+                    for id, run in zip(names, admission.runs, strict=True)
                 ),
             )
         )
         with writer.transaction():
             writer.execute("SELECT FROM transfers WHERE id='old' FOR UPDATE")
             with Counting(store).record() as counts:
-                assert store.prune_transfers(now, retention=window, limit=1) == 1
+                assert store.prune_transfers(cutoff, limit=1) == 1
             assert counts.snapshot().database == 1
             assert [transfer.id for transfer in store.usage(run=old.address).events] == ["old"]
             assert [transfer.id for transfer in store.usage(run=old.address).shared_events] == [
                 "shared-recent"
             ]
 
-        assert store.prune_transfers(now, retention=window, limit=1) == 1
-        assert store.prune_transfers(now, retention=window, limit=10) == 1
-        assert store.prune_transfers(now, retention=window, limit=10) == 0
-        plan = query_plan(store, lambda: store.prune_transfers(now, retention=window, limit=10))
+        assert store.prune_transfers(cutoff, limit=1) == 1
+        assert store.prune_transfers(cutoff, limit=10) == 1
+        assert store.prune_transfers(cutoff, limit=10) == 0
+        plan = query_plan(store, lambda: store.prune_transfers(cutoff, limit=10))
         for index in (
             "transfers_by_observed_at",
             "transfers_pkey",

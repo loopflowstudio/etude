@@ -111,12 +111,9 @@ failure recovery requires.
   request) are staged in Postgres: the provisioner uploads them to the target
   bucket before renting, or serves them to the assigned joined machine over
   authenticated HTTP, so neither laptops nor `etude server run` need bucket
-  write keys, and deletes the staged bytes once no unfinished run references
-  them (finished runs keep their digest and upload receipts stay). The
-  provisioner also prunes old `transfers` after `--transfer-retention-hours`
-  (default `720`, 30 days), keeping a run's transfers whole through that window
-  after it finishes. `billing_hours` and `rentals` are untouched. When
-  `ETUDE_SERVER_URL` is configured, dispatch fails before
+  write keys. Staged bytes expire when no unfinished run references them.
+  See [Postgres retention](dev/server.md#postgres-retention) for transfer
+  limits. When `ETUDE_SERVER_URL` is configured, dispatch fails before
   starting work if the run owner has no active operator key.
   Browser **Cancel**, **Terminate**, **Off** and **On** buttons on
   `/experiments/NAME`, `/runs/UID` and `/machines` check same-origin headers.

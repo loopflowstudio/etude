@@ -307,9 +307,7 @@ heartbeat transaction and returns `usage_accepted` for that session. The host
 advances its in-memory cursor only on acknowledgement. Lost replies and restarts
 can replay entries, which deduplicate by transfer ID. Upgrade Web before the
 join clients so it can acknowledge their batches. The provisioner does not
-have to see each heartbeat to retain usage; it prunes aged `transfers` after
-`--transfer-retention-hours` (see [Provisioner and secrets](#provisioner-and-secrets)).
-Counts are still lower bounds when
+have to see each heartbeat to retain usage. Counts are still lower bounds when
 a machine disappears with transfers it hasn't reported.
 
 Each attempt has one publisher. Local commands and storage-less joined workers
@@ -461,7 +459,7 @@ admitted = operator_request(
 | `GET /api/runs` | `OperatorGrant` (read) | Filtered `RunStandings` (`experiment`, `job`, `done`, or repeated `run`) returning `Standing` (`RunRecord` + `Status`). `finishing=1` includes pending machine shutdowns for the named runs or for all work when no runs are named. |
 | `GET /api/logs` | `OperatorGrant` (read) | One `LogSnapshot` for a `run`, a `machine`, or the runs filtered by `experiment` and/or `job`. Uses retained journal streams, joined-job consoles and diagnostics. |
 | `GET /api/outputs` | `OperatorGrant` (read) | `RunFiles` for one `run`: its latest attempt, session, machine and the `Storage` it delivered to (`null` in a storage-less pool). `etude fetch` then reads the attempt's outputs or `out` members from that bucket with the laptop's own storage credentials and checks each digest; Web holds no bucket key. `404 run_not_found`, `409 run_not_started`. |
-| `GET /api/usage` | `OperatorGrant` (read) | Filtered `Usage` (`run`, `machine`) from retained Postgres `transfers`. A run's transfers stay whole until the retention window after it finishes, then age out in batches. Machine and unfiltered totals also include retained shared transfers. |
+| `GET /api/usage` | `OperatorGrant` (read) | Filtered `Usage` (`run`, `machine`) from retained Postgres `transfers`. See [Postgres retention](#postgres-retention). |
 | `GET /api/machines` | `OperatorGrant` (read) | Full machine status list (`all=0\|1`) covering joined hosts and active/ended rentals. |
 | `POST /api/runs/{uid}/cancel` | `OperatorGrant` (ask) | Record `launcher_runs.cancel_requested_at` for a managed run with zero provider calls (`404 run_not_found`, `409 run_not_managed`, `200` idempotently when already done). |
 | `POST /api/machines/{name}/off` & `/on` | `OperatorGrant` (ask) | Set or clear `machines.off` on a joined machine (`404 machine_not_found`, `409 machine_not_joined`). |
@@ -499,14 +497,7 @@ The CLI `etude terminate MACHINE` records the same request.
 
 `etude server provisioner` runs headless with no HTTP listener and accepts
 `--database-url`, `--poll-seconds` (five seconds between passes by default),
-`--transfer-retention-hours` (720 hours / 30 days by default, `0` makes transfers
-eligible as soon as the run finishes) and `--once` (one pass, then exit):
-
-```bash
-uv run --extra server etude server provisioner --transfer-retention-hours 720
-```
-
-Each pass
+`--transfer-retention-hours` and `--once` (one pass, then exit). Each pass
 updates the heartbeat in `launcher_settings` (`provisioner_last_pass_at`) so
 `/experiments/NAME`, `/machines` and `GET /api/status` warn `"work is waiting
 and no pass has completed in 30 seconds"` when queued or active work is waiting
@@ -585,13 +576,6 @@ stdlib deadline guardians. It uses supply placement `locks` and versioned
   bucket before starting; runs sharing it reuse the same upload receipt. For
   storage-less joined pools, the host downloads the archive directly from Web
   via `GET /api/machines/{name}/sources/{sha256}` and caches it by SHA256.
-  Once no unfinished run references a digest, the provisioner deletes its
-  `source_archives` bytes. Finished runs keep
-  `launcher_runs.source_archive_sha256` (`launch.archive` reads `None`;
-  `etude source RUN` uses git and `--resume` re-stages fresh bytes), and
-  `source_uploads` receipts remain so relaunching the same archive to the same
-  storage skips re-uploading. Bucket source objects are left to bucket
-  lifecycle rules.
 - **Claim before create**: uncertain create errors leave the session claimed
   and recover via `find(session.id)` on the next pass rather than creating a
   duplicate machine.
@@ -612,26 +596,26 @@ stdlib deadline guardians. It uses supply placement `locks` and versioned
   rental costs to individual runs in UTC hours, including startup and
   delivery time. Provider bills replace the covered portion of each estimate
   as they arrive.
-- **Postgres retention**: keeps `source_archives` and `transfers` bounded
-  without long locks (`FOR UPDATE SKIP LOCKED`) or `launcher_runs` version
-  bumps:
-  - `source_archives` rows referenced by no unfinished `launcher_runs` row are
-    deleted in batches of up to 64 rows per tick.
-  - `transfers` rows are kept whole for every unfinished run and for
-    `--transfer-retention-hours` (default `720`, 30 days) after a finished
-    run's latest `launcher_attempts.finished_at` (same rule for owned-pool and
-    rented runs; open sessions, rentals and `billing_hours` do not pin old
-    transfers). All transfers must also be at least that old by `observed_at`.
-    This is the only age check for transfers with no known run. Eligible rows
-    are deleted in batches of up to 1,000 rows per tick.
-  - Backlogs drain one batch per table per tick. Each table backs off for 5
-    minutes after a partial or empty batch, with no prune queries for that
-    table in the meantime. The first pass and `--once` sweep each table once.
-  - `billing_hours`, `rentals`, `runs`, `launcher_runs`, `source_uploads`,
-    `diagnostics` and `log_streams` are never pruned.
-  - Upgrade and restart `etude server run` before `etude server provisioner` so
-    re-staging locks an existing `source_archives` row against a concurrent
-    prune.
+
+### Postgres retention
+
+Each pass, including `--once`, can delete up to 64 staged archives and 1,000
+transfer observations. Each table is swept again on the next pass after a full
+batch or after five minutes otherwise. Locked rows are skipped.
+
+- A staged archive expires once no unfinished run references its digest. The
+  run keeps `source_archive_sha256`, and its `launch.archive` reads `None`
+  after pruning. Resume stages fresh bytes. The upload receipt survives, so a
+  relaunch can reuse the bucket object.
+- A transfer expires when its `observed_at` is at least
+  `--transfer-retention-hours` old (default 720 hours, or 30 days). An
+  unfinished run keeps all its transfers, as does a finished run whose latest
+  attempt finished within the window. Shared and unknown-run transfers age
+  from observation alone. Set the window to `0` to keep only the unfinished-run
+  protection. Billing and rental records remain available.
+
+After `etude server upgrade`, restart Web before the provisioner. Web locks
+the archive row while admitting a run so pruning can safely skip it.
 
 ## Storage and reads
 
@@ -659,13 +643,13 @@ Hosted reports stage Parquet from Postgres for sandboxed DuckDB reads.
 | `pools` | Owned-machine pool definitions (`slots`, `off`, optional `storage`, timing allowances) |
 | `ondemands` | Cloud rental templates, machine/hourly limits, cached `offer` and `offer_observed_at`, and latest pass's `wait` |
 | `limits` | Shared per-experiment dollar ceilings (`max_usd`) |
-| `source_archives`, `source_uploads` | Bounded launch archives keyed by SHA256 (pruned once no unfinished run references them), with retained upload receipts per storage and object key |
+| `source_archives`, `source_uploads` | Bounded launch archives keyed by SHA256, with upload receipts per storage and object key |
 | `launcher_runs` | Scheduler submissions linked 1:1 to the owner and identity in `runs(uid)`, with a target supply, optional staged archive and cancellation time |
 | `sessions` | Internal per-start execution sessions with provider IDs, the storage selected at placement, AES-256-GCM wrapped `outbox`, `outbox_sha256`, `outbox_sent_at`, `report`/`reported_at`, claim/start/refusal/end timestamps and `terminate_requested_at` |
 | `rentals` | Paid cloud rental windows keyed by `machine`, with the rate, dollar cap, deadline and billed totals |
 | `launcher_attempts` | Scheduler `RunAttempt` lifecycle, separate from evidence ingest in `attempts` |
 | `billing_hours` | Attributed spend by rental, UTC hour and run UID, indexed by experiment |
-| `locks`, `launches`, `launcher_settings`, `diagnostics`, `log_streams`, `transfers`, `launcher_experiment_declarations` | Scheduler placement locks, launch records, provisioner pass heartbeat (`provisioner_last_pass_at`), retained launcher evidence and transfer observations |
+| `locks`, `launches`, `launcher_settings`, `diagnostics`, `log_streams`, `transfers`, `launcher_experiment_declarations` | Scheduler placement locks, launch records, provisioner pass heartbeat (`provisioner_last_pass_at`) and retained launcher evidence |
 
 `http.py` owns the routes, `control.py` owns `PostgresLauncherStore` (the
 Postgres implementation of `LauncherStore` from `etude.launch.store`), frozen

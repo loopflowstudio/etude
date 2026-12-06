@@ -422,9 +422,7 @@ def run_provisioner(
                 deleted = store.prune_source_archives(limit=_SOURCE_PRUNE_BATCH)
                 sources_due = None if deleted == _SOURCE_PRUNE_BATCH else clock() + _PRUNE_INTERVAL
             if transfers_due is None or at >= transfers_due:
-                deleted = store.prune_transfers(
-                    at, retention=retention, limit=_TRANSFER_PRUNE_BATCH
-                )
+                deleted = store.prune_transfers(at - retention, limit=_TRANSFER_PRUNE_BATCH)
                 transfers_due = (
                     None if deleted == _TRANSFER_PRUNE_BATCH else clock() + _PRUNE_INTERVAL
                 )
