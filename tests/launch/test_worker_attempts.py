@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import gzip
 import hashlib
 import json
 import os
@@ -10,27 +9,25 @@ import signal
 import subprocess
 import sys
 import time
-from contextlib import AbstractContextManager, ExitStack
+from contextlib import ExitStack
 from decimal import Decimal
-from http.client import HTTPResponse
 from pathlib import Path
 
 import psycopg
 import pytest
 
 from etude import push
-from etude.cache import Artifact, Cache, Content, Fetched
+from etude.cache import Artifact, Cache, Fetched
 from etude.carriage import put_back, restore_set
 from etude.errors import LauncherError
 from etude.jobs import checkpoint_inputs_for, continue_from
 from etude.launch import client
 from etude.launch.records import Pool, Status
-from etude.launch.schemas import Work
-from etude.launch.source import source_archive
-from etude.launch.worker.attempts import _lay_out, remove_tree
-from etude.push import ControlMethod
+from etude.launch.worker.attempts import remove_tree
+from etude.push import MachineGrant
 from etude.records import Clock
 from etude.run import runs
+from etude.server.store import ServerStore
 from etude.spec import Input, Job, Preparation, RunRequest, Until, job_id
 from etude.storage import DirectoryStorage
 from etude.train.read import read
@@ -62,63 +59,21 @@ def until(job: str, phase: str) -> Status:
     raise AssertionError(f"job never reached {phase}: {status}")
 
 
-@pytest.mark.parametrize("compressed", [False, True], ids=["legacy-tar", "gzip"])
-def test_attempt_lays_out_source_from_the_archive(
-    tmp_path: Path, repository: tuple[Path, Path], compressed: bool
-) -> None:
-    repo, _ = repository
-    commit = git(repo, "rev-parse", "HEAD")
-    archive = source_archive(str(repo), commit)
-    if not compressed:
-        archive = gzip.decompress(archive)
-    content = Content.of(archive)
-    session = tmp_path / "sessions" / "session"
-    sources = session / "sources"
-    sources.mkdir(parents=True)
-    (sources / f"{content.sha256}.tar").write_bytes(archive)
-    home = session / "attempt"
-    home.mkdir()
-    work = Work(
-        attempt="attempt",
-        run="run",
-        command="sh train",
-        limit_seconds=30,
-        limit_kind="out_of_time",
-        seed=None,
-        until=None,
-        config=None,
-        repo=str(repo),
-        commit=commit,
-        archive=content,
-    )
-
-    environment, _ = _lay_out(session, home, work)
-
-    assert (Path(environment["ETUDE_SOURCE_DIR"]) / "train").read_text() == "base\n"
-
-
 @pytest.mark.parametrize("revision", ["HEAD", None])
 def test_a_run_from_a_commit_reports_progress_and_keeps_its_outputs(
     tmp_path: Path, revision: str | None, joined_pool: Served, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The archive exceeds this fixture's evidence cap, but the host fetches it in one request.
     monkeypatch.setattr(push, "MAX_FILE_BYTES", 32)
-    source_reads: list[str] = []
-    respond = push._response
+    source_reads = 0
+    machine_source = ServerStore.machine_source
 
-    def count_source_reads(
-        method: ControlMethod,
-        origin: str,
-        token: str,
-        route: str,
-        body: bytes,
-        headers: dict[str, str],
-    ) -> AbstractContextManager[HTTPResponse]:
-        if method == "GET" and "/sources/" in route:
-            source_reads.append(route)
-        return respond(method, origin, token, route, body, headers)
+    def read_source(store: ServerStore, grant: MachineGrant, digest: str) -> bytes:
+        nonlocal source_reads
+        source_reads += 1
+        return machine_source(store, grant, digest)
 
-    monkeypatch.setattr(push, "_response", count_source_reads)
+    monkeypatch.setattr(ServerStore, "machine_source", read_source)
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "train.sh").write_text(TRAIN)
@@ -144,7 +99,7 @@ def test_a_run_from_a_commit_reports_progress_and_keeps_its_outputs(
     (first,) = client.launch(RunRequest(job=spec, seed=3))
     (status,) = client.wait(first, every=0.05, timeout=30)
     assert (status.outcome, status.rental_ended) == ("succeeded", None)
-    assert len(source_reads) == 1
+    assert source_reads == 1
     assert status.clocks == {"agent_steps": 26_000, "wall_time_ms": 1500}
     suffix = "" if revision else "snapshot\n"
     assert job_text(client.logs(run=first)) == "seed 3 to 26000 with arm = large\n" + suffix

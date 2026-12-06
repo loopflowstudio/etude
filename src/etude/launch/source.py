@@ -36,14 +36,10 @@ def validate_commit(commit: str) -> str:
 
 
 def resolve(repo: str, revision: str) -> str:
-    found = subprocess.run(
-        ["git", "-C", repo, "rev-parse", "--verify", revision + "^{commit}"],
-        capture_output=True,
-        text=True,
-    )
-    if found.returncode:
+    commit = _optional(repo, "rev-parse", "--verify", revision + "^{commit}")
+    if commit is None:
         raise LauncherError(f"{revision!r} is not a commit in {repo}")
-    return found.stdout.strip()
+    return commit
 
 
 def source_archive(repo: str, commit: str) -> bytes:
@@ -331,6 +327,5 @@ def checkout(run: RunRecord, destination: Path) -> Path:
         _git(temporary, "remote", "add", "origin", address)
         _git(temporary, "fetch", "--quiet", "origin", run.launch.spec.revision)
         _git(temporary, "checkout", "--quiet", "--detach", run.launch.spec.revision)
-        # Rename only the finished checkout.
         os.rename(temporary, destination)
     return destination

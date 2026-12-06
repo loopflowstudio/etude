@@ -4,7 +4,7 @@ This reference is for maintainers changing launcher ownership and recovery; auth
 
 ```text
 author CLI (reconciler + thin HTTP client, ControlGrant)
-  │  POST /api/launch (runs + gzipped git tar <= 64 MiB)
+  │  POST /api/launch (runs + base64 gzip archive, 64 MiB total)
   ▼
 etude server run (Web; zero cloud/bucket keys) ──▶ Postgres
                                                      ▲  │
@@ -960,12 +960,6 @@ commits ahead, nearest release from `git describe --tags`, and whether it is a
 snapshot. These facts stay as observed at submission even when branches move.
 Older runs without these facts still show their original commit.
 
-Before anything is rented for a run, its source archive is put in the
-on-demand's storage (once per archive digest), so a rental's window starts only
-after the upload: no paid machine waits on it. `git archive` honours
-`export-ignore` in the commit's `.gitattributes`; mark large files the job does
-not need that way to keep the archive small.
-
 Omit `revision` (or use `None`) to include final working files, including
 nonignored untracked files. Etude makes a deterministic commit parented by HEAD:
 the same tree and parent give the same commit. It changes no branch, index or
@@ -980,22 +974,18 @@ URL. A repository without origin is allowed and marked **local-only**; Etude
 keeps a local run ref, and recovery needs that repository. Local refs also keep
 origin-backed source available while runs wait to be sent to workers.
 
-Workers receive archives and never need git keys. The submitting client
-snapshots and pushes to git, runs `git archive --format=tar`, compresses the
-stream with gzip (`mtime=0`, empty filename, RFC 1952 `OS=255`, level 6), and
-sends the frozen metadata and base64-encoded archive in `POST /api/launch` (up
-to 64 MiB for the full JSON request). Repeated launches of the same commit on
-the same client produce identical bytes and deduplicate on
-`source_archives.sha256` and `PREFIX/sources/SHA256.tar`; byte identity across
-different machines is best-effort only because the deflate stream depends on
-the host's zlib library. The `.tar` suffix stays unchanged across buckets and
-session directories because `tarfile.open()` detects gzip and legacy
-uncompressed tars transparently. The provisioner uploads staged archives to
-storage for rentals, and storage-less joined machines fetch them via
-`GET /api/machines/{name}/sources/{sha256}` (bounded by the 64 MiB launch
-limit) and cache them locally by SHA256. Once no unfinished run references an
-archive, the provisioner deletes its bytes from `source_archives`; finished runs
-keep their digest and `source_uploads` receipts stay.
+Workers receive archives and need no git keys. The submitting client compresses
+`git archive` output with gzip. Mark unneeded files `export-ignore` in the
+commit's `.gitattributes` to omit them. Repeated launches of a commit on the same client
+produce the same SHA256, so Postgres and the bucket can reuse the archive.
+Workers read both gzip and legacy uncompressed tar from `sources/SHA256.tar`.
+
+The provisioner uploads the archive before renting a machine. Storage-backed
+pools use the same bucket delivery. A storage-less joined machine fetches its archive from
+`GET /api/machines/{name}/sources/{sha256}` and caches it by digest. Once no
+unfinished run references an archive, the provisioner deletes its bytes from
+`source_archives`. Finished runs keep their digest, and upload receipts remain
+in `source_uploads`.
 
 A run displayed by `etude status` includes a source line, for example:
 

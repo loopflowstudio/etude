@@ -675,9 +675,8 @@ environment variables, or the [AWS credential sources](#storage) Etude uses for
 S3 and EC2, and never stores them in Postgres. Replacing a mounted secret file
 takes effect automatically on the next pass without restarting.
 
-The CLI sends bounded, gzip-compressed source archives (up to 64 MiB per
-`POST /api/launch` request) to Web in a signed HTTP request. Web
-stages them in Postgres, so neither process needs bucket write keys.
+The CLI sends gzip-compressed source archives to Web in a signed launch request.
+Web stages them in Postgres, so neither process needs bucket write keys.
 See the [control-plane API reference](dev/server.md#control-plane-api).
 
 What appears in the browser:

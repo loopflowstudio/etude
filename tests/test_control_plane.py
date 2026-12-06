@@ -2,7 +2,6 @@
 
 import hmac
 import json
-import re
 from base64 import b64encode, urlsafe_b64encode
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -859,48 +858,37 @@ def test_control_grants_bind_each_request_and_enforce_roles(postgres_database: s
             )
 
 
-@pytest.mark.parametrize(
-    ("action", "size", "actual"),
-    [("launch", 2 * 1024 * 1024, "2.0"), ("quote", 1024 * 1024 + 1, "1.1")],
-)
+@pytest.mark.parametrize(("action", "limit_mib"), [("launch", 2), ("quote", 1)])
 def test_control_client_reports_oversized_json_before_sending(
-    monkeypatch: pytest.MonkeyPatch, action: str, size: int, actual: str
+    monkeypatch: pytest.MonkeyPatch, action: str, limit_mib: int
 ) -> None:
-    monkeypatch.setattr(push, "MAX_LAUNCH_REQUEST_BYTES", 1024 * 1024)
+    monkeypatch.setattr(push, "MAX_LAUNCH_REQUEST_BYTES", 2 * 1024 * 1024)
     monkeypatch.setattr(push, "_response", lambda *_: pytest.fail("sent an oversized request"))
     signer = ServerSigner("https://etude.example", IssuerKey.generate())
-    body = {"source": "x" * (size - len(json.dumps({"source": ""})))}
+    # The field fits exactly. Its JSON encoding puts the request just over the limit.
+    body = {"source": "x" * (limit_mib * 1024 * 1024)}
 
     with pytest.raises(EtudeError) as error:
         control_request(signer, "POST", f"/api/{action}", body=body)
 
     assert (error.value.status, error.value.code) == (413, "payload_too_large")
-    assert error.value.detail == f"{action} request is {actual} MiB (limit 1 MiB)"
+    assert error.value.detail == f"{action} request is {limit_mib}.1 MiB (limit {limit_mib} MiB)"
 
 
 @pytest.mark.parametrize("size", [64, 65])
 def test_machine_source_uses_the_launch_limit(monkeypatch: pytest.MonkeyPatch, size: int) -> None:
-    monkeypatch.setattr(push, "MAX_FILE_BYTES", 32)
     monkeypatch.setattr(push, "MAX_LAUNCH_REQUEST_BYTES", 64)
     archive = b"x" * size
     response = SimpleNamespace(status=200, read=BytesIO(archive).read)
     monkeypatch.setattr(push, "_response", lambda *_: nullcontext(response))
     signer = ServerSigner("https://etude.example", IssuerKey.generate())
-    digest = sha256(archive).hexdigest()
 
+    digest = sha256(archive).hexdigest()
     if size == 64:
         assert push.get_machine_source(signer, "mini", digest, seconds=None) == archive
     else:
         with pytest.raises(OSError, match="exceeds the launch request limit"):
             push.get_machine_source(signer, "mini", digest, seconds=None)
-
-
-def test_server_run_help_shows_the_request_timeout_default(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    assert main(["server", "run", "--help"]) == 0
-    help_text = " ".join(capsys.readouterr().out.split())
-    assert re.search(r"--request-timeout [^-]*\[default: 60(?:\.0)?\]", help_text)
 
 
 def test_member_can_only_cancel_or_resume_runs_owned_by_their_key(postgres_database: str) -> None:

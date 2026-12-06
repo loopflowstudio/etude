@@ -391,11 +391,9 @@ details. Quote and launch requests accept `pool`, `rent`, or both (resolving
 plus any spending ceiling for rentals. The request limits are 64 MiB for
 `/api/launch`, 1 MiB for `/api/quote` and 64 KiB for configuration and machine
 writes. Cancel, off/on and terminate take an empty body. The launch cap covers
-the entire JSON request, including the base64 encoding of the gzip-compressed
-source archive (about 48 MiB raw compressed archive). Larger requests return
-`413 payload_too_large`; the client rejects oversized `/api/launch` and
-`/api/quote` bodies before upload with the rounded-up request size and limit in
-MiB (for example, `etude: payload_too_large: launch request is 92.0 MiB (limit 64 MiB)`).
+the entire JSON request, including the base64-encoded source archive. Oversized
+requests return `413 payload_too_large`. For launch and quote, the client
+reports the request size and limit in MiB before uploading.
 
 Every run in an admission names the same experiment as the request. A launch
 with repository-backed jobs supplies one archive and one frozen repository and
@@ -459,7 +457,7 @@ quote = control_request(
 )
 # {"experiment": "exp-demo", "ask_usd": "3.00", "offer_observed_at": "...", ...}
 
-archive = source_archive(repo, commit)  # gzip-compressed git tar, uploaded by the provisioner
+archive = source_archive(repo, commit)
 admitted = control_request(
     signer,
     "POST",
@@ -603,13 +601,12 @@ stdlib deadline guardians. It uses supply placement `locks` and versioned
   without recording provider deletion. A final heartbeat closes dispatch,
   and `confirm_ended` or `record_refusal` revokes the key and burns any unused
   tokens in the same transaction.
-- **Source archive staging** stages bounded, gzip-compressed source archives in
-  Postgres (`source_archives`) while unfinished runs reference them. For rentals
+- **Source archive staging** keeps archives in Postgres (`source_archives`)
+  while unfinished runs reference them. For rentals
   and storage-backed pools, the provisioner uploads the archive to the target
   bucket before starting; runs sharing it reuse the same upload receipt. For
   storage-less joined pools, the host downloads the archive directly from Web
-  via `GET /api/machines/{name}/sources/{sha256}` (up to the 64 MiB launch
-  bound) and caches it by SHA256.
+  via `GET /api/machines/{name}/sources/{sha256}` and caches it by SHA256.
 - **Claim before create**: uncertain create errors leave the session claimed
   and recover via `find(session.id)` on the next pass rather than creating a
   duplicate machine.
@@ -765,9 +762,8 @@ Each connection takes one request slot through response or disconnect. The
 server returns `503` when all slots are occupied (`--request-limit`, default
 8). `--request-timeout` defaults to 60 seconds for socket idle I/O and caps
 each evidence body read and control-plane request, returning `408` on expiry.
-Raise `--request-timeout` when submitting large `/api/launch` source archives
-over slow uplinks (a 64 MiB upload inside 60 seconds needs roughly 9 Mbit/s),
-or tighten it when stricter slot bounds are preferred. Browser pages
+Raise it for slow uplinks. A 64 MiB upload in 60 seconds needs roughly
+9 Mbit/s. Browser pages
 use the deployment's authentication proxy or private network. Responses carry
 `nosniff` and `SAMEORIGIN`, with HSTS for HTTPS. Control pages use the
 `same-origin` referrer policy so native form submissions carry an origin.
