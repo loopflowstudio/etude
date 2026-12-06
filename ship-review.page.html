@@ -1,174 +1,94 @@
-<h1>Ship review: Open-invite ladders, external entrants, and read-only public Etude Server</h1>
+<h1>Ship Review — PR #182 (Open-Invite Ladders, External Entrants, Publishing &amp; Public Server)</h1>
 
-<p>Branch <code>jack-heart/magic-open-tournaments</code> (5 commits from <code>3085cdb4</code>, no PR opened yet). Reading order is in <code>.lf/scratch/tour.yaml</code>.</p>
+<p>
+  <strong>Status:</strong> <strong>Not ready to merge as-is.</strong>
+  PR #182 (<code>+5,883 / &minus;138</code>, 37 files) currently fails <code>CI/client-test</code> on two tests, has
+  a cross-origin data leak on private servers, leaves write routes open on <code>--public</code>, has four
+  sandbox/upload hardening bugs, and races with <code>b4ae57</code> on the Alembic migration head.
+  See the companion <a href="concept-review.html">concept-review.html</a> for the architecture &amp; split analysis.
+</p>
 
-<section>
-  <h2>1. What was built</h2>
+<h2>What Fails in CI Right Now</h2>
 
-  <p>Etude now supports the core infrastructure for a Marin-style open research lab and ARC-AGI-style verified bot ladders without ever loading external model code in-process or spending compute automatically:</p>
+<pre><code>FAILED tests/run/test_layout.py::test_only_evaluation_composers_import_evaluation
+  AssertionError: src/etude/publish.py imports ['etude.eval.artifacts', 'etude.eval.records']
 
-  <ul>
-    <li><strong>Sandboxed external entrants (<code>Entrant</code>):</strong> Seat external bots alongside checkpoints and code baselines using locked <code>UvRuntime</code> venv subprocesses or hardened <code>--network=none --read-only</code> <code>ContainerRuntime</code> containers communicating over a length-prefixed Unix-socket <code>EntrantChannel</code>, with commit-pinned <code>hf://owner/repo@rev/path</code> and bucket artifacts verified in <code>etude.cache</code>.</li>
-    <li><strong>Open-invite ladders &amp; ratings (<code>Ladder</code>, <code>Leaderboard</code>):</strong> Define public, semi-private, or committed private <code>Panel</code>s (stripping held-out seeds via <code>public_view()</code>), <code>Qualifying</code> admission gates, and anchor-first / Swiss-neighbor <code>AdaptivePairing</code>. Operators drain pending work explicitly via <code>drain_ladder(...)</code>, compute seat-aware regularized Bradley-Terry Elo ± 95% block-bootstrap CIs via <code>fit_bradley_terry</code>, and render standings in reports with <code>Leaderboard(rating=BradleyTerry(...))</code> or CLI <code>etude ladder standings</code>.</li>
-    <li><strong>Read-only, zero-key public Etude Server (<code>--public</code>):</strong> <code>etude server run --public</code> (or <code>ETUDE_SERVER_PUBLIC=1</code>) hides <code>/machines</code>, machine hostnames, and raw console tails (<code>404</code>), refuses browser report rebuild <code>POST</code>s (<code>403</code>), serves only pre-built cached reports (zero DuckDB rebuilds on anonymous <code>GET</code>s) with CDN <code>Cache-Control: public, max-age=30, stale-while-revalidate=300</code>, and exposes CORS-enabled JSON at <code>/api/public/experiments</code> and <code>/api/public/experiments/&lt;name&gt;/leaderboard</code>.</li>
-    <li><strong>Outbound machine telemetry &amp; checkpoint publishing:</strong> <code>etude machine join</code> attaches live CPU load, RAM, and GPU/VRAM utilization (<code>Telemetry</code>) to outbound <code>PUT /api/machines/{name}</code> heartbeats (rendered only on private <code>/machines</code>, no inbound port). <code>publish_checkpoint()</code> / <code>etude publish checkpoint --to hf://...</code> uploads checkpoints over TLS 1.3 (regular and LFS Hub Commit API, plus <code>r2://</code>/<code>s3://</code>/<code>file://</code>) and returns a commit-pinned <code>PinnedArtifact</code>.</li>
-  </ul>
+FAILED tests/test_jobs.py::test_an_evaluation_holds_what_its_tournament_takes
+  AssertionError: Regex 'give it entrants' did not match 'league takes entrants, no checkpoint'</code></pre>
 
-  <p><strong>How to try it:</strong> <code>uv run etude publish checkpoint path/to/weights.safetensors --to file:///tmp/v4.safetensors --json &amp;&amp; uv run --extra server etude server run --public</code></p>
+<h2>What Changes for the Person (If Fixed &amp; Landed)</h2>
+<ul>
+  <li><strong>External entrants:</strong> Run isolated Python (<code>UvRuntime</code>) or OCI container (<code>ContainerRuntime</code>) agents over a length-prefixed Unix socket, with weights pinned via <code>hf://owner/repo@rev/path</code> through <code>etude.cache</code>.</li>
+  <li><strong>Ladders &amp; ratings:</strong> <code>etude ladder standings EXPERIMENT --anchor NAME</code> computes seat-aware Bradley-Terry Elo with whole-block bootstrap 95% intervals and refuses cohorts with unscored crashes/timeouts.</li>
+  <li><strong>Checkpoint publishing:</strong> <code>etude publish checkpoint PATH --to hf://owner/repo/path</code> uploads weights + <code>.etude.json</code> provenance card over TLS 1.3 and returns a commit-pinned <code>PinnedArtifact</code>.</li>
+  <li><strong>Public server &amp; telemetry:</strong> <code>etude server run --public</code> serves cached reports and <code>/api/public/experiments[/NAME/leaderboard]</code> JSON without running DuckDB; joined hosts attach CPU/RAM/GPU telemetry to heartbeats (<code>machines.telemetry</code>).</li>
+</ul>
 
-  <p>Real CLI output from publishing a local checkpoint and verifying an <code>Entrant</code> manifest:</p>
-  <pre><code>$ uv run etude publish checkpoint manabot-v4.safetensors --to file:///tmp/pub/v4.safetensors --name weights --json
-{"name":"weights","uri":"file:///tmp/pub/v4.safetensors","sha256":"78cb6f51271c9ecab22607d99aeeaea8eaac738a424bd7d458a5128235924f3e","bytes":15}
+<h2>Key Hunks Requiring Attention</h2>
 
-$ uv run etude entrant verify entrant.json
-manabot/manabot-v4:v4  entrant:ab36709ed9b0d6827b9e9b94a95d8687d1e0090c1054ff0715609eff8dd2e859  class=raw-gpu</code></pre>
-</section>
+<lf-diff path="src/etude/server/http.py" lines="326-360">
+  <lf-note line="337"><strong>P0:</strong> <code>/api/public/*</code> responds with <code>Access-Control-Allow-Origin: *</code> even when <code>--public</code> is <code>False</code> (private server cross-origin leak).</lf-note>
+</lf-diff>
 
-<section>
-  <h2>2. How it works</h2>
+<lf-diff path="src/etude/join.py" lines="220-245">
+  <lf-note line="224">Called on every 5 s heartbeat — spawns <code>sysctl</code> + <code>vm_stat</code> (macOS) or <code>nvidia-smi</code> (Linux) every 5 s on the control-plane dispatch loop.</lf-note>
+</lf-diff>
 
-  <h3>Execution-only entrant identity</h3>
-  <p><code>Entrant.key</code> hashes only execution inputs (runtime revision/digest, entrypoint/command, sorted artifact digests, config, and compute class) so moving weights from R2 to Hugging Face or editing descriptions never invalidates sealed matches.</p>
-  <lf-diff path="src/etude/eval/records.py" lines="463-525">
-    <lf-note line="474">Uses <code>release</code> (tag like <code>"v4"</code>) instead of <code>version</code> because all <code>Player</code> variants expose <code>.version -&gt; Version(commit, source)</code>.</lf-note>
-    <lf-note line="504">Mirror URIs (<code>artifact.uri</code>) and <code>metadata</code> are deliberately omitted from <code>key</code> so mirror moves preserve match reuse.</lf-note>
-  </lf-diff>
+<lf-file path="src/etude/server/migrations/versions/machine_telemetry.py" lines="1-10">
+  <lf-note line="6">Chains off <code>ephemeral_rental_join</code> — collides with <code>b4ae57</code>'s Alembic revision.</lf-note>
+</lf-file>
 
-  <h3>Isolated entrant execution (<code>ContainerRuntime</code> &amp; <code>EntrantChannel</code>)</h3>
-  <p><code>open_entrants(match)</code> stages verified artifacts read-only in <code>etude.cache</code>, creates a short <code>/tmp</code> Unix domain socket (fitting macOS's 104-byte <code>AF_UNIX</code> limit), and launches either a locked <code>uv</code> subprocess with an allowlisted environment or a hardened OCI container:</p>
-  <lf-diff path="src/etude/eval/sandbox.py" lines="590-642">
-    <lf-note line="610">Hard-enforces <code>--network=none</code>, <code>--read-only</code> rootfs, <code>noexec,nosuid</code> <code>/tmp</code>, and read-only artifact bind mounts.</lf-note>
-  </lf-diff>
+<h2>Decisions Before Merging PR #182</h2>
 
-  <h3>Adaptive ladder planning &amp; held-out panel commitments</h3>
-  <p><code>plan_ladder</code> verifies private/semi-private panel configs against their committed <code>config_sha256</code> before scheduling, calibrates every entrant against <code>anchors</code> first, then chooses overlapping-CI neighbor pairs without re-running completed match keys:</p>
-  <lf-diff path="src/etude/eval/ladder.py" lines="396-464">
-    <lf-note line="425">Held-out seeds stay outside git declarations; the operator supplies the host-only config at drain time and Etude verifies its digest matches the public commitment.</lf-note>
-  </lf-diff>
+<lf-component name="decision" id="pr182-f1" title="1. Lock down --public and gate /api/public/* CORS" recommendation="Fix here">
+  <p>
+    Gate <code>GET /api/public/*</code> on <code>self.server.public</code> so private servers never expose
+    <code>CORS: *</code> experiment lists/leaderboards. On <code>--public</code>, reject <code>_join</code>,
+    <code>_write</code>, and <code>_machine_source</code> with <code>404</code> (strict read-only frontend) and hide
+    <code>config</code> / <code>files</code> tabs on <code>/runs/UID</code>.
+  </p>
+</lf-component>
 
-  <h3>Zero-DuckDB public server &amp; CDN caching</h3>
-  <p>In <code>--public</code> mode, <code>EtudeServer</code> serves pre-built cached HTML/JSON directly from committed Postgres snapshots, strips the browser refresh button, sets CDN <code>Cache-Control</code> headers, and rejects browser report rebuild <code>POST</code>s with <code>403</code>:</p>
-  <lf-diff path="src/etude/server/http.py" lines="250-345">
-    <lf-note line="284">Public <code>GET /experiments/&lt;name&gt;/report</code> never calls <code>store.report(...)</code>; an uncached report returns a non-cached waiting notice until a background worker or operator builds it.</lf-note>
-    <lf-note line="337">Refuses browser rebuilds before same-origin checks so anonymous traffic cannot trigger DuckDB work.</lf-note>
-  </lf-diff>
+<lf-component name="decision" id="pr182-f2" title="2. Fix CI failures &amp; lift PinnedArtifact/hf:// out of etude.eval" recommendation="Fix here">
+  <p>
+    Move <code>PinnedArtifact</code> and <code>hf://</code> staging to a top-level module (e.g.
+    <code>src/etude/artifacts.py</code>) so <code>src/etude/publish.py</code> stops violating
+    <code>tests/run/test_layout.py</code>, and fix the error-message regression in <code>tests/test_jobs.py:595</code>.
+  </p>
+</lf-component>
 
-  <h3>Commit-pinned checkpoint publishing</h3>
-  <p><code>publish_checkpoint</code> hashes the local file once, negotiates regular vs LFS upload with Hugging Face Hub's Commit API over TLS 1.3 (or writes to <code>r2://</code>, <code>s3://</code>, <code>file://</code>), and returns an immutable <code>PinnedArtifact</code> ready for <code>Entrant(artifacts=(...,))</code>:</p>
-  <lf-diff path="src/etude/publish.py" lines="417-455">
-    <lf-note line="434">Supports both regular commits and 2-step Git-LFS batch PUT + verify for multi-GB weights.</lf-note>
-  </lf-diff>
-</section>
+<lf-component name="decision" id="pr182-f3" title="3. Security &amp; memory hardening (artifacts, sandbox, publish)" recommendation="Fix here">
+  <p>
+    (a) Refuse non-loopback plaintext <code>http://</code> in <code>_source_for</code> and on LFS
+    <code>upload["href"]</code>/<code>verify["href"]</code>;
+    (b) strip host secrets from <code>_prepare_uv_venv</code>'s <code>uv sync</code> env;
+    (c) add <code>--user</code> and <code>--cpus</code> (or remove unused <code>max_vram_mb</code> enforcement promise) in
+    <code>build_container_command</code>;
+    (d) stream checkpoint bytes on LFS PUT instead of <code>path.read_bytes()</code> (avoids 2&ndash;8 GiB RAM spike).
+  </p>
+</lf-component>
 
-<section>
-  <h2>3. Key data structures and APIs</h2>
+<lf-component name="decision" id="pr182-f4" title="4. Throttle telemetry probing &amp; reuse cached memory_bytes" recommendation="Fix here">
+  <p>
+    Stop spawning <code>sysctl</code> on every 5 s heartbeat (total RAM is constant and already probed at join startup)
+    and sample <code>vm_stat</code> / <code>nvidia-smi</code> at most every 30 s with a 1 s cap so a busy GPU never
+    stalls dispatch or cancel heartbeats.
+  </p>
+</lf-component>
 
-  <table>
-    <thead>
-      <tr>
-        <th>Surface</th>
-        <th>Types / Endpoints</th>
-        <th>Role</th>
-      </tr>
-    </thead>
-    <tbody>
-      <tr>
-        <td><code>etude.eval.records</code></td>
-        <td><code>PinnedArtifact</code>, <code>UvRuntime</code>, <code>ContainerRuntime</code>, <code>EntrantMetadata</code>, <code>Entrant</code>, <code>ResourceLimits</code>, <code>Qualifying</code>, <code>Panel</code>, <code>RoundRobinPairing</code>, <code>AdaptivePairing</code>, <code>Ladder</code>, <code>AdmissionReceipt</code>, <code>Submission</code></td>
-        <td>Frozen Pydantic records extending <code>Player</code> and <code>TournamentDefinition</code>.</td>
-      </tr>
-      <tr>
-        <td><code>etude.eval.artifacts</code></td>
-        <td><code>HfRef</code>, <code>parse_hf_uri</code>, <code>resolve_hf_url</code>, <code>stage_artifact</code>, <code>stage_artifacts</code></td>
-        <td>Commit-pinned <code>hf://</code> and bucket staging through <code>etude.cache.Cache</code> (<code>0444</code> read-only).</td>
-      </tr>
-      <tr>
-        <td><code>etude.eval.sandbox</code></td>
-        <td><code>EntrantChannel</code>, <code>EntrantUsage</code>, <code>EntrantFault</code>, <code>open_entrants</code>, <code>serve_channel</code>, <code>build_container_command</code></td>
-        <td>4-byte big-endian length-prefixed framing over Unix domain socket; zero <code>etude</code> dependency required inside entrant venvs.</td>
-      </tr>
-      <tr>
-        <td><code>etude.eval.ladder</code></td>
-        <td><code>MatchOutcome</code>, <code>RatedPlayer</code>, <code>RatingTable</code>, <code>DrainResult</code>, <code>fit_bradley_terry</code>, <code>plan_ladder</code>, <code>check_entrant</code>, <code>drain_ladder</code></td>
-        <td>Seat-aware Bradley-Terry MLE + whole-block bootstrap CIs; explicit operator-driven drain.</td>
-      </tr>
-      <tr>
-        <td><code>etude.report</code> / <code>etude.page</code></td>
-        <td><code>BradleyTerry</code>, <code>Leaderboard</code></td>
-        <td>Report panel rendering Elo ± CI standings, author grouping, and efficiency metric.</td>
-      </tr>
-      <tr>
-        <td><code>etude.server</code></td>
-        <td><code>GET /api/public/experiments</code>, <code>GET /api/public/experiments/&lt;name&gt;/leaderboard</code>, <code>etude server run --public</code></td>
-        <td>Read-only CDN-cached HTML/JSON views; zero DuckDB rebuilds; hides <code>/machines</code>, hostnames, and console tails.</td>
-      </tr>
-      <tr>
-        <td><code>etude.push</code> / Postgres</td>
-        <td><code>Telemetry</code> on <code>MachineHeartbeat</code> &amp; <code>AttemptStatus</code>; Alembic revision <code>machine_telemetry</code> (<code>machines.telemetry jsonb</code>)</td>
-        <td>Outbound CPU/RAM/GPU utilization rendered on private <code>/machines</code> only.</td>
-      </tr>
-      <tr>
-        <td><code>etude.publish</code> / CLI</td>
-        <td><code>publish_checkpoint()</code>, <code>etude publish checkpoint</code>, <code>etude ladder standings</code>, <code>etude entrant verify</code></td>
-        <td>Explicit checkpoint upload returning commit-pinned <code>PinnedArtifact</code>; local CLI inspection.</td>
-      </tr>
-    </tbody>
-  </table>
-</section>
+<lf-component name="decision" id="pr182-f5" title="5. Sequence after b4ae57 + v0.6.0 (and optionally split PR #182)" recommendation="Fix here">
+  <p>
+    Land <code>b4ae57</code> (<code>admin</code>/<code>member</code>/<code>machine</code> + F1 + F3) and get Fly.io +
+    Manabot live on <code>v0.6.0</code> first, then rebase PR #182's <code>machine_telemetry</code> migration cleanly
+    after it — optionally splitting (A) Artifacts/Publishing + Public Server/Telemetry from (B) Entrants/Ladders so
+    <code>etude.__all__</code> doesn't freeze 15 untested ladder names prematurely.
+  </p>
+</lf-component>
 
-<section>
-  <h2>4. Trade-offs and invariants going forward</h2>
-
-  <ul>
-    <li><strong><code>UvRuntime</code> vs <code>ContainerRuntime</code> isolation boundary:</strong> Both speak the exact same <code>EntrantChannel</code> wire format and receive an allowlisted host environment (never passing <code>AWS_*</code>, <code>ETUDE_SERVER_*</code>, <code>HF_TOKEN</code>, or provider keys). However, <code>UvRuntime</code> isolates Python dependencies and env vars only — it does <em>not</em> restrict OS network syscalls or cgroups. Use <code>UvRuntime</code> for core-team / trusted collaborators (e.g. Apple Silicon MLX) and require <code>ContainerRuntime</code> (<code>--network=none --read-only</code>) for untrusted external submissions.</li>
-    <li><strong>Strict rejection of unscored failures in ratings:</strong> <code>fit_bradley_terry</code> raises <code>EtudeError("ladder_unscored_failures")</code> if any completed cohort includes unscored failures unless callers explicitly score entrant faults as losses (0.0) or filter infra retries. Failures can never silently inflate win rates.</li>
-    <li><strong><code>Entrant.release</code> instead of <code>Entrant.version</code>:</strong> Renamed from the initial plan draft so <code>Entrant</code> satisfies the uniform <code>Player.version -&gt; Version(commit, source)</code> contract expected by <code>statsdb</code> and report queries.</li>
-    <li><strong>No parallel match store:</strong> <code>Ladder</code> reuses Etude's existing <code>EvalRun</code>, Parquet <code>Block</code>s, and <code>statsdb</code> tables. Public leaderboard JSON extracts <code>Page.leaderboards</code> directly from cached report HTML in Postgres rather than adding a second rating table.</li>
-    <li><strong>Explicit compute drain only:</strong> Nothing in HTTP or webhook handling launches a machine or queues compute. Operators drain pending work explicitly under bounded allowances.</li>
-    <li><strong>Security-relevant changes — run <code>lf security-review</code> before delivering:</strong> This branch touches four security boundaries: (1) external process/container execution and Unix-socket framing in <code>src/etude/eval/sandbox.py</code> plus artifact SHA-256 verification in <code>src/etude/eval/artifacts.py</code>; (2) anonymous public HTTP exposure, cache headers, CORS, and console/hostname redaction in <code>src/etude/server/http.py</code>, <code>pages.py</code>, and <code>public_api.py</code>; (3) outbound host utilization telemetry in <code>src/etude/hardware.py</code>, <code>join.py</code>, and <code>push.py</code>; and (4) <code>HF_TOKEN</code> bearer handling in <code>src/etude/publish.py</code>. Run <code>lf security-review</code> on this diff before shipping.</li>
-  </ul>
-</section>
-
-<section>
-  <h2>5. Findings (left outside this PR)</h2>
-
-  <lf-component name="decision" id="f1" title="Rebase onto main and repoint machine_telemetry migration" recommendation="Fix here">
-    <p><code>origin/main</code> added <code>control_plane.py</code> and <code>owned_machine_dispatch.py</code> after this branch cut from <code>3085cdb4</code>. Right now <code>src/etude/server/migrations/versions/machine_telemetry.py</code> chains off <code>role_scoped_keys_and_join_tokens</code>, so <code>scripts/check_migrations.py</code> will block merge until synced with <code>main</code> and <code>down_revision</code> is updated to the current Alembic head.</p>
-  </lf-component>
-
-  <lf-component name="decision" id="f2" title="Manabot companion adapter (managym.policy_wire) and static Academy replays" recommendation="File Task">
-    <p>Lives in the separate <code>manabot</code> repo: the Magic-side wire server (<code>observe</code>/<code>choose</code>/<code>choose_batch</code> over <code>EntrantChannel</code>), <code>managym serve-policy</code>, Season 0 TLA Limited <code>Ladder</code> declaration, and read-only static Academy replay viewer reading immutable R2 blobs.</p>
-  </lf-component>
-
-  <lf-component name="decision" id="f3" title="Visual efficiency scatter plot, H2H matrix drawer, and /replays/&lt;digest&gt; route in Etude HTML reports" recommendation="File Task">
-    <p>Etude's <code>Leaderboard</code> HTML panel currently renders the ranked Elo ± 95% CI table with author grouping and the efficiency column, and exposes the structured data at <code>GET /api/public/experiments/&lt;name&gt;/leaderboard</code>. The 2D strength-vs-latency scatter plot, clickable head-to-head payoff matrix, and <code>/replays/&lt;digest&gt;</code> immutable blob route are not yet built in <code>page.html</code> / <code>server/http.py</code> (or could be rendered directly on <code>manabot.gg</code> from the JSON API instead).</p>
-  </lf-component>
-
-  <lf-component name="decision" id="f4" title="Open external submission queue (etude enter, Postgres submissions table, GitHub OAuth) and CLI drain wrappers" recommendation="File Task">
-    <p><code>check_entrant()</code> and <code>drain_ladder()</code> exist in Python, with <code>etude entrant verify</code> and <code>etude ladder standings</code> in the CLI. Deferred until opening beyond the core team + invited friends: Postgres <code>submissions</code>/<code>admission_receipts</code> tables, <code>etude enter</code> / <code>etude ladder admit</code>, local <code>etude entrant check</code> dry-run CLI, and <code>etude ladder run</code> CLI wrapper.</p>
-  </lf-component>
-</section>
-
-<section>
-  <h2>6. Questions</h2>
-
-  <div data-choice="q1" data-label="1. Rebase and publish Etude PR now?">
-    <p><strong>1.</strong> Sync onto <code>main</code>, repoint <code>machine_telemetry</code>'s <code>down_revision</code>, and run <code>lf security-review</code> before opening the PR?</p>
-    <button data-value="a">a) Yes — rebase onto main, fix down_revision, and run security-review now</button>
-    <button data-value="b">b) Rebase and fix down_revision here, skip security-review for now</button>
-    <button data-value="c">c) Leave branch as-is while we build more on top first</button>
-  </div>
-
-  <div data-choice="q2" data-label="2. Where should the scatter plot and H2H payoff matrix live?">
-    <p><strong>2.</strong> For the ARC-AGI strength-vs-latency frontier plot and clickable head-to-head matrix:</p>
-    <button data-value="a">a) Build them in manabot.gg consuming /api/public/experiments/&lt;name&gt;/leaderboard (keep Etude's HTML report table-only)</button>
-    <button data-value="b">b) File a follow-up Task to add them to Etude's built-in Leaderboard HTML panel</button>
-    <button data-value="c">c) Add them to Etude's HTML panel right here before opening the PR</button>
-  </div>
-
-  <div data-choice="q3" data-label="3. CLI wrappers for Season 0">
-    <p><strong>3.</strong> For Season 0 (core team + Ryan), do you want <code>etude entrant check</code> and <code>etude ladder run</code> CLI commands in this PR, or is calling Python <code>check_entrant</code> / <code>drain_ladder</code> fine until we open external intake?</p>
-    <button data-value="a">a) Python API is enough for Season 0 — bundle CLI wrappers with the open-intake follow-up Task</button>
-    <button data-value="b">b) Add etude entrant check and etude ladder run to this PR before landing</button>
-  </div>
-</section>
+<h3>How do you want to handle PR #182?</h3>
+<div data-choice="pr182_next" data-label="PR #182 disposition">
+  <p>Choose the next move for PR #182:</p>
+  <button data-value="hold_then_fix">Hold until b4ae57 + Fly cutover land, then fix findings 1&ndash;4 (and split if wanted)</button>
+  <button data-value="fix_now">Fix findings 1&ndash;4 on PR #182 right now and land it before v0.6.0</button>
+  <button data-value="split_now">Split PR #182 into smaller PRs (publish+public+telemetry vs. entrants+ladders)</button>
+</div>

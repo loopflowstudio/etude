@@ -1,0 +1,141 @@
+<h1>Concept Review — PR #182 (Open-Invite Ladders, External Entrants, Publishing &amp; Public Server)</h1>
+
+<p>
+  <strong>Area &amp; concrete setup:</strong> External agent evaluation, open-invite tournament ladders, checkpoint
+  publishing, and public leaderboard serving for a research lab running Manabot on one hosted Etude Server
+  (Fly.io + Neon Postgres) plus owned hosts (<code>mini-heart</code>) and rented cloud GPUs, accepting third-party
+  submissions and publishing results to <code>manabot.gg</code>.
+</p>
+
+<h2>Domain vs. Code Concepts</h2>
+
+<table>
+  <thead>
+    <tr><th>Domain Concept</th><th>PR #182 Code Concept</th><th>Alignment</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>External player behind a clean wire boundary</strong></td>
+      <td><code>Entrant</code> + <code>EntrantChannel</code> (length-prefixed Unix socket, stdlib runner inside entrant venv/container, read-only <code>etude.cache</code> artifacts)</td>
+      <td><strong>Strong match.</strong> Framing over a Unix socket keeps entrant stdout/stderr out of the protocol; identity hashes execution inputs, not display labels.</td>
+    </tr>
+    <tr>
+      <td><strong>Immutable published weight artifact</strong></td>
+      <td><code>PinnedArtifact</code> + <code>HfRef</code> placed in <code>etude.eval.records</code> / <code>etude.eval.artifacts</code>, imported by top-level <code>etude.publish</code></td>
+      <td><strong>Mismatch (breaks CI layout test).</strong> Publishing a training checkpoint to <code>hf://</code> or <code>r2://</code> is a top-level artifact concept (beside <code>etude.cache</code> / <code>etude.checkpoints</code>), not an evaluation concept. <code>tests/run/test_layout.py</code> already failed on <code>publish.py</code> importing <code>etude.eval.*</code>.</td>
+    </tr>
+    <tr>
+      <td><strong>Public read-only results site vs. private control plane</strong></td>
+      <td><code>--public</code> flag on the same <code>EtudeServer</code> handler, plus unguarded <code>/api/public/*</code> routes</td>
+      <td><strong>Mismatch (leaks both ways).</strong> Private servers (<code>public=False</code>) still serve <code>/api/public/*</code> with <code>Access-Control-Allow-Origin: *</code>; public servers (<code>public=True</code>) still expose <code>POST /api/machines/join</code>, <code>PUT /api/machines/{name}</code>, <code>GET /api/machines/{name}/sources/*</code>, and <code>POST /api/files</code>/<code>/api/attempts</code>/<code>/api/experiments</code>.</td>
+    </tr>
+    <tr>
+      <td><strong>Open-invite tournament scheduling &amp; ratings</strong></td>
+      <td><code>Ladder</code>, <code>Qualifying</code>, <code>Panel</code>, <code>AdaptivePairing</code>, <code>BradleyTerry</code>, <code>RatingTable</code>, <code>Leaderboard</code>, <code>drain_ladder</code>, <code>fit_bradley_terry</code></td>
+      <td><strong>Over-bundled &amp; premature top-level exports.</strong> Adds 15 new top-level names to <code>etude.__all__</code> (36 &rarr; 51) before a single real Manabot open-tournament submission has run, and mixes pure rating statistics (<code>fit_bradley_terry</code>) with unexercised admission/pairing abstractions.</td>
+    </tr>
+    <tr>
+      <td><strong>Host utilization telemetry</strong></td>
+      <td><code>sample_telemetry()</code> called synchronously inside <code>join.py</code>'s 5-second control-plane heartbeat loop</td>
+      <td><strong>Mismatch.</strong> Conflates 5-second dispatch/cancel heartbeats with subprocess metrics scraping (<code>sysctl</code> + <code>vm_stat</code> every 5 s on macOS; <code>nvidia-smi</code> every 5 s on GPU boxes, where a stalled GPU probe can delay dispatch/cancel by up to 5 s).</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2>Biggest Mismatch #1: Four Independent Subsystems &amp; Misplaced Artifact Ownership</h2>
+
+<p>
+  PR #182 bundles four loosely related initiatives into one <code>+5,883</code>-line PR and places shared artifact
+  primitives (<code>PinnedArtifact</code>, <code>hf://</code>) under <code>etude.eval</code> &mdash; directly violating
+  Etude's module boundary enforced by <code>tests/run/test_layout.py</code>:
+</p>
+
+<lf-component name="before-after">
+  <div slot="before">
+    <h4>PR #182 as built (1 monolithic PR, +15 exports)</h4>
+    <ul>
+      <li><code>etude.eval.records</code> owns <code>PinnedArtifact</code>; <code>etude.eval.artifacts</code> owns <code>hf://</code></li>
+      <li><code>etude.publish</code> imports <code>etude.eval.*</code> (fails <code>test_layout.py</code>)</li>
+      <li><code>etude.__all__</code> jumps 36 &rarr; 51 names at once before v0.6.0</li>
+      <li>Entrant sandboxing, Bradley-Terry ladder, HF publishing, <code>--public</code> server, and <code>machines.telemetry</code> all ride or block together</li>
+    </ul>
+  </div>
+  <div slot="after">
+    <h4>Recommended concept split (3 clean, independent slices)</h4>
+    <ul>
+      <li><strong>Slice A — Shared Artifacts &amp; Publishing:</strong> top-level <code>etude.artifacts</code> (<code>PinnedArtifact</code>, <code>hf://</code> TLS-1.3 staging) + streaming <code>etude.publish</code> (no <code>etude.eval</code> import, no RAM spike on multi-GB checkpoints)</li>
+      <li><strong>Slice B — Public Server &amp; Telemetry:</strong> strict read-only <code>--public</code> mode (blocks all write/join/source routes; disables <code>/api/public/*</code> CORS on private servers) + throttled 30 s telemetry reusing cached <code>memory_gb</code></li>
+      <li><strong>Slice C — External Entrants &amp; Ladders:</strong> hardened <code>Entrant</code> / <code>ContainerRuntime</code> / <code>UvRuntime</code> + <code>fit_bradley_terry</code> / <code>Ladder</code> kept under <code>etude.eval.*</code> until real Manabot tournaments prove which names earn top-level <code>etude.__all__</code></li>
+    </ul>
+  </div>
+</lf-component>
+
+<h2>Biggest Mismatch #2: <code>--public</code> Boundary Leaks Both Ways</h2>
+
+<p>
+  In <code>src/etude/server/http.py</code>, <code>/api/public/*</code> has no <code>if public:</code> guard and always
+  emits <code>Access-Control-Allow-Origin: *</code>, while write/machine routes (<code>_join</code>, <code>_write</code>,
+  <code>_machine_source</code>) have no <code>if self.server.public:</code> refusal:
+</p>
+
+<lf-diff path="src/etude/server/http.py" lines="326-360">
+  <lf-note line="337">Served even when <code>public=False</code> — any browser tab can read private experiment names &amp; leaderboards cross-origin because <code>cors=True</code> sets <code>Access-Control-Allow-Origin: *</code>.</lf-note>
+</lf-diff>
+
+<lf-file path="src/etude/server/http.py" lines="445-505">
+  <lf-note line="449"><code>MACHINE_JOIN_ROUTE</code>, <code>_EVIDENCE_ROUTES</code> (32 MiB uploads), and <code>do_PUT</code> <code>_MACHINE_ROUTE</code> remain reachable when <code>self.server.public</code> is <code>True</code>, exposing 8 request slots to public traffic.</lf-note>
+</lf-file>
+
+<h2>Biggest Mismatch #3: Sandbox, Artifact &amp; Upload Trust Holes</h2>
+
+<lf-file path="src/etude/eval/artifacts.py" lines="260-285">
+  <lf-note line="268">Accepts plain non-loopback <code>http://</code> artifact URIs even though <code>HF_ENDPOINT</code> and redirects require <code>https://</code>.</lf-note>
+</lf-file>
+
+<lf-file path="src/etude/eval/sandbox.py" lines="505-535">
+  <lf-note line="514"><code>uv sync</code> inherits full <code>os.environ</code> — including <code>ETUDE_SERVER_KEY</code>, <code>AWS_*</code>, <code>R2_*</code>, and <code>HF_TOKEN</code> — into untrusted build hooks/sdists.</lf-note>
+</lf-file>
+
+<lf-file path="src/etude/eval/sandbox.py" lines="553-600">
+  <lf-note line="560">Missing <code>--user</code> (container writes to host-mounted <code>/run/etude</code> as image default / root) and <code>--cpus</code>; <code>limits.max_vram_mb</code> only toggles <code>--gpus all</code> and is never enforced.</lf-note>
+</lf-file>
+
+<lf-file path="src/etude/publish.py" lines="195-218">
+  <lf-note line="206"><code>path.read_bytes()</code> loads an entire multi-GB checkpoint into RAM before PUT, and <code>upload["href"]</code> / <code>verify["href"]</code> are not checked for <code>https://</code>.</lf-note>
+</lf-file>
+
+<h2>Findings &amp; Open Questions</h2>
+
+<ol>
+  <li>
+    <strong>[Irreversible public surface &mdash; this work]</strong>
+    Keep <code>PinnedArtifact</code> / <code>hf://</code> in a top-level module (fixing <code>test_layout.py</code>) and
+    avoid freezing 15 new top-level <code>etude.__all__</code> names in <code>v0.6.0</code> until at least one real
+    Manabot ladder runs? <em>(Recommended: yes — keep ladder/entrant types in <code>etude.eval.*</code> for now, or split PR #182 post-<code>v0.6.0</code>.)</em>
+  </li>
+  <li>
+    <strong>[Security boundary &mdash; this work]</strong>
+    Should <code>etude server run --public</code> be a <strong>strict read-only frontend</strong> (rejecting
+    <code>_join</code>, <code>_write</code>, <code>_machine_source</code> with <code>404</code>, and disabling
+    <code>/api/public/*</code> when <code>public=False</code>), or is a single hybrid server intentionally serving both
+    public browsers and private machine pushes? <em>(Recommended: strict read-only frontend pointing at the same Neon Postgres, separate from the private control-plane server.)</em>
+  </li>
+  <li>
+    <strong>[Public data scope &mdash; this work]</strong>
+    Under <code>--public</code>, <code>/runs/UID</code> still renders <code>Owner</code>, <code>config</code>, and
+    <code>files</code> tabs. Should <code>--public</code> hide <code>config</code> and <code>files</code> (serving only
+    experiment cards, cached reports, charts, and <code>/api/public/*</code>)? <em>(Recommended: hide <code>config</code> and <code>files</code> by default on <code>--public</code>.)</em>
+  </li>
+  <li>
+    <strong>[Schema coordination &mdash; this work]</strong>
+    <code>machine_telemetry.py</code> chains off <code>ephemeral_rental_join</code>, colliding with <code>b4ae57</code>
+    (<code>admin</code>/<code>member</code>/<code>machine</code> + F1). Land <code>b4ae57</code> and tag <code>v0.6.0</code>
+    first, then rebase <code>machine_telemetry</code> on top of <code>v0.6.0</code>? <em>(Recommended: yes.)</em>
+  </li>
+  <li>
+    <strong>[Note &mdash; speculative / defer]</strong>
+    <code>Qualifying</code>, <code>Panel</code>, <code>AdaptivePairing</code>, and <code>drain_ladder</code> have no
+    live Manabot caller yet; once a real open tournament runs on Manabot, revisit whether <code>drain_ladder</code>
+    belongs in the server provisioner loop instead of an explicit CLI call.
+  </li>
+</ol>

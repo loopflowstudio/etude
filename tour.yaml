@@ -1,4 +1,4 @@
-at: 953bbfd547cd7fd1cb3d509671b0e27e705891e4
+at: 3ad08726d00340a07d1d5df02b6a8f16e064f9f6
 first:
   - path: release/UNRELEASED.md
     why: User-facing summary of all five additions
@@ -8,8 +8,8 @@ first:
     why: Public read-only server mode and outbound telemetry notes
   - path: src/etude/eval/records.py
     why: Entrant, PinnedArtifact, Ladder, Panel, Qualifying, Pairing models
-  - path: src/etude/eval/artifacts.py
-    why: Commit-pinned hf:// and storage staging into etude.cache
+  - path: src/etude/artifacts.py
+    why: Top-level PinnedArtifact and commit-pinned hf:// staging into etude.cache
   - path: src/etude/eval/sandbox.py
     why: Isolated UvRuntime/ContainerRuntime runner and EntrantChannel RPC
   - path: src/etude/eval/ladder.py
