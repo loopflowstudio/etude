@@ -346,8 +346,8 @@ def test_outbound_telemetry_sampling_and_private_machines_render() -> None:
     now = datetime.now(UTC)
     row = MachineRow(
         name="gpu-box-1",
+        observed_hardware=hb.hardware,
         heartbeat=_JoinedMachine(
-            hardware=hb.hardware,
             labels=hb.labels,
             telemetry=telemetry,
             seen_at=now,
