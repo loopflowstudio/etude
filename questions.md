@@ -22,3 +22,9 @@ Assumptions taken headlessly and applied to `plan.md`; each is reversible before
 Open, for a person (public API, fixed once released):
 
 1. **Is `exclusive` a field or the absence of a request?** `resources=None` already means the whole machine. Without `Resources.exclusive`, `Resources` is a plain vector that could also type `Pool.capacity` and `OnDemand.capacity`, deleting `Capacity`. The cost is exclusive-with-floors (`Resources(vram_gb=40, exclusive=True)`): a benchmark could no longer demand both a large enough machine and no neighbours. The plan keeps the settled field; say so if the floors are not worth a second type.
+
+## Implementation pass 1
+
+- Kept the settled `exclusive` field for minimum hardware floors. A shared request needs a positive quantity on some axis; a zero-only request cannot be billed as a share and reserves nothing.
+- Retrying a run on the same rental still holds one billable share, at the largest of its overlapping held weights. The old scheduler already billed one share per run, but the hourly ledger sometimes counted both attempts.
+- Reused `PlacementWait` for a known oversize request. `effective_capacity` takes `Capacity | None` so quote, pool/rental placement and the Postgres fence can all use it without another supply-shaped record. Switch the supply fields with the migration and live scheduler, without introducing a second input in the meantime.

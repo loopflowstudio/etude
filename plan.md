@@ -39,7 +39,7 @@ End-to-end scenario verified headlessly against real Postgres + `Scheduler` + `P
    - `2x TrainingJob(..., resources=Resources(vram_gb=20, ram_gb=24, vcpus=6))`
    - `4x TrainingJob(..., resources=Resources(vram_gb=10))` (`vcpus -> floor(24 * 10/90) = 2`)
    - `4x EvalJob(..., resources=Resources(vram_gb=2, ram_gb=4, vcpus=1))`
-   All 10 runs (`88 GiB <= 90 GiB`, `24 vCPUs <= 24`) pack onto **1** rental (`max_machines=2` rents only 1), with ~10:1 dominant-resource billing split between 20 GiB and 2 GiB co-tenants and 100% USD conservation.
+   All 10 runs (`88 GiB <= 90 GiB`, `24 vCPUs <= 24`) pack onto **1** rental (`max_machines=2` rents only 1), with ~6:1 dominant-resource billing split between 20 GiB and 2 GiB co-tenants (vCPU dominates for both) and 100% USD conservation.
 3. Quote/launch an oversized job (`Resources(vram_gb=120)`) on `colab-g4` -> refused before renting (`409` on explicit capacity; `PlacementWait(blocked=True)` with zero rentals on offer/observed-only capacity).
 4. **Experiment Status tab check (`/experiments/<exp>`):** When a resource capacity limit or machine limit blocks/queues a run (including work admitted before its runs appear), `Pages.experiment_status` displays both the experiment's committed/limit context (`spend.format_committed()`) and the active `Waiting · <placement_wait>` limit explanation (stating the supply's usable capacity limit and requested/occupied resources).
 5. On a live worker, co-packed attempts receive `OMP_NUM_THREADS=<their allocated vcpus>` (plus `OPENBLAS`/`MKL`/`NUMEXPR`/`VECLIB`/`BLIS`) with author `environment=` overrides winning, plus Etude-owned `ETUDE_ALLOCATED_VCPUS`, `ETUDE_ALLOCATED_RAM_GB`, `ETUDE_ALLOCATED_VRAM_GB`; `eval/pool.py` clamps lanes to allocated vCPUs and RAM. On an unconfigured rental template whose offer reports no size (Colab), the pre-boot run is allocated the whole machine (`exclusive=True`, weight `1`); once its ephemeral heartbeat populates `machines.hardware` (**0** extra S3 requests), every later placement on that supply co-packs, starting on that machine when the exclusive run ends.
@@ -54,7 +54,7 @@ End-to-end scenario verified headlessly against real Postgres + `Scheduler` + `P
   - `ram_gb: float | None = Field(default=None, ge=0, allow_inf_nan=False)`
   - `vcpus: int | None = Field(default=None, ge=1)`
   - `exclusive: bool = False`
-  - Validator `_nonempty`: raises `ValueError` if `not exclusive` and all three dimensions are `None`.
+  - Validator `_nonempty`: raises `ValueError` if `not exclusive` and no dimension is positive.
 - **`Job.resources: Resources | None = None`** (`None` means `Resources(exclusive=True)`; `exclusive=True` with dimensions set acts as minimum machine fit floors while reserving the whole machine).
   - `job_id(job)` **excludes** `resources` (resizing never changes scientific identity).
   - `jobs._JobOptions` adds `resources: Resources | None` (automatically forwarded by `_options()` in `TrainingJob.plain()` and `EvalJob.lower()`).
@@ -79,39 +79,12 @@ End-to-end scenario verified headlessly against real Postgres + `Scheduler` + `P
 - **`QuotedMachine`:** replace `slots: int` with `resources: Resources | None = None` and `capacity: Capacity | None = None` (keep `alongside: tuple[str, ...]`).
 - **`Work`:** add `resources: Resources | None = None`, the attempt's stored allocation verbatim (`None`: whole machine, as on a historical attempt). One record names a reservation on `Job`, `RunAttempt` and `Work`; a defaulted nested field is as rolling-upgrade safe as flat ones. Delete `Packet.slots`.
 
-### 3. Pure Resource Arithmetic (`src/etude/launch/scheduler/resources.py` — single owner)
-Imported by `placement.py`, `loop.py`, and `server/control.py` (all public symbols, respecting `test_layout.py`: no imports of `executor`, `worker`, `provisioner`, `loop`, `client`, `cli`, `storage`, `train`):
-- Constants: `DEFAULT_VRAM_RESERVE = 0.05`, `DEFAULT_RAM_RESERVE = 0.10`, `_EPS = 1e-6`.
-- `capacity_from_observed(hw: MachineHardware) -> Capacity`:
-  - `vram_gb`: `0.0` when `hw.accelerator == "cpu"`; `round(sum(g.count * g.memory_gb) * 0.95, 3)` when `hw.gpus` have known `memory_gb`; `None` for Apple Silicon `metal` unified memory where `gpu.memory_gb is None`.
-  - `ram_gb`: `round(hw.memory_gb * 0.90, 3)` when `hw.memory_gb` is set.
-  - `vcpus`: `hw.cpus`.
-- `capacity_from_offer(hw: Hardware | None) -> Capacity`:
-  - `GPU`: `vram_gb = round(hw.vram_gb * 0.95, 3)` if set, `ram_gb = round(hw.min_memory_gb * 0.90, 3)` if set, `vcpus = hw.min_vcpus`.
-  - `CPU`: `vram_gb = 0.0`, `ram_gb = None`, `vcpus = hw.vcpus`.
-- `effective_capacity(supply: Supply, *, observed: MachineHardware | None = None, offer: Hardware | None = None) -> Capacity`:
-  - Per dimension: `min(supply.capacity, observed raw)` when both are known; else `supply.capacity` -> `capacity_from_observed(observed)` -> `capacity_from_offer(offer)` -> `None`.
-- `resolve_allocation(request: Resources | None, cap: Capacity, *, supply_name: str = "") -> ResolvedAllocation | FitRefusal`:
-  - `request is None`: `exclusive=True`, `weight=Decimal(1)`, `allocated = Resources(vram_gb=cap.vram_gb, ram_gb=cap.ram_gb, vcpus=cap.vcpus, exclusive=True)`.
-  - `request.exclusive`: verify optional floor dimensions against known dimensions of `cap` (`req > cap + _EPS` -> `FitRefusal(blocked=True, message=...)`), else return `exclusive=True`, `weight=Decimal(1)`, `allocated = Resources(vram_gb=cap.vram_gb, ram_gb=cap.ram_gb, vcpus=cap.vcpus, exclusive=True)`.
-  - Non-exclusive:
-    - Any explicitly requested dimension (`> 0`) exceeding a known `cap.<dim> + _EPS` -> `FitRefusal(blocked=True, message=f"job requests {req} {unit}, but {label} has {cap} usable {unit}")`.
-    - Any explicitly requested dimension (`> 0`) where `cap.<dim> is None` -> the run is allocated the whole machine, exactly as an exclusive request (`exclusive=True`, `weight=Decimal(1)`, stored that way). There is no third "shared but alone" state: an allocation is a share with a weight below one or the whole machine at weight one, so a stored weight is always true of what the run holds.
-    - Proportional `vcpus` when `request.vcpus is None`: if `request.vram_gb` (`> 0`) and `cap.vram_gb` and `cap.vcpus`: `max(1, math.floor(cap.vcpus * (request.vram_gb / cap.vram_gb) + _EPS))`; else if `request.ram_gb` (`> 0`) and `cap.ram_gb` and `cap.vcpus`: `max(1, math.floor(cap.vcpus * (request.ram_gb / cap.ram_gb) + _EPS))`; else `1` if `cap.vcpus` else `None`.
-    - Omitted `ram_gb` / `vram_gb` stay `None` (nothing reserved); `UsageVector` reads `None` as `0`.
-    - Dominant-resource weight: `max(Decimal(str(req)) / Decimal(str(cap)) for each dim with req > 0 and cap > 0)`, quantized to 6 decimal places (floor `Decimal("0.000001")`), defaulting to `Decimal(1)` when no positive ratio is known.
-- `UsageVector` (frozen dataclass): `(used_vram_gb, used_ram_gb, used_vcpus, has_exclusive, open_count)` with:
-  - `from_attempts(attempts: Iterable[Resources | None]) -> UsageVector`
-  - `can_fit(resolved: ResolvedAllocation, cap: Capacity) -> bool` (handles `has_exclusive`, `resolved.exclusive` requiring `open_count == 0`, and `used + req <= cap + _EPS` on every known dimension).
-  - `can_fit_stored(resources: Resources | None, cap: Capacity) -> bool` (used by Postgres `_place()` fence against already-resolved `attempt.resources`).
-  - `dominant_utilization(cap: Capacity) -> float` (for tightest-fit live consolidation).
+### 3. Resource arithmetic already built
+
+`src/etude/launch/scheduler/resources.py` owns `effective_capacity(explicit, observed=..., offer=...)`, `resolve_allocation(request, cap, supply_name=...)` (either `ResolvedAllocation(resources, cost_weight)` or `PlacementWait`), and `UsageVector.from_attempts`, `reserve`, `can_fit(resources, cap)` and `dominant_utilization`. Use that same vector in placement and under the Postgres lock.
 
 ### 4. Weighted Cost Attribution (`src/etude/launch/scheduler/costs.py`, `src/etude/server/billing.py`, `src/etude/launch/scheduler/loop.py`)
-- `Place.weight: Decimal = Decimal(1)` (`Place.from_attempt` reads `attempt.cost_weight`).
-- `occupied_intervals(places)` yields `(start, end, weights: dict[str, Decimal])` (exact `Decimal` add/subtract by `place.weight`, deleting keys at `Decimal(0)`).
-- `run_share` and `group_shares`: `total = sum(weights.values(), Decimal(0))`, share = `cost * weights[run] / total`. `group_shares` accepts `weights: Mapping[str, Decimal] | None = None` (default `Decimal(1)`).
-- `shared_limits`: accepts `weights: Mapping[str, Decimal] | None = None`. Orders dollar-only runs by `dollars[run] / weight[run]` (exact water-filling because cumulative cost per unit weight is identical across surviving peers). **Probe finding:** `exceeds_cap` MUST check `any(shares[run] > dollars[run] for run in same_cap)` (comparing each run against its own dollar budget, NOT against the grouped ratio key!).
-- `billing_hours` in `src/etude/server/billing.py`: swap `Counter` int counts for `dict[str, Decimal]` weights (exact 100% cost conservation).
+- Pass resolved weights to the new `weights=` parameter of `group_shares` and `shared_limits`. `Place.from_attempt` and the hourly ledger already read the stored weight. Retries on the same rental continue to hold one billable share per run.
 - `Scheduler._record_price` in `loop.py`: **Probe finding:** for initially unquoted rentals (Colab), reprice pending attempts using `price * attempt.cost_weight / total_weight` instead of `price / len(pending)`.
 
 ### 5. Bin-Packing Scheduler & Postgres Control Plane (`placement.py`, `loop.py`, `control.py`, `store.py`, `migrations/`)
@@ -123,7 +96,7 @@ Imported by `placement.py`, `loop.py`, and `server/control.py` (all public symbo
 - **Atomic Postgres capacity fence (`PostgresLauncherStore._place`):**
   - Lock each target machine (`SELECT ... FROM machines WHERE name=%s FOR UPDATE`) in sorted machine-name order (deadlock-free).
   - Load supply (`Pool` or `OnDemand`), `NULLIF(m.hardware, '{}'::jsonb)`, open session's `hardware`, and fallback `ondemands.offer` hardware to compute `effective_capacity`.
-  - Load open attempts' `resources` (`WHERE machine=%s AND outcome IS NULL`), verify each incoming `attempt` via `usage.can_fit_stored(attempt.resources, cap)`, advance `usage`, else raise `Stale(f"machine {attempt.machine!r} has insufficient capacity")`.
+  - Load open attempts' `resources` using the existing partial index `open_attempts_by_machine` (`WHERE machine=%s AND outcome IS NULL`), verify each incoming `attempt` via `usage.can_fit(attempt.resources, cap)`, advance `usage`, else raise `Stale(f"machine {attempt.machine!r} has insufficient capacity")`. Recheck the request's exclusive floors against fresh capacity under the lock if hardware may have changed since planning.
   - Insert `resources` and `cost_weight` into `launcher_attempts`.
 - **Admission & Quote oversize refusal (`control._prepare_order` + `placement.py`):**
   - In `_prepare_order`, if a run exceeds the explicit `supply.capacity` of every supply in `target`, fail fast with `LauncherError` (`409` on quote / refusal on launch).
@@ -133,7 +106,7 @@ Imported by `placement.py`, `loop.py`, and `server/control.py` (all public symbo
     - One ordering everywhere: queue order, skipping a run that does not fit (first fit), on new rentals and live sessions alike. Skipping lets small runs backfill, and it also means a large run can keep waiting behind a stream of small ones on a supply at its machine limit; `docs/launcher.md` says so and its `Waiting ·` line names the occupied resources. Largest-first sorting and a reservation for the queue head are deferred until a measured batch shows first fit renting an extra machine or starving a run.
     - When dropping an underfunded run (`unfunded` -> min `dollars[k] / weights[k]`; over-budget -> max `shares[k] - budget.usd`), releases its vector from `usage` and continues considering remaining candidates that fit the freed capacity.
     - `PlannedRun` carries `resources: Resources` (resolved snapshot) and `cost_weight: Decimal`.
-  - `rental_wave`: packs each new VM with `used=UsageVector.empty()`. Extension math for leftover waiting runs uses dominant resource load: `requested = ceil(sum(w_placed) + sum(w_pending))`, `weighted_work = sum(float(w) * seconds)`, `seconds = min(longest, startup_reserve + weighted_work / machines)` (reduces identically to legacy `slots` math when weights are uniform `1/S`).
+  - `rental_wave`: packs each new VM with `used=UsageVector()`. Extension math for leftover waiting runs uses dominant resource load: `requested = ceil(sum(w_placed) + sum(w_pending))`, `weighted_work = sum(float(w) * seconds)`, `seconds = min(longest, startup_reserve + weighted_work / machines)` (reduces identically to legacy `slots` math when weights are uniform `1/S`).
   - `_open_sessions(supply, now)` returns `(session, machine, capacity, usage)` sorted by `(-usage.dominant_utilization(capacity), session.planned_at)` (consolidating onto tightest-fit busy sessions so emptier ones drain and terminate).
   - `_idle_sessions(supply, now)`: `usage.open_count == 0`.
   - Owned session `kept` / `finish`: `kept=False` (`finish=True`) when a single `exclusive` attempt runs on an owned machine; `kept=True` when non-exclusive attempts run on a machine with known capacity.
@@ -187,10 +160,9 @@ Imported by `placement.py`, `loop.py`, and `server/control.py` (all public symbo
 
 ## Passes
 
-1. **Core resource & weighted cost math** (`spec.py`, `jobs.py`, `launch/records.py`, `launch/scheduler/resources.py`, `launch/scheduler/costs.py`, `server/billing.py`):
-   Add `Resources`, `Capacity`, `GPU.vram_gb`, `Machine.observed_hardware`, `RunAttempt.resources`/`cost_weight`, `resources.py` (capacity resolution, proportional vCPU defaults, dominant-resource weights, `UsageVector`, float tolerance), weighted `occupied_intervals` / `run_share` / `group_shares` / `shared_limits` / `billing_hours`, and `job_id` / `_group_key` updates. Prove with pure unit tests (mixed-size weights, exact 100% cost conservation, `1/N` equivalence, partial defaults, exclusive floors, `shared_limits` equal-ratio/different-budget edge case, `job_id` invariance, `EvalGroup` separation).
+1. **Done · `9e616cd`.** Author requests, hardware projection, reservation arithmetic and weighted costs, with 19 focused tests passing, including two Postgres cases. Mixed fixture weighs the large and small attempts 6:1 because both are vCPU-dominant. Live placement and persisted weights still use the previous scheduling path until pass 2.
 2. **Postgres migration, atomic fence, bin-packing scheduler & provider VRAM** (`migrations/versions/resource_vector_scheduling.py`, `launch/store.py`, `server/control.py`, `launch/scheduler/placement.py`, `launch/scheduler/loop.py`, `providers/{runpod,vast,ec2}/api.py`, `tests/launch/fake.py`, `tests/launch/test_packing.py`):
-   Land the Alembic revision (`down_revision = "ephemeral_rental_join"`), `NULLIF` observed hardware projection, `sessions.hardware` persistence in `plan()`, row-locked capacity fence in `_place()`, explicit-capacity oversize checks in `_prepare_order()`, first-fit packing with tightest-fit live consolidation in `funded_group` / `rental_wave` / `_open_sessions`, weighted `_record_price`, owned `kept`/`finish` semantics, and RunPod/Vast/EC2 VRAM extraction. Prove with Postgres concurrency race test (`Stale`), mixed-size 10-run 1-VM packing + consolidation test, oversize refusal test, ephemeral-heartbeat test (pre-boot run stored exclusive, later placements co-pack), mixed-pool test (explicit capacity never exceeds a machine's observed hardware), Colab weighted repricing test, and `tests/launch/test_slots.py` renamed `tests/launch/test_packing.py`.
+   Land the Alembic revision (`down_revision = "ephemeral_rental_join"`), `sessions.hardware` persistence in `plan()`, row-locked capacity fence in `_place()`, explicit-capacity oversize checks in `_prepare_order()`, first-fit packing with tightest-fit live consolidation in `funded_group` / `rental_wave` / `_open_sessions`, weighted `_record_price`, owned `kept`/`finish` semantics, and RunPod/Vast/EC2 VRAM extraction. Prove with Postgres concurrency race test (`Stale`), mixed-size 10-run 1-VM packing + consolidation test, oversize refusal test, ephemeral-heartbeat test (pre-boot run stored exclusive, later placements co-pack), mixed-pool test (explicit capacity never exceeds a machine's observed hardware), Colab weighted repricing test, and `tests/launch/test_slots.py` renamed `tests/launch/test_packing.py`. Retire the worker's slot cap with scheduler packing if it would otherwise limit the new placements.
 3. **Worker concurrency, thread hints & eval pool clamping** (`launch/schemas.py`, `launch/worker/attempts.py`, `eval/pool.py`):
    Delete `Packet.slots`, add `Work.resources`, replace `ThreadPoolExecutor(packet.slots)` with joined per-attempt threads preserving clean shutdown cleanup, inject `OMP_NUM_THREADS` / `ETUDE_ALLOCATED_*` in `_lay_out`, and clamp `eval/pool.py` lanes to allocated vCPUs and RAM. Prove with worker thread-hint & override tests, clean shutdown test, and eval lane-capping tests.
 4. **CLI, Web Status & Machines UI, public surface & docs** (`launch/cli.py`, `launch/listing.py`, `launch/rental.py`, `server/keys.py`, `server/pages.py`, `server/machines.py`, `__init__.py`, `tests/test_public.py`, `docs/`, `src/etude/guide.md`, `release/UNRELEASED.md`, remaining tests):
@@ -200,7 +172,7 @@ Imported by `placement.py`, `loop.py`, and `server/control.py` (all public symbo
 
 ## Docs Written Before Implementation
 
-Edited in place (ready for implementation passes to match; note `tests/test_public.py` will pass once `etude.Resources` is exported in Pass 4):
+Edited in place for the implementation passes to match. The `etude.Resources` export and inventory were verified in Pass 1.
 
 - `docs/launcher.md`
 - `docs/evaluation.md`
