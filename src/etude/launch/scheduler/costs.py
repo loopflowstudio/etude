@@ -1,4 +1,4 @@
-"""Dollar attribution and the remaining execution budget; no lifecycle state."""
+"""Price held places for run accounting and size proposed places to their shared budgets."""
 
 from bisect import bisect_left
 from collections import Counter, defaultdict
@@ -10,7 +10,6 @@ from math import inf, isinf
 from pydantic import Field
 
 from etude.launch.records import (
-    Limit,
     Machine,
     Rental,
     RentalCost,
@@ -37,23 +36,6 @@ class Budget(Record):
             seconds=inf if hours is None else max(0, hours * 3600 - elapsed),
             usd=Decimal("Infinity") if dollars is None else max(Decimal(0), dollars - spent),
         )
-
-    def timed_limit(
-        self,
-        price: Decimal,
-        *,
-        reservation_hours: int = 0,
-        startup_reserve: float = 0,
-    ) -> tuple[int, Limit] | None:
-        """Shorten a finite attempt to what its dollars buy at the given rate."""
-        if self.usd <= 0:
-            return None
-        requested = int(self.seconds)
-        paid = affordable_seconds(price, self.usd, reservation_hours) - startup_reserve
-        seconds = int(min(requested, paid))
-        if seconds < 1:
-            return None
-        return seconds, "over_budget" if seconds < requested else "out_of_time"
 
 
 class Place(Record):
@@ -106,6 +88,18 @@ class PlaceBudget(Record):
     usd: Decimal = Field(allow_inf_nan=True)
     weight: Decimal = Field(gt=0, allow_inf_nan=False)
     startup: float = 0
+
+    def project(self, run: str, start: datetime, occupied_seconds: float) -> Place:
+        end = start + timedelta(seconds=occupied_seconds)
+        return Place(run=run, start=start, active_until=end, held_until=end, weight=self.weight)
+
+    def stop_at(self, window: int) -> int:
+        """Occupied microseconds at the last whole work second inside both caps."""
+        if self.seconds + self.startup < window / _SECOND:
+            window = round((self.seconds + self.startup) * _SECOND)
+        startup = round(self.startup * _SECOND)
+        work = (window - startup) // _SECOND
+        return startup + work * _SECOND if work > 0 else 0
 
 
 def occupied_intervals(
@@ -164,32 +158,21 @@ def run_share(run: str, places: Collection[Place], rental: Rental, machine: Mach
 
 
 def group_shares(
-    seconds: Mapping[str, float],
+    group: Collection[Place],
     price: Decimal,
     now: datetime,
     peers: Collection[Place],
     *,
     reservation_hours: int,
     reservation_window: float | None = None,
-    weights: Mapping[str, Decimal],
 ) -> dict[str, Decimal]:
     """Price the overlapping places, prorating any fixed reservation over its window."""
-    places = list(peers)
-    for run, duration in seconds.items():
-        end = now + timedelta(seconds=duration)
-        places.append(
-            Place(
-                run=run,
-                start=now,
-                active_until=end,
-                held_until=end,
-                weight=weights[run],
-            )
-        )
-    window = reservation_window if reservation_window is not None else max(seconds.values())
+    window = reservation_window
+    if window is None:
+        window = (max(place.held_until for place in group) - now).total_seconds()
     billed = rental_cost(price, window, reservation_hours)
-    shares = dict.fromkeys(seconds, Decimal(0))
-    for start, end, held in occupied_intervals(places):
+    shares = {place.run: Decimal(0) for place in group}
+    for start, end, held in occupied_intervals([*peers, *group]):
         if end <= now:
             continue
         duration_seconds = Decimal(str((end - max(start, now)).total_seconds()))
@@ -220,86 +203,82 @@ def shared_limits(
     # Beyond every finite place, the remaining dollars must pay the whole bill.
     usd = sum((b.usd for b in budgets.values() if b.usd.is_finite()), Decimal(0))
     bound = max(timed_end, peer_end) + affordable_seconds(price, usd)
-    occupied_caps = {run: min(b.seconds + b.startup, bound) for run, b in budgets.items()}
-    if isinf(max(occupied_caps.values())):
+    horizon = min(bound, max(b.seconds + b.startup for b in budgets.values()))
+    if isinf(horizon):
         return dict.fromkeys(budgets, 0)
-    startup = {run: round(b.startup * _SECOND) for run, b in budgets.items()}
-    weights = {run: b.weight for run, b in budgets.items()}
 
-    def stop_at(run: str, end: int) -> int:
-        work = (end - startup[run]) // _SECOND
-        return startup[run] + work * _SECOND if work >= 1 else 0
+    horizon_us = round(horizon * _SECOND)
+    limits = _funded_stops(budgets, price, now, peers, horizon_us, reservation_hours=0)
+    end = max(limits.values())
+    increment = reservation_hours * 3600 * _SECOND
+    if increment and end % increment:
+        # A funded time cap can anchor a partial increment. Otherwise try the
+        # last whole-work-second stops inside the paid increment.
+        lower = end - end % increment
+        caps = (budget.stop_at(horizon_us) for budget in budgets.values())
+        windows = {cap for cap in caps if lower < cap <= end}
+        windows.update(budget.stop_at(lower) for budget in budgets.values())
+        for window in sorted(windows - {0}, reverse=True):
+            limits = _funded_stops(budgets, price, now, peers, window, reservation_hours)
+            if max(limits.values()) == window:
+                break
+        else:
+            return dict.fromkeys(budgets, 0)
+    return {
+        run: max(0, (stop - round(budgets[run].startup * _SECOND)) // _SECOND)
+        for run, stop in limits.items()
+    }
 
-    run_caps = {run: stop_at(run, round(cap * _SECOND)) for run, cap in occupied_caps.items()}
 
-    def fit(end: int, rounding: int = 0) -> dict[str, int]:
-        caps = {run: stop_at(run, min(cap, end)) for run, cap in run_caps.items()}
-        settled = {run: 0 for run, cap in caps.items() if cap == 0}
-        pending = {run: cap for run, cap in caps.items() if cap > 0}
-        previous = 0
-        while pending:
-            stop = min(pending.values())
-            ending = [run for run, cap in pending.items() if cap == stop]
-            offsets: dict[int, list[str]] = defaultdict(list)
-            for run in pending:
-                offsets[startup[run] % _SECOND].append(run)
+def _funded_stops(
+    budgets: Mapping[str, PlaceBudget],
+    price: Decimal,
+    now: datetime,
+    peers: Collection[Place],
+    window: int,
+    reservation_hours: int,
+) -> dict[str, int]:
+    """Settle the earliest time or dollar cap first, with a fixed billing window in microseconds."""
+    caps = {run: budget.stop_at(window) for run, budget in budgets.items()}
+    settled = {run: 0 for run, cap in caps.items() if cap == 0}
+    pending = {run: cap for run, cap in caps.items() if cap > 0}
 
-            def over_budget_at(tick: int, offset: int, runs: list[str]) -> list[str]:
-                candidate = tick * _SECOND + offset
-                shares = group_shares(
-                    {run: duration / _SECOND for run, duration in settled.items()}
-                    | {run: min(cap, candidate) / _SECOND for run, cap in pending.items()},
-                    price,
-                    now,
-                    peers,
-                    reservation_hours=rounding,
-                    reservation_window=end / _SECOND,
-                    weights=weights,
-                )
-                return [run for run in runs if shares[run] > budgets[run].usd]
+    def unfunded(at: int, runs: list[str]) -> list[str]:
+        stops = settled | {run: min(cap, at) for run, cap in pending.items()}
+        shares = group_shares(
+            [budgets[run].project(run, now, stop / _SECOND) for run, stop in stops.items()],
+            price,
+            now,
+            peers,
+            reservation_hours=reservation_hours,
+            reservation_window=window / _SECOND,
+        )
+        return [run for run in runs if shares[run] > budgets[run].usd]
 
-            # Each offset has its own whole-work-second stops. Price through its
-            # first stop at or beyond the next cap to catch earlier dollar stops.
-            for offset, runs in offsets.items():
-                at_cap = (stop - offset + _SECOND - 1) // _SECOND
-                unfunded = over_budget_at(at_cap, offset, runs)
-                if not unfunded:
-                    continue
-                probes = range((previous - offset + _SECOND - 1) // _SECOND, at_cap)
-                first_unfunded = probes.start + bisect_left(
-                    probes, True, key=lambda tick: bool(over_budget_at(tick, offset, runs))
-                )
-                ending = (
-                    unfunded
-                    if first_unfunded == at_cap
-                    else over_budget_at(first_unfunded, offset, runs)
-                )
-                stop = max(0, (first_unfunded - 1) * _SECOND + offset)
-            for run in ending:
-                settled[run] = stop
-                del pending[run]
-            previous = stop
-        return settled
+    previous = 0
+    while pending:
+        stop = min(pending.values())
+        ending = [run for run, cap in pending.items() if cap == stop]
+        offsets: dict[int, list[str]] = defaultdict(list)
+        for run, cap in pending.items():
+            offsets[cap % _SECOND].append(run)
 
-    limits = fit(max(run_caps.values()))
-    if reservation_hours:
-        end = max(limits.values())
-        increment = reservation_hours * 3600 * _SECOND
-        lower = (end // increment) * increment
-        if lower != end:
-            # A funded time cap can anchor a partial increment. Without one,
-            # shorten to the last whole increment rather than pricing a moving window.
-            windows = {cap for cap in run_caps.values() if lower < cap <= end}
-            windows.update(stop_at(run, min(cap, lower)) for run, cap in run_caps.items())
-            windows.discard(0)
-            for window in sorted(windows, reverse=True):
-                rounded = fit(window, reservation_hours)
-                if max(rounded.values()) == window:
-                    limits = rounded
-                    break
-            else:
-                return dict.fromkeys(budgets, 0)
-    return {run: max(0, (duration - startup[run]) // _SECOND) for run, duration in limits.items()}
+        # A fractional startup shifts the whole-work-second stops for that
+        # place. Its first unaffordable stop can fall just beyond the next cap.
+        for offset, runs in offsets.items():
+            last = stop + (offset - stop) % _SECOND
+            if over := unfunded(last, runs):
+                first = previous + (offset - previous) % _SECOND
+                probes = range(first, last, _SECOND)
+                index = bisect_left(probes, True, key=lambda at: bool(unfunded(at, runs)))
+                at = first + index * _SECOND
+                ending = over if at == last else unfunded(at, runs)
+                stop = max(0, at - _SECOND)
+        for run in ending:
+            settled[run] = stop
+            del pending[run]
+        previous = stop
+    return settled
 
 
 def rental_cost(price: Decimal, seconds: float | Decimal, reservation_hours: int) -> Decimal:

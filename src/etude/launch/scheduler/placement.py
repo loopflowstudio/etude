@@ -70,13 +70,11 @@ class PlannedRun(Record):
 
     run: RunRecord
     usd: Decimal
-    seconds: int
+    seconds: int  # worker limit
+    occupied_seconds: float  # rental time priced for this attempt
     limit: Limit
     resources: Resources
     cost_weight: Decimal
-
-    def occupied_seconds(self, startup_reserve: float) -> float:
-        return self.seconds + (0 if self.run.launch.spec.max_hours is None else startup_reserve)
 
 
 class Placement(Record):
@@ -115,6 +113,24 @@ class _Candidate:
     waiting: WaitingRun
     allocation: ResolvedAllocation
 
+    def place_budget(self, window: float, startup: float, shorten_timed: bool) -> PlaceBudget:
+        budget = self.waiting.budget
+        weight = self.allocation.cost_weight
+        if isinf(budget.seconds):
+            return PlaceBudget(seconds=window, usd=budget.usd, weight=weight)
+
+        seconds = int(budget.seconds)
+        if shorten_timed and not isinf(window):
+            # Probe one second past the window so placement can distinguish a
+            # budget-limited join from a run that needs a longer rental.
+            seconds = min(seconds, int(window - startup) + 1)
+        return PlaceBudget(
+            seconds=seconds,
+            usd=budget.usd if shorten_timed else Decimal("Infinity"),
+            weight=weight,
+            startup=startup,
+        )
+
 
 @dataclass(frozen=True)
 class _RejectedPlace:
@@ -134,56 +150,39 @@ def _price_group(
     shorten_timed: bool,
 ) -> tuple[PlannedRun, ...] | _RejectedPlace:
     """Return the funded group or the one candidate to drop before repacking."""
-    work_window = window - startup_reserve
-    budgets: dict[str, PlaceBudget] = {}
-    for key, candidate in group.items():
-        budget = candidate.waiting.budget
-        usd = budget.usd
-        startup = 0.0
-        if isinf(budget.seconds):
-            seconds = window
-        else:
-            cap = int(budget.seconds)
-            if not shorten_timed:
-                usd = Decimal("Infinity")  # A quote requires this full timed place.
-            elif not isinf(window):
-                # Price far enough to distinguish a time limit from a budget limit.
-                cap = min(cap, int(work_window) + 1)
-            seconds = cap
-            startup = startup_reserve
-        budgets[key] = PlaceBudget(
-            seconds=seconds, usd=usd, weight=candidate.allocation.cost_weight, startup=startup
-        )
-
+    budgets = {
+        key: candidate.place_budget(window, startup_reserve, shorten_timed)
+        for key, candidate in group.items()
+    }
     funded = shared_limits(budgets, price, now, peers, reservation_hours=reservation_hours)
     if unfunded := [key for key, work in funded.items() if work == 0]:
         worst = min(unfunded, key=lambda key: group[key].waiting.budget.usd / budgets[key].weight)
         return _RejectedPlace(worst, "unfunded")
 
-    shares = group_shares(
-        {key: work + budgets[key].startup for key, work in funded.items()},
-        price,
-        now,
-        peers,
-        reservation_hours=reservation_hours,
-        weights={key: budget.weight for key, budget in budgets.items()},
-    )
+    places = [
+        budget.project(key, now, funded[key] + budget.startup) for key, budget in budgets.items()
+    ]
+    shares = group_shares(places, price, now, peers, reservation_hours=reservation_hours)
     worst = max(group, key=lambda key: shares[key] - group[key].waiting.budget.usd)
     if shares[worst] > group[worst].waiting.budget.usd:
         return _RejectedPlace(worst, "unfunded")
     planned: list[PlannedRun] = []
-    for key, candidate in group.items():
+    for place in places:
+        key = place.run
+        candidate = group[key]
         work = funded[key]
         requested = candidate.waiting.budget.seconds
-        if not isinf(requested) and work > work_window:
+        occupied = (place.held_until - now).total_seconds()
+        if occupied > window:
             return _RejectedPlace(key, "too_long")
-        shortened = work + 1 <= window if isinf(requested) else work < int(requested)
+        time_cap = window if isinf(requested) else requested
         planned.append(
             PlannedRun(
                 run=candidate.waiting.run,
                 usd=shares[key],
                 seconds=work,
-                limit="over_budget" if shortened else "out_of_time",
+                occupied_seconds=occupied,
+                limit="over_budget" if work + 1 <= time_cap else "out_of_time",
                 resources=candidate.allocation.resources,
                 cost_weight=candidate.allocation.cost_weight,
             )
@@ -290,6 +289,7 @@ def rental_wave(
     shorten_timed: bool = False,
 ) -> RentalWave:
     """Place the first wave, funding extensions from those still waiting."""
+    # Price the startup interval at the same precision as the rental deadline.
     startup_reserve = timedelta(seconds=startup_reserve).total_seconds()
     pending = dict(candidates)
     placed: list[Placement] = []
@@ -317,7 +317,7 @@ def rental_wave(
         placed.append(
             Placement(
                 runs=planned,
-                seconds=max(p.occupied_seconds(startup_reserve) for p in planned),
+                seconds=max(p.occupied_seconds for p in planned),
                 supply=ondemand.name,
                 session=None,
                 machine=None,

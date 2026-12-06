@@ -1887,10 +1887,11 @@ class Scheduler:
         self, attempt: RunAttempt, cap: Decimal, price: Decimal, now: datetime
     ) -> RunAttempt:
         """Apply an initially unquoted price before handing work to the worker."""
-        limit = Budget(seconds=attempt.limit_seconds, usd=cap).timed_limit(price)
-        if limit is None:
+        seconds = int(min(attempt.limit_seconds, affordable_seconds(price, cap)))
+        if cap <= 0 or seconds < 1:
             return attempt.model_copy(update={"finished_at": now, "outcome": "over_budget"})
-        return attempt.model_copy(update={"limit_seconds": limit[0], "limit_kind": limit[1]})
+        kind = "over_budget" if seconds < attempt.limit_seconds else "out_of_time"
+        return attempt.model_copy(update={"limit_seconds": seconds, "limit_kind": kind})
 
     def _create(
         self,
@@ -2005,8 +2006,6 @@ class Scheduler:
                 cap = budget_cap
                 funded = max(1.0, affordable_seconds(price, cap, reservation))
                 deadline = min(deadline, origin + timedelta(seconds=funded))
-            # Queue has already reserved these places. Launch applies the same
-            # shared rate in _make_attempt before committing its first wave.
             pending = [a for a in placed if a.started_at is None and a.outcome is None]
             total_weight = sum((a.cost_weight for a in pending), Decimal(0))
             for attempt in pending:

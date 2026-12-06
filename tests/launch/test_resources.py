@@ -109,16 +109,17 @@ def test_exact_memory_fit_tolerates_float_representation() -> None:
 
 
 def test_dollar_limits_group_by_budget_per_weight() -> None:
-    budgets = {"large": Decimal("1.50"), "small": Decimal("0.50"), "later": Decimal(2)}
-    weights = {"large": Decimal("0.75"), "small": Decimal("0.25"), "later": Decimal("0.50")}
-    places = {
-        run: PlaceBudget(seconds=5000, usd=usd, weight=weights[run]) for run, usd in budgets.items()
+    budgets = {
+        "large": PlaceBudget(seconds=5000, usd=Decimal("1.50"), weight=Decimal("0.75")),
+        "small": PlaceBudget(seconds=5000, usd=Decimal("0.50"), weight=Decimal("0.25")),
+        "later": PlaceBudget(seconds=5000, usd=Decimal(2), weight=Decimal("0.50")),
     }
-    limits = shared_limits(places, Decimal(3), START, (), reservation_hours=0)
+    limits = shared_limits(budgets, Decimal(3), START, (), reservation_hours=0)
     assert limits == {"large": 3600, "small": 3600, "later": 4800}
-    assert (
-        group_shares(limits, Decimal(3), START, (), reservation_hours=0, weights=weights) == budgets
-    )
+    places = [budgets[run].project(run, START, seconds) for run, seconds in limits.items()]
+    assert group_shares(places, Decimal(3), START, (), reservation_hours=0) == {
+        run: budget.usd for run, budget in budgets.items()
+    }
 
 
 def test_dollar_limits_settle_on_each_runs_work_second() -> None:
