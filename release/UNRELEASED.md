@@ -2,7 +2,7 @@
 
 These notes help existing Etude users upgrade their experiments to the next release.
 
-## Server-ahead-of-client wire compatibility and Fly deployment
+## Upgrading clients of Etude Server
 
 ```text
 $ uv run etude status
@@ -10,26 +10,13 @@ etude: client_upgrade_required: Etude Server requires etude-sdk>=0.8.0; this cli
 $ uv sync --upgrade-package etude-sdk
 ```
 
-- **Tolerant server reply reads and `X-Etude-Client-Version`.** Every CLI,
-  joined-host, and worker request to Etude Server sends
-  `X-Etude-Client-Version: <etude-sdk version>`. Client and joined-host reply
-  decoders (`ServerClient`, `MachineReply`, `MachineCredential`) ignore unknown
-  fields in server responses, so clients on this release can keep using newer
-  servers that add reply fields. Earlier clients may still reject those fields.
-- **Minimum client floor (`426`) and older-client validation hints (`422`).**
-  Etude Server rejects clients below `MIN_CLIENT_VERSION` (unset by default)
-  with HTTP `426 client_upgrade_required` after authentication and before
-  reading bodies or burning join tokens. Control routes print the required
-  version, `etude machine join` exits instead of retrying, and evidence pushes
-  raise `EvidenceRefused` so running jobs finish cleanly. Control-plane `422
-  invalid_request` refusals from clients older than the server also append an
-  upgrade hint naming both versions.
-- **Hosted Fly deployment.** `deploy/server/Dockerfile`, the Fly app configs
-  (`fly.web.toml`, `fly.public.toml`, `fly.provisioner.toml`), and
-  `.github/workflows/deploy-server.yml` roll Web (with `etude server upgrade`
-  as its release command), Public, and Provisioner in order after `CI` succeeds
-  on `main`. See [Etude Server](../docs/dev/server.md#hosted-fly-deployment)
-  for the app-scoped deploy credentials and rollout checks.
+This SDK sends `X-Etude-Client-Version` and accepts new fields in server
+replies. Earlier clients may reject those fields. When a server raises its
+minimum version, upgrade the affected clients and rejoin their machines.
+An older client can also receive upgrade advice on a `422 invalid_request`.
+
+Web, Public and Provisioner deploy in order after CI passes on `main`.
+See [Hosted Fly deployment](../docs/dev/server.md#hosted-fly-deployment).
 
 ## Open-invite ladders, external entrants, public server mode, and checkpoint publishing
 

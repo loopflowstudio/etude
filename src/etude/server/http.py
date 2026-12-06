@@ -72,6 +72,7 @@ from etude.storage_timeout import StorageUnavailable
 
 # Raise only after publishing a client that can speak the new contract.
 MIN_CLIENT_VERSION: str | None = None
+_FIRST_VERSIONED_CLIENT = (0, 7)
 _SDK_VERSION = re.compile(
     r"([0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9})(?:(?:a|b|rc)[0-9]+)?"
     r"(?:\.post[0-9]+)?(?:\.dev[0-9]+)?(?:\+[a-z0-9]+(?:\.[a-z0-9]+)*)?"
@@ -139,8 +140,8 @@ def _one(query: dict[str, list[str]], name: str) -> str | None:
     return values[0]
 
 
-def _release(version: str) -> tuple[int, ...] | None:
-    match = _SDK_VERSION.fullmatch(version) if len(version) <= 64 else None
+def _release(version: str | None) -> tuple[int, ...] | None:
+    match = _SDK_VERSION.fullmatch(version) if version and len(version) <= 64 else None
     return None if match is None else tuple(map(int, match[1].split(".")))
 
 
@@ -549,7 +550,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
         floor = _release(minimum)
         assert floor is not None, "MIN_CLIENT_VERSION must be an etude-sdk release number"
         sent = self._client_version()
-        release = _release(sent) if sent is not None else None
+        release = _release(sent)
         if release is not None and release >= floor:
             return
         # Refusing here skips the normal operation's authorization transaction.
@@ -685,27 +686,31 @@ class _ServerHandler(BaseHTTPRequestHandler):
             200, result.model_dump_json() if result is not None else "{}", "application/json"
         )
 
+    def _upgrade_hint(self) -> str | None:
+        current = sdk_version()
+        server = _release(current)
+        if server is None:
+            return None
+        sent = self._client_version()
+        release = _release(sent)
+        if release is not None and release < server:
+            older = sent
+        elif CLIENT_VERSION_HEADER not in self.headers and server >= _FIRST_VERSIONED_CLIENT:
+            older = "before " + ".".join(map(str, _FIRST_VERSIONED_CLIENT))
+        else:
+            return None
+        return (
+            f"this client (etude-sdk {older}) is older than the server ({current}); "
+            "upgrade etude-sdk"
+        )
+
     def _control_error(self, status: int, code: str, detail: str | None) -> None:
         body = {"code": code}
         if detail is not None:
             # Bound the sanitized line to fit the client's 4 KiB error read, including escapes.
             body["message"] = " ".join(sanitize(detail).split())[:300]
-        if status == 422 and code == "invalid_request":
-            sent = self._client_version()
-            current = sdk_version()
-            release = _release(sent) if sent is not None else None
-            server_release = _release(current)
-            # A missing header only tells us the client predates 0.7.0.
-            if server_release is not None and (
-                (release is not None and release < server_release)
-                or (CLIENT_VERSION_HEADER not in self.headers and server_release >= (0, 7, 0))
-            ):
-                older = sent or "before 0.7"
-                advice = (
-                    f"this client (etude-sdk {older}) is older than the server ({current}); "
-                    "upgrade etude-sdk"
-                )
-                body["message"] = f"{body['message']}; {advice}" if "message" in body else advice
+        if status == 422 and code == "invalid_request" and (advice := self._upgrade_hint()):
+            body["message"] = f"{body['message']}; {advice}" if "message" in body else advice
         self._reply(status, json.dumps(body), "application/json")
 
     def _control(

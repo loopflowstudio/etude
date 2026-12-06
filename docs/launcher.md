@@ -902,19 +902,13 @@ etude: client_upgrade_required: Etude Server requires etude-sdk>=0.8.0; this cli
 $ uv sync --upgrade-package etude-sdk
 ```
 
-Etude Server can run ahead of laptops and joined machines. Clients starting
-with 0.7 send `X-Etude-Client-Version` on every server request and ignore
-unfamiliar reply fields, so additive server updates do not require an immediate
-client upgrade. When a server raises its minimum client version floor, older CLI
-commands fail with `client_upgrade_required` naming the required version,
-`etude machine join` stops and asks you to upgrade `etude-sdk` on that
-host, and running jobs log once and finish without retrying refused evidence
-pushes. When an older client sends a request field a newer server no longer
-accepts, the `422 invalid_request` error also notes the version mismatch and
-advises upgrading `etude-sdk`.
+Starting with 0.7, laptops and joined machines accept new fields in server
+replies. If the server raises its minimum version, upgrade the SDK on each
+affected host and run `etude machine join` again. Workers already running jobs
+can finish after the server refuses their evidence. Older clients may also
+receive upgrade advice when the server rejects a request field.
 
-For self-hosted servers, apply database migrations before restarting the server
-processes:
+For self-hosted servers, apply database migrations before restarting Web.
 
 ```sh
 uv sync --upgrade-package etude-sdk

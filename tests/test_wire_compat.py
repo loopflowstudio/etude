@@ -39,7 +39,6 @@ from etude.push import (
     AttemptObservation,
     ControlMethod,
     EvidenceRefused,
-    ExperimentCapture,
     IssuerKey,
     MachineCredential,
     MachineJoinRequest,
@@ -119,88 +118,63 @@ def test_newer_replies_keep_every_client_read_working(
 ) -> None:
     # Every successful call below also proves it sent the version header.
     monkeypatch.setattr(server_http, "MIN_CLIENT_VERSION", sdk_version())
-    reply = server_http._ServerHandler._reply
-    model: type[BaseModel] | None = None
 
-    def newer_reply(
-        handler: server_http._ServerHandler,
-        status: int,
-        body: str | bytes = "",
-        media: str = "text/plain",
-        *,
-        cache_control: str = "no-store",
-        cors: bool = False,
-        referrer_policy: str = "no-referrer",
-    ) -> None:
-        if status == 200 and media == "application/json" and model is not None:
-            wire = json.loads(body)
-            _add_fields(model.model_validate_json(body), wire)
-            body = json.dumps(wire)
-        reply(
-            handler,
-            status,
-            body,
-            media,
-            cache_control=cache_control,
-            cors=cors,
-            referrer_policy=referrer_policy,
-        )
+    def newer_reply(reply: BaseModel) -> str:
+        wire = reply.model_dump(mode="json")
+        _add_fields(reply, wire)
+        return json.dumps(wire)
 
-    monkeypatch.setattr(server_http._ServerHandler, "_reply", newer_reply)
+    for reply_type in (
+        MachineCredential,
+        MachineReply,
+        ControlQuote,
+        LaunchAdmission,
+        RunStandings,
+        RunObservation,
+        ControlStatus,
+        MachineStatuses,
+        LogSnapshot,
+        Usage,
+        RunFiles,
+        Limits,
+        RentalRequest,
+        TerminationRequest,
+    ):
+        monkeypatch.setattr(reply_type, "model_dump_json", newer_reply)
+
     with live_server(postgres) as origin, psycopg.connect(postgres, autocommit=True) as db:
         signer = ServerSigner(origin, KEY)
         client = ServerClient(signer)
         scheduler = pool_scheduler(db, origin)
         scheduler.add_pool(Pool(name="mini"))
-        model = MachineCredential
         member = post_machine_join(
             origin, _join_token(postgres, pool="mini"), MachineJoinRequest(name="mini"), seconds=5
         )
         host = _Host(ServerSigner(origin, IssuerKey.parse(member.key)), member.name, tmp_path)
         beat = MachineHeartbeat(hardware=HARDWARE)
-        model = MachineReply
         assert host.heartbeat(beat).sessions == ()
 
         job = Job(command="true", experiment="demo", name="train", max_hours=1)
-        model = ControlQuote
         assert client.quote([RunRequest(job=job)], "mini").machines[0].machine == "mini"
-        model = LaunchAdmission
         (run,) = client.launch(job, "mini")
         scheduler.tick()  # Admit work, but do not apply the outbox or start a child.
-        model = MachineReply
         (outbox,) = host.heartbeat(beat).sessions
         (work,) = outbox.packet.work
         assert work.run == run and set(outbox.grants) == {work.attempt}
 
-        model = RunStandings
         (standing,) = client.runs(runs=(run,)).runs
         assert standing.record.id == run and standing.record.launch.spec.command == "true"
-        model = RunObservation
         observed = client.observe_runs("demo", {run: {}})
         assert tuple(observed.consoles) == (run,) and observed.runs[0].record.id == run
-        model = ControlStatus
         assert client.overview().pools == (Pool(name="mini"),)
-        model = MachineStatuses
         assert client.machines().machines[0].machine.name == "mini"
-        model = LogSnapshot
         assert not client.logs(run=run).settled
-        model = Usage
         assert client.usage(run=run).events == ()
-        model = RunFiles
         with pytest.raises(LauncherError, match="without bucket storage"):
             client.fetch(run, "run.json", tmp_path / "run.json")
 
-        model = None
         declaration = ExperimentDeclaration(experiment="demo", declared_at=datetime.now(UTC))
-        post_experiment(
-            signer,
-            ExperimentCapture(
-                experiment=declaration.experiment,
-                declared_at=declaration.declared_at,
-                body=declaration.model_dump_json(),
-            ),
-            seconds=5,
-        )
+        post_experiment(signer, declaration.capture(), seconds=5)
         control_request(signer, "PUT", "/api/limits/demo", body={"max_usd": "2"})
         control_request(
             signer,
@@ -217,9 +191,7 @@ def test_newer_replies_keep_every_client_read_working(
             "/api/ondemands/gpu",
             body={"template": {"provider": "cloud", "gpu": "L4"}},
         )
-        model = Limits
         assert client.limits("demo").limits[0].max_usd == 2
-        model = RentalRequest
         assert client.rent("gpu", 1).ondemand == "gpu"
         db.execute("INSERT INTO machines(name,kind) VALUES ('rental','rented')")
         db.execute(
@@ -227,9 +199,7 @@ def test_newer_replies_keep_every_client_read_working(
                VALUES ('rental',1,1,%s,false,0,'usd',1)""",
             (datetime.now(UTC) + timedelta(hours=1),),
         )
-        model = TerminationRequest
         assert client.terminate("rental").cancel_requested_runs == ()
-        model = RunStandings
         assert client.cancel(run).run == run
 
 
@@ -404,12 +374,9 @@ def test_floor_refuses_old_client_before_body_or_exchange(
             post_observation(target, observation)
 
         revoke_key(postgres, KEY.kid)
-        assert (
-            _http(origin, "PUT", path, token=signer.control_grant("PUT", path), pending_body=True)[
-                0
-            ]
-            == 401
-        )
+        revoked = signer.control_grant("PUT", path)
+        status, _ = _http(origin, "PUT", path, token=revoked, pending_body=True)
+        assert status == 401
 
     with live_server(postgres, public=True) as origin:
         assert _http(origin, "GET", "/api/public/v1/experiments")[0] == 200

@@ -100,11 +100,8 @@ curl --fail https://server.etude.gg/healthz
 curl --fail https://lab.manabot.gg/healthz
 ```
 
-The hosted Etude Server runs three Fly apps against one Postgres database, built
-from `deploy/server/Dockerfile` (`python:3.12-slim-trixie`, system `libpq5`,
-`PSYCOPG_IMPL=python`, non-root user, and `etude-sdk[server]` installed from the
-frozen `uv.lock` with `--no-dev --no-editable` so `etude/_package/{pyproject.toml,uv.lock}`
-stays bundled):
+The three Fly apps share one Postgres database. Each builds the server image
+from the commit that passed CI. The image bundles the locked SDK for rentals.
 
 | App | Config | Role | Secrets held in Fly |
 | --- | --- | --- | --- |
@@ -593,65 +590,44 @@ $ uv run etude pool add lab ...
 etude: invalid_request: ...; this client (etude-sdk 0.7.0) is older than the server (0.8.0); upgrade etude-sdk
 ```
 
-Etude Server rolls forward from green `main` commits, ahead of laptops and
-joined machines. Clients before 0.7 did not consistently tolerate additive
-reply fields. Keep their reply shapes intact while supporting them. In newer
-clients and servers, wire strictness belongs to each decode site:
+CLI clients and joined machines send their installed SDK version in
+`X-Etude-Client-Version` on every Etude Server request. Keep reply shapes
+compatible with pre-0.7 clients for as long as you support them.
 
-- **Tolerant reply reads (`extra="ignore"`):** `ServerClient` in
-  `etude.launch.client`, `MachineReply` in `etude.join`, and
-  `MachineCredential` in `etude.push` decode server replies with
-  `extra="ignore"`, so additive server fields do not break older clients.
-- **Strict request reads (`extra="forbid"`):** control-plane request decoders in
-  `etude.server.http` reject unknown fields with `422 invalid_request`. When a
-  control request fails validation and the caller is known to be older than the
-  server's `etude-sdk` release, the server appends
-  `this client (etude-sdk <ver|before 0.7>) is older than the server (<ver>); upgrade etude-sdk`.
-  A missing version header identifies a client from before `0.7.0`, so it
-  only triggers a hint from a server on `0.7.0` or later. Invalid or repeated
-  version headers never trigger a hint.
-- **Rolling worker tolerance and strict auth:** `MachineHeartbeat` and
-  `AttemptObservation` reads stay tolerant so a newer joined worker can talk to
-  a server one deploy behind during a roll. Grants, `MachineJoinRequest`, and
-  local declaration/record files keep their strict class configuration.
+| Read site | Compatibility rule |
+| --- | --- |
+| Control, join and heartbeat replies | Decode with `extra="ignore"` at the client so added fields are safe, including in nested records. |
+| Control request bodies | Decode with `extra="forbid"`. On `422 invalid_request`, append upgrade advice when the caller is known to be older than the server. |
+| Heartbeats and attempt observations | Accept extra fields so a newer worker can reach a server one deploy behind. |
+| Grants and join requests | Keep strict validation. |
 
-Every request sent through `etude.push._response` (control routes, machine
-joins, heartbeats, source downloads, and evidence pushes) sends
-`X-Etude-Client-Version: <etude-sdk version>`.
+A missing version header identifies a client from before 0.7, so a server on
+0.7.0 or later can give it upgrade advice. A malformed or repeated header
+supplies no version to compare or echo.
 
-`MIN_CLIENT_VERSION: str | None = None` in `src/etude/server/http.py` is the
-single owner of the server's minimum client version floor (no CLI flag or
-environment variable). When set, the server compares release numbers only
-(`0.7.0` → `(0, 7, 0)`); a missing or unparseable header falls below any floor
-and is never echoed in responses. The check runs after authentication (`401`
-still wins without a valid grant or join token) and before reading the request
-body or burning a join token. It applies to authenticated control-plane, join,
-heartbeat, source download, and evidence routes, and never to browser pages,
-`/healthz`, static files, or `/api/public/v1/*`.
+**Raising the floor.** The hosted server deploys from green `main` commits.
+Publish an SDK release when clients need new behavior. Before deploying a
+breaking change, publish the compatible SDK and set `MIN_CLIENT_VERSION` in
+`src/etude/server/http.py`. The default is `None`. Rentals install the SDK
+bundled with the server, so its version must meet the floor.
 
-| Route family | `426` response body | Client behavior |
-| --- | --- | --- |
-| Control-plane (`/api/*`) | `{"code": "client_upgrade_required", "message": "Etude Server requires etude-sdk>=<min>; this client sent <ver\|no version>"}` | Raises `EtudeError` and prints `code: message` (including on `0.6.0` clients) |
-| Join, heartbeat, source (`/api/machines/*`) | Plain text `client_upgrade_required` | Raises `EtudeError` with `fix="upgrade etude-sdk on this machine"` and stops instead of retrying |
-| Evidence (`/api/attempts`, `/api/files`, `/api/experiments`) | Plain text `client_upgrade_required` | Raises `EvidenceRefused` so a running job logs once and finishes |
+The floor compares three-part release numbers, ignoring version suffixes.
+Missing, malformed and repeated headers fall below any configured floor.
+The server checks credentials before refusing the request and sends the
+refusal before reading its body or consuming a join token. Browser pages,
+static assets, `/healthz` and the public API remain accessible.
 
-Headerless `0.6.0` joined workers treat an unknown heartbeat status as a retried
-transport error; upgrade and rejoin owned `0.6.0` hosts when raising the floor.
+| Route | HTTP 426 response and caller behavior |
+| --- | --- |
+| Control | JSON with `code` and `message`. The CLI prints the required SDK version. |
+| Join, heartbeat and source download | Plain text `client_upgrade_required`. The joined host stops with an upgrade instruction. Headerless 0.6.0 hosts retry heartbeat refusals, so upgrade and rejoin them when raising the floor. |
+| Evidence | Plain text `client_upgrade_required`. The publisher logs the refusal once and the job can finish. |
 
-**Release cadence and raising the floor.** Hosted Etude Server deploys from
-green `main` commits; `etude-sdk` releases on PyPI remain explicit
-(`release/README.md`). Cut and publish an `etude-sdk` release when clients need
-a new feature, and always before committing a bump to `MIN_CLIENT_VERSION` in
-`src/etude/server/http.py`. Keep the floor at or below the server's own SDK
-release because rentals install the package bundled with the server.
-
-**Known limit (whole-record upserts).** `ServerClient.turn_pool`, `set_startup`,
-`set_ondemand_max`, and `set_ondemand_image` read a full `Pool` or `OnDemand`
-from `GET /api/status`, change one field, and `PUT` the record back. An older
-client that tolerantly decoded a newer `Pool` or `OnDemand` drops unknown fields
-on `PUT`, resetting them. Adding a field to `Pool` or `OnDemand` is therefore
-not safe for older clients and requires raising `MIN_CLIENT_VERSION` until those
-four mutations become server-side partial operations.
+**Pool and on-demand updates.** `turn_pool`, `set_startup`,
+`set_ondemand_max` and `set_ondemand_image` read an entire record, edit one
+field and send it back. Older clients drop fields they do not recognize on
+that write. Adding a `Pool` or `OnDemand` field requires a floor bump until
+these updates change individual fields on the server.
 
 ## Provisioner and secrets
 

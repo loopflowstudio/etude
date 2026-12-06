@@ -103,13 +103,10 @@ class ServerClient:
     def _read[Reply: Record](
         self, reply: type[Reply], route: str, **query: str | Sequence[str] | None
     ) -> Reply:
-        fields = [
-            (name, value)
-            for name, values in query.items()
-            if values is not None
-            for value in ((values,) if isinstance(values, str) else values)
-        ]
-        path = f"/api/{route}" + (f"?{urlencode(fields)}" if fields else "")
+        fields = urlencode(
+            {name: value for name, value in query.items() if value is not None}, doseq=True
+        )
+        path = f"/api/{route}" + (f"?{fields}" if fields else "")
         return self._request(reply, "GET", path)
 
     def runs(
@@ -139,7 +136,7 @@ class ServerClient:
         return self.runs(experiment, job=job, runs=runs, done=done).runs
 
     def status(self, run: str) -> Status:
-        (standing,) = self._read(RunStandings, "runs", run=run).runs
+        (standing,) = self.runs(runs=(run,)).runs
         return standing.status
 
     def overview(self) -> ControlStatus:
