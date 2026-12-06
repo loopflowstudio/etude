@@ -1,0 +1,41 @@
+# v0.6.0
+
+<!-- loopflow:release-notes=narrative;gate=safe -->
+
+Etude Server is now the single Postgres-backed control plane for experiments, live charts, DuckDB reports, owned machines and cloud GPU rentals. Owned hosts and all six cloud providers enroll outbound over HTTPS with one-time join tokens, the CLI talks to the server as a thin signed HTTP client, S3 and R2 run on one standard-library TLS 1.3 transport without `boto3`, and `etude server up --join` boots a complete local server in one command. [#140](https://github.com/loopflowstudio/etude/pull/140), [#179](https://github.com/loopflowstudio/etude/pull/179), [#180](https://github.com/loopflowstudio/etude/pull/180), [#181](https://github.com/loopflowstudio/etude/pull/181), [#185](https://github.com/loopflowstudio/etude/pull/185)
+
+## Etude Server as the single control plane
+
+Run a complete local server, provisioner and host worker with one foreground command, or deploy the web server and headless provisioner separately against external Postgres. [#140](https://github.com/loopflowstudio/etude/pull/140), [#179](https://github.com/loopflowstudio/etude/pull/179), [#185](https://github.com/loopflowstudio/etude/pull/185)
+
+```sh
+uv run --extra server etude server up --join
+```
+
+- **Two-process isolation.** `etude server run` serves `/` experiment cards, Status tabs, live console tails, sandboxed DuckDB reports, `/machines` and signed `/api/*` endpoints using only `ETUDE_SERVER_DATABASE_URL` and `ETUDE_SERVER_ENCRYPTION_KEY`, with zero cloud or bucket credentials. `etude server provisioner` runs headless with no HTTP listener, driving one Postgres-backed scheduler across owned pools and cloud on-demands. [#140](https://github.com/loopflowstudio/etude/pull/140), [#179](https://github.com/loopflowstudio/etude/pull/179)
+- **Unified cards and live updates.** `/` shows one chart per experiment card (the report's cached evaluation chart or merged training curves) and redraws only cards whose version changed. Cancelling a queued run releases its reservation and shows `Cancelled before starting.` without a reload. [#166](https://github.com/loopflowstudio/etude/pull/166), [#183](https://github.com/loopflowstudio/etude/pull/183)
+- **Role-scoped issuer keys and encryption key rotation.** Issuer keys use 384-bit HMAC-SHA384 grants wrapped in Postgres with AES-256-GCM (`ETUDE_SERVER_ENCRYPTION_KEY`, rotatable via `etude server encryption-key rewrap`). `member` is the default role (read, quote, launch, push evidence, cancel or resume own runs); `admin` configures storage, providers, pools, on-demands, limits and any run or machine; `machine` keys stay pinned to one host. [#176](https://github.com/loopflowstudio/etude/pull/176), [#183](https://github.com/loopflowstudio/etude/pull/183)
+- **Bounded Postgres growth.** The provisioner prunes staged `source_archives` bytes once no unfinished run references them and expires `transfers` rows older than `--transfer-retention-hours` (default `720`, preserving unfinished and recently finished runs). [#184](https://github.com/loopflowstudio/etude/pull/184)
+
+## Outbound HTTPS machine joins and thin HTTP CLI
+
+Owned hosts and rented cloud GPUs connect outbound to Etude Server—no SSH launcher and no bucket `inbox.json` polling. [#174](https://github.com/loopflowstudio/etude/pull/174), [#176](https://github.com/loopflowstudio/etude/pull/176), [#180](https://github.com/loopflowstudio/etude/pull/180), [#181](https://github.com/loopflowstudio/etude/pull/181)
+
+- **Owned pools.** Create a pool with `etude pool add`, mint a single-use token with `etude server token create --owner OWNER --pool POOL`, and run `etude machine join --token TOKEN` on the host. Joined hosts poll `PUT /api/machines/{name}` every 5 seconds, spawn isolated `etude worker DIRECTORY` children with server tokens stripped, and appear live on `/machines` with `etude machine off` / `on` controls. [#174](https://github.com/loopflowstudio/etude/pull/174), [#176](https://github.com/loopflowstudio/etude/pull/176), [#180](https://github.com/loopflowstudio/etude/pull/180)
+- **Unified cloud rentals.** All six providers (`runpod`, `vast`, `lambda`, `lium`, `ec2`, `colab`) launch `etude machine join --ephemeral` under their standard-library deadline guardian, exchanging a session-scoped join token for an in-memory machine key while keeping S3/R2 as the bulk data plane. [#181](https://github.com/loopflowstudio/etude/pull/181)
+- **Thin stateless CLI.** Remote commands (`launch`, `run`, `status`, `runs`, `wait`, `cancel`, `logs`, `machines`, `terminate`, `limits`, `pools`, `ondemands`, `providers`, `storages`, `rent`, `availability`, `usage`, `source`, `fetch`) are `ControlGrant`-signed HTTPS requests to `ETUDE_SERVER_URL`. Standalone commands (`check`, `smoke`, `train`, `eval`, `report`, `guide`) work with no server and no database. [#180](https://github.com/loopflowstudio/etude/pull/180)
+
+## TLS 1.3 storage without boto3, single-file reports and scorecards
+
+- **Unified TLS 1.3 S3/R2 client.** Tracking, reports and launching share one standard-library SigV4 transport enforcing TLS 1.3 with trusted certificates; `boto3`, `botocore` and `s3transfer` are removed, and S3/R2 work in the base `etude-sdk` install. [#177](https://github.com/loopflowstudio/etude/pull/177)
+- **Transport and rental hardening.** All provider, storage and server HTTPS calls enforce a TLS 1.3 floor; signed rental links expire at the rental deadline; stock cloud containers move to Ubuntu 26.04; and Lium SSH keys require Ed25519 or ECDSA. [#169](https://github.com/loopflowstudio/etude/pull/169)
+- **Dollar-only rentals on every provider.** `TrainingJob`, `EvalJob` and `Job` can omit `max_hours` when `max_usd` is set on any rental target (owned pools still require `max_hours`). [#173](https://github.com/loopflowstudio/etude/pull/173)
+- **Scenario scorecards.** Attach `etude.Scenarios` to a benchmark environment and render `etude.report.Scorecard` to rank checkpoints and code baselines across versioned, categorized starting positions. [#170](https://github.com/loopflowstudio/etude/pull/170)
+- **Single-file report export.** `etude report` writes one self-contained HTML file; live multi-experiment reports live on Etude Server (`etude push experiment FILE`). [#178](https://github.com/loopflowstudio/etude/pull/178)
+
+## Operational notes
+
+- **Replace the SQLite controller.** `launcher.sqlite`, `etude controller`, `etude machine add`, `etude push run`, `etude.launch.database`, SSH host launching, `DirectoryJournal`, `etude-sdk[controller]` and the imperative `Experiment` / `Arena` / `MatchScore` API are removed. Install `etude-sdk` for the client and worker, or `etude-sdk[server]` for Etude Server and the provisioner (including Google Colab). [#175](https://github.com/loopflowstudio/etude/pull/175), [#178](https://github.com/loopflowstudio/etude/pull/178), [#180](https://github.com/loopflowstudio/etude/pull/180)
+- **Upgrading an existing Etude Server.** Let active pre-`v0.6.0` rentals finish first (they poll the retired bucket `inbox.json`), then run `etude server upgrade`. The role migration revokes existing issuer keys: create an admin key with `etude server key create --owner OWNER --role admin`, reissue member keys for owners with queued work, restart Web (`etude server run`) before the provisioner (`etude server provisioner`), and rejoin owned hosts with fresh join tokens. Transfer pruning begins on the first provisioner pass (override the 30-day default with `--transfer-retention-hours`). [#181](https://github.com/loopflowstudio/etude/pull/181), [#183](https://github.com/loopflowstudio/etude/pull/183), [#184](https://github.com/loopflowstudio/etude/pull/184)
+- **Storage and credentials.** Replace `S3Storage(client=...)` with `S3Storage(bucket, prefix, provider=...)` or `storage_from_uri(...)`. AWS SSO and role-assumption profiles require AWS CLI v2. Custom `AWS_ENDPOINT_URL` overrides are refused. R2 requires `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` (plus `R2_API_TOKEN` for launcher grants). [#177](https://github.com/loopflowstudio/etude/pull/177)
+- **Stock cloud images.** Jobs that relied on PyTorch preinstalled in the previous stock image can pin one with `etude ondemand image NAME REF`. [#169](https://github.com/loopflowstudio/etude/pull/169)
