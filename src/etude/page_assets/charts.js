@@ -144,7 +144,8 @@ function line(host, series, o = {}) {
   const xs = [...positions].sort((a, b) => a - b);
   const maps = series.map(s => new Map(s.points.filter(p => p.x != null).map(p => [p.x, p])));
   const column = (m, f) => breakBeside(xs.map(x => { const p = m.get(x); if (!p || p.skip) return undefined; return drawn(p) ? f(p) : null; }));
-  const muted = css("--muted"), grid = css("--grid"), ink2 = css("--ink-2");
+  const muted = css("--muted"), grid = css("--grid"), ink2 = css("--ink-2"), brass = css("--brass") || muted;
+  const sansFont = css("--font-sans") || "ui-sans-serif, -apple-system, sans-serif";
   const data = [xs], spec = [{}], bands = [], whiskers = [];
   series.forEach((s, i) => {
     const pts = s.points.filter(drawn), sparse = pts.length <= 5;
@@ -162,9 +163,9 @@ function line(host, series, o = {}) {
   });
   // Draw the score's even value and reference policies as flat series.
   const refs = [...(o.ref != null ? [{y: o.ref, label: null}] : []), ...(o.refs || [])];
-  for (const r of refs) { data.push(xs.map(() => r.y)); spec.push({label: r.label || "reference", stroke: r.label ? ink2 : muted, width: 1, dash: r.label ? [6, 3] : [2, 3], points: {show: false}}); }
+  for (const r of refs) { data.push(xs.map(() => r.y)); spec.push({label: r.label || "reference", stroke: r.label ? ink2 : brass, width: 1, dash: r.label ? [6, 3] : [4, 4], points: {show: false}}); }
   const yf = o.yFormat || fmt, xf = o.xFormat || num;
-  const axis = {stroke: muted, grid: {stroke: grid, width: 1}, ticks: {stroke: grid, width: 1, size: 4}, font: "11px ui-sans-serif, -apple-system, sans-serif", labelFont: "11px ui-sans-serif, -apple-system, sans-serif"};
+  const axis = {stroke: muted, grid: {stroke: grid, width: 1}, ticks: {stroke: grid, width: 1, size: 4}, font: `12px ${sansFont}`, labelFont: `12px ${sansFont}`};
   const toPx = v => v * devicePixelRatio;
   const xScale = xs.length === 1 && xs[0] > 0 ? {time: false, range: [0, xs[0]]} : {time: false};
   const opts = {
@@ -206,13 +207,13 @@ function line(host, series, o = {}) {
         } });
         // Stack reference labels upward so nearby values stay legible.
         if (!o.compact) {
-          c.font = `${toPx(11)}px ui-sans-serif, -apple-system, sans-serif`; c.textAlign = "right"; c.textBaseline = "bottom";
-          const right = u.bbox.left + u.bbox.width - toPx(2), step = toPx(15), surface = css("--surface");
+          c.font = `${toPx(12)}px ${sansFont}`; c.textAlign = "right"; c.textBaseline = "bottom";
+          const right = u.bbox.left + u.bbox.width - toPx(2), step = toPx(16), surface = css("--surface");
           let above = Infinity;
           for (const r of [...(o.refs || [])].sort((a, b) => a.y - b.y)) {
             const y = Math.min(u.valToPos(r.y, "y", true) - toPx(2), above - step); above = y;
             const w = c.measureText(r.label).width + toPx(6);
-            c.fillStyle = surface; c.fillRect(right - w + toPx(3), y - toPx(13), w, toPx(13));
+            c.fillStyle = surface; c.fillRect(right - w + toPx(3), y - toPx(14), w, toPx(14));
             c.fillStyle = ink2; c.fillText(r.label, right, y - toPx(1));
           }
         }
@@ -744,15 +745,18 @@ function drawRunCurves(root) {
   }
 }
 
-const cardHeight = 140;
+const cardHeight = 160;
+const featuredCardHeight = 240;
 
 function drawCardCharts(root) {
   for (const figure of root.querySelectorAll(".card-charts")) {
+    const featured = Boolean(figure.closest && figure.closest("#experiments-open"));
+    const height = featured ? featuredCardHeight : cardHeight;
     const host = figure.querySelector(".card-plot");
     const mounted = charts.get(host);
     if (mounted) {
       const width = plotWidth(host);
-      if (width !== mounted.width) mounted.setSize({width, height: cardHeight});
+      if (width !== mounted.width || height !== mounted.height) mounted.setSize({width, height});
       continue;
     }
     const data = figure.querySelector("script");
@@ -776,7 +780,8 @@ function drawCardCharts(root) {
     for (const job of shown.length > 6 ? shown.slice(0, 5) : shown) {
       const item = node("span");
       const swatch = node("i", job.dotted ? "sw dot" : "sw");
-      swatch.style.color = swatch.style.background = job.color;
+      swatch.style.color = job.color;
+      if (!job.dotted) swatch.style.background = job.color;
       item.append(swatch, node("span", null, job.label));
       legend.appendChild(item);
     }
@@ -786,7 +791,7 @@ function drawCardCharts(root) {
     plot.setAttribute("aria-label", `${card.metric} over ${card.clock}, current value ${card.value}`);
     figure.replaceChildren(data, caption, plot, legend);
     line(plot, series, {
-      compact: true, height: cardHeight, xLabel: card.clock, log: card.log,
+      compact: !featured, height, xLabel: card.clock, log: card.log,
       range: card.range, ref: card.reference, zoom: false,
       yFormat: card.kind === "evaluation" ? scoreFormat : fmt,
     });

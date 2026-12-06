@@ -39,6 +39,34 @@
   const charts = id === "experiment-status" && typeof drawCardCharts === "function";
   const draw = () => (experimentTabs ? drawRunCurves : drawCardCharts)(document.getElementById(id));
 
+  function isDark() {
+    const root = document.documentElement;
+    if (!root) return false;
+    if (root.dataset?.theme === "dark") return true;
+    if (root.dataset?.theme === "light") return false;
+    return Boolean(typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: dark)").matches);
+  }
+  function syncThemeButton() {
+    const btn = document.getElementById("theme-toggle");
+    if (btn) btn.textContent = isDark() ? "Day room" : "Evening room";
+  }
+  syncThemeButton();
+  document.addEventListener("click", event => {
+    if (!event.target || event.target.id !== "theme-toggle") return;
+    const next = isDark() ? "light" : "dark";
+    document.documentElement.dataset.theme = next;
+    try { localStorage.setItem("etude-theme", next); } catch {}
+    syncThemeButton();
+    if (charts && typeof destroyCharts === "function") {
+      destroyCharts();
+      draw();
+    }
+    const iframe = document.getElementById("report");
+    if (iframe && iframe.contentDocument?.documentElement) {
+      iframe.contentDocument.documentElement.dataset.theme = next;
+    }
+  });
+
   function refreshCards(current, next) {
     const mounted = [...current.querySelectorAll(".experiment-card")];
     const incoming = [...next.querySelectorAll(".experiment-card")];
@@ -131,6 +159,7 @@
         const nav = next.nextElementSibling;
         if (nav?.id !== "experiment-rail") throw new Error("Missing navigation");
         replace(document.getElementById("experiment-rail"), nav);
+        syncThemeButton();
       }
       if (version && !charts) {
         if (changed) {

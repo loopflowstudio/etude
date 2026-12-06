@@ -507,6 +507,20 @@ def test_public_read_only_store_starts_without_encryption_key(
             assert "public, max-age=30" in headers["cache-control"]
             parsed = PublicExperimentsResponse.model_validate_json(exp_json)
             assert [item.experiment for item in parsed.experiments] == [experiment]
+
+            with urlopen(f"{origin}/static/fonts/libre-baskerville-400.woff2", timeout=5) as resp:
+                assert resp.status == 200
+                assert resp.headers["Content-Type"] == "font/woff2"
+                assert "immutable" in resp.headers["Cache-Control"]
+                assert resp.read()[:4] == b"wOF2"
+
+            missing_status, _, _ = _fetch(f"{origin}/static/fonts/nonexistent.woff2")
+            assert missing_status == 404
+
+            home_status, _, home_html = _fetch(f"{origin}/")
+            assert home_status == 200
+            assert 'class="rail-trim"' in home_html
+            assert 'id="theme-toggle"' in home_html
         finally:
             server.shutdown()
             server.server_close()
