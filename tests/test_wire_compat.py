@@ -14,6 +14,7 @@ import pytest
 from pydantic import BaseModel
 
 from etude import push
+from etude.cli import main
 from etude.errors import EtudeError, LauncherError
 from etude.experiment_declaration import ExperimentDeclaration
 from etude.join import _Host
@@ -28,6 +29,7 @@ from etude.launch.schemas import (
     MachineReply,
     MachineStatuses,
     RentalRequest,
+    ReportCatalog,
     TerminationRequest,
 )
 from etude.launch.usage import Usage
@@ -52,6 +54,7 @@ from etude.push import (
     sdk_version,
 )
 from etude.records import RunProgress, RunRecord
+from etude.report import Report
 from etude.server import http as server_http
 from etude.server.keys import create_join_token, revoke_key
 from etude.spec import Job, RunRequest
@@ -114,9 +117,12 @@ def test_client_version_floor_accepts_the_bundled_sdk() -> None:
 
 
 def test_newer_replies_keep_every_client_read_working(
-    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    postgres: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    # Every successful call below also proves it sent the version header.
+    # Every successful signed call also proves it sent the version header.
     monkeypatch.setattr(server_http, "MIN_CLIENT_VERSION", sdk_version())
 
     def newer_reply(reply: BaseModel) -> str:
@@ -138,6 +144,7 @@ def test_newer_replies_keep_every_client_read_working(
         RunFiles,
         Limits,
         RentalRequest,
+        ReportCatalog,
         TerminationRequest,
     ):
         monkeypatch.setattr(reply_type, "model_dump_json", newer_reply)
@@ -173,8 +180,12 @@ def test_newer_replies_keep_every_client_read_working(
         with pytest.raises(LauncherError, match="without bucket storage"):
             client.fetch(run, "run.json", tmp_path / "run.json")
 
-        declaration = ExperimentDeclaration(experiment="demo", declared_at=datetime.now(UTC))
+        declaration = ExperimentDeclaration(
+            experiment="demo", declared_at=datetime.now(UTC), report=Report(title="Demo report")
+        )
         post_experiment(signer, declaration.capture(), seconds=5)
+        (report,) = client.reports(experiment="demo").reports
+        assert report.title == "Demo report"
         control_request(signer, "PUT", "/api/limits/demo", body={"max_usd": "2"})
         control_request(
             signer,
@@ -201,6 +212,10 @@ def test_newer_replies_keep_every_client_read_working(
         )
         assert client.terminate("rental").cancel_requested_runs == ()
         assert client.cancel(run).run == run
+
+    with live_server(postgres, public=True) as origin:
+        assert main(["reports", "--server", origin, "--experiment", "demo"]) == 0
+        assert "Demo report" in capsys.readouterr().out
 
 
 def test_control_writes_refuse_unknown_fields_and_guide_an_old_client(

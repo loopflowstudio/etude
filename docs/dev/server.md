@@ -596,7 +596,7 @@ compatible with pre-0.7 clients for as long as you support them.
 
 | Read site | Compatibility rule |
 | --- | --- |
-| Control, join and heartbeat replies | Decode with `extra="ignore"` at the client so added fields are safe, including in nested records. |
+| Control, public report catalog, join and heartbeat replies | Decode with `extra="ignore"` at the client so added fields are safe, including in nested records. |
 | Control request bodies | Decode with `extra="forbid"`. On `422 invalid_request`, append upgrade advice when the caller is known to be older than the server. |
 | Heartbeats and attempt observations | Accept extra fields so a newer worker can reach a server one deploy behind. |
 | Grants and join requests | Keep strict validation. |

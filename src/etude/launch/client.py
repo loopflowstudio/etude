@@ -141,7 +141,8 @@ class ServerClient:
         written: bool = False,
     ) -> ReportCatalog:
         """Query structured experiment reports, tiers, and revisit triggers from Etude Server."""
-        reply = self._read(
+        return self._read(
+            ReportCatalog,
             "reports",
             experiment=experiment,
             query=query,
@@ -153,7 +154,6 @@ class ServerClient:
             has_revisit="1" if has_revisit else None,
             written="1" if written else None,
         )
-        return ReportCatalog.model_validate(reply)
 
     def standing(
         self,
