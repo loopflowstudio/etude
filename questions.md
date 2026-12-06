@@ -28,3 +28,9 @@ Open, for a person (public API, fixed once released):
 - Kept the settled `exclusive` field for minimum hardware floors. A shared request needs a positive quantity on some axis; a zero-only request cannot be billed as a share and reserves nothing.
 - Retrying a run on the same rental still holds one billable share, at the largest of its overlapping held weights. The old scheduler already billed one share per run, but the hourly ledger sometimes counted both attempts.
 - Reused `PlacementWait` for a known oversize request. `effective_capacity` takes `Capacity | None` so quote, pool/rental placement and the Postgres fence can all use it without another supply-shaped record. Switch the supply fields with the migration and live scheduler, without introducing a second input in the meantime.
+
+## Implementation pass 2
+
+- The existing store boundary places one session at a time, so the fence locks one machine before its session, matching heartbeat lock order. Do not infer an already rented machine's capacity from the supply's later, possibly different offer. New sessions persist the offer they used. A legacy session without known hardware keeps the unknown-capacity exclusive rule.
+- Explicit oversize returns `409 capacity_exceeded` for launch and quote. A worker that was started as exclusive on an owned host can exit by itself. A later exclusive reservation on an already-kept session still excludes neighbors, and the normal idle cleanup closes the session.
+- The slot cap, CLI flags and their callers were removed in this pass because leaving them on the new placement path would strand admitted work. Thread hints and eval sizing are still the next pass.
