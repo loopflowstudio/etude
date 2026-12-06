@@ -68,6 +68,7 @@ from etude.server.public_api import (
     public_page,
     public_reports,
 )
+from etude.server.reports import inject_lineage
 from etude.server.store import ServerStore, Snapshot
 from etude.spec import Record
 from etude.storage_timeout import StorageUnavailable
@@ -366,8 +367,10 @@ class _ServerHandler(BaseHTTPRequestHandler):
                         snapshot,
                         experiment=query.get("experiment", [""])[0] or None,
                         query=query.get("query", [""])[0] or None,
+                        tier=query.get("tier", [""])[0] or None,
                         verdict=query.get("verdict", [""])[0] or None,
                         tag=query.get("tag", [""])[0] or None,
+                        summarizes=query.get("summarizes", [""])[0] or None,
                         revisit=query.get("revisit", [""])[0] or None,
                         has_revisit=query.get("has_revisit") == ["1"],
                         written=query.get("written") == ["1"],
@@ -412,6 +415,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
                 with store.snapshot() as snapshot:
                     ready = snapshot.report_ready(experiment)
                     cached = snapshot.cached_report(experiment) if public else None
+                    sources, summarized_by = snapshot.report_lineage(experiment)
                     rail = (
                         ""
                         if query.get("embed") == ["1"]
@@ -423,6 +427,8 @@ class _ServerHandler(BaseHTTPRequestHandler):
                     html = cached_report_page(
                         experiment, cached[1] if cached is not None else None, rail, observe
                     )
+                    if cached is not None:
+                        html = inject_lineage(html, sources=sources, summarized_by=summarized_by)
                     report_cache = cache if cached is not None else "no-store"
                     return self._reply(200, html, "text/html", cache_control=report_cache)
                 if refresh and not ready:
@@ -435,6 +441,8 @@ class _ServerHandler(BaseHTTPRequestHandler):
                     observe,
                     lambda: store.report(experiment, refresh=refresh),
                 )
+                if ready:
+                    html = inject_lineage(html, sources=sources, summarized_by=summarized_by)
                 code = 200
             else:
                 with store.snapshot() as snapshot:
@@ -721,8 +729,10 @@ class _ServerHandler(BaseHTTPRequestHandler):
                 return Snapshot(control.db).query_reports(
                     experiment=_one(query, "experiment"),
                     query=_one(query, "query"),
+                    tier=_one(query, "tier"),
                     verdict=_one(query, "verdict"),
                     tag=_one(query, "tag"),
+                    summarizes=_one(query, "summarizes"),
                     revisit=_one(query, "revisit"),
                     has_revisit=_one(query, "has_revisit") == "1",
                     written=_one(query, "written") == "1",

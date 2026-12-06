@@ -125,19 +125,23 @@ class ServerClient:
         *,
         experiment: str | None = None,
         query: str | None = None,
+        tier: str | None = None,
         verdict: str | None = None,
         tag: str | None = None,
+        summarizes: str | None = None,
         revisit: str | None = None,
         has_revisit: bool = False,
         written: bool = False,
     ) -> ReportCatalog:
-        """Query structured experiment reports and revisit triggers from Etude Server."""
+        """Query structured experiment reports, tiers, and revisit triggers from Etude Server."""
         reply = self._read(
             "reports",
             experiment=experiment,
             query=query,
+            tier=tier,
             verdict=verdict,
             tag=tag,
+            summarizes=summarizes,
             revisit=revisit,
             has_revisit="1" if has_revisit else None,
             written="1" if written else None,
@@ -516,18 +520,22 @@ def reports(
     *,
     experiment: str | None = None,
     query: str | None = None,
+    tier: str | None = None,
     verdict: str | None = None,
     tag: str | None = None,
+    summarizes: str | None = None,
     revisit: str | None = None,
     has_revisit: bool = False,
     written: bool = False,
 ) -> ReportCatalog:
-    """Query structured reports, verdicts, tags, and revisit triggers from Etude Server."""
+    """Query structured reports, tiers, verdicts, tags, and revisit triggers from Etude Server."""
     return server().reports(
         experiment=experiment,
         query=query,
+        tier=tier,
         verdict=verdict,
         tag=tag,
+        summarizes=summarizes,
         revisit=revisit,
         has_revisit=has_revisit,
         written=written,

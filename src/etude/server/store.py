@@ -26,6 +26,7 @@ from psycopg import Connection
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
+from pydantic import JsonValue
 
 from etude.block_file import BlockFile, parse
 from etude.carriage import EVAL_BLOCK_PACK, OUTCOME_FILES, immutable
@@ -58,7 +59,7 @@ from etude.push import (
     split_run_key,
 )
 from etude.records import BUILT_IN_NAMES, RunOutcome, RunRecord, RunWriter
-from etude.report import Report
+from etude.report import Report, ReportTier
 from etude.run import DeclarationCache, LocatedRun, RunListing
 from etude.server.control import (
     PLACEMENT_WAITS_SQL,
@@ -1163,9 +1164,10 @@ class ServerStore:
             db.execute(
                 """INSERT INTO reports(
                        experiment,html,built_at,declaration_sha256,headline,card_chart,runs_label,
-                       dependencies,evidence,title,summary,verdict,tags,revisit,has_narrative,colab_url
+                       dependencies,evidence,title,summary,verdict,tags,revisit,has_narrative,
+                       colab_url,tier,sources
                    )
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                    ON CONFLICT(experiment) DO UPDATE SET
                        html=excluded.html,built_at=excluded.built_at,
                        declaration_sha256=excluded.declaration_sha256,
@@ -1174,7 +1176,8 @@ class ServerStore:
                        dependencies=excluded.dependencies,evidence=excluded.evidence,
                        title=excluded.title,summary=excluded.summary,verdict=excluded.verdict,
                        tags=excluded.tags,revisit=excluded.revisit,
-                       has_narrative=excluded.has_narrative,colab_url=excluded.colab_url
+                       has_narrative=excluded.has_narrative,colab_url=excluded.colab_url,
+                       tier=excluded.tier,sources=excluded.sources
                    WHERE reports.built_at<=excluded.built_at""",
                 (
                     experiment,
@@ -1195,6 +1198,8 @@ class ServerStore:
                     list(report.revisit),
                     report.has_narrative,
                     report.colab_url,
+                    report.tier,
+                    list(report.sources),
                 ),
             )
         return report.html
@@ -1271,8 +1276,10 @@ class Snapshot:
                       reports.runs_label,
                       reports.title,
                       reports.summary,
+                      reports.tier,
                       reports.verdict,
                       reports.tags,
+                      reports.sources,
                       reports.revisit,
                       reports.has_narrative,
                       reports.colab_url,
@@ -1283,6 +1290,7 @@ class Snapshot:
                    SELECT experiment FROM experiments
                    WHERE report IS NOT NULL
                      AND (coalesce(jsonb_array_length(report->'body'), 0) > 0
+                          OR coalesce(jsonb_array_length(report->'sources'), 0) > 0
                           OR report->'lead' IS NOT NULL)
                ) AS visible
                LEFT JOIN experiments USING (experiment)
@@ -1298,8 +1306,10 @@ class Snapshot:
             label,
             title,
             summary,
+            tier,
             verdict,
             tags,
+            sources,
             revisit,
             has_narrative,
             colab_url,
@@ -1309,8 +1319,10 @@ class Snapshot:
                 parsed = Report.model_validate(declared_report)
                 title = parsed.resolved_title(name)
                 summary = parsed.resolved_summary()
+                tier = parsed.tier
                 verdict = parsed.verdict
                 tags = list(parsed.tags)
+                sources = list(parsed.sources)
                 revisit = list(parsed.revisit)
                 has_narrative = parsed.has_narrative()
                 colab_url = parsed.colab_url
@@ -1322,8 +1334,10 @@ class Snapshot:
                 runs_label=label,
                 title=title,
                 summary=summary,
+                tier=tier or "experiment",
                 verdict=verdict,
                 tags=tuple(tags or ()),
+                sources=tuple(sources or ()),
                 revisit=tuple(revisit or ()),
                 has_narrative=bool(has_narrative),
                 colab_url=colab_url,
@@ -1335,29 +1349,43 @@ class Snapshot:
         *,
         experiment: str | None = None,
         query: str | None = None,
+        tier: str | None = None,
         verdict: str | None = None,
         tag: str | None = None,
+        summarizes: str | None = None,
         revisit: str | None = None,
         has_revisit: bool = False,
         written: bool = False,
     ) -> ReportCatalog:
-        """Query structured reports and revisit triggers from one committed snapshot."""
+        """Query structured reports, tiers, synthesis lineage, and revisit triggers."""
         open_set = set(self.open_experiments())
+        index = self.report_index()
+        parents: dict[str, list[str]] = defaultdict(list)
+        for parent_name, parent_info in index.items():
+            for child in parent_info.sources:
+                parents[child].append(parent_name)
+        tier_rank = {"milestone": 0, "digest": 1, "experiment": 2}
         needle = query.strip().lower() if query else None
         rev_needle = revisit.strip().lower() if revisit else None
         tag_want = tag.strip().lower() if tag else None
+        tier_want = tier.strip().lower() if tier else None
         verdict_want = verdict.strip().lower() if verdict else None
+        summarizes_want = summarizes.strip() if summarizes else None
         items: list[ReportCatalogEntry] = []
-        for name, info in self.report_index().items():
+        for name, info in index.items():
             if experiment is not None and name != experiment:
                 continue
             if written and not info.has_narrative:
                 continue
             if has_revisit and not info.revisit:
                 continue
+            if tier_want is not None and info.tier.lower() != tier_want:
+                continue
             if verdict_want is not None and (info.verdict or "").lower() != verdict_want:
                 continue
             if tag_want is not None and not any(t.lower() == tag_want for t in info.tags):
+                continue
+            if summarizes_want is not None and summarizes_want not in info.sources:
                 continue
             if rev_needle is not None and not any(rev_needle in r.lower() for r in info.revisit):
                 continue
@@ -1369,22 +1397,33 @@ class Snapshot:
                         name,
                         display_title,
                         info.summary or "",
+                        info.tier,
                         info.verdict or "",
                         info.headline or "",
                         " ".join(info.tags),
+                        " ".join(info.sources),
                         " ".join(info.revisit),
                     )
                     if part
                 ).lower()
                 if needle not in haystack:
                     continue
+            if info.tier == "milestone":
+                normalized_tier: ReportTier = "milestone"
+            elif info.tier == "digest":
+                normalized_tier = "digest"
+            else:
+                normalized_tier = "experiment"
             items.append(
                 ReportCatalogEntry(
                     experiment=name,
                     title=display_title,
                     summary=info.summary,
+                    tier=normalized_tier,
                     verdict=info.verdict,
                     tags=info.tags,
+                    sources=info.sources,
+                    summarized_by=tuple(sorted(parents.get(name, ()))),
                     revisit=info.revisit,
                     has_narrative=info.has_narrative,
                     state="open" if name in open_set else "completed",
@@ -1397,7 +1436,36 @@ class Snapshot:
                     colab_url=info.colab_url,
                 )
             )
+        items.sort(key=lambda entry: (tier_rank.get(entry.tier, 2), entry.experiment))
         return ReportCatalog(generated_at=self.now, reports=tuple(items))
+
+    def report_lineage(self, experiment: str) -> tuple[list[JsonValue], list[JsonValue]]:
+        """Resolve live source and parent synthesis links for one report."""
+        index = self.report_index()
+        current = index.get(experiment)
+        if current is None:
+            return [], []
+
+        def link(slug: str) -> JsonValue:
+            info = index.get(slug)
+            return {
+                "experiment": slug,
+                "title": (info.title if info and info.title else slug),
+                "tier": info.tier if info else "experiment",
+                "verdict": info.verdict if info else None,
+                "summary": info.summary if info else None,
+                "headline": info.headline if info else None,
+                "report_url": f"/reports/{quote(slug, safe='')}",
+            }
+
+        sources = [link(slug) for slug in current.sources]
+        tier_rank = {"milestone": 0, "digest": 1, "experiment": 2}
+        parent_slugs = sorted(
+            (name for name, info in index.items() if experiment in info.sources),
+            key=lambda name: (tier_rank.get(index[name].tier, 2), name),
+        )
+        summarized_by = [link(slug) for slug in parent_slugs]
+        return sources, summarized_by
 
     def report_ready(self, experiment: str) -> bool | None:
         row = self.db.execute(
@@ -1407,6 +1475,7 @@ class Snapshot:
                      SELECT 1 FROM experiments
                      WHERE experiment=%s AND report IS NOT NULL
                        AND (coalesce(jsonb_array_length(report->'body'), 0) > 0
+                            OR coalesce(jsonb_array_length(report->'sources'), 0) > 0
                             OR report->'lead' IS NOT NULL)
                  ) THEN true
                  WHEN EXISTS(SELECT 1 FROM runs WHERE experiment=%s) THEN false END""",

@@ -404,6 +404,74 @@ def test_server_structured_report_queries_cli_and_public_colab_api(
             st_priv_page, _, _ = _fetch(f"{priv_origin}/api/public/v1/experiments/{exp}/page")
             assert st_priv_rep == 404
             assert st_priv_page == 404
+
+            # 7. Synthesis tiers (digest + milestone) and live bidirectional lineage.
+            digest_exp = "search_digest"
+            digest_decl = ExperimentDeclaration(
+                experiment=digest_exp,
+                declared_at=datetime.now(UTC),
+                report=Report(
+                    title="Search & World Sampling Digest",
+                    summary="Looser beta beat value-guided cutoffs across every deal split.",
+                    tier="digest",
+                    verdict="promoted",
+                    tags=("search",),
+                    sources=(exp,),
+                    body=(Markdown(text="## Overview\n\nSynthesizes the search batch."),),
+                ),
+            )
+            post_experiment(signer, digest_decl.capture(), seconds=10.0)
+            store.report(digest_exp, refresh=True)
+
+            milestone_exp = "tla_milestone"
+            milestone_decl = ExperimentDeclaration(
+                experiment=milestone_exp,
+                declared_at=datetime.now(UTC),
+                report=Report(
+                    title="TLA Milestone Retrospective",
+                    summary="Everything we learned scaling from Elemental to TLA-v3.",
+                    tier="milestone",
+                    tags=("tla",),
+                    sources=(digest_exp,),
+                    body=(Markdown(text="## State of play\n\nThree batches moved the needle."),),
+                ),
+            )
+            post_experiment(signer, milestone_decl.capture(), seconds=10.0)
+            store.report(milestone_exp, refresh=True)
+
+            # Catalog sorts milestones -> digests -> experiments and computes reverse backlinks.
+            assert cli_main(["reports", "--server", pub_origin, "--json"]) == 0
+            all_cat = ReportCatalog.model_validate_json(capsys.readouterr().out)
+            assert [r.experiment for r in all_cat.reports] == [milestone_exp, digest_exp, exp]
+            assert [r.tier for r in all_cat.reports] == ["milestone", "digest", "experiment"]
+            assert all_cat.reports[0].sources == (digest_exp,)
+            assert all_cat.reports[1].sources == (exp,)
+            assert all_cat.reports[1].summarized_by == (milestone_exp,)
+            assert all_cat.reports[2].summarized_by == (digest_exp,)
+
+            # Filter by --tier and --summarizes.
+            assert cli_main(["reports", "--server", pub_origin, "--tier", "digest", "--json"]) == 0
+            digests = ReportCatalog.model_validate_json(capsys.readouterr().out)
+            assert [r.experiment for r in digests.reports] == [digest_exp]
+            assert cli_main(["reports", "--server", pub_origin, "--summarizes", exp, "--json"]) == 0
+            parents = ReportCatalog.model_validate_json(capsys.readouterr().out)
+            assert [r.experiment for r in parents.reports] == [digest_exp]
+
+            # Child page gets live `summarized_by` without rebuilding the child report!
+            st_child, _, child_html = _fetch(f"{pub_origin}/reports/{exp}")
+            assert st_child == 200
+            assert 'id="lineage"' in child_html
+            assert "Search & World Sampling Digest" in child_html
+            child_view = open_experiment(exp, server=pub_origin)
+            assert child_view.page.article is not None
+            assert [p.experiment for p in child_view.page.article.summarized_by] == [digest_exp]
+
+            # Ledger renders tier badges, synthesis counts, and parent backlinks.
+            st_idx2, _, idx_html2 = _fetch(f"{pub_origin}/reports")
+            assert st_idx2 == 200
+            assert "Milestone" in idx_html2 and "Digest" in idx_html2
+            assert "Synthesizes 1 experiment" in idx_html2
+            assert "Part of" in idx_html2
         finally:
             private.shutdown()
             private.server_close()

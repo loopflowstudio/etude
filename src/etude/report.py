@@ -78,6 +78,7 @@ __all__ = (
 )
 
 type Verdict = Literal["open", "promoted", "rejected", "inconclusive", "kept", "deferred"]
+type ReportTier = Literal["milestone", "digest", "experiment"]
 type FilterValue = str | int | float | bool
 
 
@@ -537,8 +538,10 @@ class Report(Record):
 
     title: str | None = None
     summary: str | None = None
+    tier: ReportTier = "experiment"
     verdict: Verdict | None = None
     tags: tuple[str, ...] = ()
+    sources: tuple[str, ...] = ()
     revisit: tuple[str, ...] = ()
     colab_url: str | None = None
     lead: ReportPanel | None = None
@@ -558,16 +561,19 @@ class Report(Record):
     @model_validator(mode="after")
     def _clean_metadata(self) -> Self:
         tags = tuple(dict.fromkeys(t.strip() for t in self.tags if t.strip()))
+        sources = tuple(dict.fromkeys(s.strip() for s in self.sources if s.strip()))
         revisit = tuple(dict.fromkeys(item.strip() for item in self.revisit if item.strip()))
         if tags != self.tags:
             object.__setattr__(self, "tags", tags)
+        if sources != self.sources:
+            object.__setattr__(self, "sources", sources)
         if revisit != self.revisit:
             object.__setattr__(self, "revisit", revisit)
         return self
 
     def has_narrative(self) -> bool:
-        """Whether this report declares editorial narrative prose or a lead figure."""
-        return self.lead is not None or bool(self.body)
+        """Whether this report declares editorial prose, a lead figure, or synthesized sources."""
+        return self.lead is not None or bool(self.body) or bool(self.sources)
 
     def resolved_title(self, experiment: str) -> str:
         """Display title: explicit `title`, else first H1 in `body`, else `experiment`."""

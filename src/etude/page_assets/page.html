@@ -382,10 +382,34 @@ function renderArticle(vis) {
   const layout = node("div", "article-layout");
   const main = node("article", "article-main");
 
+  const lineageEl = document.getElementById("lineage");
+  let liveLineage = null;
+  if (lineageEl) {
+    try { liveLineage = JSON.parse(lineageEl.textContent || "null"); } catch {}
+  }
+  const sources = liveLineage?.sources?.length ? liveLineage.sources : (A.sources || []);
+  const summarizedBy = liveLineage?.summarized_by?.length ? liveLineage.summarized_by : (A.summarized_by || []);
+
   // Header
   const head = node("header", "article-head");
+  if (summarizedBy.length) {
+    const crumbs = node("div", "article-parents");
+    crumbs.appendChild(node("span", "lbl", "Part of "));
+    summarizedBy.forEach((parent, i) => {
+      if (i > 0) crumbs.append(" · ");
+      const a = node("a", null, parent.title || parent.experiment);
+      a.href = parent.report_url || `/reports/${encodeURIComponent(parent.experiment)}`;
+      crumbs.appendChild(a);
+    });
+    head.appendChild(crumbs);
+  }
   head.appendChild(node("h1", "article-title", A.title));
   const meta = node("div", "article-meta");
+  if (A.tier && A.tier !== "experiment") {
+    const tb = node("span", "tier-badge", A.tier[0].toUpperCase() + A.tier.slice(1));
+    tb.setAttribute("data-tier", A.tier);
+    meta.appendChild(tb);
+  }
   if (A.verdict) {
     const v = node("span", "verdict", A.verdict[0].toUpperCase() + A.verdict.slice(1));
     v.setAttribute("data-v", A.verdict);
@@ -546,6 +570,35 @@ function renderArticle(vis) {
 
   if (A.lead) mountBlock(A.lead, true);
   for (const block of A.blocks || []) mountBlock(block, false);
+
+  if (sources.length) {
+    const sec = node("section", "sources-section");
+    sec.appendChild(node("h2", null, `Synthesized experiments (${sources.length})`));
+    const list = node("div", "sources-list");
+    for (const item of sources) {
+      const row = node("div", "source-row");
+      const top = node("div", "source-head");
+      const a = node("a", null, item.title || item.experiment);
+      a.href = item.report_url || `/reports/${encodeURIComponent(item.experiment)}`;
+      top.appendChild(a);
+      if (item.tier && item.tier !== "experiment") {
+        const tb = node("span", "tier-badge", item.tier[0].toUpperCase() + item.tier.slice(1));
+        tb.setAttribute("data-tier", item.tier);
+        top.appendChild(tb);
+      }
+      if (item.verdict) {
+        const v = node("span", "verdict", item.verdict[0].toUpperCase() + item.verdict.slice(1));
+        v.setAttribute("data-v", item.verdict);
+        top.appendChild(v);
+      }
+      if (item.headline) top.appendChild(node("span", "source-headline", item.headline));
+      row.appendChild(top);
+      if (item.summary) row.appendChild(node("p", "source-summary", item.summary));
+      list.appendChild(row);
+    }
+    sec.appendChild(list);
+    main.appendChild(sec);
+  }
 
   if (A.revisit?.length) {
     const rev = node("section", "revisit-section");

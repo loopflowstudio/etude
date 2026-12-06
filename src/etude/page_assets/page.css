@@ -319,9 +319,25 @@ nav[aria-label="Run tabs"] a[aria-current] { border-color: var(--ink); color: va
 .ledger-head a { font-size: 16px; font-weight: 600; color: var(--ink); text-decoration: none; }
 .ledger-head a:hover { text-decoration: underline; }
 .ledger-summary { margin: 5px 0 6px; font-size: 13.5px; color: var(--ink-2); max-width: 72ch; }
+.ledger-lineage { margin: 3px 0 5px; font-size: 12.5px; color: var(--ink-2); }
+.ledger-lineage a { color: var(--ink); text-decoration: underline; text-underline-offset: 2px; }
 .ledger-revisit { margin: 4px 0 6px; font-size: 12.5px; color: var(--ink-2); }
 .ledger-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 12px; color: var(--muted); }
 .ledger-right { text-align: right; display: flex; flex-direction: column; align-items: flex-end; gap: 4px; font-size: 12.5px; color: var(--ink-2); }
 .ledger-headline { font-weight: 600; color: var(--ink); font-size: 14px; }
+.tier-badge { display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 4px; font-size: 11px; font-weight: 600; letter-spacing: 0.03em; text-transform: uppercase; border: 1px solid var(--line); color: var(--ink); background: var(--wash); }
+.tier-badge[data-tier="milestone"] { background: var(--ink); color: var(--surface); border-color: var(--ink); }
+.tier-badge[data-tier="digest"] { background: var(--surface); color: var(--ink); border-color: var(--ink-2); }
+.article-parents { font-size: 13px; color: var(--ink-2); margin-bottom: 8px; }
+.article-parents a { color: var(--ink); text-decoration: underline; text-underline-offset: 2px; }
+.sources-section { margin: 28px 0 8px; padding-top: 18px; border-top: 1px solid var(--line); }
+.sources-section h2 { font-size: 17px; margin: 0 0 10px; }
+.sources-list { display: flex; flex-direction: column; }
+.source-row { padding: 10px 0; border-bottom: 1px solid var(--line); }
+.source-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.source-head a { font-weight: 600; color: var(--ink); text-decoration: none; }
+.source-head a:hover { text-decoration: underline; }
+.source-headline { margin-left: auto; font-size: 12.5px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.source-summary { margin: 4px 0 0; font-size: 13px; color: var(--ink-2); max-width: 70ch; }
 @media (max-width: 1020px) { .article-layout { grid-template-columns: minmax(0, 1fr); } .article-aside { position: static; order: -1; } }
 @media (max-width: 700px) { .ledger-item { grid-template-columns: minmax(0, 1fr); } .ledger-right { align-items: flex-start; text-align: left; } }

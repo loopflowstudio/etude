@@ -797,6 +797,10 @@ def list_reports(
         str | None,
         typer.Option("--query", "-q", help="match text across title, summary, tags, and revisit"),
     ] = None,
+    tier: Annotated[
+        str | None,
+        typer.Option(help="filter by tier (milestone, digest, experiment)"),
+    ] = None,
     verdict: Annotated[
         str | None,
         typer.Option(
@@ -804,6 +808,10 @@ def list_reports(
         ),
     ] = None,
     tag: Annotated[str | None, typer.Option(help="filter by tag")] = None,
+    summarizes: Annotated[
+        str | None,
+        typer.Option(help="find digests or milestones that synthesize this experiment"),
+    ] = None,
     revisit: Annotated[
         str | None,
         typer.Option(help="match text in structured revisit triggers"),
@@ -840,8 +848,10 @@ def list_reports(
             for name, value in (
                 ("experiment", experiment),
                 ("query", query),
+                ("tier", tier),
                 ("verdict", verdict),
                 ("tag", tag),
+                ("summarizes", summarizes),
                 ("revisit", revisit),
                 ("has_revisit", "1" if has_revisit else None),
                 ("written", "1" if written else None),
@@ -871,8 +881,10 @@ def list_reports(
         catalog = query_signed_reports(
             experiment=experiment,
             query=query,
+            tier=tier,
             verdict=verdict,
             tag=tag,
+            summarizes=summarizes,
             revisit=revisit,
             has_revisit=has_revisit,
             written=written,
@@ -887,6 +899,8 @@ def list_reports(
         return
     for entry in catalog.reports:
         bits = [entry.experiment]
+        if entry.tier != "experiment":
+            bits.append(f"({entry.tier})")
         if entry.verdict:
             bits.append(f"[{entry.verdict}]")
         if entry.headline:
@@ -898,6 +912,10 @@ def list_reports(
             print(f"  title:   {entry.title}")
         if entry.summary:
             print(f"  summary: {entry.summary}")
+        if entry.sources:
+            print(f"  synthesizes: {', '.join(entry.sources)}")
+        if entry.summarized_by:
+            print(f"  part of: {', '.join(entry.summarized_by)}")
         if entry.revisit:
             for trigger in entry.revisit:
                 print(f"  revisit: {trigger}")
