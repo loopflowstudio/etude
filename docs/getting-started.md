@@ -54,10 +54,11 @@ delivered matches. Increase `games` to add seed indices while keeping matches
 you've already played. Use `--source DIR` to choose where the records go. To run
 the steps separately, use `etude train` and `etude eval`.
 Run `etude report FILE --open` to export and open a snapshot of those results.
-For live curves and reports, start the [Etude Server](tracking.md#etude-server)
-and set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` before running the prototype;
-each run prints a `server:` link to its curves and report. Query stored match
-tables locally with `etude.statsdb("prototype")`.
+For live curves and reports, start a local [Etude Server](tracking.md#etude-server)
+with `uv run --extra server etude server up`, export the printed
+`ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY`, and run the prototype; each run
+prints a `server:` link to its curves and report. Query stored match tables
+locally with `etude.statsdb("prototype")`.
 
 Repeat the same `etude run` command after a saved stop. For a failed run, use
 the printed `etude run --resume` command to finish in the same records directory.
@@ -123,9 +124,11 @@ checkpoints land, and confirms the rentals were deleted. Repeat it to finish
 any remaining runs or matches; the experiment's report updates on the server as
 evaluations land.
 
-To run on a machine you own (such as a workstation or Mac Mini behind NAT) with
-zero SSH and no cloud keys, create a pool, join the machine with a one-time
-token, and pass `--pool`:
+To try queued pool dispatch on the same host, pass `--join` to
+`etude server up` and run `uv run etude launch examples/prototype.py` (which
+targets the `local` pool it creates). For a separate machine you own (such as a
+workstation or Mac Mini behind NAT) with zero SSH and no cloud keys, create a
+pool, join the machine with a one-time token, and pass `--pool`:
 
 ```sh
 uv run etude pool add mini --slots 1

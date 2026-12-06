@@ -2,6 +2,33 @@
 
 These notes help existing Etude users upgrade their experiments to the next release.
 
+## One-command local Etude Server (`etude server up`)
+
+```sh
+uv run --extra server etude server up --join
+```
+
+`etude server up` starts a complete local Etude Server in one foreground
+command: it creates and migrates Postgres (`$ETUDE_HOME/postgres` or
+`--database-url`), persists owner-only keys in `$ETUDE_HOME/server/`
+(`encryption.key` and `operator.key`, mode `0600`), runs `etude server run` and
+`etude server provisioner` as child processes with `[web]` and `[provisioner]`
+log prefixes, prints `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` export lines,
+and stops everything cleanly on Ctrl-C. Pass `--join` to also create pool
+`local` (`slots=1`, setting it as the default target when none is set) and run
+`etude machine join` on this host; `--join` refuses to overwrite a
+`$ETUDE_HOME/machine.json` bound to another server origin.
+
+At most one `etude server up` runs per `$ETUDE_HOME`. When
+`ETUDE_SERVER_ENCRYPTION_KEY` is already set, `up` uses it without reading or
+writing `encryption.key`. The other `etude server` commands (`run`,
+`provisioner`, `upgrade`, `key *`, `token *`, `encryption-key *`) do not read
+`$ETUDE_HOME/server/` and keep requiring explicit migrations and keys; use them
+separately when Web and the provisioner need isolated credentials.
+
+See [Etude Server](../docs/tracking.md#etude-server) and
+[server architecture](../docs/dev/server.md).
+
 ## Cloud rentals join Etude Server over HTTPS
 
 ```sh
@@ -124,7 +151,7 @@ to `ETUDE_SERVER_URL`. Standalone local commands (`check`, `smoke`, `train`,
   launching, `DirectoryJournal`, and the `etude-sdk[controller]` extra are
   removed. Only base `etude-sdk` and `etude-sdk[server]` (which now includes
   Google Colab's `websockets` dependency) remain. When `ETUDE_SERVER_URL` is
-  unset, remote commands point to `etude server run` and name the URL and key
+  unset, remote commands point to `etude server up` and name the URL and key
   variables to set.
 
 ### Upgrade

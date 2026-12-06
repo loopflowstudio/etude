@@ -47,8 +47,13 @@ omitted, `etude server upgrade` creates and migrates `$ETUDE_HOME/postgres`
 using `pgserver` with Python 3.12 on macOS and Linux x86_64, and subsequent
 server commands attach over a private Unix socket. Save the server's
 `etudeenc_` encryption key and pass the issuer key to operators as
-`ETUDE_SERVER_KEY`. The [tracking guide](../tracking.md#etude-server) covers
-local setup, control-plane pages and machine joining.
+`ETUDE_SERVER_KEY`. `etude server up` (`src/etude/server/up.py`) wraps this sequence for a solo
+local server in one foreground process: it locks `$ETUDE_HOME/server/up.lock`,
+creates and migrates Postgres, manages owner-only keys under
+`$ETUDE_HOME/server/`, and supervises `etude server run`,
+`etude server provisioner` and (with `--join`) `etude machine join` as one-user
+child processes. The [tracking guide](../tracking.md#etude-server) covers local
+setup, control-plane pages and machine joining.
 
 ## Deployment
 
@@ -641,12 +646,28 @@ applies Alembic revisions from `migrations/`, `journal.py` implements
 `PostgresJournal`, `secrets.py` owns on-demand provisioner secret loading and
 `provisioner.py` wires `PostgresLauncherStore`, `PostgresJournal`,
 `BucketStorage`, `secrets.py`, `keys.py` and
-`etude.launch.scheduler.loop.Scheduler`. Layout
+`etude.launch.scheduler.loop.Scheduler`, and `up.py` owns the local
+`etude server up` bootstrapper (`$ETUDE_HOME/server/{encryption.key,operator.key,up.lock}`,
+child environments and foreground supervision). Layout
 tests enforce that the Web modules (`http.py`, `store.py`, `pages.py`,
 `machines.py`, `control.py`) never transitively import `secrets.py`,
-`provisioner.py`, `etude.launch.provisioner.providers.*` or `websockets`. `server_database(url, *, create=...)`
-initializes `$ETUDE_HOME/postgres` with an owner-only socket during
-`etude server upgrade`. Each command holds a reference-counted
+`provisioner.py`, `up.py`, `etude.launch.provisioner.providers.*` or
+`websockets`, and `etude.launch.client` never imports `up.py`.
+`server_database(url, *, create=...)` initializes `$ETUDE_HOME/postgres` with
+an owner-only socket during `etude server upgrade` (or `etude server up`).
+`up.py` migrates under `create=True` and releases that context so
+`postgres.lock` does not block `etude server upgrade`, then holds a plain
+`server_database(url)` handle until every child exits so `pg_ctl -w stop` sees
+no open connections. Other `etude server` commands never read
+`$ETUDE_HOME/server/`. Each supervised child runs with `start_new_session=True`,
+receives secrets via environment variables only (never argv), and inherits the
+caller's environment minus `ETUDE_SERVER_KEY` and `ETUDE_JOIN_TOKEN` (`machine`
+also drops `ETUDE_SERVER_DATABASE_URL` and `ETUDE_SERVER_ENCRYPTION_KEY`; `up`
+runs as one trust domain with no provider-key denylist on `web`). On `SIGINT`
+or `SIGTERM`, `up` stops `machine` first (`SIGTERM`, 6 s) so its clean-stop
+heartbeat lands while `web` serves, then `provisioner` (`SIGINT`) and `web`
+(`SIGTERM`) together (10 s), escalating to `SIGKILL` on timeout or a second
+signal before releasing Postgres. Each command holds a reference-counted
 `pgserver.get_server(pgdata, cleanup_mode="stop")` handle. On SIGTERM,
 `server run` finishes its HTTP request handoff and closes its connection pool before
 releasing the handle. The last command to release its handle stops Postgres.
@@ -720,7 +741,7 @@ directly:
 ## Deferred
 
 Unifying or renaming `Pool` and `OnDemand`, evidence replay after a server
-outage, a one-command local server launcher, reading `machine.json` from
+outage, reading `machine.json` from
 `etude.identity.machine_name()`, standalone SDK push, evaluation rollup
 projections and replay serving, and built-in workspace/user authentication are
 future work.

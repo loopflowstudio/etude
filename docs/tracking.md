@@ -289,8 +289,74 @@ owned machines or rented compute with the base install, and Etude Server
 zero cloud or bucket credentials) and `etude server provisioner` (headless
 scheduler for owned pools and cloud rentals).
 
+For a solo local server, start everything in one foreground command:
+
 ```text
-# On the server host (or locally on your laptop), install etude-sdk[server].
+# On your laptop (requires etude-sdk[server]; add --join to enroll this host in pool local)
+$ uv run --extra server etude server up --join
+server: http://127.0.0.1:8765/  (local Postgres: /Users/alice/.etude/postgres)
+keys: /Users/alice/.etude/server
+processes: web, provisioner, machine (alice-laptop, pool local)  (Ctrl-C to stop)
+export ETUDE_SERVER_URL=http://127.0.0.1:8765
+export ETUDE_SERVER_KEY=etudekey_...:...
+
+# In another shell, paste those two exports and run an experiment
+$ export ETUDE_SERVER_URL=http://127.0.0.1:8765
+$ export ETUDE_SERVER_KEY=etudekey_...:...
+$ uv run etude run examples/prototype.py
+...
+server: http://127.0.0.1:8765/runs/5f0c9e2a41d34b8f9a6e17c2d08b3e55
+```
+
+`etude server up` creates and migrates Postgres (local Postgres under
+`$ETUDE_HOME/postgres`, or whatever URL `--database-url` or
+`ETUDE_SERVER_DATABASE_URL` names), stores owner-only keys under
+`$ETUDE_HOME/server/` (directory `0700`, files `0600`), runs `etude server run`
+and `etude server provisioner` as foreground children with `[web]` and
+`[provisioner]` prefixes on stderr, prints the export lines once ready, and
+stops all children and local Postgres cleanly on Ctrl-C (`SIGINT`/`SIGTERM`).
+At most one `etude server up` runs per `$ETUDE_HOME` (`$ETUDE_HOME/server/up.lock`);
+a second invocation exits immediately. If any child exits on its own, `up` stops
+the others and exits `1`.
+
+| Option | Effect |
+| --- | --- |
+| `--join` | Creates pool `local` (`slots=1`) if absent, sets it as the default target when none is set, and runs `etude machine join` (using `ETUDE_MACHINE` or hostname) with `[machine]` output so `etude launch FILE` or `etude run FILE --pool local` runs on this host. Refuses before starting if `$ETUDE_HOME/machine.json` is already joined to a different server origin (including another `--port`). |
+| `--host HOST`, `--port PORT` | Listener address for `web` (defaults `127.0.0.1` and `8765`; `--port 0` picks a free port). |
+| `--database-url URL` | Postgres URL (overrides `ETUDE_SERVER_DATABASE_URL`; migrates that database on startup). |
+| `--owner OWNER` | Owner for the generated `operator` key (defaults to the OS user name). |
+| `--poll-seconds N` | Provisioner polling interval in seconds (default `5`). |
+
+`etude server up` reuses the same database and keys across restarts:
+
+- **`$ETUDE_HOME/server/encryption.key` (`0600`).** Generated on first start.
+  When `ETUDE_SERVER_ENCRYPTION_KEY` is already set in the environment, `up`
+  uses it and neither reads nor writes `encryption.key` (also how to adopt an
+  existing manually configured database). If neither exists and the database
+  already holds issuer keys or open outboxes, `up` refuses and names
+  `ETUDE_SERVER_ENCRYPTION_KEY`.
+- **`$ETUDE_HOME/server/operator.key` (`0600`).** Created once under `--owner`
+  and reused while active. If the database was recreated empty, `up` re-inserts
+  the saved key so exported `ETUDE_SERVER_KEY` values keep working. If the file
+  holds a revoked or mismatched key, `up` refuses; remove the file to mint a
+  new key. Key files that are symlinks or readable by group or others are
+  refused (`chmod 600`).
+
+All processes under `etude server up` run as your local user in one trust domain
+(inheriting the shell's environment minus `ETUDE_SERVER_KEY` and
+`ETUDE_JOIN_TOKEN`; `machine` also drops `ETUDE_SERVER_DATABASE_URL` and
+`ETUDE_SERVER_ENCRYPTION_KEY`). It does not isolate cloud or bucket credentials
+from `web`. The other `etude server` commands (`run`, `provisioner`, `upgrade`,
+`key *`, `token *`, `encryption-key *`) never read `$ETUDE_HOME/server/`; to
+run `etude server key create` against an `up`-managed local database, pass
+`ETUDE_SERVER_ENCRYPTION_KEY="$(cat "${ETUDE_HOME:-$HOME/.etude}/server/encryption.key")"`.
+
+For separate credentials or a shared deployment, manage keys, migrations and
+the two server processes explicitly (see [Control plane](#control-plane) for
+remote Postgres and mounted secrets):
+
+```text
+# On the server host, install etude-sdk[server].
 # Omit ETUDE_SERVER_DATABASE_URL to use local Postgres under ~/.etude/postgres,
 # or set it to your team's Postgres URL.
 $ export ETUDE_SERVER_ENCRYPTION_KEY="$(uv run --extra server etude server encryption-key generate)"
@@ -304,13 +370,6 @@ http://127.0.0.1:8765/  (local Postgres: /Users/alice/.etude/postgres)
 # In a second shell (or container), start the scheduler/provisioner
 $ export ETUDE_SERVER_URL=http://127.0.0.1:8765
 $ uv run --extra server etude server provisioner
-
-# On your laptop
-$ export ETUDE_SERVER_URL=http://127.0.0.1:8765
-$ export ETUDE_SERVER_KEY=etudekey_...:...   # inject issuer_key from your secret store
-$ uv run etude run examples/prototype.py
-...
-server: http://127.0.0.1:8765/runs/5f0c9e2a41d34b8f9a6e17c2d08b3e55
 ```
 
 `etude server run` listens on `127.0.0.1:8765` by default and prints its origin
