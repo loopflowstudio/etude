@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import json
 import os
 import urllib.error
@@ -19,12 +20,11 @@ from urllib.parse import quote, unquote, urlsplit
 
 from pydantic import JsonValue
 
+from etude.artifacts import HfRef, HfRepoType, PinnedArtifact, require_https_or_loopback
 from etude.deadline import remaining
 from etude.errors import EtudeError
-from etude.eval.artifacts import HfRef, HfRepoType
-from etude.eval.records import PinnedArtifact
 from etude.storage import storage_from_uri
-from etude.tls import loopback, open_http
+from etude.tls import open_http, tls_context
 
 __all__ = ("publish_checkpoint",)
 
@@ -136,6 +136,54 @@ def _http_json(
     return parsed
 
 
+def _stream_put_file(url: str, path: Path, size: int, headers: dict[str, str]) -> None:
+    """Stream a file over HTTP/HTTPS PUT in 64 KiB chunks without loading it into memory."""
+    require_https_or_loopback(url, code="insecure_hf_lfs_url", label="LFS upload URL")
+    parsed = urlsplit(url)
+    host = parsed.hostname
+    if not host:
+        raise EtudeError("insecure_hf_lfs_url", 422, detail="LFS upload URL missing host")
+    target = parsed.path or "/"
+    if parsed.query:
+        target = f"{target}?{parsed.query}"
+    conn: http.client.HTTPConnection
+    if parsed.scheme.lower() == "https":
+        conn = http.client.HTTPSConnection(
+            host, parsed.port or 443, timeout=remaining(), context=tls_context()
+        )
+    else:
+        conn = http.client.HTTPConnection(host, parsed.port or 80, timeout=remaining())
+    try:
+        conn.putrequest("PUT", target)
+        has_length = False
+        for key, value in headers.items():
+            if key.lower() == "content-length":
+                has_length = True
+            conn.putheader(key, value)
+        if not has_length:
+            conn.putheader("Content-Length", str(size))
+        conn.endheaders()
+        with path.open("rb") as handle:
+            while chunk := handle.read(_CHUNK_BYTES):
+                conn.send(chunk)
+        response = conn.getresponse()
+        response.read()
+        if not (200 <= response.status < 300):
+            raise EtudeError(
+                "hf_lfs_upload_failed",
+                int(response.status),
+                detail=f"LFS upload returned HTTP {response.status}",
+            )
+    except OSError as error:
+        raise EtudeError(
+            "hf_lfs_upload_failed",
+            503,
+            detail=f"LFS upload failed: {error}",
+        ) from None
+    finally:
+        conn.close()
+
+
 def _upload_lfs(
     endpoint: str,
     ref: HfRef,
@@ -180,23 +228,12 @@ def _upload_lfs(
             for key, value in raw_headers.items():
                 if isinstance(key, str) and isinstance(value, str):
                     upload_headers[key] = value
-        req = urllib.request.Request(
-            upload["href"],
-            data=path.read_bytes(),
-            headers=upload_headers,
-            method="PUT",
-        )
-        try:
-            with open_http(req, timeout=remaining(), redirect=False):
-                pass
-        except urllib.error.HTTPError as error:
-            raise EtudeError(
-                "hf_lfs_upload_failed",
-                int(error.code),
-                detail=f"LFS upload returned HTTP {error.code}",
-            ) from None
+        _stream_put_file(upload["href"], path, size, upload_headers)
     verify = actions.get("verify")
     if isinstance(verify, dict) and isinstance(verify.get("href"), str):
+        require_https_or_loopback(
+            verify["href"], code="insecure_hf_lfs_url", label="LFS verify URL"
+        )
         verify_headers: dict[str, str] = {"Content-Type": "application/json"}
         raw_verify = verify.get("header")
         if isinstance(raw_verify, dict):
@@ -243,15 +280,7 @@ def _publish_hf(
             detail="set HF_TOKEN or pass token= to publish checkpoints to Hugging Face Hub",
         )
     endpoint = (hf_endpoint or os.environ.get("HF_ENDPOINT") or _DEFAULT_HF_ENDPOINT).rstrip("/")
-    parsed_endpoint = urlsplit(endpoint)
-    if parsed_endpoint.scheme != "https" and not (
-        parsed_endpoint.scheme == "http" and loopback(endpoint)
-    ):
-        raise EtudeError(
-            "insecure_hf_endpoint",
-            422,
-            detail="Hugging Face endpoint must use https:// (or loopback http:// for local tests)",
-        )
+    require_https_or_loopback(endpoint, code="insecure_hf_endpoint", label="Hugging Face endpoint")
     auth = {"Authorization": f"Bearer {resolved_token}"}
     api_prefix = f"{endpoint}/api/{ref.repo_type}s/{ref.owner}/{ref.repo}"
     quoted_rev = quote(ref.revision, safe="")

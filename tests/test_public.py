@@ -13,17 +13,15 @@ ROOT = Path(__file__).resolve().parents[1]
 # Changing support is a deliberate API decision, separate from adding a definition.
 SURFACE: dict[str, tuple[str, ...]] = {
     "etude": tuple(
-        "AdaptivePairing AdmissionReceipt Benchmark BradleyTerry CheckpointPlayer "
-        "CheckpointRecord CheckpointRef CheckpointSlot Code Composition ContainerRuntime "
-        "DrainResult Emit Entrant EntrantChannel EntrantFault EntrantMetadata "
-        "EntrantRuntime EntrantUsage Environment Estimate EvalJob ExperimentState "
-        "Ladder Leaderboard Match MatchOutcome MatchupCell PairingPolicy Panel "
-        "PinnedArtifact Qualifying RatedPlayer RatingTable Record Report ResourceLimits "
-        "Result RetryRequested RoundRobin RoundRobinPairing Scenario Scenarios Score "
-        "Seat Seating Stopped Submission SubmissionStatus Tables TrainingJob "
-        "TrainingRunSummary Until UvRuntime check_entrant checkpoint_player compare "
-        "compose continue_from drain_ladder environment fit_bradley_terry open_entrants "
-        "plan_ladder publish_checkpoint push_experiment restore statsdb track".split()
+        "Benchmark CheckpointPlayer CheckpointRecord CheckpointRef CheckpointSlot Code "
+        "Composition Emit Environment Estimate EvalJob ExperimentState Match PinnedArtifact "
+        "Record Report Result RetryRequested RoundRobin Scenario Scenarios Score Seat "
+        "Seating Stopped Tables TrainingJob TrainingRunSummary Until checkpoint_player "
+        "compare compose continue_from environment publish_checkpoint push_experiment "
+        "restore statsdb track".split()
+    ),
+    "etude.artifacts": tuple(
+        "PinnedArtifact HfRef parse_hf_uri resolve_hf_url stage_artifact stage_artifacts".split()
     ),
     "etude.reconciler.declarations": ("push_experiment",),
     "etude.jobs": tuple(
@@ -43,15 +41,12 @@ SURFACE: dict[str, tuple[str, ...]] = {
     "etude.errors": tuple("EtudeError LauncherError RetryRequested".split()),
     "etude.deadline": ("limit_time",),
     "etude.eval.records": tuple(
-        "CheckpointPlayer Code PinnedArtifact UvRuntime ContainerRuntime EntrantRuntime "
+        "CheckpointPlayer Code UvRuntime ContainerRuntime EntrantRuntime "
         "EntrantMetadata Entrant ResourceLimits Qualifying Panel RoundRobinPairing "
         "AdaptivePairing PairingPolicy Ladder SubmissionStatus AdmissionReceipt Submission "
         "CheckpointSlot checkpoint_player Composition compose "
         "restore Benchmark RoundRobin Seating Seat Earlier Fraction At Final Aligned "
         "Match Environment Scenario Scenarios Player Rollup".split()
-    ),
-    "etude.eval.artifacts": tuple(
-        "HfRef parse_hf_uri resolve_hf_url stage_artifact stage_artifacts".split()
     ),
     "etude.eval.sandbox": tuple(
         "EntrantUsage EntrantFault EntrantChannel "

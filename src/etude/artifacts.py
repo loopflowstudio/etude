@@ -1,9 +1,9 @@
-"""Stage content-addressed external entrant artifacts through Etude's shared cache.
+"""Content-addressed external artifacts staged read-only through Etude's shared cache.
 
-Supports `hf://` (Hugging Face Hub, commit-pinned), `r2://`/`s3://` (via
-`etude.storage`), `https://`/`http://` (via TLS-1.3 `etude.tls`), and `file://`.
-Every artifact is verified against its pinned SHA-256 and byte length in
-`etude.cache.Cache` before being exposed read-only to an entrant runtime.
+Supports commit-pinned `hf://` (Hugging Face Hub), `r2://`/`s3://` (via
+`etude.storage`), `https://` (TLS 1.3 via `etude.tls`, plus loopback `http://`
+for local tests), and `file://`. Every artifact is verified against its pinned
+SHA-256 and byte length in `etude.cache.Cache` before being exposed read-only.
 """
 
 from __future__ import annotations
@@ -18,20 +18,57 @@ from pathlib import Path, PurePosixPath
 from typing import Literal
 from urllib.parse import quote, unquote, urljoin, urlsplit
 
+from pydantic import Field, field_validator
+
 from etude.cache import Artifact, Cache, Fetched, Source
 from etude.deadline import remaining
 from etude.errors import EtudeError
-from etude.eval.records import PinnedArtifact
+from etude.records import Digest, Record
 from etude.storage import storage_from_uri
 from etude.tls import loopback, open_http
 
-__all__ = ("HfRef", "parse_hf_uri", "resolve_hf_url", "stage_artifact", "stage_artifacts")
+__all__ = (
+    "PinnedArtifact",
+    "HfRef",
+    "parse_hf_uri",
+    "resolve_hf_url",
+    "stage_artifact",
+    "stage_artifacts",
+)
 
 type HfRepoType = Literal["model", "dataset", "space"]
 _HF_PREFIXES: dict[str, HfRepoType] = {"datasets": "dataset", "spaces": "space"}
 _DEFAULT_HF_ENDPOINT = "https://huggingface.co"
+_ARTIFACT_SCHEMES = frozenset({"hf", "r2", "s3", "https", "http", "file"})
 _MAX_REDIRECTS = 5
 _REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
+
+
+class PinnedArtifact(Record):
+    """Immutable external file verified by SHA-256 and byte length before read-only staging."""
+
+    name: str = Field(min_length=1, max_length=200)
+    uri: str = Field(min_length=1)
+    sha256: Digest
+    bytes: int = Field(ge=0)
+
+    @field_validator("name")
+    @classmethod
+    def _relative_name(cls, value: str) -> str:
+        if "\\" in value or value.startswith("/"):
+            raise ValueError("artifact_name_must_be_relative_posix_path")
+        parts = PurePosixPath(value).parts
+        if not parts or any(part in ("", ".", "..") for part in parts):
+            raise ValueError("artifact_name_must_not_traverse")
+        return "/".join(parts)
+
+    @field_validator("uri")
+    @classmethod
+    def _supported_scheme(cls, value: str) -> str:
+        scheme = urlsplit(value).scheme.lower()
+        if scheme not in _ARTIFACT_SCHEMES:
+            raise ValueError(f"unsupported_artifact_scheme:{scheme or 'none'}")
+        return value
 
 
 @dataclass(frozen=True)
@@ -48,6 +85,18 @@ class HfRef:
     def canonical_uri(self) -> str:
         prefix = "" if self.repo_type == "model" else f"{self.repo_type}s/"
         return f"hf://{prefix}{self.owner}/{self.repo}@{self.revision}/{self.path}"
+
+
+def require_https_or_loopback(url: str, *, code: str, label: str) -> None:
+    """Enforce HTTPS (TLS 1.3) for all non-loopback URLs."""
+    scheme = urlsplit(url).scheme.lower()
+    if scheme == "https" or (scheme == "http" and loopback(url)):
+        return
+    raise EtudeError(
+        code,
+        422,
+        detail=f"{label} must use https:// (or loopback http:// for local tests)",
+    )
 
 
 def parse_hf_uri(uri: str) -> HfRef:
@@ -93,13 +142,7 @@ def parse_hf_uri(uri: str) -> HfRef:
 def resolve_hf_url(ref: HfRef, *, endpoint: str | None = None) -> str:
     """Build the Hugging Face Hub resolve HTTPS URL for a parsed `HfRef`."""
     base = (endpoint or os.environ.get("HF_ENDPOINT") or _DEFAULT_HF_ENDPOINT).rstrip("/")
-    parsed = urlsplit(base)
-    if parsed.scheme != "https" and not (parsed.scheme == "http" and loopback(base)):
-        raise EtudeError(
-            "insecure_hf_endpoint",
-            422,
-            detail="Hugging Face endpoint must use https:// (or loopback http:// for local tests)",
-        )
+    require_https_or_loopback(base, code="insecure_hf_endpoint", label="Hugging Face endpoint")
     prefix = "" if ref.repo_type == "model" else f"{ref.repo_type}s/"
     quoted_rev = quote(ref.revision, safe="")
     quoted_path = quote(ref.path, safe="/")
@@ -112,7 +155,7 @@ def _origin(url: str) -> tuple[str, str]:
 
 
 class _HttpSource:
-    """Download pinned bytes over HTTP/HTTPS (TLS 1.3 for HTTPS) without leaking auth on redirects."""
+    """Download pinned bytes over HTTPS (TLS 1.3) without leaking auth on cross-origin redirects."""
 
     def __init__(self, url: str, *, headers: dict[str, str] | None = None) -> None:
         self._url = url
@@ -137,6 +180,12 @@ class _HttpSource:
                             "artifact_redirect_refused",
                             422,
                             detail=f"unsupported redirect scheme for {self._url}",
+                        ) from None
+                    if next_origin[0] == "http" and not loopback(next_url):
+                        raise EtudeError(
+                            "artifact_redirect_downgrade",
+                            422,
+                            detail=f"refused non-loopback http redirect fetching {self._url}",
                         ) from None
                     if initial_origin[0] == "https" and next_origin[0] != "https":
                         raise EtudeError(
@@ -271,6 +320,7 @@ def _source_for(
         )
         return artifact, _HttpSource(url, headers=headers)
     if scheme in ("https", "http"):
+        require_https_or_loopback(pinned.uri, code="insecure_artifact_uri", label="Artifact URI")
         artifact = Artifact(
             location=pinned.uri,
             sha256=pinned.sha256,

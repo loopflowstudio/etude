@@ -719,28 +719,31 @@ directly:
 
 ## Public read-only mode
 
-Start the server with `etude server run --public` (or `ETUDE_SERVER_PUBLIC=1`) to
-serve public experiments, cached reports, and leaderboards behind a CDN with zero
-provider keys on the server host:
+Start a dedicated read-only frontend with `etude server run --public` (or
+`ETUDE_SERVER_PUBLIC=1`) pointing at the shared Postgres database to serve
+public experiments, cached reports, and leaderboards behind a CDN with zero
+provider keys on the public host:
 
 - `/machines` and `/machines/status` return `404`, and the navigation rail omits
   Machines. Machine hostnames and outbound telemetry are never rendered in public
   HTML or JSON.
-- Raw console tabs (`?tab=console`) return `404`, and run overviews omit retained
-  console tails.
+- Raw console, config, and files tabs (`?tab=console`, `?tab=config`, `?tab=files`)
+  return `404`, and run overviews omit retained console tails and raw configs.
 - Browser requests to rebuild reports, cancel runs, or change machine state
-  return `403 server_public_read_only`. The operator API returns `404` on the
-  public listener. Use a private listener for operator commands.
+  return `403 server_public_read_only`.
+- All write, join, machine source, and operator API routes (`/api/files`,
+  `/api/attempts`, `/api/experiments`, `/api/machines/*`, `/api/launch`, etc.)
+  return `404` on the public listener. Keep workers and CLI commands pointed at
+  the private control-plane listener.
 - `GET /experiments/<name>/report` reads only pre-built HTML cached in Postgres
   (`reports`), strips the refresh control, and never triggers a synchronous DuckDB
   build.
 - Successful public `GET` views send `Cache-Control: public, max-age=30, stale-while-revalidate=300`
   (while `/healthz`, error responses, and uncached waiting pages stay `no-store`).
-- `GET /api/public/experiments` and `GET /api/public/experiments/<name>/leaderboard`
+- `GET /api/public/v1/experiments` and `GET /api/public/v1/experiments/<name>/leaderboard`
   serve CORS-enabled JSON (`Access-Control-Allow-Origin: *`) directly from committed
-  Postgres snapshots for static frontends.
-- Grant-authenticated `/api/*` ingest routes continue to require valid HMAC-SHA384
-  bearer tokens.
+  Postgres snapshots **only** when `--public` is enabled (private servers return
+  `404` with no CORS header).
 
 ## Deferred
 

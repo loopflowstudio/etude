@@ -68,7 +68,7 @@ from etude.storage_timeout import StorageUnavailable
 
 _DISCONNECTED = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 _MACHINE_ROUTE = re.compile(r"/api/machines/([^/]+)")
-_PUBLIC_LEADERBOARD_ROUTE = re.compile(r"/api/public/experiments/([^/]+)/leaderboard")
+_PUBLIC_LEADERBOARD_ROUTE = re.compile(r"/api/public/v1/experiments/([^/]+)/leaderboard")
 _PUBLIC_CACHE = "public, max-age=30, stale-while-revalidate=300"
 _MACHINE_SOURCE_ROUTE = re.compile(r"/api/machines/([^/]+)/sources/([0-9a-f]{64})")
 _CANCEL_ROUTE = re.compile(r"/runs/([^/]+)/cancel")
@@ -239,6 +239,8 @@ class _ServerHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         if match := _MACHINE_SOURCE_ROUTE.fullmatch(path):
+            if self.server.public:
+                return self._reply(404)
             return self._machine_source(unquote(match[1]), match[2])
         self._respond(refresh=False)
 
@@ -334,11 +336,11 @@ class _ServerHandler(BaseHTTPRequestHandler):
         rail: str | None = None
         report = REPORT_ROUTE.fullmatch(path)
         try:
-            if path == "/api/public/experiments":
+            if public and path == "/api/public/v1/experiments":
                 with store.snapshot() as snapshot:
                     payload = public_experiments(snapshot).model_dump_json()
                 return self._reply(200, payload, "application/json", cache_control=cache, cors=True)
-            if leaderboard := _PUBLIC_LEADERBOARD_ROUTE.fullmatch(path):
+            if public and (leaderboard := _PUBLIC_LEADERBOARD_ROUTE.fullmatch(path)):
                 with store.snapshot() as snapshot:
                     found = public_leaderboard(snapshot, leaderboard[1])
                 if found is None:
@@ -388,7 +390,9 @@ class _ServerHandler(BaseHTTPRequestHandler):
                     if (
                         html is None
                         and path.startswith("/runs/")
-                        and not (public and query.get("tab", [""])[0] == "console")
+                        and not (
+                            public and query.get("tab", [""])[0] in ("console", "config", "files")
+                        )
                     ):
                         html = waiting_run_page(
                             path.removeprefix("/runs/"),
@@ -447,6 +451,8 @@ class _ServerHandler(BaseHTTPRequestHandler):
                 return self._operator("POST", match[2], name)
             return self._browser_control(match[2], name, "/machines")
         if self.path == MACHINE_JOIN_ROUTE:
+            if self.server.public:
+                return self._reply(404)
             return self._join()
         if REPORT_ROUTE.fullmatch(unquote(urlsplit(self.path).path)):
             if self.server.public:
@@ -454,18 +460,24 @@ class _ServerHandler(BaseHTTPRequestHandler):
             if not self._same_origin():
                 return self._reply(403, "server_report_origin_refused")
             return self._respond(refresh=True)
+        if self.server.public:
+            return self._reply(404)
         route = _EVIDENCE_ROUTES.get(self.path)
         if route is None:
             return self._reply(404)
         self._write(*route)
 
     def do_DELETE(self) -> None:  # noqa: N802
+        if self.server.public:
+            return self._reply(404)
         match = _CONFIG_ROUTE.fullmatch(urlsplit(self.path).path)
         if match is None or match[1] != "limits":
             return self._reply(404)
         self._operator("DELETE", "unset_limit", unquote(match[2]))
 
     def do_PUT(self) -> None:  # noqa: N802
+        if self.server.public:
+            return self._reply(404)
         path = urlsplit(self.path).path
         if path == "/api/default":
             return self._operator("PUT", "default", limit=MAX_MACHINE_REQUEST_BYTES)

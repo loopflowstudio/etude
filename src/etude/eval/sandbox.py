@@ -29,10 +29,10 @@ from typing import Protocol
 
 from pydantic import Field
 
+from etude.artifacts import stage_artifacts
 from etude.cache import Cache
 from etude.deadline import remaining
 from etude.errors import EtudeError, sanitize
-from etude.eval.artifacts import stage_artifacts
 from etude.eval.records import ContainerRuntime, Entrant, ResourceLimits, UvRuntime
 from etude.home import home
 from etude.records import Record
@@ -526,6 +526,32 @@ def _clone_git_source(url: str, revision: str, env_root: Path) -> Path:
     return checkout
 
 
+_UV_BUILD_ENV_KEYS = (
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "USER",
+    "LOGNAME",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "UV_CACHE_DIR",
+    "UV_PYTHON_INSTALL_DIR",
+    "UV_PYTHON_PREFERENCE",
+    "XDG_CACHE_HOME",
+)
+
+
+def _uv_build_env(venv_path: Path) -> dict[str, str]:
+    """Build a minimal non-secret env so untrusted uv sync build hooks cannot read host secrets."""
+    env = {key: value for key in _UV_BUILD_ENV_KEYS if (value := os.environ.get(key)) is not None}
+    env["UV_PROJECT_ENVIRONMENT"] = str(venv_path)
+    return env
+
+
 def _prepare_uv_venv(source_dir: Path, venv_dir: Path, python_version: str) -> None:
     venv_dir.parent.mkdir(parents=True, exist_ok=True)
     partial = venv_dir.parent / f".{venv_dir.name}.{os.getpid()}"
@@ -534,7 +560,7 @@ def _prepare_uv_venv(source_dir: Path, venv_dir: Path, python_version: str) -> N
     running_version = f"{sys.version_info.major}.{sys.version_info.minor}"
     python_arg = sys.executable if python_version == running_version else python_version
     pyproject = source_dir / "pyproject.toml"
-    env = {**os.environ, "UV_PROJECT_ENVIRONMENT": str(partial)}
+    env = _uv_build_env(partial)
     try:
         if pyproject.is_file():
             result = subprocess.run(
@@ -566,6 +592,7 @@ def _prepare_uv_venv(source_dir: Path, venv_dir: Path, python_version: str) -> N
         else:
             subprocess.run(
                 ["uv", "venv", "--python", python_arg, str(partial)],
+                env=env,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -587,6 +614,17 @@ def _prepare_uv_venv(source_dir: Path, venv_dir: Path, python_version: str) -> N
         ) from error
 
 
+def _default_container_user() -> str:
+    getuid = getattr(os, "getuid", None)
+    getgid = getattr(os, "getgid", None)
+    if getuid is not None and getgid is not None:
+        uid = int(getuid())
+        gid = int(getgid())
+        if uid > 0:
+            return f"{uid}:{gid}"
+    return "65534:65534"
+
+
 def build_container_command(
     entrant: Entrant,
     *,
@@ -596,10 +634,12 @@ def build_container_command(
     container_name: str,
     engine: str = "docker",
     device: str = "cpu",
+    user: str | None = None,
 ) -> list[str]:
     """Construct the hardened OCI `run` invocation for a `ContainerRuntime` entrant."""
     if not isinstance(entrant.runtime, ContainerRuntime):
         raise TypeError("build_container_command requires a ContainerRuntime entrant")
+    resolved_user = user or _default_container_user()
     command = [
         engine,
         "run",
@@ -607,6 +647,8 @@ def build_container_command(
         "--init",
         "--name",
         container_name,
+        "--user",
+        resolved_user,
         f"--network={limits.network}",
         "--read-only",
         "--cap-drop=ALL",
@@ -618,11 +660,13 @@ def build_container_command(
         "--mount",
         f"type=bind,source={artifacts_dir},target=/entrant/artifacts,readonly",
     ]
+    if limits.max_cpus is not None:
+        command.extend(["--cpus", f"{limits.max_cpus:g}"])
     if limits.max_memory_mb is not None:
         command.extend(["--memory", f"{limits.max_memory_mb}m"])
     if limits.pids_limit is not None:
         command.extend(["--pids-limit", str(limits.pids_limit)])
-    if device == "cuda" and (limits.max_vram_mb is not None or "gpu" in entrant.compute_class):
+    if device == "cuda" and (limits.allow_gpu or "gpu" in entrant.compute_class):
         command.extend(["--gpus", "all"])
     command.extend(
         [

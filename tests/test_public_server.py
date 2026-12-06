@@ -19,13 +19,13 @@ from etude.push import (
     AttemptObservation,
     ConsoleObservation,
     IssuerKey,
+    MachineGrant,
     MachineHardware,
     MachineJoinRequest,
     ServerGrantTarget,
     ServerSigner,
     Telemetry,
     post_file,
-    put_heartbeat,
 )
 from etude.records import RunCounters, RunOutcome, RunRecord
 from etude.report import BradleyTerry, Leaderboard, Report
@@ -148,13 +148,16 @@ def _seed_run_and_machine(store: ServerStore, origin: str, postgres_url: str) ->
             gpu_memory_total_mb=81920.0,
         ),
     )
-    reply = put_heartbeat(
-        ServerSigner(origin, IssuerKey.parse(membership.key)),
-        membership.name,
-        heartbeat.model_dump_json().encode(),
-        seconds=5,
+    machine_key = IssuerKey.parse(membership.key)
+    machine_grant = MachineGrant(
+        v=1,
+        kid=machine_key.kid,
+        origin=origin,
+        iat=int(time.time()),
+        exp=int(time.time()) + 120,
+        name=membership.name,
     )
-    assert MachineReply.model_validate_json(reply) == MachineReply()
+    assert store.record_heartbeat(machine_grant, heartbeat) == MachineReply()
     return experiment, run_uid
 
 
@@ -206,18 +209,22 @@ def test_public_mode_hides_ops_console_and_refuses_report_rebuilds(
             assert "/machines" not in home_html
             assert "secret-gpu-box-01" not in home_html
 
-            # 2. Raw console tabs return 404, and overview/experiment pages omit console & hostnames.
-            status, _, _ = _fetch(f"{origin}/runs/{run_uid}?tab=console")
-            assert status == 404
-            status, _, _ = _fetch(f"{origin}/experiments/{experiment}?tab=console")
-            assert status == 404
+            # 2. Raw console, config, and files tabs return 404; overview/experiment pages omit them & hostnames.
+            for hidden_tab in ("console", "config", "files"):
+                status, _, _ = _fetch(f"{origin}/runs/{run_uid}?tab={hidden_tab}")
+                assert status == 404
+                status, _, _ = _fetch(f"{origin}/experiments/{experiment}?tab={hidden_tab}")
+                assert status == 404
 
             status, headers, run_html = _fetch(f"{origin}/runs/{run_uid}")
             assert status == 200
             assert "public, max-age=30" in headers["cache-control"]
             assert "SECRET_CONSOLE_LINE" not in run_html
             assert "secret-gpu-box-01" not in run_html
+            assert '{"lr": 0.001}' not in run_html
             assert "?tab=console" not in run_html
+            assert "?tab=config" not in run_html
+            assert "?tab=files" not in run_html
             assert f'action="/runs/{run_uid}/cancel"' not in run_html
 
             status, _, body = _fetch(
@@ -233,6 +240,7 @@ def test_public_mode_hides_ops_console_and_refuses_report_rebuilds(
             assert "SECRET_CONSOLE_LINE" not in exp_html
             assert "secret-gpu-box-01" not in exp_html
             assert "detail-console" not in exp_html
+            assert "detail-config" not in exp_html
 
             # 3. POST /experiments/<name>/report is refused with 403 even with same-origin header.
             status, _, body = _fetch(
@@ -251,8 +259,8 @@ def test_public_mode_hides_ops_console_and_refuses_report_rebuilds(
             assert "Report has not been built yet." in waiting_html
             assert report_calls == 0
 
-            # 5. /api/public/experiments returns typed summary; leaderboard is 404 until cached.
-            status, headers, exp_json = _fetch(f"{origin}/api/public/experiments")
+            # 5. /api/public/v1/experiments returns typed summary; leaderboard is 404 until cached.
+            status, headers, exp_json = _fetch(f"{origin}/api/public/v1/experiments")
             assert status == 200
             assert "public, max-age=30" in headers["cache-control"]
             assert headers["access-control-allow-origin"] == "*"
@@ -261,8 +269,14 @@ def test_public_mode_hides_ops_console_and_refuses_report_rebuilds(
             assert len(parsed_exps.experiments) == 1
             assert parsed_exps.experiments[0].experiment == experiment
             assert parsed_exps.experiments[0].runs == 1
+            assert (
+                parsed_exps.experiments[0].leaderboard_url
+                == f"/api/public/v1/experiments/{experiment}/leaderboard"
+            )
 
-            status, headers, _ = _fetch(f"{origin}/api/public/experiments/{experiment}/leaderboard")
+            status, headers, _ = _fetch(
+                f"{origin}/api/public/v1/experiments/{experiment}/leaderboard"
+            )
             assert status == 404
             assert headers["access-control-allow-origin"] == "*"
 
@@ -351,7 +365,7 @@ def test_public_mode_hides_ops_console_and_refuses_report_rebuilds(
 
             # Public leaderboard JSON extracts standings cleanly from cached report.
             status, headers, lb_json = _fetch(
-                f"{origin}/api/public/experiments/{experiment}/leaderboard"
+                f"{origin}/api/public/v1/experiments/{experiment}/leaderboard"
             )
             assert status == 200
             assert "public, max-age=30" in headers["cache-control"]
@@ -366,30 +380,29 @@ def test_public_mode_hides_ops_console_and_refuses_report_rebuilds(
             assert first["player"] == "manabot-v4"
             assert report_calls == 0
 
-            # 7. Grant-authenticated ingest still works in public mode; unauthenticated POST fails.
-            status, _, _ = _fetch(f"{origin}/api/files", method="POST")
-            assert status == 401
-            token = _attempt_token(origin, run=f"{experiment}/train@0", uid=run_uid)
-            outcome_bytes = (
-                RunOutcome(state="finished", counters=RunCounters()).model_dump_json().encode()
+            # 7. Public server is a strict read-only frontend: rejects all write/join/source/control routes.
+            for method, route in (
+                ("POST", "/api/files"),
+                ("POST", "/api/attempts"),
+                ("POST", "/api/attempts/exit"),
+                ("POST", "/api/experiments"),
+                ("POST", "/api/machines/join"),
+                ("PUT", "/api/machines/secret-gpu-box-01"),
+                ("GET", f"/api/machines/secret-gpu-box-01/sources/{'a' * 64}"),
+                ("GET", "/api/status"),
+                ("POST", "/api/launch"),
+                ("DELETE", "/api/limits/demo"),
+            ):
+                status, _, _ = _fetch(f"{origin}{route}", method=method)
+                assert status == 404, (method, route, status)
+            status, _, body = _fetch(
+                f"{origin}/machines/secret-gpu-box-01/terminate",
+                method="POST",
+                headers={"Origin": origin, "Sec-Fetch-Site": "same-origin"},
             )
-            post_file(
-                ServerGrantTarget(
-                    origin=origin,
-                    token=token,
-                    context=AttemptContext(
-                        machine="secret-gpu-box-01",
-                        hardware=None,
-                        max_attempts=1,
-                        until=None,
-                        source=None,
-                        config=None,
-                    ),
-                ),
-                "outcome.json",
-                outcome_bytes,
-                datetime.now(UTC),
-            )
+            assert status == 403
+            assert body == "server_public_read_only"
+
             # Health check remains uncached even in public mode.
             status, headers, health = _fetch(f"{origin}/healthz")
             assert status == 200
@@ -401,7 +414,7 @@ def test_public_mode_hides_ops_console_and_refuses_report_rebuilds(
             thread.join(timeout=5)
 
 
-def test_private_mode_retains_machines_console_and_no_store(postgres: str) -> None:
+def test_private_mode_retains_machines_console_and_hides_public_api(postgres: str) -> None:
     with ServerStore.open(postgres) as store:
         server = EtudeServer(
             ("127.0.0.1", 0),
@@ -428,13 +441,37 @@ def test_private_mode_retains_machines_console_and_no_store(postgres: str) -> No
             assert status == 200
             assert "SECRET_CONSOLE_LINE" in console_html
 
-            # Public JSON endpoints still work in private mode, with no-store.
-            status, headers, exp_json = _fetch(f"{origin}/api/public/experiments")
-            assert status == 200
-            assert headers["cache-control"] == "no-store"
-            parsed = PublicExperimentsResponse.model_validate_json(exp_json)
-            assert len(parsed.experiments) == 1
-            assert parsed.experiments[0].experiment == experiment
+            # Private server must NEVER expose /api/public/v1/* or Access-Control-Allow-Origin: *.
+            for public_route in (
+                "/api/public/v1/experiments",
+                f"/api/public/v1/experiments/{experiment}/leaderboard",
+            ):
+                status, headers, _ = _fetch(f"{origin}{public_route}")
+                assert status == 404
+                assert "access-control-allow-origin" not in headers
+
+            # Grant-authenticated ingest works on the private control-plane server.
+            token = _attempt_token(origin, run=f"{experiment}/train@0", uid=run_uid)
+            outcome_bytes = (
+                RunOutcome(state="finished", counters=RunCounters()).model_dump_json().encode()
+            )
+            post_file(
+                ServerGrantTarget(
+                    origin=origin,
+                    token=token,
+                    context=AttemptContext(
+                        machine="secret-gpu-box-01",
+                        hardware=None,
+                        max_attempts=1,
+                        until=None,
+                        source=None,
+                        config=None,
+                    ),
+                ),
+                "outcome.json",
+                outcome_bytes,
+                datetime.now(UTC),
+            )
         finally:
             server.shutdown()
             server.server_close()

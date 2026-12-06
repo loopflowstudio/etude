@@ -117,7 +117,9 @@ class HardwareTelemetry:
         )
 
 
-def _memory_usage_mb(*, timeout: float | None = None) -> tuple[float | None, float | None]:
+def _memory_usage_mb(
+    *, timeout: float | None = None, total_memory_mb: float | None = None
+) -> tuple[float | None, float | None]:
     meminfo = Path("/proc/meminfo")
     if meminfo.is_file():
         values: dict[str, int] = {}
@@ -128,7 +130,7 @@ def _memory_usage_mb(*, timeout: float | None = None) -> tuple[float | None, flo
                 if parts and parts[0].isdecimal():
                     values[key] = int(parts[0])
         except OSError:
-            return None, None
+            return None, total_memory_mb
         total_kb = values.get("MemTotal")
         available_kb = values.get("MemAvailable", values.get("MemFree"))
         if total_kb is not None and total_kb > 0:
@@ -137,12 +139,14 @@ def _memory_usage_mb(*, timeout: float | None = None) -> tuple[float | None, flo
                 max(0.0, (total_kb - available_kb) / 1024.0) if available_kb is not None else None
             )
             return used_mb, linux_total_mb
-        return None, None
-    try:
-        total_bytes = memory_bytes(timeout=timeout)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return None, None
-    total_mb: float | None = total_bytes / (1024.0 * 1024.0) if total_bytes > 0 else None
+        return None, total_memory_mb
+    total_mb = total_memory_mb
+    if total_mb is None:
+        try:
+            total_bytes = memory_bytes(timeout=timeout)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None, None
+        total_mb = total_bytes / (1024.0 * 1024.0) if total_bytes > 0 else None
     if sys.platform == "darwin" and total_mb is not None:
         try:
             out = subprocess.check_output(
@@ -217,7 +221,9 @@ def _gpu_usage(*, timeout: float | None = None) -> tuple[float | None, float | N
     )
 
 
-def sample_telemetry(*, timeout: float | None = None) -> HardwareTelemetry:
+def sample_telemetry(
+    *, timeout: float | None = None, total_memory_mb: float | None = None
+) -> HardwareTelemetry:
     """Read local CPU load, memory and CUDA GPU utilization without importing model libraries."""
     cpu_load: float | None = None
     getloadavg = getattr(os, "getloadavg", None)
@@ -228,7 +234,7 @@ def sample_telemetry(*, timeout: float | None = None) -> HardwareTelemetry:
                 cpu_load = round(load, 2)
         except OSError:
             pass
-    mem_used, mem_total = _memory_usage_mb(timeout=timeout)
+    mem_used, mem_total = _memory_usage_mb(timeout=timeout, total_memory_mb=total_memory_mb)
     gpu_util, gpu_used, gpu_total = _gpu_usage(timeout=timeout)
     return HardwareTelemetry(
         cpu_load_1m=cpu_load,

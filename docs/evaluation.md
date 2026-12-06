@@ -619,6 +619,7 @@ and wrapper records at module level in a `.py` file, and call `run.play` or
 ## Open-invite ladders and external entrants
 
 ```python
+from etude.artifacts import PinnedArtifact
 from etude.eval.match import environment
 from etude.eval.records import (
     AdaptivePairing,
@@ -627,7 +628,6 @@ from etude.eval.records import (
     EntrantMetadata,
     Ladder,
     Panel,
-    PinnedArtifact,
     Qualifying,
     ResourceLimits,
     UvRuntime,

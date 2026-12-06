@@ -32,9 +32,10 @@ _REFRESH = 5
 REPORT_ROUTE = re.compile(r"/experiments/([^/]+)/report")
 EXPERIMENT_ROUTE = re.compile(r"/experiments/([^/]+)(/status/?|/)?")
 _RUN_TABS = ("overview", "charts", "console", "config", "checkpoints", "files")
-_PUBLIC_RUN_TABS = ("overview", "charts", "config", "checkpoints", "files")
+_PUBLIC_RUN_TABS = ("overview", "charts", "checkpoints")
 _DETAIL_TABS = ("console", "curves", "config", "checkpoints")
-_PUBLIC_DETAIL_TABS = ("curves", "config", "checkpoints")
+_PUBLIC_DETAIL_TABS = ("curves", "checkpoints")
+_PUBLIC_HIDDEN_TABS = frozenset({"console", "config", "files"})
 _WAITING_FOR_METRICS = "<p>Waiting for sealed metrics.</p>"
 
 
@@ -120,11 +121,9 @@ class Pages:
         if evaluation:
             heading += f'<p>Evaluation scores are in the <a href="/experiments/{quote(chart.experiment)}#report">experiment report</a>.</p>'
             if self.public:
-                links = '<p><a href="?tab=files">Files</a></p>'
-                section = _attempt_panel(chart, "files", public=True)
-            else:
-                links = '<p><a href="?tab=console">Console</a> · <a href="?tab=files">Files</a></p>'
-                section = _attempt_panel(chart, "files" if tab == "files" else "console")
+                return _document(address, heading + notice)
+            links = '<p><a href="?tab=console">Console</a> · <a href="?tab=files">Files</a></p>'
+            section = _attempt_panel(chart, "files" if tab == "files" else "console")
             return _document(address, heading + links + notice + section)
         if tab == "overview":
             heading += _continuation(chart)
@@ -296,7 +295,7 @@ class Pages:
     ) -> str | None:
         tab = query.get("tab", [""])[0]
         if path.startswith("/runs/"):
-            if self.public and tab == "console":
+            if self.public and tab in _PUBLIC_HIDDEN_TABS:
                 return None
             allowed_run_tabs = _PUBLIC_RUN_TABS if self.public else _RUN_TABS
             html = self.run(
@@ -333,7 +332,7 @@ class Pages:
             )
             section = route
         elif match := EXPERIMENT_ROUTE.fullmatch(path):
-            if self.public and tab == "console":
+            if self.public and tab in _PUBLIC_HIDDEN_TABS:
                 return None
             fragment = observe or match[2] == "/status"
             title = match[1]
@@ -706,6 +705,8 @@ def _overview_facts(chart: RunDetail, state: str) -> str:
 def _attempt_panel(chart: RunDetail, tab: str, *, public: bool = False) -> str:
     attempt = chart.attempt
     if tab == "files":
+        if public:
+            return ""
         files = "".join(f"<li><code>{escape(key)}</code></li>" for key in chart.files)
         return f'<section class="sec"><h2>Files</h2><p>Evidence received by the server. Checkpoint weights and job outputs remain in canonical storage.</p><ul class="file-keys">{files}</ul></section>'
     marks = chart.checkpoints or "<p>No checkpoint records received.</p>"
@@ -718,6 +719,10 @@ def _attempt_panel(chart: RunDetail, tab: str, *, public: bool = False) -> str:
             if public
             else _attempt_console(attempt, dispatch_failed=chart.dispatch_failure is not None)
         )
+    if tab == "config" and public:
+        return ""
+    if public:
+        return checkpoints
     if attempt is None:
         waiting = (
             "<p>No attempt observation received.</p>"
@@ -735,8 +740,6 @@ def _attempt_panel(chart: RunDetail, tab: str, *, public: bool = False) -> str:
         )
     if tab == "config":
         return config or "<p>No config received.</p>"
-    if public:
-        return config + checkpoints
     return config + checkpoints + _attempt_console(attempt)
 
 

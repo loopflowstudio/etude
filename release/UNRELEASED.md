@@ -163,6 +163,7 @@ report. `etude smoke` checks report rendering in memory.
 
 ```python
 import etude
+from etude.artifacts import PinnedArtifact
 from etude.eval.ladder import drain_ladder
 from etude.eval.records import (
     AdaptivePairing,
@@ -170,7 +171,6 @@ from etude.eval.records import (
     EntrantMetadata,
     Ladder,
     Panel,
-    PinnedArtifact,
     Qualifying,
     ResourceLimits,
     UvRuntime,
@@ -203,15 +203,18 @@ uv run --extra server etude server run --public
   and render them in reports with `Leaderboard(tournament=..., rating=BradleyTerry(...))`
   or CLI `etude ladder standings` and `etude entrant verify`.
 - **Read-only `--public` Etude Server and public JSON API.** `etude server run --public`
-  (or `ETUDE_SERVER_PUBLIC=1`) serves CDN-cacheable `GET` views and JSON at
-  `GET /api/public/experiments` and `GET /api/public/experiments/<name>/leaderboard`
-  strictly from committed Postgres snapshots. It hides `/machines`, machine
-  hostnames, and raw console tails, refuses browser `POST` report rebuilds with
-  `403`, and never triggers synchronous DuckDB rebuilds on anonymous `GET`s.
-- **Outbound machine telemetry.** `etude machine join` attaches optional CPU
-  load, RAM, and GPU/VRAM utilization (`Telemetry`) to outbound `MachineHeartbeat`
-  updates, stored via the additive `machine_telemetry` Postgres migration and
-  shown on private `/machines` without opening any inbound metrics port.
+  (or `ETUDE_SERVER_PUBLIC=1`) runs a strict read-only frontend serving CDN-cacheable
+  `GET` views and JSON at `GET /api/public/v1/experiments` and
+  `GET /api/public/v1/experiments/<name>/leaderboard` strictly from committed Postgres
+  snapshots (and private servers never expose `/api/public/v1/*` or CORS headers).
+  It hides `/machines`, machine hostnames, raw console tails, configs, and file lists,
+  refuses browser `POST` rebuilds/controls with `403`, refuses all write/join/source/operator
+  routes with `404`, and never triggers synchronous DuckDB rebuilds on anonymous `GET`s.
+- **Outbound machine telemetry.** `etude machine join` samples optional CPU load,
+  RAM, and GPU/VRAM utilization (`Telemetry`) at most once every 30 s (1 s probe cap,
+  reusing startup total RAM) on outbound `MachineHeartbeat` updates, stored via the
+  additive `machine_telemetry` Postgres migration and shown on private `/machines`
+  without opening any inbound metrics port.
 - **Checkpoint publishing (`publish_checkpoint`, `etude publish checkpoint`).**
   Uploads immutable weights (plus optional `.etude.json` provenance cards) to
   `hf://` (regular or LFS Hub Commit API over TLS 1.3), `r2://`, `s3://`, or

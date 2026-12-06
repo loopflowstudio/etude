@@ -802,8 +802,9 @@ class EvalJob(Job):
         if isinstance(self.tournament, (RoundRobin, Ladder)) and (
             self.checkpoint is not None or self.checkpoints or not self.enter
         ):
+            kind = "a ladder" if isinstance(self.tournament, Ladder) else "a round robin"
             raise LauncherError(
-                f"{self.tournament.name} takes entrants, no checkpoint",
+                f"{self.tournament.name} is {kind}: give it entrants, no checkpoint",
                 fix="enter=(player_a, player_b)",
             )
         _match_type(self._game(), batch=self.play_batch is not None)

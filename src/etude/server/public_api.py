@@ -34,14 +34,14 @@ class PublicExperimentSummary(Record):
 
 
 class PublicExperimentsResponse(Record):
-    """JSON payload served by `GET /api/public/experiments`."""
+    """JSON payload served by `GET /api/public/v1/experiments`."""
 
     generated_at: datetime
     experiments: tuple[PublicExperimentSummary, ...]
 
 
 class PublicLeaderboardResponse(Record):
-    """JSON payload served by `GET /api/public/experiments/<name>/leaderboard`."""
+    """JSON payload served by `GET /api/public/v1/experiments/<name>/leaderboard`."""
 
     experiment: str
     built_at: datetime
@@ -71,7 +71,7 @@ def public_experiments(snapshot: Snapshot) -> PublicExperimentsResponse:
                 headline=report.headline if report else None,
                 runs_label=report.runs_label if report else None,
                 report_url=f"/experiments/{encoded}/report",
-                leaderboard_url=f"/api/public/experiments/{encoded}/leaderboard",
+                leaderboard_url=f"/api/public/v1/experiments/{encoded}/leaderboard",
             )
         )
     return PublicExperimentsResponse(generated_at=now, experiments=tuple(items))

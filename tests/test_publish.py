@@ -14,11 +14,10 @@ from typing import Literal
 import pytest
 
 from etude import publish_checkpoint
+from etude.artifacts import PinnedArtifact, stage_artifact
 from etude.cache import Cache
 from etude.cli import main
 from etude.errors import EtudeError
-from etude.eval.artifacts import stage_artifact
-from etude.eval.records import PinnedArtifact
 from etude.hardware import sample_telemetry
 from etude.launch.schemas import MachineHeartbeat
 from etude.push import (
@@ -212,6 +211,22 @@ def test_publish_checkpoint_requires_hf_token_without_leaking_secrets(
             hf_endpoint="http://hub.example.com",
         )
     assert http_exc.value.code == "insecure_hf_endpoint"
+
+    # Reject non-loopback plaintext HTTP artifact URIs during staging.
+    plain_art = PinnedArtifact(
+        name="weights.bin",
+        uri="http://cdn.example.com/weights.bin",
+        sha256=sha256(b"abc").hexdigest(),
+        bytes=3,
+    )
+    with pytest.raises(EtudeError) as art_exc:
+        stage_artifact(
+            plain_art,
+            cache=Cache(tmp_path / "cache"),
+            holder="plain-http",
+            staging_dir=tmp_path / "staged",
+        )
+    assert art_exc.value.code == "insecure_artifact_uri"
 
 
 def test_hf_stage_strips_authorization_on_cross_origin_redirect(

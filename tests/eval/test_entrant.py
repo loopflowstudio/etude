@@ -14,10 +14,10 @@ from typing import cast
 import pytest
 from pydantic import JsonValue, ValidationError
 
+from etude.artifacts import PinnedArtifact, parse_hf_uri, resolve_hf_url, stage_artifacts
 from etude.cache import Cache, ContentMismatch
 from etude.call import Function
 from etude.errors import EtudeError
-from etude.eval.artifacts import parse_hf_uri, resolve_hf_url, stage_artifacts
 from etude.eval.match import environment
 from etude.eval.query import statsdb
 from etude.eval.records import (
@@ -26,7 +26,6 @@ from etude.eval.records import (
     Entrant,
     EntrantMetadata,
     Match,
-    PinnedArtifact,
     ResourceLimits,
     RoundRobin,
     UvRuntime,
@@ -36,6 +35,7 @@ from etude.eval.records import (
 )
 from etude.eval.sandbox import (
     EntrantFault,
+    _uv_build_env,
     build_container_command,
     open_entrants,
 )
@@ -330,7 +330,7 @@ def test_build_container_command_enforces_hardening() -> None:
         config={"beam": 4},
         compute_class="raw-gpu",
     )
-    limits = ResourceLimits(max_memory_mb=4096, max_vram_mb=8192, pids_limit=128)
+    limits = ResourceLimits(max_cpus=4.0, max_memory_mb=4096, allow_gpu=True, pids_limit=128)
     cmd = build_container_command(
         entrant,
         socket_dir=Path("/tmp/sock"),
@@ -340,6 +340,8 @@ def test_build_container_command_enforces_hardening() -> None:
         device="cuda",
     )
     assert cmd[:6] == ["docker", "run", "--rm", "--init", "--name", "etude-entrant-test"]
+    assert "--user" in cmd
+    assert "--cpus" in cmd and "4" in cmd
     assert "--network=none" in cmd
     assert "--read-only" in cmd
     assert "--cap-drop=ALL" in cmd
@@ -351,6 +353,17 @@ def test_build_container_command_enforces_hardening() -> None:
     assert "--gpus" in cmd and "all" in cmd
     assert f"ghcr.io/ryansaxe/jace@{_IMAGE_DIGEST}" in cmd
     assert cmd[-1] == "--serve"
+
+
+def test_uv_build_env_strips_host_secrets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ETUDE_SERVER_KEY", "etudekey_secret")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws-secret")
+    monkeypatch.setenv("R2_API_TOKEN", "r2-secret")
+    monkeypatch.setenv("HF_TOKEN", "hf-secret")
+    env = _uv_build_env(tmp_path / "venv")
+    assert env["UV_PROJECT_ENVIRONMENT"] == str(tmp_path / "venv")
+    for secret in ("ETUDE_SERVER_KEY", "AWS_SECRET_ACCESS_KEY", "R2_API_TOKEN", "HF_TOKEN"):
+        assert secret not in env
 
 
 def test_isolated_uv_entrants_play_round_robin_end_to_end(
