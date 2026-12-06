@@ -433,7 +433,9 @@ def server_run(
     database_url: Annotated[str | None, typer.Option(help="Postgres URL")] = None,
     host: Annotated[str, typer.Option(help="the address to bind")] = "127.0.0.1",
     port: Annotated[int, typer.Option(min=0, max=65535)] = 8765,
-    request_timeout: Annotated[float, typer.Option(help="socket idle and body read seconds")] = 10,
+    request_timeout: Annotated[
+        float, typer.Option(help="seconds for socket idle, body reads and control requests")
+    ] = 60,
     request_limit: Annotated[int, typer.Option(min=1, help="simultaneous HTTP requests")] = 8,
     public: Annotated[
         bool,

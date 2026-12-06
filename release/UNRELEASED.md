@@ -66,3 +66,9 @@ uv run --extra server etude server run --public
   `hf://` (regular or LFS Hub Commit API over TLS 1.3), `r2://`, `s3://`, or
   `file://`. The returned `PinnedArtifact` pins the file's SHA-256 and byte length
   and includes the Hub commit for `hf://` destinations.
+- `etude launch` gzip-compresses source archives and accepts up to 64 MiB per
+  JSON request. Oversized launches report the request size and limit before
+  upload. Joined machines can fetch larger archives, and workers can still run
+  from legacy tar files. The default `etude server run --request-timeout` is
+  now 60 seconds for slower uploads. `etude server upgrade` applies the
+  `source_archive_limit` migration so Postgres stages archives up to 64 MiB.
