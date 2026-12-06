@@ -698,10 +698,12 @@ successful report.
 Experiment cards read the report's cached evaluation chart or merge training
 run headlines from Postgres, joining launcher placement state so home cards
 reflect live managed states (including `cancelled` before starting) in the same
-query. The four queries on `/?observe=1` skip blob
-payloads. An evaluation card's version is its chart's build time. A training
-card's version fingerprints its panel and run revisions. The browser fetches
-`/status` when the page version changes and keeps plots with matching versions.
+query. The four queries on `/?observe=1` skip blob payloads. The page version
+tracks displayed run states and machines as well as chart versions, so a
+cancellation refreshes the cards even if no new evidence arrives. An evaluation
+chart's version is its build time. A training chart's version fingerprints its
+panel and run revisions. The browser fetches `/status` when the page version
+changes and keeps plots with matching versions.
 The **Update report** notice tracks evaluation revisions across the report's
 dependencies independently of the plotted data. Upgrading a database with
 cached evaluation cards clears those charts. The next evaluation block or

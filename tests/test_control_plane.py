@@ -56,12 +56,13 @@ from etude.server.control import PostgresLauncherStore
 from etude.server.keys import configured_encryption_keyring, create_key, revoke_key, run_issuer
 from etude.server.schema import _migrations, head
 from etude.server.secrets import read_secret
+from etude.server.store import Snapshot
 from etude.spec import Job, RunRequest
 from tests.launch.counting import query_plan
 from tests.launch.fake import L4, Clock, FakeService, submit
 from tests.postgres import fresh_database
 from tests.served import live_server, operating
-from tests.test_server import _dump_postgres, _get
+from tests.test_server import _dump_postgres, _get, _observation_version
 from tests.test_server import postgres_database as postgres_database
 
 
@@ -952,10 +953,10 @@ def test_operator_quotes_and_admits_under_the_shared_ceiling(
         with pytest.raises(EtudeError, match="run_not_found"):
             operator_request(signer, "POST", "/api/runs/absent/cancel")
         db.execute(
-            "INSERT INTO runs(uid,address,experiment,owner) VALUES ('evidence','demo/other','demo','alice')"
+            "INSERT INTO runs(uid,address,experiment,owner) VALUES ('evidence','other/run','other','alice')"
         )
         with pytest.raises(EtudeError, match="run_not_found"):
-            operator_request(signer, "POST", "/api/runs/demo%2Fother/cancel")
+            operator_request(signer, "POST", "/api/runs/other%2Frun/cancel")
         for headers in (
             {"Origin": "https://elsewhere.example", "Sec-Fetch-Site": "same-origin"},
             {"Origin": origin, "Sec-Fetch-Site": "same-site"},
@@ -971,6 +972,11 @@ def test_operator_quotes_and_admits_under_the_shared_ceiling(
         assert launcher.run(run.id).launch.cancel_requested_at is None
         assert _browser_ask(origin, "/runs/evidence/cancel") == (409, None, "run_not_managed")
         assert 'method="post"' not in _get(origin + "/runs/evidence")
+        old_home = _get(origin + "/?observe=1")
+        assert "1 queued" in old_home.split('data-experiment="demo"', 1)[1].split("</article>")[0]
+        snapshot = Snapshot(db)
+        plan = query_plan(launcher, lambda: snapshot.rows(None, observe=True))
+        assert any("launcher_attempts_run_number_key" in step for step in plan), plan
         assert _browser_ask(
             origin,
             cancel,
@@ -988,6 +994,26 @@ def test_operator_quotes_and_admits_under_the_shared_ceiling(
         page = _get(origin + "/experiments/demo")
         assert "$0.00 of $5.00 committed" in page and ">cancelled</span>" in page
         assert f'action="{cancel}"' not in page
+        home = _get(origin + "/")
+        demo_card = home.split('data-experiment="demo"', 1)[1].split("</article>")[0]
+        assert "1 cancelled" in demo_card and "1 queued" not in demo_card
+        observed = _get(origin + "/?observe=1")
+        assert _observation_version(observed) != _observation_version(old_home)
+        for path in (
+            run_path,
+            run_path + "?tab=charts",
+            run_path + "?tab=console",
+            run_path + "?tab=config",
+            "/experiments/demo?tab=console",
+            "/experiments/demo?tab=config",
+            "/experiments/demo?tab=curves",
+        ):
+            page = _get(origin + path)
+            assert "Cancelled before starting." in page, path
+            assert not any(
+                f"Waiting for {expected}" in page
+                for expected in ("retained console.", "an attempt observation.", "sealed metrics.")
+            ), path
         assert "no pass has completed" not in _get(origin + "/machines")
         assert secret.encode() not in _dump_postgres(postgres_database)
 

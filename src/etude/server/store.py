@@ -1177,27 +1177,23 @@ class Snapshot:
         headline = "headline" if experiment is None and not observe else "NULL AS headline"
         latest = "latest" if experiment is not None else "NULL AS latest"
         where = "" if experiment is None else "WHERE e.experiment=%s"
-        allocation = "" if experiment is None else RUN_PLACEMENT_JOIN
-        placement = (
-            "e.job,e.machine"
-            if experiment is None
-            else f"""coalesce(e.job,r.job) AS job,
-                CASE WHEN a.id IS NULL THEN e.machine
-                     WHEN a.outcome IS NULL OR a.started_at IS NOT NULL OR s.provider_id IS NOT NULL
-                         THEN a.machine
-                     WHEN a.number=e.latest_attempt_number THEN e.machine
-                END AS machine,{RUN_PLACEMENT_COLUMNS}"""
-        )
         with self.db.cursor(row_factory=dict_row) as cursor:
             rows = cursor.execute(
                 f"""SELECT e.uid,e.address,e.experiment,e.owner,e.first_push_at,e.kind,e.state,
                        e.last_push_at AS received,e.last_progress_at,e.reached,
                        e.attempt_progress AS progress,e.run_clock,e.latest_attempt_number AS attempt_number,
-                       (e.accepted_rev>0 OR e.latest_attempt_number>0) AS has_evidence,{placement},
+                       (e.accepted_rev>0 OR e.latest_attempt_number>0) AS has_evidence,
+                       coalesce(e.job,r.job) AS job,
+                       CASE WHEN a.id IS NULL THEN e.machine
+                            WHEN a.outcome IS NULL OR a.started_at IS NOT NULL OR s.provider_id IS NOT NULL
+                                THEN a.machine
+                            WHEN a.number=e.latest_attempt_number THEN e.machine
+                       END AS machine,{RUN_PLACEMENT_COLUMNS},
                        published_rev AS revision,panel_order AS "order",
                        panel_definition || ':' || run_clock AS definition,{headline},{latest}
-                    FROM runs e {allocation} {where} ORDER BY e.experiment,e.address,e.first_push_at,e.uid""",
-                () if experiment is None else (*RETRY_CAUSES, experiment),
+                    FROM runs e {RUN_PLACEMENT_JOIN} {where}
+                    ORDER BY e.experiment,e.address,e.first_push_at,e.uid""",
+                (*RETRY_CAUSES,) if experiment is None else (*RETRY_CAUSES, experiment),
             )
             return [RunRow.model_validate(row) for row in rows]
 
