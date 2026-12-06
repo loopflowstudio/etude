@@ -366,6 +366,21 @@ only `setting_up`, so read the provisioner log when nothing moves. Inspect rows
 with a `psql.sh` around the bundled server's socket (`-h LAB/srv/home/postgres
 -U postgres postgres`); `run_files` holds each run's pushed checkpoints.
 
+Pool commands (`pool add`, `storage add`, `provider set`) need an `--role admin`
+issuer key; a default member key answers `server_key_role_refused`.
+Shared packing: `pool add mini --usable-vcpus 8 --usable-ram-gb 64` (a repeat
+`pool add` replaces the capacity, none clears it) and a `training_jobs()` of
+`Resources(ram_gb=40, vcpus=6)` beside `Resources(vcpus=2, ram_gb=4)` seeds. The
+job writes its `ETUDE_ALLOCATED_*` and `*_NUM_THREADS` to `run.out`; read them
+under `JOIN_HOME/machine/track/EXP/RUN/out`. This Mac reports no GPU memory, so
+`Resources(vram_gb=...)` runs one at a time until the pool has `--usable-vram-gb`.
+`etude launch FILE --pool mini --quote` prints reservations and costs nothing.
+Cancel one co-packed run and poll `sessions` and `launcher_attempts` for the
+neighbours to stay open. macOS has no `timeout`: time a command from Python.
+A RunPod quote needs a non-loopback HTTPS `ETUDE_SERVER_URL` on the provisioner
+(`availability` says `none available` otherwise), so a loopback lab can quote
+only explicit-capacity refusals (`409 capacity_exceeded`).
+
 Check continuations with `etude continue --run ADDRESS --until updates=N`; the
 parent must have logged a metric row on that clock.
 

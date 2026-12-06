@@ -6,6 +6,7 @@ from decimal import Decimal
 
 from etude.launch.records import (
     Availability,
+    Capacity,
     HourlyRate,
     MachineStatus,
     OnDemand,
@@ -20,6 +21,7 @@ from etude.launch.schemas import RentalRequest
 from etude.launch.source import line
 from etude.push import print_server
 from etude.records import RunRecord
+from etude.spec import Resources
 
 
 def _launcher_facts(status: Status, max_attempts: int) -> list[str]:
@@ -58,15 +60,27 @@ def _marks(chosen: Target, name: str) -> str:
     return " (default)" if name in (chosen.pool, chosen.rent) else ""
 
 
+def _dimensions(vector: Capacity | Resources) -> str:
+    return ", ".join(
+        f"{count:g} {unit}"
+        for count, unit in (
+            (vector.vram_gb, "GiB VRAM"),
+            (vector.ram_gb, "GiB RAM"),
+            (vector.vcpus, "vCPUs"),
+        )
+        if count is not None
+    )
+
+
 def show_pools(pools: Sequence[Pool], machines: Sequence[MachineStatus], chosen: Target) -> None:
     """One line per pool: the machines you own in it and where its runs keep their files."""
     for each in pools:
         owned = ", ".join(m.machine.name for m in machines if m.machine.pool == each.name)
         marks = _marks(chosen, each.name) + (" (off)" if each.off else "")
-        slots = f"; {each.slots} runs at once on each" if each.slots > 1 else ""
+        capacity = "" if each.capacity is None else f"; usable {_dimensions(each.capacity)}"
         # Without storage a run's checkpoints stay on the machine that wrote them.
         kept = f"; stores to {each.storage}" if each.storage else "; files stay on each machine"
-        print(each.name, (owned or "no machines") + slots + kept + marks, sep="  ")
+        print(each.name, (owned or "no machines") + capacity + kept + marks, sep="  ")
 
 
 def show_ondemands(
@@ -95,8 +109,8 @@ def show_ondemands(
             f" under ${each.max_usd_per_hour}/hour" if each.max_usd_per_hour is not None else ""
         )
         parts = [f"{kind} on {source}", f"up to {each.max_machines} at once{ceiling}"]
-        if each.slots > 1:
-            parts.append(f"{each.slots} runs at once on each")
+        if each.capacity is not None:
+            parts.append(f"usable {_dimensions(each.capacity)}")
         rented = [
             m.machine.name for m in machines if m.machine.ondemand == each.name and m.machine.held
         ]
@@ -197,10 +211,10 @@ def show_quote(quote: Quote) -> None:
             where = f"rent {each.hardware or 'a machine'} {rate}"
         if each.spot:
             where += ", spot"
-        if each.slots > 1:
-            where += f", {each.slots} slots"
-            if each.alongside:
-                where += " with " + ", ".join(each.alongside)
+        if each.resources is not None and not each.resources.exclusive:
+            where += f", reserves {_dimensions(each.resources)}"
+        if each.alongside:
+            where += " with " + ", ".join(each.alongside)
         planned = (
             "planned rental cost unknown until assign"
             if each.max_usd is None

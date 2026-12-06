@@ -35,7 +35,17 @@ from etude.launch import client
 from etude.launch.smoke import tiny
 from etude.reconciler.declarations import read_training_jobs
 from etude.records import ArtifactRef
-from etude.spec import Input, Job, Preparation, Runtime, SmokeForm, Until, Variable, job_id
+from etude.spec import (
+    Input,
+    Job,
+    Preparation,
+    Resources,
+    Runtime,
+    SmokeForm,
+    Until,
+    Variable,
+    job_id,
+)
 from etude.storage import DirectoryStorage
 from etude.train.read import read
 from tests.eval.arithmetic import checkpoint
@@ -786,6 +796,23 @@ def test_typed_jobs_refuse_command_overrides(command: str) -> None:
             max_hours=1,
             command=command,
         )
+
+
+def test_training_resources_lower_and_round_trip_without_changing_job_identity() -> None:
+    request = Resources(vram_gb=10, vcpus=3)
+    authored = TrainingJob(
+        name="student",
+        train=train_command,
+        config=Command(command="true"),
+        repo=None,
+        resources=request,
+    )
+    lowered = authored.plain()
+    assert lowered.resources == request
+    assert Job.model_validate_json(lowered.model_dump_json()) == lowered
+    historical = Job.model_validate_json(lowered.model_dump_json(exclude={"resources"}))
+    assert historical.resources is None
+    assert job_id(lowered) == job_id(historical)
 
 
 def test_training_job_lowers_named_parents_and_rejects_collisions() -> None:

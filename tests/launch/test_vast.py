@@ -725,9 +725,10 @@ def test_equal_price_offer_with_sufficient_lifetime_is_selected() -> None:
 
 def test_vast_multi_gpu_offer_preserves_allocation_count() -> None:
     market = Marketplace()
-    market.offers[0]["num_gpus"] = 2
+    market.offers[0].update(num_gpus=2, gpu_ram=24576)
     offer = VastAPI("fixture-account-key", market).offers(
         TEMPLATE.model_copy(update={"gpu_count": 2})
     )[0]
     assert offer.hardware.count == 2 and offer.hardware.min_vcpus == 8
+    assert offer.hardware.vram_gb == 24
     assert market.counts == {"POST": 1}

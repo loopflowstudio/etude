@@ -41,7 +41,7 @@ from etude.experiment_state import state_of
 from etude.hardware import available_cpus, memory_bytes
 from etude.jobs import EvalGroup, EvalJob, ExperimentState, evaluation_group, hold_group
 from etude.launch import client
-from etude.launch.records import Pool, Standing, Status
+from etude.launch.records import Capacity, Pool, Standing, Status
 from etude.launch.target import ConfiguredTarget
 from etude.page import build_page
 from etude.push import ServerSigner
@@ -50,7 +50,7 @@ from etude.reconciler.experiment import ExperimentFile, read_experiment
 from etude.reconciler.report import build_report_page
 from etude.records import RunCounters, RunOutcome, RunProgress, RunRecord, RunSubmission
 from etude.run import RunFiles, StorageDestination, sync
-from etude.spec import Job, RunRequest
+from etude.spec import Job, Resources, RunRequest
 from etude.storage import DirectoryStorage, Storage
 from etude.train.read import read_all
 from tests.eval.arithmetic import checkpoint
@@ -247,12 +247,15 @@ def tournament(name: str, *, games: int = 1) -> RoundRobin:
     )
 
 
-def job(name: str, *, games: int = 1, workers: int | None = None) -> EvalJob:
+def job(
+    name: str, *, games: int = 1, workers: int | None = None, resources: Resources | None = None
+) -> EvalJob:
     return EvalJob(
         tournament=tournament(name, games=games),
         enter=(checkpoint("left"), checkpoint("right")),
         play=plain,
         workers=workers,
+        resources=resources,
         repo=None,
         max_hours=0.1,
         max_usd=Decimal(1),
@@ -672,6 +675,30 @@ def test_a_pass_groups_by_worker_override_and_keeps_group_limits(
         )
 
 
+def test_a_pass_groups_only_evals_with_the_same_resource_request(
+    tmp_path: Path, waiting_pool: Bench
+) -> None:
+    small = Resources(vcpus=1)
+    large = Resources(vcpus=4)
+
+    def declare(state: ExperimentState) -> list[EvalJob]:
+        return [
+            job("one", resources=small),
+            job("two", resources=small),
+            job("wide", resources=large),
+        ]
+
+    decisions = advance(
+        ExperimentFile(name="grouped", eval=declare),
+        source=DirectoryStorage(tmp_path / "source"),
+        target=ConfiguredTarget(pool="waiting"),
+    ).tournaments
+    assert decisions[0].launched == decisions[1].launched != decisions[2].launched
+    assert {
+        record.id: record.launch.spec.resources for record in waiting_pool.scheduler.runs()
+    } == {decisions[0].launched: small, decisions[2].launched: large}
+
+
 @pytest.mark.parametrize("history", [False, True])
 @pytest.mark.parametrize("budget", ["1", "2"])
 def test_pending_group_queues_during_training_within_budget(
@@ -733,12 +760,16 @@ def test_pending_group_queues_during_training_within_budget(
 def test_pending_group_uses_existing_room_or_one_rental(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capacity: str
 ) -> None:
-    b = bench(slots=2 if capacity == "free" else 1)
+    resources = Resources(vcpus=1)
+    b = bench(capacity=Capacity(vcpus=2 if capacity == "free" else 1))
     if capacity in {"free", "occupied"}:
         submit(
             b.scheduler,
             RunRequest(
-                id="before", job=Job(command="true", repo=None, max_hours=1, max_usd=Decimal(1))
+                id="before",
+                job=Job(
+                    command="true", repo=None, max_hours=1, max_usd=Decimal(1), resources=resources
+                ),
             ),
             rent="l4",
             place=True,
@@ -746,7 +777,7 @@ def test_pending_group_uses_existing_room_or_one_rental(
         assert b.service.creates == 1
 
     def declare(state: ExperimentState) -> list[EvalJob]:
-        return [job("one"), job("two")]
+        return [job("one", resources=resources), job("two", resources=resources)]
 
     source = DirectoryStorage(tmp_path / "source")
     definition = ExperimentFile(name="grouped", eval=declare)

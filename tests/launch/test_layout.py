@@ -229,7 +229,7 @@ def test_launch_levels_import_only_downward() -> None:
                         ["etude", "launch", name] for name in ("client", "cli")
                     ], path
                     assert not module.startswith("etude.launch.provisioner.providers"), path
-                    if path.stem in {"costs", "placement"}:
+                    if path.stem in {"costs", "placement", "resources"}:
                         assert module.split(".")[:3] not in [
                             ["etude", "launch", name]
                             for name in (

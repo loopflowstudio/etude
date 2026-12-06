@@ -9,9 +9,10 @@ import pytest
 
 from etude.cli import main
 from etude.errors import LauncherError
+from etude.launch.records import Capacity, Pool
 from etude.launch.schemas import Finished
 from etude.server.provisioner import rent_requested
-from etude.spec import Job
+from etude.spec import Job, Resources
 from tests.launch.counting import Counting, Counts
 from tests.launch.fake import bench, submit
 from tests.served import operating
@@ -82,7 +83,9 @@ def test_machine_allocation_outlives_its_session(tmp_path: Path) -> None:
 def test_added_session_reuses_capacity_without_a_paid_window(tmp_path: Path) -> None:
     b = bench()
     b.join("bench")
-    (first,) = submit(b.scheduler, Job(command="train", max_hours=1), "bench")
+    b.store.set_pool(Pool(name="bench", capacity=Capacity(vcpus=2)))
+    shared = Job(command="train", max_hours=1, resources=Resources(vcpus=1))
+    (first,) = submit(b.scheduler, shared, "bench")
     b.scheduler.tick()
     attempt = b.scheduler.attempts(first)[0]
     # Recover after completion was recorded but before session cleanup happened.
@@ -97,7 +100,7 @@ def test_added_session_reuses_capacity_without_a_paid_window(tmp_path: Path) -> 
             exit_code=None,
         ),
     )
-    (second,) = submit(b.scheduler, Job(command="train", max_hours=1), "bench")
+    (second,) = submit(b.scheduler, shared, "bench")
     with b.store.lock("bench", b.clock) as acquired:
         assert acquired
         b.scheduler._plan(b.store.pool("bench"), b.clock.now)

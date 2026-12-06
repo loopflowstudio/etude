@@ -25,7 +25,17 @@ from pydantic import (
 from etude.carriage import within
 from etude.errors import LauncherError
 
-__all__ = ("Job", "RunRequest", "Until", "Input", "Variable", "Runtime", "Preparation", "SmokeForm")
+__all__ = (
+    "Job",
+    "RunRequest",
+    "Resources",
+    "Until",
+    "Input",
+    "Variable",
+    "Runtime",
+    "Preparation",
+    "SmokeForm",
+)
 
 
 class Record(BaseModel):
@@ -205,6 +215,21 @@ class SmokeForm(Record):
     until: Until | None = None  # a tiny target
 
 
+class Resources(Record):
+    """A machine share in GiB and vCPUs, or minimum floors for an exclusive run."""
+
+    vram_gb: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    ram_gb: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    vcpus: int | None = Field(default=None, ge=1)
+    exclusive: bool = False
+
+    @model_validator(mode="after")
+    def _nonempty(self) -> Resources:
+        if not (self.exclusive or self.vram_gb or self.ram_gb or self.vcpus):
+            raise ValueError("a shared run needs a positive VRAM, RAM or vCPU request")
+        return self
+
+
 class Job(Record):
     """One function and config over seeds, or a command to run. Launching freezes it: `revision` becomes a commit.
 
@@ -225,6 +250,7 @@ class Job(Record):
     command: str
     max_hours: float | None = None  # optional for direct execution and rentals with max_usd
     max_usd: Decimal | None = None  # required when the run may rent
+    resources: Resources | None = None  # None reserves the whole machine
     name: str = ""
     seeds: tuple[int, ...] = (0,)  # launch repetitions; excluded from job identity
     until: Until | None = None  # how far to go; absolute, also when continuing
@@ -370,7 +396,7 @@ def expand_runs(
 def job_id(job: Job) -> str:
     """What runs of one job share: a digest of the fields that decide the result.
 
-    Name, limits, attempts and the smoke form are left out on purpose. Order
+    Name, limits, resources, attempts and the smoke form are left out on purpose. Order
     does not matter among environment variables, inputs or runtime packages.
     """
     job = job.plain()

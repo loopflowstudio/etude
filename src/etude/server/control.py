@@ -64,6 +64,7 @@ from etude.launch.records import (
 from etude.launch.scheduler.costs import Place
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.scheduler.placement import validate_rental_job
+from etude.launch.scheduler.resources import UsageVector, effective_capacity, resolve_allocation
 from etude.launch.schemas import (
     ControlOnDemand,
     ControlQuote,
@@ -93,7 +94,7 @@ from etude.server.billing import billing_hours
 from etude.server.keys import retire_rental_join
 from etude.server.projection import AttemptProgress
 from etude.server.schema import check
-from etude.spec import Input, Job, Record
+from etude.spec import Input, Job, Record, Resources
 
 _LEASE = timedelta(minutes=5)
 _RUNS = """SELECT r.*, e.uid, e.experiment, CASE WHEN a.sha256 IS NOT NULL
@@ -109,7 +110,7 @@ _MACHINES = """SELECT m.name, m.pool, m.ondemand, m.kind, m.cost_usd, m.expires_
     m.provider, m.address, COALESCE(m.storage, p.storage) AS storage, m.image, w.claimed_at,
     w.provider_id,
     w.started_at, w.hardware, w.refused_at, w.ended_at AS deleted_at, m.off,
-    m.hardware ->> 'accelerator' AS accelerator,
+    NULLIF(m.hardware, '{}'::jsonb) AS observed_hardware,
     (m.kind <> 'joined' OR (m.ended_at IS NULL
         AND m.seen_at > statement_timestamp() - interval '120 seconds')) AS online
     FROM machines m LEFT JOIN sessions w ON w.machine=m.name AND m.kind='rented'
@@ -257,7 +258,7 @@ def _pool_row(pool: Pool) -> tuple[object, ...]:
         pool.startup_seconds,
         pool.delivery_seconds,
         pool.log_seconds,
-        pool.slots,
+        _json(pool.capacity),
         pool.storage,
     )
 
@@ -571,7 +572,7 @@ class PostgresLauncherStore(LauncherStore):
                 raise LauncherError(f"{pool.name!r} already names an on-demand")
             self._require_storage(pool.storage)
             self._db.execute(
-                """INSERT INTO pools(name,off,startup_seconds,delivery_seconds,log_seconds,slots,
+                """INSERT INTO pools(name,off,startup_seconds,delivery_seconds,log_seconds,capacity,
                        storage)
                    VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(name) DO NOTHING""",
                 _pool_row(pool),
@@ -706,12 +707,12 @@ class PostgresLauncherStore(LauncherStore):
                 # An open session speaks the journal it started with.
                 raise EtudeError("pool_in_use", 409, detail="its machines hold open sessions")
             self._db.execute(
-                """INSERT INTO pools(name,off,startup_seconds,delivery_seconds,log_seconds,slots,
+                """INSERT INTO pools(name,off,startup_seconds,delivery_seconds,log_seconds,capacity,
                        storage)
                    VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(name) DO UPDATE SET
                    off=excluded.off,startup_seconds=excluded.startup_seconds,
                    delivery_seconds=excluded.delivery_seconds,log_seconds=excluded.log_seconds,
-                   slots=excluded.slots,storage=excluded.storage""",
+                   capacity=excluded.capacity,storage=excluded.storage""",
                 _pool_row(pool),
             )
         return pool
@@ -898,7 +899,8 @@ class PostgresLauncherStore(LauncherStore):
         """Check the runs against their target; resumed runs read their prior record."""
         scheduler = Scheduler(self, {}, clock=lambda: at)
         target = scheduler.target(order.pool, order.rent)
-        if target.pool is not None and self.pool(target.pool).off:
+        pool = None if target.pool is None else self.pool(target.pool)
+        if pool is not None and pool.off:
             raise LauncherError(f"pool {target.pool!r} is turned off")
         demand = account = None
         if target.rent is not None:
@@ -908,7 +910,20 @@ class PostgresLauncherStore(LauncherStore):
                 raise RuntimeError("on-demand has no provider")
             longest = longest_grant(self.storage(demand.storage or account.storage))
             startup = demand.startup_reserve(RentalTerms.for_provider(account.kind).startup_seconds)
+        supplies = tuple(supply for supply in (pool, demand) if supply is not None)
         for run in order.runs:
+            fits = [
+                resolve_allocation(
+                    run.job.resources, effective_capacity(supply.capacity), supply_name=supply.name
+                )
+                for supply in supplies
+            ]
+            if fits and all(isinstance(fit, PlacementWait) for fit in fits):
+                raise EtudeError(
+                    "capacity_exceeded",
+                    409,
+                    detail="; ".join(fit.message for fit in fits if isinstance(fit, PlacementWait)),
+                )
             if run.seed is not None and not -(2**63) <= run.seed < 2**63:
                 raise ValueError("seed is outside the supported range")
             if run.job.max_attempts >= 2**63:
@@ -1383,14 +1398,12 @@ class PostgresLauncherStore(LauncherStore):
         """Make the session identity durable before a claim can reach a provider."""
         with self._db.transaction():
             self.check_lock(session.supply)
-            if self.machine_busy(session.machine):
-                raise Stale(f"machine {session.machine!r} still has a run on it")
             storage: Storage | None = None
             if rented is None:
                 pool = self._record(
                     Pool,
                     """SELECT p.* FROM pools p JOIN machines m ON m.pool=p.name
-                       WHERE p.name=%s AND m.name=%s FOR SHARE OF p,m""",
+                       WHERE p.name=%s AND m.name=%s FOR SHARE OF p""",
                     session.supply,
                     session.machine,
                 )
@@ -1400,6 +1413,7 @@ class PostgresLauncherStore(LauncherStore):
                     raise Stale(f"pool {session.supply!r} is turned off")
                 if pool.storage != session.storage:
                     raise Stale(f"pool {session.supply!r} changed storage before placement")
+                supply: Supply = pool
                 storage_name = pool.storage
             else:
                 demand = self._require(
@@ -1422,12 +1436,23 @@ class PostgresLauncherStore(LauncherStore):
                 if not manual and len(self.unsettled_sessions(supply=session.supply)) >= limit:
                     raise Stale(f"on-demand {session.supply!r} is at its machine limit")
                 self.add_machine(rented.model_copy(update={"storage": storage.name}))
+                supply = demand
                 storage_name = storage.name
+            self._lock_placement_machine(session.machine)
+            if self.machine_busy(session.machine):
+                raise Stale(f"machine {session.machine!r} still has a run on it")
             inserted = self._db.execute(
-                """INSERT INTO sessions(id,machine,planned_at,autorun,storage)
-                   VALUES (%s,%s,%s,%s,%s) ON CONFLICT (machine)
+                """INSERT INTO sessions(id,machine,planned_at,autorun,storage,hardware)
+                   VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT (machine)
                    WHERE ended_at IS NULL AND refused_at IS NULL DO NOTHING""",
-                (session.id, session.machine, session.planned_at, session.autorun, storage_name),
+                (
+                    session.id,
+                    session.machine,
+                    session.planned_at,
+                    session.autorun,
+                    storage_name,
+                    _json(session.hardware),
+                ),
             ).rowcount
             if inserted != 1:
                 raise Stale(f"machine {session.machine!r} already has a session")
@@ -1449,20 +1474,41 @@ class PostgresLauncherStore(LauncherStore):
                         rental.usd_per_unit,
                     ),
                 )
-            self._place(attempts, storage=storage)
+            if attempts:
+                self._place(
+                    session, self.machine(session.machine), supply, attempts, storage=storage
+                )
         return session.model_copy(update={"storage": storage_name})
 
     def place(self, session: Session, attempts: Sequence[RunAttempt]) -> None:
         with self._db.transaction():
             self.check_lock(session.supply)
-            self._change("sessions", session.id, session.version)
+            pool = self._record(Pool, "SELECT * FROM pools WHERE name=%s FOR SHARE", session.supply)
+            supply: Supply | None = pool
+            if pool is None:
+                supply = self._body(
+                    OnDemand, "SELECT body FROM ondemands WHERE name=%s FOR SHARE", session.supply
+                )
+            self._lock_placement_machine(session.machine)
             machine = self.machine(session.machine)
+            if supply is None:
+                raise Stale(f"supply {session.supply!r} no longer exists")
+            self._change("sessions", session.id, session.version)
             storage = (
                 self._placement_storage(session.storage, machine.provider)
                 if machine.kind == "rented"
                 else None
             )
-            self._place(attempts, storage=storage)
+            self._place(session, machine, supply, attempts, storage=storage)
+
+    def _lock_placement_machine(self, machine: str) -> None:
+        # Match heartbeat's lock order: machine, then session. plan and place
+        # each target one machine; take the lock before reading its reservations.
+        if (
+            self._db.execute("SELECT FROM machines WHERE name=%s FOR UPDATE", (machine,)).fetchone()
+            is None
+        ):
+            raise Stale(f"machine {machine!r} no longer exists")
 
     def _placement_storage(self, name: str | None, provider: str | None) -> Storage:
         storage = self._record(
@@ -1476,16 +1522,36 @@ class PostgresLauncherStore(LauncherStore):
             raise Stale("rental storage changed before placement")
         return storage
 
-    def _place(self, attempts: Sequence[RunAttempt], *, storage: Storage | None = None) -> None:
+    def _place(
+        self,
+        session: Session,
+        machine: Machine,
+        supply: Supply,
+        attempts: Sequence[RunAttempt],
+        *,
+        storage: Storage | None,
+    ) -> None:
+        if (
+            (machine.pool or machine.ondemand) != supply.name
+            or machine.off
+            or (isinstance(supply, Pool) and (supply.off or not machine.online))
+        ):
+            raise Stale(f"machine {machine.name!r} no longer takes work")
+        capacity = effective_capacity(
+            supply.capacity, observed=machine.observed_hardware, offer=session.hardware
+        )
+        used = self.machine_usage(machine.name)
         # Pool and rental leases are independent, but a run may target both.
+        requests: dict[str, Resources | None] = {}
         for run in sorted({attempt.run for attempt in attempts}):
             row = self._db.execute(
-                """SELECT cancel_requested_at,source_archive_sha256
+                """SELECT cancel_requested_at,source_archive_sha256,spec -> 'resources'
                    FROM launcher_runs WHERE id=%s FOR UPDATE""",
                 (run,),
             ).fetchone()
             if row is None or row[0] is not None:
                 raise Stale(f"run {run!r} no longer takes attempts")
+            requests[run] = None if row[2] is None else Resources.model_validate(row[2])
             if storage is not None and (digest := row[1]) is not None:
                 uploaded = self._db.execute(
                     """SELECT FROM source_uploads WHERE sha256=%s AND storage=%s AND key=%s""",
@@ -1494,19 +1560,31 @@ class PostgresLauncherStore(LauncherStore):
                 if uploaded is None:
                     raise Stale(f"source destination for run {run!r} changed before placement")
         for attempt in attempts:
-            slots = self._db.execute(
-                """SELECT coalesce(p.slots, (o.body ->> 'slots')::integer)
-                   FROM machines m LEFT JOIN pools p ON p.name=m.pool
-                   LEFT JOIN ondemands o ON o.name=m.ondemand WHERE m.name=%s""",
-                (attempt.machine,),
-            ).fetchone()
-            if slots is None or slots[0] is None or self.open_attempts(attempt.machine) >= slots[0]:
-                raise Stale(f"machine {attempt.machine!r} has no free slot")
+            if attempt.machine != machine.name or attempt.session != session.id:
+                raise ValueError("an allocation must belong to its placement's machine and session")
+            resources = attempt.resources
+            current = resolve_allocation(requests[attempt.run], capacity, supply_name=supply.name)
+            reserved = used.try_reserve(resources, capacity)
+            if (
+                isinstance(current, PlacementWait)
+                or reserved is None
+                or (
+                    resources is not None
+                    and not resources.exclusive
+                    and (
+                        resources != current.resources or attempt.cost_weight != current.cost_weight
+                    )
+                )
+            ):
+                raise Stale(
+                    f"machine {machine.name!r} has insufficient capacity or its capacity changed"
+                )
+            used = reserved
             try:
                 self._db.execute(
                     """INSERT INTO launcher_attempts(id,run,session,machine,number,position,
-                           limit_seconds,limit_kind,planned_at,added)
-                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                           limit_seconds,limit_kind,planned_at,added,resources,cost_weight)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                     (
                         attempt.id,
                         attempt.run,
@@ -1518,6 +1596,8 @@ class PostgresLauncherStore(LauncherStore):
                         attempt.limit_kind,
                         attempt.planned_at,
                         attempt.added,
+                        _json(resources),
+                        attempt.cost_weight,
                     ),
                 )
             except UniqueViolation:
@@ -1679,15 +1759,22 @@ class PostgresLauncherStore(LauncherStore):
         return allocated
 
     def machine_busy(self, machine: str) -> bool:
-        return self.open_attempts(machine) > 0
+        return (
+            self._db.execute(
+                "SELECT FROM launcher_attempts WHERE machine=%s AND outcome IS NULL LIMIT 1",
+                (machine,),
+            ).fetchone()
+            is not None
+        )
 
-    def open_attempts(self, machine: str) -> int:
-        row = self._db.execute(
-            "SELECT count(*) FROM launcher_attempts WHERE machine=%s AND outcome IS NULL",
-            (machine,),
-        ).fetchone()
-        assert row is not None
-        return int(row[0])
+    def machine_usage(self, machine: str) -> UsageVector:
+        return UsageVector.from_attempts(
+            None if resources is None else Resources.model_validate(resources)
+            for (resources,) in self._db.execute(
+                "SELECT resources FROM launcher_attempts WHERE machine=%s AND outcome IS NULL",
+                (machine,),
+            )
+        )
 
     def sessions(self) -> tuple[Session, ...]:
         return self._records(Session, f"{_SESSIONS} ORDER BY w.seq")

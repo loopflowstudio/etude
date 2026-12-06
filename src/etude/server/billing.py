@@ -1,6 +1,5 @@
 """Hourly attribution of rental costs to the runs sharing a machine."""
 
-from collections import Counter
 from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -21,17 +20,19 @@ class BillingHour(Record):
 
 def _charged_intervals(
     start: datetime, end: datetime, places: Sequence[Place]
-) -> Iterator[tuple[datetime, datetime, Counter[str]]]:
+) -> Iterator[tuple[datetime, datetime, dict[str, Decimal]]]:
     # Charge startup and idle time to the adjacent work. Keep charging the
     # last occupants while the machine delivers its files and is deleted.
     first = min(place.start for place in places)
-    owners = Counter(p.run for p in places if p.start == first)
+    owners: dict[str, Decimal] = {}
+    for place in places:
+        if place.start == first:
+            owners[place.run] = max(owners.get(place.run, Decimal(0)), place.weight)
     cursor = start
-    for arrived, left, counts in occupied_intervals(places):
+    for arrived, left, weights in occupied_intervals(places):
         if cursor < arrived:
             yield cursor, arrived, owners
-        # The occupancy iterator updates its counter in place.
-        owners = counts.copy()
+        owners = weights
         yield arrived, left, owners
         cursor = left
     if cursor < end:
@@ -57,12 +58,12 @@ def billing_hours(
             until = min(right, hour + HOUR)
             usd = cost_between(rental, machine, cursor, until)
             estimated = rental.billed_through is None or until > rental.billed_through
-            for run, count in owners.items():
+            for run, weight in owners.items():
                 prior = totals.get((hour, run))
                 totals[hour, run] = BillingHour(
                     hour_start=hour,
                     run=run,
-                    usd=usd * count / shares + (prior.usd if prior is not None else Decimal(0)),
+                    usd=usd * weight / shares + (prior.usd if prior is not None else Decimal(0)),
                     estimated=estimated or (prior is not None and prior.estimated),
                 )
             cursor = until

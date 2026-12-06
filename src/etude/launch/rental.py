@@ -118,7 +118,7 @@ class AutomaticRental:
     def _matches(self, ondemand: OnDemand, account: Provider, gpu: str | None) -> bool:
         """Whether the on-demand rents one of this GPU, spot as asked, into this storage.
 
-        Its own image, ceiling, slots and allowances are its owner's choice.
+        Its own image, ceiling, capacity and allowances are its owner's choice.
         """
         template = ondemand.template
         return (

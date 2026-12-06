@@ -297,6 +297,7 @@ class EC2API:
             name = gpu.findtext("name") or ""
             names.add(name)
             count = int(gpu.findtext("count") or "0")
+            vram_mib = int(item.findtext("gpuInfo/totalGpuMemoryInMiB") or "0")
             cpus = int(item.findtext("vCpuInfo/defaultVCpus") or "0")
             memory = int(item.findtext("memoryInfo/sizeInMiB") or "0") // 1024
             if (
@@ -305,11 +306,15 @@ class EC2API:
                 and cpus >= (template.vcpus or 0)
                 and memory >= (template.memory_gb or 0)
             ):
+                # The catalog can report a nominal rating in MiB (24 * 1024
+                # for an L4). Budget that rating as decimal GB until boot.
+                vram_gib = vram_mib / 1024 / count * (10**9 / 2**30) if vram_mib > 0 else None
                 candidates.append(
                     GPU(
                         id=name,
                         flavor=item.findtext("instanceType"),
                         count=count,
+                        vram_gb=vram_gib,
                         min_vcpus=cpus,
                         min_memory_gb=memory,
                         disk_gb=75 + (template.disk_gb or 40),

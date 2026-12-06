@@ -35,6 +35,7 @@ from etude.launch.provisioner.machines import Bill, Safeguards
 from etude.launch.provisioner.providers.colab.machines import ColabKernels
 from etude.launch.provisioner.providers.runpod.api import RunPodAPI
 from etude.launch.records import (
+    Capacity,
     Diagnostic,
     Machine,
     MachineTemplate,
@@ -66,9 +67,11 @@ from etude.server.keys import (
     create_key,
     revoke_key,
 )
+from etude.server.pages import Pages
 from etude.server.provisioner import rental_services, run_provisioner
 from etude.server.secrets import read_secret
-from etude.spec import Job, RunRequest
+from etude.server.store import Snapshot
+from etude.spec import Job, Resources, RunRequest
 from etude.transport import HTTPReply
 from tests.launch.fake import L4, Clock, FakeService, open_store
 from tests.launch.test_runpod_machines import RunPod
@@ -254,7 +257,7 @@ def test_hosted_machine_limit_wait_clears_when_the_first_run_finishes(
     ):
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
         signer = ServerSigner(origin, key)
-        _configure(signer)
+        _configure(signer, capacity=Capacity(vcpus=2))
         store = PostgresLauncherStore(db)
         assert store.ondemand("gpu").max_machines == 1
         old = Diagnostic(
@@ -265,7 +268,13 @@ def test_hosted_machine_limit_wait_clears_when_the_first_run_finishes(
             message="gpu: an earlier provider outage",
         )
         store.retain_diagnostic(old)
-        job = Job(experiment="demo", command="train", max_hours=1, max_usd=Decimal(5))
+        job = Job(
+            experiment="demo",
+            command="train",
+            max_hours=1,
+            max_usd=Decimal(5),
+            resources=Resources(vcpus=2),
+        )
         runs = [
             RunRequest(id=f"train@{seed}", seed=seed, job=job).model_dump(mode="json")
             for seed in (0, 1)
@@ -276,6 +285,7 @@ def test_hosted_machine_limit_wait_clears_when_the_first_run_finishes(
         ).runs
         run_provisioner(postgres_database, once=True, clock=clock)
         first_page, second_page = (f"{origin}/runs/{run.uid}" for run in (first, second))
+        experiment = f"{origin}/experiments/demo"
         wait = "at its machine limit"
         calls = cloud.calls.copy()
         page = _get(second_page)
@@ -285,20 +295,41 @@ def test_hosted_machine_limit_wait_clears_when_the_first_run_finishes(
         assert old.message in {diagnostic.message for diagnostic in status.diagnostics}
         with pytest.raises(EtudeError, match=f"^quote_unavailable: cannot launch on gpu: {wait}$"):
             control_request(signer, "POST", "/api/quote", body={**order, "runs": runs[1:]})
+        queued = _get(f"{experiment}?run={second.uid}")
+        assert "of $15.00 committed" in queued
+        assert '<p role="status">Waiting · at its machine limit</p>' in queued
+        assert "Waiting ·" not in _get(f"{experiment}?run={first.uid}")
         assert cloud.calls == calls and cloud.creates == 1
 
-        clock.advance(cloud.seconds)
+        clock.advance(10)
+        run_provisioner(postgres_database, once=True, clock=clock)
+        queued = _get(f"{experiment}/status?run={second.uid}")
+        assert "of $15.00 committed" in queued
+        assert "Waiting · at its machine limit; gpu has insufficient free capacity (" in queued
+        assert "2/2 vCPUs reserved)" in queued
+        assert second.uid is not None
+        public = Pages(Snapshot(db), public=True).experiment_status(
+            "demo", run=second.uid, tab="curves", curves=None
+        )
+        assert public is not None and ">queued</span>" in public
+        assert "insufficient free capacity" not in public
+        assert "committed" not in public
+
+        clock.advance(cloud.seconds - 10)
         run_provisioner(postgres_database, once=True, clock=clock)
         assert ">succeeded</span>" in _get(first_page)
         clock.advance(1)
         run_provisioner(postgres_database, once=True, clock=clock)
         page = _get(second_page)
         assert ">queued</span>" not in page and wait not in page
+        assert "Waiting ·" not in _get(f"{experiment}/status?run={second.uid}")
         status = ControlStatus.model_validate(control_request(signer, "GET", "/api/status"))
         assert status.ondemands[0].wait is None
 
 
-def _configure(signer: ServerSigner, template: MachineTemplate = L4, *, slots: int = 1) -> None:
+def _configure(
+    signer: ServerSigner, template: MachineTemplate = L4, *, capacity: Capacity | None = None
+) -> None:
     control_request(
         signer,
         "PUT",
@@ -314,7 +345,7 @@ def _configure(signer: ServerSigner, template: MachineTemplate = L4, *, slots: i
         "/api/ondemands/gpu",
         body={
             "template": template.model_copy(update={"provider": "cloud"}).model_dump(mode="json"),
-            "slots": slots,
+            "capacity": None if capacity is None else capacity.model_dump(mode="json"),
         },
     )
     control_request(signer, "PUT", "/api/limits/demo", body={"max_usd": "15"})
@@ -458,7 +489,11 @@ def test_ephemeral_rental_boots_through_machine_join_and_exits_cleanly(
                 monkeypatch.setenv("ETUDE_SERVER_URL", origin)
                 monkeypatch.setenv("ETUDE_SERVER_KEY", key.text())
                 signer = ServerSigner(origin, key)
-                _configure(signer, L4.model_copy(update={"data_center": "EU-RO-1"}), slots=2)
+                _configure(
+                    signer,
+                    L4.model_copy(update={"data_center": "EU-RO-1"}),
+                    capacity=Capacity(vcpus=2),
+                )
                 resume_training = tmp_path / "resume-training"
                 recipe = tmp_path / "rental_eval.py"
                 recipe.write_text("""
@@ -487,6 +522,7 @@ with evaluating(environment("duel"), matches=[match], run=os.environ["ETUDE_RUN"
                                 experiment="demo",
                                 max_hours=0.05,
                                 max_usd=Decimal(1),
+                                resources=Resources(vcpus=1),
                                 command='test -z "$ETUDE_JOIN_TOKEN$ETUDE_SERVER_KEY" || exit 1\n'
                                 "echo rental-console\n"
                                 f"while [ ! -f {shell_quote(str(resume_training))} ]; do sleep 0.1; done\n"
@@ -500,6 +536,7 @@ with evaluating(environment("duel"), matches=[match], run=os.environ["ETUDE_RUN"
                                 experiment="demo",
                                 max_hours=0.05,
                                 max_usd=Decimal(1),
+                                resources=Resources(vcpus=1),
                                 command=shell_join([command_python, str(recipe)]),
                             ),
                         ).model_dump(mode="json"),
@@ -974,10 +1011,15 @@ def test_terminate_cancels_running_rental_attempts(
     ):
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
         signer = ServerSigner(origin, key)
-        _configure(signer, slots=2)
+        _configure(signer, capacity=Capacity(vcpus=2))
         store = PostgresLauncherStore(db)
         job = Job(
-            experiment="demo", command="train", max_hours=1, max_usd=Decimal(5), max_attempts=2
+            experiment="demo",
+            command="train",
+            max_hours=1,
+            max_usd=Decimal(5),
+            max_attempts=2,
+            resources=Resources(vcpus=1),
         )
         order = {
             "experiment": "demo",

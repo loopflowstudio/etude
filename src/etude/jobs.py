@@ -102,6 +102,7 @@ from etude.spec import (
     Input,
     Job,
     Preparation,
+    Resources,
     RunRequest,
     Runtime,
     SmokeForm,
@@ -452,6 +453,7 @@ def fetch_checkpoints(
 class _JobOptions(TypedDict, total=False):
     max_hours: float | None
     max_usd: Decimal | None
+    resources: Resources | None
     seeds: tuple[int, ...]
     until: Until | None
     # A local git repository; None runs in an empty directory. Omitted: the
@@ -988,6 +990,7 @@ def _group_key(job: Job, spec: Evaluation) -> str:
         "stop_seconds",
         "cleanup_seconds",
         "max_attempts",
+        "resources",
     }
     return job.model_dump_json(include=shared) + f":{spec.workers}"
 

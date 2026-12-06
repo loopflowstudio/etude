@@ -306,7 +306,7 @@ the others and exits with status 1. Only one `up` can run per `$ETUDE_HOME`.
 
 | Option | Effect |
 | --- | --- |
-| `--join` | Creates pool `local` (`slots=1`) if absent, sets it as the default target when none is set, and runs `etude machine join` with `[machine]` output. A new membership uses `ETUDE_MACHINE` or the hostname. Use a fixed `--port` to reuse membership across restarts. Unset `ETUDE_SERVER_URL` if it points anywhere other than this listener. |
+| `--join` | Creates pool `local` if absent, sets it as the default target when none is set, and runs `etude machine join` with `[machine]` output. A new membership uses `ETUDE_MACHINE` or the hostname. Use a fixed `--port` to reuse membership across restarts. Unset `ETUDE_SERVER_URL` if it points anywhere other than this listener. |
 | `--host HOST`, `--port PORT` | Listener address for `web` (defaults `127.0.0.1` and `8765`; `--port 0` picks a free port). |
 | `--database-url URL` | Migrates this database, then uses it. Defaults to `ETUDE_SERVER_DATABASE_URL` or local Postgres in `$ETUDE_HOME/postgres`. |
 | `--owner OWNER` | Owner for the generated `admin` key (defaults to the OS user name). |
@@ -686,8 +686,10 @@ What appears in the browser:
 - **`/experiments/NAME` (Status tab)** shows committed and in-flight spending
   (`$3.00 of $5.00 committed ($3.00 in flight)` with a limit, or
   `$3.00 committed ($3.00 in flight), no limit`), lists queued runs
-  before any worker pushes evidence, and provides **Cancel** while a managed
-  run is queued or active. Cancelling a queued run before it starts releases
+  before any worker pushes evidence, shows the selected queued run's
+  `Waiting · ...` reason, and provides **Cancel** while a managed run is queued
+  or active.
+  Cancelling a queued run before it starts releases
   its reservation, marks it `cancelled` in the run table, and shows
   `Cancelled before starting.` on its Console, Config and Curves tabs.
 - **`/runs/UID`** shows the scheduler's state for a managed run, including
@@ -699,8 +701,9 @@ What appears in the browser:
   records a request for the provisioner to handle.
 - **`/machines`** lists each joined machine's pool, state (`online`, `off`,
   `busy`, `stale`, `offline`) and **Off**/**On** controls alongside active cloud
-  rentals and their **Terminate** controls. **Terminate** requests deletion and
-  shows how many managed runs it targets for cancellation. Runs that report
+  rentals (showing observed hardware once booted, falling back to offer hardware
+  before boot) and their **Terminate** controls. **Terminate** requests deletion
+  and shows how many managed runs it targets for cancellation. Runs that report
   success or failure before deletion keep their outcome. The rental stays
   listed until the provider confirms deletion.
 - **Provisioner liveness.** When queued or active work is waiting and no
@@ -716,7 +719,7 @@ can use these controls. Issuer roles apply to signed API requests.
 
 ```bash
 # 1. Create the pool on Etude Server (add --storage NAME for S3/R2 bucket delivery)
-uv run etude pool add mini --slots 1
+uv run etude pool add mini
 
 # 2. On the server host, create a one-time join token pinned to that pool (default lifetime: 1 hour)
 join_token="$(uv run --extra server etude server token create --owner alice --machine mini --pool mini)"

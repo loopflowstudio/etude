@@ -26,6 +26,7 @@ import subprocess
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, get_args
@@ -55,7 +56,9 @@ from etude.launch.records import (
     STOCK_IMAGE,
     TRY_EXEMPT,
     Availability,
+    Capacity,
     Diagnostic,
+    Hardware,
     HourlyRate,
     Image,
     LogProducer,
@@ -104,6 +107,7 @@ from etude.launch.scheduler.placement import (
     quote_placements,
     rental_wave,
 )
+from etude.launch.scheduler.resources import UsageVector, effective_capacity
 from etude.launch.schemas import (
     Finished,
     Observation,
@@ -196,6 +200,14 @@ def _folder_wait(
         elif storage is None:
             return f"run {run!r} keeps its files in storage {holder.storage!r}; choose a pool with storage"
     return None
+
+
+@dataclass(frozen=True)
+class _OpenSession:
+    session: Session
+    machine: Machine
+    capacity: Capacity
+    used: UsageVector
 
 
 def _new_session(id: str, supply: Supply, machine: Machine, now: datetime) -> Session:
@@ -407,6 +419,7 @@ class Scheduler:
                 now,
                 kept=True,
                 cap_usd=max_usd,
+                hardware=offer.hardware,
             )
             self._store.plan(session, (), rented, rental)
             self._tick_supply(supply, self._clock())
@@ -569,8 +582,7 @@ class Scheduler:
     ) -> list[Placement]:
         """Preview the first wave without claiming capacity.
 
-        A chosen machine's free slots fill before another is taken. Machines
-        with free slots come first, then unrefused free machines of the pool,
+        Existing sessions take work before unrefused free machines of the pool,
         then rentals from the on-demand up to its remaining machine capacity,
         then recently refused free machines of the pool only when nothing else
         could place any work. Runs left over wait in the queue. Nothing is
@@ -600,8 +612,9 @@ class Scheduler:
 
         def place_on_machine(
             supply: Supply,
-            free: int,
             machine: Machine,
+            capacity: Capacity,
+            used: UsageVector,
             session: Session | None = None,
         ) -> None:
             nonlocal reason, folder_reason, funding_reason
@@ -634,9 +647,11 @@ class Scheduler:
             rate = rental or HourlyRate(usd_per_hour=Decimal(0))
             planned = funded_group(
                 (joining(pending[run.id]) for run in fit),
-                free,
+                capacity,
+                used,
                 rate.usd_per_hour or Decimal(0),
                 now,
+                supply_name=supply.name,
                 peers=peers,
                 window=(rental.deadline - now).total_seconds() if rental else math.inf,
             )
@@ -654,6 +669,7 @@ class Scheduler:
                     session=session,
                     machine=machine,
                     rate=rate,
+                    capacity=capacity,
                 )
             )
             for p in planned:
@@ -662,14 +678,15 @@ class Scheduler:
         for supply in (pool, ondemand):
             if supply is None:
                 continue
-            for session, free in self._open_sessions(supply, now):
+            for opened in self._open_sessions(supply, now):
                 if not pending:
                     break
                 place_on_machine(
                     supply,
-                    free,
-                    self._store.machine(session.machine),
-                    session,
+                    opened.machine,
+                    opened.capacity,
+                    opened.used,
+                    opened.session,
                 )
         used: set[str] = set()
 
@@ -682,7 +699,12 @@ class Scheduler:
                         reason = self._trouble[pool.name].message
                     break
                 used.add(owned.name)
-                place_on_machine(pool, pool.slots, owned)
+                place_on_machine(
+                    pool,
+                    owned,
+                    effective_capacity(pool.capacity, observed=owned.observed_hardware),
+                    UsageVector(),
+                )
 
         if pool is not None:
             place_owned(pool, allow_refused=False)
@@ -1352,10 +1374,7 @@ class Scheduler:
         self._provider_quiet.pop(provider, None)
 
     def _plan(self, supply: Supply, now: datetime) -> None:
-        """Send waiting runs to free slots of running machines, free owned machines, or new rentals.
-
-        A new machine is given up to its slots of waiting runs at once.
-        """
+        """Fill existing sessions before taking another owned machine or rental."""
         if isinstance(supply, Pool) and supply.off:
             self._trouble[supply.name] = PlacementWait(message="pool is off", blocked=True)
             return
@@ -1368,6 +1387,9 @@ class Scheduler:
                 folders[run.id] = self._folders(
                     run, self._store.holding_session(run.id) if status.attempts else None
                 )
+
+        if not waiting:
+            return
 
         def accepted(machine: Machine, storage: str | None) -> list[RunRecord]:
             return [
@@ -1387,14 +1409,12 @@ class Scheduler:
                 None,
             )
 
-        for held, free in self._open_sessions(supply, now):
+        capacity_wait: PlacementWait | None = None
+        for opened in self._open_sessions(supply, now):
             if not waiting:
-                return
-            fit = (
-                accepted(self._store.machine(held.machine), held.storage)
-                if isinstance(supply, Pool) or any(folders[run.id] for run in waiting)
-                else waiting
-            )
+                break
+            held = opened.session
+            fit = accepted(opened.machine, held.storage)
             if not fit:
                 continue
             rental = self._store.rental_for(held)
@@ -1407,14 +1427,17 @@ class Scheduler:
             )
             batch = funded_group(
                 (WaitingRun(run=run, budget=self._remaining(run, now)) for run in fit),
-                free,
+                opened.capacity,
+                opened.used,
                 price,
                 now,
+                supply_name=supply.name,
                 peers=places.values() if places is not None else (),
                 window=left,
                 full_rate_for_timed=True,
             )
             if isinstance(batch, PlacementWait):
+                capacity_wait = capacity_wait or batch
                 continue
             if isinstance(supply, OnDemand) and self._stage_sources is not None:
                 if not self._stage_placement(supply, batch):
@@ -1445,12 +1468,27 @@ class Scheduler:
                         session=held.id,
                         attempt=attempt.id,
                     )
+        if not waiting:
+            self._trouble.pop(supply.name, None)
+            return
         if isinstance(supply, OnDemand):
             rentable = [
                 run for run in waiting if not _folder_wait(folders[run.id], None, supply.storage)
             ]
             if rentable:
                 self._plan_rentals(supply, rentable, now)
+                wait = self._trouble.get(supply.name)
+                if (
+                    capacity_wait is not None
+                    and capacity_wait.message.startswith(
+                        f"{supply.name} has insufficient free capacity"
+                    )
+                    and wait is not None
+                    and wait.message.startswith("at its machine limit")
+                ):
+                    self._trouble[supply.name] = wait.model_copy(
+                        update={"message": f"{wait.message}; {capacity_wait.message}"}
+                    )
             elif reason := folder_wait():
                 self._trouble[supply.name] = PlacementWait(message=reason)
             return
@@ -1460,6 +1498,8 @@ class Scheduler:
             if owned is None:
                 if reason := folder_wait():
                     self._trouble[supply.name] = PlacementWait(message=reason)
+                elif capacity_wait is not None:
+                    self._trouble[supply.name] = capacity_wait
                 elif tried:
                     self._trouble[supply.name] = PlacementWait(message=_NO_CUDA)
                 return
@@ -1469,13 +1509,17 @@ class Scheduler:
                 continue
             batch = funded_group(
                 (WaitingRun(run=run, budget=self._remaining(run, now)) for run in fit),
-                supply.slots,
+                effective_capacity(supply.capacity, observed=owned.observed_hardware),
+                UsageVector(),
                 Decimal(0),
                 now,
+                supply_name=supply.name,
                 full_rate_for_timed=True,
             )
             if isinstance(batch, PlacementWait):
-                return
+                capacity_wait = batch
+                tried.add(owned.name)
+                continue
             session = _new_session(_id(), supply, owned, now)
             attempts = tuple(
                 self._make_attempt(planned, session, position, now)
@@ -1487,6 +1531,7 @@ class Scheduler:
                 return  # another process planned this run
             for planned in batch:
                 waiting.remove(planned.run)
+        self._trouble.pop(supply.name, None)
 
     def _plan_rentals(self, supply: OnDemand, waiting: Sequence[RunRecord], now: datetime) -> None:
         recent = self._store.recent_refusals(supply.name, now - timedelta(minutes=15), limit=1)
@@ -1536,7 +1581,13 @@ class Scheduler:
             )
             assert placement.seconds is not None
             session, rented, rental = self._make_rental(
-                supply, placement.rate, placement.seconds, now, kept=False, cap_usd=cap
+                supply,
+                placement.rate,
+                placement.seconds,
+                now,
+                kept=False,
+                cap_usd=cap,
+                hardware=placement.hardware,
             )
             attempts = tuple(
                 self._make_attempt(planned, session, position, now, added=added)
@@ -1719,6 +1770,7 @@ class Scheduler:
         *,
         kept: bool,
         cap_usd: Decimal | None = None,
+        hardware: Hardware | None,
     ) -> tuple[Session, Machine, Rental]:
         """A new rented machine's one session, the machine and its paid window of `life` seconds."""
         id = _id()
@@ -1752,7 +1804,8 @@ class Scheduler:
             units_per_hour=rate.units_per_hour,
             usd_per_unit=Decimal(0) if rate.usd_per_unit is None else rate.usd_per_unit,
         )
-        return _new_session(id, ondemand, machine, now), machine, rental
+        session = _new_session(id, ondemand, machine, now).model_copy(update={"hardware": hardware})
+        return session, machine, rental
 
     def _make_attempt(
         self,
@@ -1782,29 +1835,57 @@ class Scheduler:
             version=1,
             planned_at=now,
             added=added,
+            resources=planned.resources,
+            cost_weight=planned.cost_weight,
         )
 
     def _idle_sessions(self, supply: Supply, now: datetime) -> list[Session]:
-        """Sessions of a pool or on-demand that are open and have nothing left to run."""
         return [
-            session for session, free in self._open_sessions(supply, now) if free == supply.slots
+            session
+            for session in self._live_sessions(supply, now)
+            if not self._store.machine_busy(session.machine)
         ]
 
-    def _open_sessions(self, supply: Supply, now: datetime) -> list[tuple[Session, int]]:
-        """Sessions that may be given work, each with its free slots: up, and not told to finish."""
-        opened = []
+    def _live_sessions(self, supply: Supply, now: datetime) -> Iterator[Session]:
         for session in self._store.unsettled_sessions(supply=supply.name):
             if (
-                session.provider_id is None
-                or session.finish_requested_at is not None
-                or session.terminate_requested_at is not None
-                or not self._live(session, now)
+                session.provider_id is not None
+                and session.finish_requested_at is None
+                and session.terminate_requested_at is None
+                and self._live(session, now)
             ):
+                yield session
+
+    def _open_sessions(self, supply: Supply, now: datetime) -> list[_OpenSession]:
+        """Pack the fullest existing sessions first so emptier sessions can drain."""
+        opened = []
+        for session in self._live_sessions(supply, now):
+            machine = self._store.machine(session.machine)
+            if machine.off or not machine.online:
                 continue
-            held = self._store.open_attempts(session.machine)
-            if held < supply.slots:
-                opened.append((session, supply.slots - held))
-        return opened
+            capacity = effective_capacity(
+                supply.capacity, observed=machine.observed_hardware, offer=session.hardware
+            )
+            used = self._store.machine_usage(session.machine)
+            if used.has_exclusive:
+                continue
+            if (
+                isinstance(supply, Pool)
+                and not used.occupied
+                and not any(
+                    a.resources is not None and not a.resources.exclusive and not a.added
+                    for a in self._store.attempts(session=session.id)
+                )
+            ):
+                continue  # the exclusive owned packet exits on its own
+            opened.append(_OpenSession(session, machine, capacity, used))
+        return sorted(
+            opened,
+            key=lambda item: (
+                -item.used.dominant_utilization(item.capacity),
+                item.session.planned_at,
+            ),
+        )
 
     def _price_attempt(
         self, attempt: RunAttempt, cap: Decimal, price: Decimal, now: datetime
@@ -1931,11 +2012,14 @@ class Scheduler:
             # Queue has already reserved these places. Launch applies the same
             # shared rate in _make_attempt before committing its first wave.
             pending = [a for a in placed if a.started_at is None and a.outcome is None]
+            total_weight = sum((a.cost_weight for a in pending), Decimal(0))
             for attempt in pending:
                 run = self._store.run(attempt.run)
                 remaining_usd = self._remaining(run, now).usd
                 revised.append(
-                    self._price_attempt(attempt, remaining_usd, price / len(pending), now)
+                    self._price_attempt(
+                        attempt, remaining_usd, price * attempt.cost_weight / total_weight, now
+                    )
                 )
         priced = rental.model_copy(
             update={
@@ -2058,6 +2142,7 @@ class Scheduler:
             experiment=spec.experiment,
             inputs=tuple(i for i in spec.inputs if holder is None or i.out is None),
             environment=spec.environment,
+            resources=attempt.resources,
         )
         if signer is None:
             return work, None
@@ -2085,20 +2170,12 @@ class Scheduler:
         )
 
     def _hand(self, session: Session, attempt: RunAttempt) -> bool:
-        """Add placed work to a kept session until its journal acknowledges it.
-
-        A one-slot owned session exits after that work without another scheduler
-        pass. Return false if dispatch is permanently refused.
-        """
+        """Add placed work to a kept session until its journal acknowledges it."""
         execution = self._service(session)
         try:
             work, grant = self._work(self._store.run(attempt.run), attempt, session)
             self._stage_owned(session, [attempt.run])
-            finish = (
-                self._store.rental_for(session) is None
-                and self._store.supply(session.supply).slots == 1
-            )
-            execution.add(session.id, work, grant, finish=finish)
+            execution.add(session.id, work, grant)
         except DispatchRefused as error:
             # An earlier dispatch may have reached the worker.
             execution.stop(session.id, attempt.id)
@@ -2161,17 +2238,14 @@ class Scheduler:
             session=session.id,
             deadline=None if rental is None else rental.deadline,
             work=tuple(work for work, _ in handoffs),
-            # A machine with slots takes work as they free, so its session is kept.
-            kept=(rental is not None and rental.kept)
-            or (
-                pending
-                and (rental is not None or supply.slots > 1 or any(a.added for a in attempts))
+            kept=(rental is not None and (rental.kept or pending))
+            or any(
+                work.resources is not None and not work.resources.exclusive for work, _ in handoffs
             ),
             cap_usd=Decimal(0) if rental is None else rental.cap_usd,
             cap_units=cap_units,
             max_units_per_hour=max_units_per_hour,
             autorun=session.autorun,
-            slots=supply.slots,
         )
 
         return packet, {work.attempt: grant for work, grant in handoffs if grant is not None}
@@ -2242,7 +2316,7 @@ class Scheduler:
             )
             if rental is None or rental.unobserved_unit is None:
                 return
-            # Read the recovered price before this tick can fill any free slots.
+            # Read the recovered price before this tick can fill any free capacity.
             session = self._store.session(session.id)
         if not attempts and (rental is None or not rental.kept):
             self._end_session(session)

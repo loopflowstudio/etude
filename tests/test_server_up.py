@@ -23,7 +23,7 @@ import pytest
 from etude.cli import main
 from etude.join import Membership
 from etude.launch.client import ServerClient
-from etude.launch.records import Pool, Target
+from etude.launch.records import Capacity, Pool, Target
 from etude.push import IssuerKey, ServerSigner
 from etude.server.control import PostgresLauncherStore
 from etude.server.keys import create_key, generate_encryption_key, list_join_tokens, list_keys
@@ -160,7 +160,7 @@ def test_up_join_runs_a_queued_job_and_reuses_membership(
         client = ServerClient(signer)
         overview = client.overview()
         assert overview.default_target == Target(pool="local")
-        assert [(pool.name, pool.slots) for pool in overview.pools] == [("local", 1)]
+        assert [(pool.name, pool.capacity) for pool in overview.pools] == [("local", None)]
         assert [(machine.machine.name, machine.state) for machine in overview.machines] == [
             ("test-laptop", "available")
         ]
@@ -257,15 +257,19 @@ def test_up_uses_configured_key_and_preserves_existing_pool_and_default(
     # A configured keyring completely owns encryption, even if the file is unreadable.
     encryption = directory / "encryption.key"
     encryption.symlink_to("nonexistent")
+    custom = Capacity(vcpus=3)
     with psycopg.connect(url) as db:
         store = PostgresLauncherStore(db)
-        store.add_pool(Pool(name="local", slots=3))
-        store.add_pool(Pool(name="chosen", slots=1))
+        store.add_pool(Pool(name="local", capacity=custom))
+        store.add_pool(Pool(name="chosen"))
         store.set_default_target(Target(pool="chosen"))
     with _running("--port", "0", "--database-url", url, "--join") as running:
         overview = ServerClient(running.signer).overview()
         assert overview.default_target == Target(pool="chosen")
-        assert {pool.name: pool.slots for pool in overview.pools} == {"local": 3, "chosen": 1}
+        assert {pool.name: pool.capacity for pool in overview.pools} == {
+            "local": custom,
+            "chosen": None,
+        }
         assert encryption.is_symlink()
 
 

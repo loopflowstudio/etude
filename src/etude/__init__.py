@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     from etude.reconciler.declarations import push_experiment
     from etude.records import PinnedArtifact, Record
     from etude.report import Report, Score
-    from etude.spec import Until
+    from etude.spec import Resources, Until
     from etude.stopping import Stopped
     from etude.train.tracking import track
 
@@ -58,6 +58,7 @@ __all__ = (
     "PinnedArtifact",
     "Record",
     "Report",
+    "Resources",
     "Result",
     "RetryRequested",
     "RoundRobin",
@@ -100,6 +101,7 @@ _EXPORTS = {
     "PinnedArtifact": "etude.records",
     "Record": "etude.records",
     "Report": "etude.report",
+    "Resources": "etude.spec",
     "Result": "etude.eval.result",
     "RetryRequested": "etude.errors",
     "RoundRobin": "etude.eval.records",

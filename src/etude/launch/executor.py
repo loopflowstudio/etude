@@ -61,8 +61,6 @@ class Execution(Protocol):
         session_id: str,
         work: Work,
         server_grant: ServerGrantTarget | None = None,
-        *,
-        finish: bool = False,
     ) -> None:
         """Hand one more piece of work to a kept session. Safe to repeat."""
         ...
@@ -107,8 +105,6 @@ class Journal(Protocol):
         session_id: str,
         work: Work,
         server_grant: ServerGrantTarget | None = None,
-        *,
-        finish: bool = False,
     ) -> None: ...
     def stage(self, repo: str, commit: str) -> None: ...
     def observe(self, session_id: str) -> Observation: ...
@@ -206,10 +202,8 @@ class Executor:
         session_id: str,
         work: Work,
         server_grant: ServerGrantTarget | None = None,
-        *,
-        finish: bool = False,
     ) -> None:
-        self.journal.add(session_id, work, server_grant, finish=finish)
+        self.journal.add(session_id, work, server_grant)
 
     def stage(self, repo: str, commit: str) -> None:
         self.journal.stage(repo, commit)

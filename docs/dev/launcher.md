@@ -4,18 +4,19 @@ This reference is for maintainers changing launcher ownership and recovery; auth
 
 ```text
 author CLI (reconciler + thin HTTP client, ControlGrant)
-  │  POST /api/launch (runs + base64 gzip archive, 64 MiB total)
+  │  POST /api/launch (runs with Job.resources + base64 gzip archive, 64 MiB total)
   ▼
-etude server run (Web; zero cloud/bucket keys) ──▶ Postgres
+etude server run (Web; zero cloud/bucket keys) ──▶ Postgres (machines.hardware, sessions, launcher_attempts)
                                                      ▲  │
 etude server provisioner (sole Scheduler) ───────────┘  │
+  │  resources.py (Capacity + UsageVector) + FOR UPDATE capacity fence in PostgresLauncherStore._place
   │  PostgresJournal (+ BucketStorage data plane when configured)
-  │  seals sessions.outbox + outbox_sha256; mints rental join token
+  │  seals sessions.outbox (Work.resources) + outbox_sha256; mints rental join token
   │
   ├──▶ owned pool (`etude machine join`)
   └──▶ cloud rental (6 providers: stdlib guardian + bootstrap.py ──▶ `etude machine join --ephemeral`)
-         │  outbound HTTPS: POST /api/machines/join, PUT /api/machines/{name} (SessionReport ⇄ Outbox)
-         ├──▶ isolated `etude worker DIRECTORY` ──▶ Web (POST /api/attempts, POST /api/files)
+         │  outbound HTTPS: POST /api/machines/join, PUT /api/machines/{name} (MachineHardware + SessionReport ⇄ Outbox)
+         ├──▶ isolated `etude worker DIRECTORY` (per-attempt threads; BLAS hints + ETUDE_ALLOCATED_*) ──▶ Web (POST /api/attempts, POST /api/files)
          └──▶ local `Courier` (when storage-backed) ──▶ S3/R2 (sources, restore, checkpoints, out/, outputs/, attempts/<id>.json)
 ```
 
@@ -675,8 +676,11 @@ provisioning and execution, while provisioners and workers remain independent.
   locks, runs, queue, placement, job limits and stored experiment spending
   limits. It runs inside `etude server provisioner`, placing owned pools before
   cloud rentals so a free joined machine is used before anything is rented.
-  `costs.py` holds dollar arithmetic and `placement.py` holds placement values;
-  neither owns lifecycle state. `executor.py` composes both `OwnedMachine` and
+  `resources.py` owns pure resource arithmetic (`effective_capacity`,
+  `resolve_allocation`, `UsageVector`, proportional vCPU defaults and
+  dominant-resource weights), `costs.py` holds weighted dollar arithmetic and
+  `placement.py` holds first-fit placement values; none of the three owns
+  lifecycle state. `executor.py` composes both `OwnedMachine` and
   all six cloud providers through `Executor(machines, journal)` with
   `PostgresJournal` (plus optional `BucketStorage` for the S3/R2 data plane).
   `source.py` freezes git source into bounded archives. These modules read no
@@ -693,7 +697,11 @@ provisioning and execution, while provisioners and workers remain independent.
   joined owned host behind `PostgresJournal`. Provisioning knows nothing of
   jobs or runs. Every host—owned or rented—polls Etude Server outbound over
   HTTPS.
-- **Worker.** `worker/attempts.py` executes packets; `worker/courier.py` reads
+- **Worker.** `worker/attempts.py` executes packets on per-attempt threads
+  (joining all started threads in `finally` before removing `sources/` on
+  shutdown) and sets BLAS thread hints before `work.environment` plus
+  Etude-owned `ETUDE_ALLOCATED_*` after `work.environment` for non-exclusive
+  `Work.resources`. `worker/courier.py` reads
   local `SESSION/.storage/outbox.json` and moves data-plane files between disk
   and S3/R2. Neither places runs nor acquires machines. The standard-library
   guardian enforces the rental deadline independently of dependency
@@ -732,9 +740,15 @@ For owned pools, the scheduler places work onto eligible joined machines before
 renting from any on-demand supply. `_free_owned` skips machines that are `off`,
 stale (heartbeat older than 120 seconds), or incompatible with the job's
 hardware (`runtime.cuda` requires `accelerator == 'cuda'`) or required labels.
+Each placement locks one machine row before its session, in the same order as
+a heartbeat. Under that lock, the store reads the current usable capacity and
+open reservations. It applies the planner's `UsageVector.try_reserve` to each
+attempt and raises `Stale` if the batch no longer fits. Live sessions with the
+highest dominant utilization fill first, allowing emptier rentals to drain.
+An owned session started for shared work stays open for more assignments.
 For every machine (owned and rented), `PostgresJournal` seals the session's
-`Outbox` (packet, `AttemptGrant`s, optional `StorageDelivery`, added work and
-control notes) under `ETUDE_SERVER_ENCRYPTION_KEY` in `sessions.outbox`
+`Outbox` (packet, `AttemptGrant`s, optional `StorageDelivery`, added work with
+`Work.resources` and control notes) under `ETUDE_SERVER_ENCRYPTION_KEY` in `sessions.outbox`
 alongside `sessions.outbox_sha256`, refusing dispatches whose heartbeat reply
 would exceed 4 MiB (`MAX_MACHINE_REPLY_BYTES`) before calling a provider. Web
 unwraps and sends an `Outbox` on `PUT /api/machines/{name}` only when its digest differs
@@ -824,7 +838,7 @@ etude/
     client.py  cli.py  commands.py  store.py
     records.py  schemas.py  executor.py  source.py
     environment.py  errors.py  rental.py  target.py  listing.py
-    scheduler/    loop.py  costs.py  placement.py
+    scheduler/    loop.py  costs.py  placement.py  resources.py
     provisioner/  machines.py  images.py  providers/
     worker/       main.py  attempts.py  courier.py
     storage/      bucket.py  download.py
@@ -844,8 +858,8 @@ etude/
   `Job` or `RunRequest`. No launcher module imports the reconciler,
   `etude.jobs` or `etude.experiment`.
 - The scheduler imports no client, CLI, reconciler or concrete provider. Its
-  costs and placement modules cannot import the loop, store, execution, client
-  or providers.
+  costs, placement and resources modules cannot import the loop, store,
+  execution, client or providers.
 - Concrete cloud providers are composed only in `etude.server.provisioner`;
   package manifests and outbound join keep provider choices out of workers.
 - Guardian imports, including `etude.tls`, `etude.transport`,

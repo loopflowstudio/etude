@@ -516,9 +516,9 @@ DeliverySeconds = Annotated[
     float, typer.Option(min=0, help="final delivery allowance; 0 disables it")
 ]
 LogSeconds = Annotated[float, typer.Option(min=0, help="log publication allowance; 0 disables it")]
-Slots = Annotated[
-    int, typer.Option(min=1, help="runs at once on each machine, sharing its GPUs and CPUs")
-]
+UsableVRAM = Annotated[float | None, typer.Option(min=0, help="usable GPU memory in GiB")]
+UsableRAM = Annotated[float | None, typer.Option(min=0, help="usable host memory in GiB")]
+UsableCPUs = Annotated[int | None, typer.Option(min=1, help="usable virtual CPUs")]
 
 
 @pool_app.command("add")
@@ -528,13 +528,15 @@ def pool_add(
     startup_seconds: StartupSeconds = 0,
     delivery_seconds: DeliverySeconds = 0,
     log_seconds: LogSeconds = 0,
-    slots: Slots = 1,
+    usable_vram_gb: UsableVRAM = None,
+    usable_ram_gb: UsableRAM = None,
+    usable_vcpus: UsableCPUs = None,
     storage: Annotated[
         str | None, typer.Option(help="the storage its runs keep checkpoints and outputs in")
     ] = None,
 ) -> None:
     """Add a pool: a named set of machines you own that runs are sent to."""
-    from etude.launch.records import Pool
+    from etude.launch.records import Capacity, Pool
 
     _server().add_pool(
         Pool(
@@ -543,7 +545,11 @@ def pool_add(
             startup_seconds=startup_seconds or None,
             delivery_seconds=delivery_seconds or None,
             log_seconds=log_seconds or None,
-            slots=slots,
+            capacity=(
+                Capacity(vram_gb=usable_vram_gb, ram_gb=usable_ram_gb, vcpus=usable_vcpus)
+                if any(n is not None for n in (usable_vram_gb, usable_ram_gb, usable_vcpus))
+                else None
+            ),
         )
     )
     pools()
@@ -589,10 +595,12 @@ def ondemand_add(
     startup_seconds: RentalStartupSeconds = 0,
     delivery_seconds: DeliverySeconds = 0,
     log_seconds: LogSeconds = 0,
-    slots: Slots = 1,
+    usable_vram_gb: UsableVRAM = None,
+    usable_ram_gb: UsableRAM = None,
+    usable_vcpus: UsableCPUs = None,
 ) -> None:
     """Add an on-demand: a machine template to rent and a budget for renting it."""
-    from etude.launch.records import Image, MachineTemplate, OnDemand
+    from etude.launch.records import Capacity, Image, MachineTemplate, OnDemand
 
     _server().add_ondemand(
         OnDemand(
@@ -614,7 +622,11 @@ def ondemand_add(
             delivery_seconds=delivery_seconds or None,
             log_seconds=log_seconds or None,
             storage=storage,
-            slots=slots,
+            capacity=(
+                Capacity(vram_gb=usable_vram_gb, ram_gb=usable_ram_gb, vcpus=usable_vcpus)
+                if any(n is not None for n in (usable_vram_gb, usable_ram_gb, usable_vcpus))
+                else None
+            ),
         )
     )
     ondemands()
