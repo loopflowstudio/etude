@@ -41,7 +41,7 @@ from etude.experiment_state import state_of
 from etude.hardware import available_cpus, memory_bytes
 from etude.jobs import EvalGroup, EvalJob, ExperimentState, evaluation_group, hold_group
 from etude.launch import client
-from etude.launch.records import Pool, Standing, Status
+from etude.launch.records import Capacity, Pool, Standing, Status
 from etude.launch.target import ConfiguredTarget
 from etude.page import build_page
 from etude.push import ServerSigner
@@ -760,12 +760,16 @@ def test_pending_group_queues_during_training_within_budget(
 def test_pending_group_uses_existing_room_or_one_rental(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capacity: str
 ) -> None:
-    b = bench(slots=2 if capacity == "free" else 1)
+    resources = Resources(vcpus=1)
+    b = bench(capacity=Capacity(vcpus=2 if capacity == "free" else 1))
     if capacity in {"free", "occupied"}:
         submit(
             b.scheduler,
             RunRequest(
-                id="before", job=Job(command="true", repo=None, max_hours=1, max_usd=Decimal(1))
+                id="before",
+                job=Job(
+                    command="true", repo=None, max_hours=1, max_usd=Decimal(1), resources=resources
+                ),
             ),
             rent="l4",
             place=True,
@@ -773,7 +777,7 @@ def test_pending_group_uses_existing_room_or_one_rental(
         assert b.service.creates == 1
 
     def declare(state: ExperimentState) -> list[EvalJob]:
-        return [job("one"), job("two")]
+        return [job("one", resources=resources), job("two", resources=resources)]
 
     source = DirectoryStorage(tmp_path / "source")
     definition = ExperimentFile(name="grouped", eval=declare)

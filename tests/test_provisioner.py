@@ -35,6 +35,7 @@ from etude.launch.provisioner.machines import Bill, Safeguards
 from etude.launch.provisioner.providers.colab.machines import ColabKernels
 from etude.launch.provisioner.providers.runpod.api import RunPodAPI
 from etude.launch.records import (
+    Capacity,
     Diagnostic,
     Machine,
     MachineTemplate,
@@ -66,7 +67,7 @@ from etude.server.keys import (
 )
 from etude.server.provisioner import rental_services, run_provisioner
 from etude.server.secrets import read_secret
-from etude.spec import Job, RunRequest
+from etude.spec import Job, Resources, RunRequest
 from etude.transport import HTTPReply
 from tests.launch.fake import L4, Clock, FakeService, open_store
 from tests.launch.test_runpod_machines import RunPod
@@ -228,7 +229,9 @@ def test_hosted_machine_limit_wait_clears_when_the_first_run_finishes(
         assert status.ondemands[0].wait is None
 
 
-def _configure(signer: ServerSigner, template: MachineTemplate = L4, *, slots: int = 1) -> None:
+def _configure(
+    signer: ServerSigner, template: MachineTemplate = L4, *, capacity: Capacity | None = None
+) -> None:
     operator_request(
         signer,
         "PUT",
@@ -244,7 +247,7 @@ def _configure(signer: ServerSigner, template: MachineTemplate = L4, *, slots: i
         "/api/ondemands/gpu",
         body={
             "template": template.model_copy(update={"provider": "cloud"}).model_dump(mode="json"),
-            "slots": slots,
+            "capacity": None if capacity is None else capacity.model_dump(mode="json"),
         },
     )
     operator_request(signer, "PUT", "/api/limits/demo", body={"max_usd": "15"})
@@ -388,7 +391,11 @@ def test_ephemeral_rental_boots_through_machine_join_and_exits_cleanly(
                 monkeypatch.setenv("ETUDE_SERVER_URL", origin)
                 monkeypatch.setenv("ETUDE_SERVER_KEY", key.text())
                 signer = ServerSigner(origin, key)
-                _configure(signer, L4.model_copy(update={"data_center": "EU-RO-1"}), slots=2)
+                _configure(
+                    signer,
+                    L4.model_copy(update={"data_center": "EU-RO-1"}),
+                    capacity=Capacity(vcpus=2),
+                )
                 resume_training = tmp_path / "resume-training"
                 recipe = tmp_path / "rental_eval.py"
                 recipe.write_text("""
@@ -417,6 +424,7 @@ with evaluating(environment("duel"), matches=[match], run=os.environ["ETUDE_RUN"
                                 experiment="demo",
                                 max_hours=0.05,
                                 max_usd=Decimal(1),
+                                resources=Resources(vcpus=1),
                                 command='test -z "$ETUDE_JOIN_TOKEN$ETUDE_SERVER_KEY" || exit 1\n'
                                 "echo rental-console\n"
                                 f"while [ ! -f {shell_quote(str(resume_training))} ]; do sleep 0.1; done\n"
@@ -430,6 +438,7 @@ with evaluating(environment("duel"), matches=[match], run=os.environ["ETUDE_RUN"
                                 experiment="demo",
                                 max_hours=0.05,
                                 max_usd=Decimal(1),
+                                resources=Resources(vcpus=1),
                                 command=shell_join([command_python, str(recipe)]),
                             ),
                         ).model_dump(mode="json"),
@@ -862,10 +871,15 @@ def test_terminate_cancels_running_rental_attempts(
     ):
         monkeypatch.setenv("ETUDE_SERVER_URL", origin)
         signer = ServerSigner(origin, key)
-        _configure(signer, slots=2)
+        _configure(signer, capacity=Capacity(vcpus=2))
         store = PostgresLauncherStore(db)
         job = Job(
-            experiment="demo", command="train", max_hours=1, max_usd=Decimal(5), max_attempts=2
+            experiment="demo",
+            command="train",
+            max_hours=1,
+            max_usd=Decimal(5),
+            max_attempts=2,
+            resources=Resources(vcpus=1),
         )
         order = {
             "experiment": "demo",

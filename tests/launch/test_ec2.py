@@ -21,7 +21,7 @@ from etude.launch.provisioner.machines import MachineRequest
 from etude.launch.provisioner.providers.ec2.api import EC2API
 from etude.launch.provisioner.providers.ec2.machines import EC2Machines
 from etude.launch.provisioner.providers.host import fetch_boot, user_data
-from etude.launch.records import MachineTemplate, OnDemand, Provider
+from etude.launch.records import GPU, MachineTemplate, OnDemand, Provider
 from etude.launch.records import Storage as Place
 from etude.launch.scheduler.loop import Scheduler
 from etude.s3 import Bucket
@@ -96,7 +96,7 @@ class Region:
         if action == "DescribeInstanceTypes":
             items = [
                 f"""<item><instanceType>{name}</instanceType>
-                <gpuInfo><gpus><item><manufacturer>NVIDIA</manufacturer><name>L4</name><count>1</count></item></gpus></gpuInfo>
+                <gpuInfo><gpus><item><manufacturer>NVIDIA</manufacturer><name>L4</name><count>1</count></item></gpus><totalGpuMemoryInMiB>24576</totalGpuMemoryInMiB></gpuInfo>
                 <vCpuInfo><defaultVCpus>{cpus}</defaultVCpus></vCpuInfo>
                 <memoryInfo><sizeInMiB>{cpus * 4096}</sizeInMiB></memoryInfo></item>"""
                 for name, cpus in (("g6.2xlarge", 8), ("g6.xlarge", 4))
@@ -177,7 +177,9 @@ def test_availability_quotes_a_gpu_and_explains_quota_without_creating(
     scheduler.set_provider(Provider(name="aws", kind="ec2", registry="", storage="west"))
     l4 = MachineTemplate(provider="aws", gpu="L4")
     scheduler.add_ondemand(OnDemand(name="l4", template=l4, max_machines=1))
-    show_availability(scheduler.availability("l4"))
+    listing = scheduler.availability("l4")
+    assert isinstance(listing.offer.hardware, GPU) and listing.offer.hardware.vram_gb == 24
+    show_availability(listing)
     assert "g6.xlarge: L4 with at least 4 vCPUs, 16 GB at $0.8226/hour" in capsys.readouterr().out
     assert region.calls == {"DescribeInstanceTypes": 1, "GetProducts": 3, "GetServiceQuota": 1}
     region.quota = 0

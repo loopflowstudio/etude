@@ -42,6 +42,7 @@ from etude.launch.provisioner.providers.startup import Boot
 from etude.launch.records import (
     CPU,
     GPU,
+    Capacity,
     Image,
     Machine,
     MachineTemplate,
@@ -59,7 +60,7 @@ from etude.records import Outcome, RunProgress
 from etude.s3 import GRANT_LIMIT, Bucket
 from etude.server.control import PostgresLauncherStore
 from etude.server.journal import PostgresJournal
-from etude.spec import Job
+from etude.spec import Job, Resources
 from etude.transport import HTTPReply
 from tests.launch.fake import (
     dispatch,
@@ -240,7 +241,7 @@ def _scheduler(
     template: MachineTemplate = TEMPLATE,
     max_usd_per_hour: Decimal | None = None,
     delivery_seconds: float | None = None,
-    slots: int = 1,
+    capacity: Capacity | None = None,
 ) -> Scheduler:
     store = open_store()
     place = Place(
@@ -284,7 +285,7 @@ def _scheduler(
             name="colab-l4",
             template=template,
             max_machines=1,
-            slots=slots,
+            capacity=capacity,
             max_usd_per_hour=max_usd_per_hour,
             delivery_seconds=delivery_seconds,
         )
@@ -1007,24 +1008,33 @@ def test_colab_without_job_hours_reuses_the_same_rental(tmp_path: Path) -> None:
     assert colab.counts[f"POST /tun/m/unassign/{ENDPOINT}"] == 1
 
 
-def test_colab_recovers_the_rate_before_giving_its_free_slot_to_a_queued_job(
+def test_colab_recovers_the_rate_before_giving_its_free_capacity_to_a_queued_job(
     tmp_path: Path,
 ) -> None:
     now = datetime.now(UTC)
     colab, storage = FakeColab(burn_rate=2.0), Storage()
     scheduler = _scheduler(
-        tmp_path, colab, storage, clock=lambda: now, usd_per_unit=Decimal("0.10"), slots=2
+        tmp_path,
+        colab,
+        storage,
+        clock=lambda: now,
+        usd_per_unit=Decimal("0.10"),
+        capacity=Capacity(vcpus=2),
     )
     repo = str(repository(tmp_path))
     colab.lost_create_reply = True
     (first,) = submit(
-        scheduler, Job(command="true", repo=repo, max_usd=Decimal("0.50")), rent="colab-l4"
+        scheduler,
+        Job(command="true", repo=repo, resources=Resources(vcpus=1), max_usd=Decimal("0.50")),
+        rent="colab-l4",
     )
     scheduler.tick()
     assert not colab.executed
 
     (second,) = submit(
-        scheduler, Job(command="true", repo=repo, max_usd=Decimal("0.10")), rent="colab-l4"
+        scheduler,
+        Job(command="true", repo=repo, resources=Resources(vcpus=1), max_usd=Decimal("0.10")),
+        rent="colab-l4",
     )
     colab.lost_create_reply = False
     scheduler.tick()
@@ -1317,3 +1327,28 @@ def test_courier_bounds_packet_deadline_by_trimmed_etude_deadline(
     packet_deadline = datetime.fromisoformat(written["deadline"])
     # packet.json deadline must be bounded by trimmed ETUDE_DEADLINE - delivery_seconds (120s).
     assert abs((vm_deadline - packet_deadline).total_seconds() - 120.0) < 1.0
+
+
+def test_colab_reprices_pending_runs_at_their_weighted_rates(tmp_path: Path) -> None:
+    colab, storage = FakeColab(burn_rate=2.0), Storage()
+    scheduler = _scheduler(
+        tmp_path, colab, storage, usd_per_unit=Decimal("0.10"), capacity=Capacity(vcpus=4)
+    )
+    job = Job(
+        command="true",
+        repo=str(repository(tmp_path)),
+        max_hours=4,
+        max_usd=Decimal("0.20"),
+        resources=Resources(vcpus=3),
+    )
+    light = job.model_copy(update={"resources": Resources(vcpus=1)})
+    heavy_run, light_run = submit(
+        scheduler, [*job.runs(1), *light.runs(2)], rent="colab-l4", place=True
+    )
+    (heavy,) = scheduler.attempts(heavy_run)
+    (light_attempt,) = scheduler.attempts(light_run)
+    assert heavy.session == light_attempt.session
+    # $0.20 at $0.15/hour buys 80 minutes, at $0.05/hour buys four hours.
+    assert (heavy.limit_seconds, heavy.limit_kind) == (4800, "over_budget")
+    assert (light_attempt.limit_seconds, light_attempt.limit_kind) == (14400, "out_of_time")
+    assert colab.counts["POST /tun/m/assign"] == 1

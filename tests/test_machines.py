@@ -48,6 +48,7 @@ from etude.launch.executor import Executor, ProviderService
 from etude.launch.logs import LogCursor
 from etude.launch.provisioner.machines import OwnedMachine, Safeguards
 from etude.launch.records import (
+    Capacity,
     LogStream,
     Offer,
     OnDemand,
@@ -1545,7 +1546,7 @@ def _joined_pool(
             },
             sign_run=lambda run: ServerSigner(url, run_issuer(db, keyring, str(run.uid))),
         )
-        scheduler.add_pool(Pool(name="mini", slots=1))
+        scheduler.add_pool(Pool(name="mini"))
         joined = join_host(postgres, url, "mini", tmp_path / "machine")
         try:
             yield _JoinedPool(scheduler, joined, rentals, db, url)
@@ -1704,7 +1705,7 @@ def test_joined_host_reports_worker_exit_after_acknowledging_end(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     host = join._Host(ServerSigner("http://127.0.0.1:8765", KEY), "mini", tmp_path)
-    outbox = Outbox(packet=Packet(session="held", slots=1, deadline=None, work=()))
+    outbox = Outbox(packet=Packet(session="held", deadline=None, work=()))
     # A child can die after the end request without writing an ended marker.
     with subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as worker:
         assert worker.stdin is not None
@@ -1728,7 +1729,7 @@ def test_joined_host_does_not_end_a_session_while_its_courier_delivers(
     host = join._Host(ServerSigner("http://127.0.0.1:8765", KEY), "mini", tmp_path)
     session = tmp_path / "sessions" / "held"
     outbox = Outbox(
-        packet=Packet(session="held", slots=1, deadline=None, work=()),
+        packet=Packet(session="held", deadline=None, work=()),
         storage=StorageDelivery(),
     )
     # Hold the courier at its final delivery boundary without reaching a bucket.
@@ -1866,13 +1867,13 @@ def test_operators_create_and_change_pools_over_http(
     with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
         signer = ServerSigner.configured()
         assert signer is not None
-        assert operator_request(signer, "PUT", "/api/pools/mini", body={"slots": 2}) == {
-            **Pool(name="mini", slots=2).model_dump(mode="json")
-        }
+        assert operator_request(
+            signer, "PUT", "/api/pools/mini", body={"capacity": {"vcpus": 2}}
+        ) == {**Pool(name="mini", capacity=Capacity(vcpus=2)).model_dump(mode="json")}
         operator_request(signer, "PUT", "/api/pools/spare", body={"off": True})
-        assert {p.name: (p.slots, p.off) for p in pool.scheduler.pools()} == {
-            "mini": (2, False),
-            "spare": (1, True),
+        assert {p.name: (p.capacity, p.off) for p in pool.scheduler.pools()} == {
+            "mini": (Capacity(vcpus=2), False),
+            "spare": (None, True),
         }
         with pytest.raises(EtudeError) as unknown:
             operator_request(signer, "PUT", "/api/pools/mini", body={"storage": "nowhere"})
@@ -1904,7 +1905,7 @@ def test_a_pool_with_storage_runs_its_work_through_a_courier(
         signer = ServerSigner.configured()
         assert signer is not None
         operator_request(signer, "PUT", "/api/storages/bucket", body=storage.model_dump())
-        set_pool = {"slots": 1, "storage": "bucket"}
+        set_pool = {"storage": "bucket"}
         assert operator_request(signer, "PUT", "/api/pools/mini", body=set_pool) == {
             **Pool(name="mini", storage="bucket").model_dump(mode="json")
         }
@@ -1942,7 +1943,7 @@ def test_a_pool_with_storage_runs_its_work_through_a_courier(
         assert digest in outbox.storage.fetch.sources
         assert not any(key.endswith(("bootstrap.json", "inbox.json")) for key in objects.objects)
         with pytest.raises(EtudeError) as busy:
-            operator_request(signer, "PUT", "/api/pools/mini", body={"slots": 1})
+            operator_request(signer, "PUT", "/api/pools/mini", body={})
         assert (busy.value.status, busy.value.code) == (409, "pool_in_use")
 
         # Use the actual local outbox and subprocess, with the fixture bucket transport.

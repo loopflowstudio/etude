@@ -297,6 +297,7 @@ class EC2API:
             name = gpu.findtext("name") or ""
             names.add(name)
             count = int(gpu.findtext("count") or "0")
+            memory_mib = int(item.findtext("gpuInfo/totalGpuMemoryInMiB") or "0")
             cpus = int(item.findtext("vCpuInfo/defaultVCpus") or "0")
             memory = int(item.findtext("memoryInfo/sizeInMiB") or "0") // 1024
             if (
@@ -310,6 +311,7 @@ class EC2API:
                         id=name,
                         flavor=item.findtext("instanceType"),
                         count=count,
+                        vram_gb=memory_mib / 1024 / count if memory_mib > 0 else None,
                         min_vcpus=cpus,
                         min_memory_gb=memory,
                         disk_gb=75 + (template.disk_gb or 40),

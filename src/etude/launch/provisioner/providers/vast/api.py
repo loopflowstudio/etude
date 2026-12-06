@@ -24,6 +24,7 @@ class VastOffer(Record):
     id: int = Field(gt=0)
     gpu_name: str
     num_gpus: int
+    gpu_ram: Decimal | None = Field(default=None, ge=0, allow_inf_nan=False)  # MiB per GPU
     cpu_arch: str
     cpu_cores_effective: Decimal = Field(ge=0, allow_inf_nan=False)
     cpu_ram: Decimal = Field(ge=0, allow_inf_nan=False)  # allocated MB; CLI uses 1000 MB/GB
@@ -43,6 +44,7 @@ class VastOffer(Record):
         return GPU(
             id=self.gpu_name,
             count=self.num_gpus,
+            vram_gb=float(self.gpu_ram / 1024) if self.gpu_ram else None,
             min_vcpus=int(self.cpu_cores_effective),
             min_memory_gb=int(self.cpu_ram / 1000),
         )
@@ -71,6 +73,7 @@ class Instance(InstanceIdentity):
     dph_total: Decimal = Field(ge=0, allow_inf_nan=False)
     gpu_name: str
     num_gpus: int = 1  # previously published receipts represented exactly one GPU
+    gpu_ram: Decimal | None = Field(default=None, ge=0, allow_inf_nan=False)  # MiB per GPU
     cpu_cores_effective: Decimal = Field(ge=0, allow_inf_nan=False)
     cpu_ram: Decimal = Field(ge=0, allow_inf_nan=False)
     ssh_host: str | None = None
@@ -81,6 +84,7 @@ class Instance(InstanceIdentity):
         return GPU(
             id=self.gpu_name,
             count=self.num_gpus,
+            vram_gb=float(self.gpu_ram / 1024) if self.gpu_ram else None,
             min_vcpus=int(self.cpu_cores_effective),
             min_memory_gb=int(self.cpu_ram / 1000),
         )

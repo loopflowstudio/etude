@@ -2,21 +2,30 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 
+import psycopg
 import pytest
+from psycopg.types.json import Jsonb
 
 from etude.errors import EtudeError
 from etude.launch import client
 from etude.launch.listing import show_quote
-from etude.spec import Job, RunRequest
-from tests.launch.counting import Counting, Counts
+from etude.launch.records import Capacity, Pool, RunAttempt, Stale
+from etude.push import MachineGPU, MachineHardware
+from etude.server.control import PostgresLauncherStore
+from etude.spec import Job, Resources, RunRequest
+from tests.launch.counting import Counting, Counts, query_plan
 from tests.launch.fake import bench, quote_runs, submit
 from tests.served import served
 
-JOB = Job(command="train", max_hours=1, max_usd=Decimal(1))
+SHARE = Resources(vcpus=1)
+JOB = Job(command="train", max_hours=1, max_usd=Decimal(1), resources=SHARE)
+TWO_CPUS = Capacity(vcpus=2)
+THREE_CPUS = Capacity(vcpus=3)
 UNFUNDED = r"max_usd .* does not cover the requested rental at \$"
 
 
@@ -24,15 +33,15 @@ def _hours_usd(seconds: int, price: str = "0.59") -> Decimal:
     return Decimal(price) * seconds / 3600
 
 
-def test_a_machine_takes_waiting_runs_up_to_its_slots(tmp_path: Path) -> None:
-    b = bench(max_machines=2, slots=2)
+def test_a_machine_takes_waiting_runs_up_to_its_capacity(tmp_path: Path) -> None:
+    b = bench(max_machines=2, capacity=TWO_CPUS)
     runs = [
         submit(b.scheduler, JOB.model_copy(update={"name": f"r{i}"}), rent="l4")[0]
         for i in range(3)
     ]
     b.scheduler.tick()
     machines = [b.scheduler.read(run).machine for run in runs]
-    assert machines[0] == machines[1] != machines[2]  # the first fills both slots of one
+    assert machines[0] == machines[1] != machines[2]  # the first two fill one machine
     assert len(b.scheduler.machines("l4")) == 2
     b.run(1)
     shared = [b.scheduler.read(run) for run in runs]
@@ -45,11 +54,11 @@ def test_a_machine_takes_waiting_runs_up_to_its_slots(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("kept", [False, True], ids=["new", "live"])
 def test_shared_dollar_only_runs_fund_one_rental_together(tmp_path: Path, kept: bool) -> None:
-    b = bench(max_machines=2, slots=2, usd_per_hour="2")
+    b = bench(max_machines=2, capacity=TWO_CPUS, usd_per_hour="2")
     b.scheduler.set_startup("l4", 900)
     b.service.seconds = 11 * 3600
     machine = b.scheduler.rent("l4", hours=24) if kept else None
-    request = Job(command="train", max_usd=Decimal(10))
+    request = Job(command="train", max_usd=Decimal(10), resources=SHARE)
     requests = request.runs(1, 2)
     quote = quote_runs(b.scheduler, requests, rent="l4")
     assert [(q.funded_seconds, q.max_usd) for q in quote.machines] == [(36000, Decimal(10))] * 2
@@ -76,10 +85,10 @@ def test_shared_dollar_only_runs_fund_one_rental_together(tmp_path: Path, kept: 
 def test_shared_dollar_only_runs_fund_different_durations(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    b = bench(slots=2, usd_per_hour="2")
+    b = bench(capacity=TWO_CPUS, usd_per_hour="2")
     b.service.seconds = 8 * 3600
-    short = Job(command="train", max_usd=Decimal(4))
-    long = Job(command="train", max_usd=Decimal(10))
+    short = Job(command="train", max_usd=Decimal(4), resources=SHARE)
+    long = Job(command="train", max_usd=Decimal(10), resources=SHARE)
     requests = [*short.runs(1), *long.runs(2)]
     quote = quote_runs(b.scheduler, requests, rent="l4")
     show_quote(quote)
@@ -101,8 +110,8 @@ def test_shared_dollar_only_runs_fund_different_durations(
 
 
 def test_shared_dollar_only_runs_fund_a_whole_reservation(tmp_path: Path) -> None:
-    b = bench(slots=2, usd_per_hour="2", startup_seconds=1800, reservation_hours=1)
-    job = Job(command="train", max_usd=Decimal("1.50"))
+    b = bench(capacity=TWO_CPUS, usd_per_hour="2", startup_seconds=1800, reservation_hours=1)
+    job = Job(command="train", max_usd=Decimal("1.50"), resources=SHARE)
     quote = quote_runs(b.scheduler, job.runs(1, 2), rent="l4")
     assert [(q.funded_seconds, q.max_usd) for q in quote.machines] == [(3600, Decimal(1))] * 2
     submit(b.scheduler, job.runs(1, 2), rent="l4", place=True)
@@ -112,9 +121,9 @@ def test_shared_dollar_only_runs_fund_a_whole_reservation(tmp_path: Path) -> Non
 
 
 def test_dollar_only_run_shares_a_timed_peers_rounded_reservation(tmp_path: Path) -> None:
-    b = bench(slots=2, usd_per_hour="2", startup_seconds=900, reservation_hours=1)
-    timed = Job(command="train", max_hours=1, max_usd=Decimal(4))
-    dollar_only = Job(command="train", max_usd=Decimal("1.60"))
+    b = bench(capacity=TWO_CPUS, usd_per_hour="2", startup_seconds=900, reservation_hours=1)
+    timed = Job(command="train", max_hours=1, max_usd=Decimal(4), resources=SHARE)
+    dollar_only = Job(command="train", max_usd=Decimal("1.60"), resources=SHARE)
     requests = [*timed.runs(1), *dollar_only.runs(2)]
     quote = quote_runs(b.scheduler, requests, rent="l4")
     assert [q.max_usd for q in quote.machines] == [Decimal("2.40"), Decimal("1.60")]
@@ -126,10 +135,10 @@ def test_dollar_only_run_shares_a_timed_peers_rounded_reservation(tmp_path: Path
     assert attempt.limit_seconds == 3600
 
 
-def test_dollar_only_queue_fills_a_cancelled_runs_slot_at_its_share(tmp_path: Path) -> None:
-    b = bench(max_machines=1, slots=2, usd_per_hour="2")
+def test_dollar_only_queue_reuses_a_cancelled_runs_reservation(tmp_path: Path) -> None:
+    b = bench(max_machines=1, capacity=TWO_CPUS, usd_per_hour="2")
     b.service.seconds = 25 * 3600
-    job = Job(command="train", max_usd=Decimal(10))
+    job = Job(command="train", max_usd=Decimal(10), resources=SHARE)
     first, peer, waiting = submit(b.scheduler, job.runs(1, 2, 3), rent="l4", place=True)
     (rental,) = b.store.rentals()
     assert rental.deadline == b.clock() + timedelta(hours=15)
@@ -140,7 +149,7 @@ def test_dollar_only_queue_fills_a_cancelled_runs_slot_at_its_share(tmp_path: Pa
     b.scheduler.tick()
     with Counting(b.store, b.service).record() as counting:
         b.scheduler.tick()
-    assert counting.snapshot() == Counts(provider=1, bucket=2, database=44)
+    assert counting.snapshot() == Counts(provider=1, bucket=2, database=40)
     (joined,) = b.scheduler.attempts(waiting)
     assert joined.machine == rental.machine and joined.limit_seconds == (10 * 3600 + 1200)
     assert b.scheduler.read(peer).phase == "running"
@@ -155,10 +164,10 @@ def test_dollar_only_queue_fills_a_cancelled_runs_slot_at_its_share(tmp_path: Pa
 
 
 def test_dollar_only_attempt_retries_in_place_after_a_later_join(tmp_path: Path) -> None:
-    b = bench(slots=2, usd_per_hour="2")
+    b = bench(capacity=TWO_CPUS, usd_per_hour="2")
     b.service.seconds = 25 * 3600
     machine = b.scheduler.rent("l4", hours=24)
-    job = Job(command="train", max_usd=Decimal(10))
+    job = Job(command="train", max_usd=Decimal(10), resources=SHARE)
     (first,) = submit(b.scheduler, job.runs(1), rent="l4")
     b.scheduler.tick()
     b.run(3600)
@@ -226,14 +235,14 @@ def test_dollar_only_retry_refusal_names_the_remaining_budget(tmp_path: Path) ->
     assert b.service.creates == 1
 
 
-def test_a_full_machine_leaves_runs_waiting_and_takes_them_as_slots_free(tmp_path: Path) -> None:
-    b = bench(max_machines=1, slots=2)
+def test_a_full_machine_takes_waiting_runs_as_capacity_frees(tmp_path: Path) -> None:
+    b = bench(max_machines=1, capacity=TWO_CPUS)
     machine = b.scheduler.rent("l4", 3)
     runs = [submit(b.scheduler, JOB, rent="l4")[0] for _ in range(3)]
     b.scheduler.tick()
     assert [b.scheduler.read(r).machine for r in runs] == [machine, machine, None]
     assert b.scheduler.read(runs[2]).phase == "queued"
-    b.run(601)  # the first two finish; the third takes a freed slot
+    b.run(601)  # the first two finish; the third takes the freed capacity
     assert b.scheduler.read(runs[2]).machine == machine
     b.run(601)
     assert [b.scheduler.read(r).outcome for r in runs] == ["succeeded"] * 3
@@ -241,7 +250,7 @@ def test_a_full_machine_leaves_runs_waiting_and_takes_them_as_slots_free(tmp_pat
 
 
 def test_runs_sharing_a_machine_split_its_cost_and_cancel_independently(tmp_path: Path) -> None:
-    b = bench(max_machines=1, slots=3)
+    b = bench(max_machines=1, capacity=THREE_CPUS)
     early, first, second = (submit(b.scheduler, JOB, rent="l4")[0] for _ in range(3))
     b.scheduler.tick()
     b.scheduler.cancel(early)  # cancelled before starting
@@ -263,7 +272,7 @@ def test_runs_sharing_a_machine_split_its_cost_and_cancel_independently(tmp_path
 
 
 def test_finished_places_never_pay_for_the_next_batch(tmp_path: Path) -> None:
-    b = bench(max_machines=1, slots=2, usd_per_hour="0.60")
+    b = bench(max_machines=1, capacity=TWO_CPUS, usd_per_hour="0.60")
     machine = b.scheduler.rent("l4", 3)
     first, second, later = (submit(b.scheduler, JOB, rent="l4")[0] for _ in range(3))
     b.scheduler.tick()
@@ -276,7 +285,7 @@ def test_finished_places_never_pay_for_the_next_batch(tmp_path: Path) -> None:
 
 
 def test_a_retry_on_the_same_machine_holds_one_share(tmp_path: Path) -> None:
-    b = bench(max_machines=1, slots=2, usd_per_hour="0.60")
+    b = bench(max_machines=1, capacity=TWO_CPUS, usd_per_hour="0.60")
     machine = b.scheduler.rent("l4", 3)
     (first,) = submit(b.scheduler, JOB, rent="l4")
     b.scheduler.tick()
@@ -296,7 +305,7 @@ def test_a_retry_on_the_same_machine_holds_one_share(tmp_path: Path) -> None:
 
 
 def test_quote_shows_runs_sharing_one_rental(tmp_path: Path) -> None:
-    b = bench(max_machines=2, slots=2)
+    b = bench(max_machines=2, capacity=TWO_CPUS)
     job = JOB.model_copy(update={"experiment": "trial", "name": "baseline", "seeds": (1, 2, 3)})
     quote = quote_runs(b.scheduler, job.runs(), rent="l4")
     assert [(q.run, q.alongside) for q in quote.machines] == [
@@ -304,14 +313,17 @@ def test_quote_shows_runs_sharing_one_rental(tmp_path: Path) -> None:
         ("trial/baseline@2", ("trial/baseline@1",)),
         ("trial/baseline@3", ()),
     ]
-    assert {q.slots for q in quote.machines} == {2}
+    assert all(
+        q.capacity is not None and q.capacity.vcpus == 2 and q.resources == SHARE
+        for q in quote.machines
+    )
     first, second, third = (q.max_usd for q in quote.machines)
     assert first is not None and second is not None and first == second
     assert first + second == third
 
 
-def test_launch_places_a_cohort_on_one_machine_when_its_slots_hold_it(tmp_path: Path) -> None:
-    b = bench(max_machines=1, slots=2)
+def test_launch_places_a_cohort_on_one_machine_when_it_fits(tmp_path: Path) -> None:
+    b = bench(max_machines=1, capacity=TWO_CPUS)
     runs = submit(b.scheduler, JOB.runs(1, 2), rent="l4", place=True)
     assert len({b.scheduler.read(r).machine for r in runs}) == 1
     b.run(601)
@@ -319,10 +331,13 @@ def test_launch_places_a_cohort_on_one_machine_when_its_slots_hold_it(tmp_path: 
     assert b.service.creates == 1
 
 
-def test_one_slot_keeps_running_runs_in_turn(tmp_path: Path) -> None:
+def test_exclusive_runs_take_turns(tmp_path: Path) -> None:
     b = bench(max_machines=1)
     machine = b.scheduler.rent("l4", 3)
-    runs = [submit(b.scheduler, JOB, rent="l4")[0] for _ in range(2)]
+    runs = [
+        submit(b.scheduler, JOB.model_copy(update={"resources": None}), rent="l4")[0]
+        for _ in range(2)
+    ]
     b.scheduler.tick()
     assert [b.scheduler.read(r).machine for r in runs] == [machine, None]
 
@@ -338,14 +353,16 @@ echo "seed $ETUDE_SEED" > "$ETUDE_OUTPUT_DIR/seed.txt"
 """
 
 
-def test_a_real_worker_runs_two_slots_at_once_with_their_own_outputs(
+def test_a_real_worker_runs_two_shares_with_their_own_outputs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Each job waits until the other has started, so both pass only when they overlap.
     meet = tmp_path / "meet"
     meet.mkdir()
-    job = Job(experiment="capacity", command=RENDEZVOUS.format(meet=meet), max_hours=0.1)
-    with served(tmp_path, monkeypatch, slots=2) as running:
+    job = Job(
+        experiment="capacity", command=RENDEZVOUS.format(meet=meet), max_hours=0.1, resources=SHARE
+    )
+    with served(tmp_path, monkeypatch, capacity=TWO_CPUS) as running:
         runs = client.launch(job.runs(1, 2), "local")
         statuses = client.wait(*runs, every=0.05, timeout=20)
         assert [s.outcome for s in statuses] == ["succeeded"] * 2
@@ -359,7 +376,7 @@ def test_a_real_worker_runs_two_slots_at_once_with_their_own_outputs(
 
 @pytest.mark.parametrize("seeds", [1, 3, 4])
 def test_quote_funds_only_the_seeds_placed(tmp_path: Path, seeds: int) -> None:
-    b = bench(slots=3, max_machines=2, usd_per_hour="0.69", startup_seconds=900)
+    b = bench(capacity=THREE_CPUS, max_machines=2, usd_per_hour="0.69", startup_seconds=900)
     requests = JOB.model_copy(update={"max_usd": Decimal("0.2875")}).runs(*range(seeds))
     if seeds == 1:
         with pytest.raises(EtudeError, match=UNFUNDED):
@@ -378,7 +395,7 @@ def test_group_includes_startup_reserve_and_provider_rounding(
     tmp_path: Path, increment: int, share: str
 ) -> None:
     b = bench(
-        slots=3,
+        capacity=THREE_CPUS,
         max_machines=1,
         usd_per_hour="0.69",
         startup_seconds=900,
@@ -399,7 +416,7 @@ def test_group_includes_startup_reserve_and_provider_rounding(
 
 
 def test_joining_a_manual_rental_prices_the_peer_time_remaining(tmp_path: Path) -> None:
-    b = bench(slots=3, max_machines=1, usd_per_hour="0.60")
+    b = bench(capacity=THREE_CPUS, max_machines=1, usd_per_hour="0.60")
     machine = b.scheduler.rent("l4", 2)
     # For the first half hour all three share; the newcomer funds its last half hour alone.
     submit(b.scheduler, JOB.model_copy(update={"max_hours": 0.5}).runs(1, 2), rent="l4", place=True)
@@ -419,8 +436,8 @@ def test_joining_a_manual_rental_prices_the_peer_time_remaining(tmp_path: Path) 
 @pytest.mark.parametrize(("rate", "window"), [("0.60", 5100), ("0.69", 5021.739130)])
 def test_waiting_run_funds_only_the_extension(tmp_path: Path, rate: str, window: float) -> None:
     b = bench(max_machines=1, usd_per_hour=rate, startup_seconds=900)
-    waiting = JOB.model_copy(update={"max_usd": Decimal("0.10")})
-    requests = [*JOB.runs(1), *waiting.runs(2)]
+    waiting = JOB.model_copy(update={"max_usd": Decimal("0.10"), "resources": None})
+    requests = [*JOB.model_copy(update={"resources": None}).runs(1), *waiting.runs(2)]
     quote = quote_runs(b.scheduler, requests, rent="l4")
     cost = Decimal(rate) * Decimal("1.25")
     assert [q.max_usd for q in quote.machines] == [cost]
@@ -432,7 +449,7 @@ def test_waiting_run_funds_only_the_extension(tmp_path: Path, rate: str, window:
 
 
 def test_unfunded_place_is_replaced_before_another_offer(tmp_path: Path) -> None:
-    b = bench(slots=3, max_machines=1, usd_per_hour="0.69", startup_seconds=120)
+    b = bench(capacity=THREE_CPUS, max_machines=1, usd_per_hour="0.69", startup_seconds=120)
     poor = JOB.model_copy(update={"max_usd": Decimal("0.01")})
     funded = JOB.model_copy(update={"max_usd": Decimal("0.72")})
     runs = submit(b.scheduler, [*poor.runs(0), *funded.runs(1, 2, 3)], rent="l4", place=True)
@@ -442,7 +459,7 @@ def test_unfunded_place_is_replaced_before_another_offer(tmp_path: Path) -> None
 
 
 def test_resume_reserves_its_unfinished_share_only_on_other_machines(tmp_path: Path) -> None:
-    b = bench(slots=2, max_machines=2, usd_per_hour="0.60")
+    b = bench(capacity=TWO_CPUS, max_machines=2, usd_per_hour="0.60")
     b.service.seconds = 3600
     job = JOB.model_copy(update={"experiment": "trial", "max_usd": Decimal("0.60")})
     run, peer = submit(
@@ -478,4 +495,191 @@ def test_resume_reserves_its_unfinished_share_only_on_other_machines(tmp_path: P
     )
     submit(b.scheduler, same, rent="l4", place=True)
     assert b.scheduler.attempts(run)[-1].machine == machine
+    assert b.service.creates == 1
+
+
+def test_mixed_reservations_pack_and_bill_one_rental() -> None:
+    b = bench(
+        max_machines=2, capacity=Capacity(vram_gb=90, ram_gb=140, vcpus=24), usd_per_hour="1.20"
+    )
+    requests = [
+        *JOB.model_copy(update={"resources": Resources(vram_gb=20, ram_gb=24, vcpus=6)}).runs(1, 2),
+        *JOB.model_copy(update={"resources": Resources(vram_gb=10)}).runs(3, 4, 5, 6),
+        *JOB.model_copy(update={"resources": Resources(vram_gb=2, ram_gb=4, vcpus=1)}).runs(
+            7, 8, 9, 10
+        ),
+    ]
+    quote = quote_runs(b.scheduler, requests, rent="l4")
+    assert all(len(placement.alongside) == 9 for placement in quote.machines)
+    runs = submit(b.scheduler, requests, rent="l4", place=True)
+    assert len({b.scheduler.read(run).machine for run in runs}) == b.service.creates == 1
+    reservations = [b.scheduler.attempts(run)[0] for run in runs]
+    assert [a.resources.vcpus for a in reservations if a.resources is not None] == [
+        6,
+        6,
+        2,
+        2,
+        2,
+        2,
+        1,
+        1,
+        1,
+        1,
+    ]
+    b.run(1)
+    assert all(b.scheduler.read(run).phase == "running" for run in runs)
+    b.run(599)
+    paid = [b.scheduler.read(run).usd for run in runs]
+    assert paid[0] / paid[-1] == pytest.approx(Decimal(6), rel=Decimal("0.0001"))
+    assert sum(paid) == pytest.approx(Decimal("0.20"))
+
+
+def test_explicit_capacity_rejects_an_oversize_order_without_renting() -> None:
+    b = bench(capacity=Capacity(vram_gb=90), max_machines=2)
+    too_large = JOB.model_copy(update={"resources": Resources(vram_gb=120, exclusive=True)})
+    message = "job requests 120 GiB VRAM, but l4 has 90 usable GiB VRAM"
+    with pytest.raises(EtudeError, match=message):
+        quote_runs(b.scheduler, too_large.runs(), rent="l4")
+    with pytest.raises(EtudeError, match=message):
+        submit(b.scheduler, too_large, rent="l4")
+    assert b.scheduler.runs() == ()
+    assert b.service.creates == 0
+
+
+def test_known_offer_refuses_oversize_before_renting() -> None:
+    b = bench()
+    too_large = JOB.model_copy(update={"resources": Resources(vcpus=7)})
+    (run,) = submit(b.scheduler, too_large, rent="l4")
+    b.scheduler.tick()
+    status = b.scheduler.read(run)
+    assert (
+        status.blocked
+        and status.reason == "waiting for l4: job requests 7 vCPUs, but l4 has 6 usable vCPUs"
+    )
+    assert b.service.creates == 0
+
+
+def test_live_rentals_consolidate_work_onto_the_fullest_machine() -> None:
+    b = bench(max_machines=2, capacity=Capacity(vcpus=8))
+    empty = b.scheduler.rent("l4", 3)
+    full = b.scheduler.rent("l4", 3)
+
+    medium = JOB.model_copy(update={"resources": Resources(vcpus=4)})
+    large = JOB.model_copy(update={"resources": Resources(vcpus=6)})
+    first, second = submit(b.scheduler, [*medium.runs(1), *large.runs(2)], rent="l4", place=True)
+    assert [b.scheduler.read(run).machine for run in (first, second)] == [empty, full]
+
+    quote = quote_runs(b.scheduler, JOB.runs(), rent="l4")
+    assert [placement.machine for placement in quote.machines] == [full]
+    (small_run,) = submit(b.scheduler, JOB, rent="l4", place=True)
+    assert b.scheduler.read(small_run).machine == full
+    assert b.service.creates == 2
+
+
+def test_pool_capacity_does_not_overstate_smaller_hosts() -> None:
+    b = bench()
+    b.scheduler.add_pool(Pool(name="mixed", capacity=Capacity(vcpus=8)))
+    b.join("small", "mixed")
+    b.join("wide", "mixed")
+    for name, cpus in (("small", 2), ("wide", 6)):
+        b.store._db.execute(
+            "UPDATE machines SET hardware=%s WHERE name=%s",
+            (Jsonb(MachineHardware(cpus=cpus).model_dump(mode="json")), name),
+        )
+    request = JOB.model_copy(update={"resources": Resources(vcpus=4)})
+    quote = quote_runs(b.scheduler, request.runs(), pool="mixed")
+    assert [(p.machine, p.capacity) for p in quote.machines] == [("wide", Capacity(vcpus=6))]
+    (run,) = submit(b.scheduler, request, pool="mixed", place=True)
+    assert b.scheduler.read(run).machine == "wide"
+
+
+def test_placement_fences_capacity_against_a_heartbeat_after_planning() -> None:
+    b = bench(capacity=Capacity(vcpus=4))
+    machine = b.scheduler.rent("l4", 3)
+    existing, waiting = submit(
+        b.scheduler, JOB.model_copy(update={"resources": Resources(vcpus=2)}).runs(1, 2), rent="l4"
+    )
+    session = b.store.rented_session(machine)
+    with b.store.lock("l4", b.clock) as acquired:
+        assert acquired
+        snapshot = RunAttempt(
+            id="pending-a",
+            run=existing,
+            session=session.id,
+            machine=machine,
+            number=1,
+            position=0,
+            limit_seconds=60,
+            limit_kind="out_of_time",
+            started_at=None,
+            finished_at=None,
+            outcome=None,
+            cause=None,
+            clocks={},
+            outputs=(),
+            exit_code=None,
+            version=1,
+            planned_at=b.clock(),
+            added=True,
+            resources=Resources(vcpus=2),
+            cost_weight=Decimal("0.5"),
+        )
+        b.store.place(session, (snapshot,))
+    stale = snapshot.model_copy(update={"id": "pending-b", "run": waiting, "position": 1})
+    session = b.store.session(session.id)
+    planned = quote_runs(
+        b.scheduler, JOB.model_copy(update={"resources": Resources(vcpus=2)}).runs(), rent="l4"
+    )
+    assert [placement.machine for placement in planned.machines] == [machine]
+    with (
+        psycopg.connect(b.url) as heartbeat,
+        ThreadPoolExecutor(max_workers=1) as thread,
+    ):
+        heartbeat.execute(
+            "UPDATE machines SET hardware=%s WHERE name=%s",
+            (Jsonb(MachineHardware(cpus=3).model_dump(mode="json")), machine),
+        )
+
+        def place() -> None:
+            with psycopg.connect(b.url, autocommit=True) as db:
+                store = PostgresLauncherStore(db, clock=b.clock)
+                with store.lock("l4", b.clock) as acquired:
+                    assert acquired
+                    store.place(session, (stale,))
+
+        placement = thread.submit(place)
+        heartbeat.commit()
+        with pytest.raises(Stale, match="insufficient capacity"):
+            placement.result(timeout=5)
+    assert b.store.attempts(run=waiting) == ()
+    assert any(
+        "open_attempts_by_machine" in line
+        for line in query_plan(b.store, lambda: b.store.machine_usage(machine))
+    )
+
+
+def test_unknown_offer_stays_exclusive_until_the_first_reservation_ends() -> None:
+    b = bench(max_machines=1)
+    job = JOB.model_copy(update={"resources": Resources(vram_gb=4)})
+    machine = b.scheduler.rent("l4", 3)
+    (first,) = submit(b.scheduler, job.runs(1), rent="l4", place=True)
+    (initial,) = b.scheduler.attempts(first)
+    assert initial.resources is not None and initial.resources.exclusive
+    assert initial.cost_weight == 1
+
+    observed = MachineHardware(
+        accelerator="cuda", cpus=6, gpus=(MachineGPU(name="L4", memory_gb=24),)
+    )
+    b.store._db.execute(
+        "UPDATE machines SET hardware=%s WHERE name=%s",
+        (Jsonb(observed.model_dump(mode="json")), machine),
+    )
+    waiting = submit(b.scheduler, job.runs(2, 3), rent="l4", place=True)
+    assert [b.scheduler.read(run).phase for run in waiting] == ["queued", "queued"]
+    b.run(600)
+    for run in waiting:
+        (joined,) = b.scheduler.attempts(run)
+        assert joined.machine == machine
+        assert joined.resources == Resources(vram_gb=4, vcpus=1)
+        assert joined.cost_weight < 1
     assert b.service.creates == 1

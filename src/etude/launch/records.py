@@ -362,7 +362,7 @@ class Pool(Record):
     delivery_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     log_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     off: bool = False  # takes no new runs; what it already holds finishes and stays readable
-    slots: int = Field(default=1, ge=1)  # runs at once on each machine, sharing it whole
+    capacity: Capacity | None = None
     # Where its runs' folders live; without one a run stays on the machine that ran it.
     storage: str | None = None
 
@@ -378,9 +378,7 @@ class OnDemand(Record):
     template: MachineTemplate
     max_machines: int = Field(default=1, ge=0)  # rented machines in use at once
     max_usd_per_hour: Decimal | None = Field(default=None, ge=0, allow_inf_nan=False)
-    # Runs at once on each machine. They share its GPUs and CPUs, not partitioned,
-    # and split its cost by the time they occupy it together.
-    slots: int = Field(default=1, ge=1)
+    capacity: Capacity | None = None
     startup_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     delivery_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     log_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
@@ -582,7 +580,7 @@ class RentalCost(Record):
 
 
 class MachineStatus(Record):
-    """A machine at observation time, its paid window and the runs holding its slots."""
+    """A machine at observation time, its paid window and the runs reserving its resources."""
 
     machine: Machine
     observed_at: datetime
@@ -790,7 +788,8 @@ class QuotedMachine(HourlyRate):
     # This run's share over its planned time on the machine; None when rate is observed on assign.
     max_usd: Decimal | None
     funded_seconds: int | None = None  # this dollar-only run's attempt limit
-    slots: int = 1  # runs the machine takes at once
+    resources: Resources | None = None
+    capacity: Capacity | None = None
     alongside: tuple[str, ...] = ()  # the other first-wave runs placed on the same machine
 
 

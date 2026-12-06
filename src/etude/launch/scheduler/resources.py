@@ -47,8 +47,8 @@ def effective_capacity(
     configured = explicit or Capacity()
     actual_cpus = observed.cpus if observed is not None else None
     if isinstance(offer, GPU):
-        offered_cpus = offer.min_vcpus
-        offered_ram = offer.min_memory_gb
+        offered_cpus = offer.min_vcpus or None
+        offered_ram = offer.min_memory_gb or None
         offered_vram = offer.count * offer.vram_gb if offer.vram_gb is not None else None
     else:
         offered_cpus = offer.vcpus if isinstance(offer, CPU) else None

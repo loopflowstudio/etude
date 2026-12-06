@@ -85,7 +85,17 @@ class RunPodAPI(PodHTTP):
             raise ProviderUnavailable(f"no price for {gpu}") from None
         if price <= 0:
             raise ProviderUnavailable(f"no price for {gpu}")
-        hardware = GPU(id=gpu, count=gpu_count, min_vcpus=vcpus, min_memory_gb=memory_gb)
+        try:
+            vram = float(row.get("memoryInGb") or 0)
+        except (TypeError, ValueError):
+            vram = 0
+        hardware = GPU(
+            id=gpu,
+            count=gpu_count,
+            min_vcpus=vcpus,
+            min_memory_gb=memory_gb,
+            vram_gb=vram if 0 < vram < float("inf") else None,
+        )
         return Offer(hardware=hardware, usd_per_hour=price * gpu_count, available=available)
 
     def _cpu_quote(self, vcpus: int, memory_gb: int, data_center: str | None) -> Offer:

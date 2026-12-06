@@ -60,7 +60,17 @@ from etude.records import (
     read_result,
 )
 from etude.s3 import Grant
-from etude.spec import Input, Job, Preparation, Record, RunRequest, Runtime, Until, Variable
+from etude.spec import (
+    Input,
+    Job,
+    Preparation,
+    Record,
+    Resources,
+    RunRequest,
+    Runtime,
+    Until,
+    Variable,
+)
 
 
 class Work(Record):
@@ -96,6 +106,7 @@ class Work(Record):
     job_name: str | None = None
     experiment: str | None = None
     inputs: tuple[Input, ...] = ()  # delivered to SESSION/inputs/SHA256
+    resources: Resources | None = None
     environment: tuple[Variable, ...] = ()
 
     @property
@@ -130,7 +141,6 @@ class Packet(Record):
     cap_usd: Decimal = Decimal(0)
     cap_units: Decimal | None = None
     max_units_per_hour: Decimal | None = None
-    slots: int = Field(default=1, ge=1)  # attempts the worker runs at once
 
     def place(self, session: Path, grants: dict[str, ServerGrantTarget]) -> None:
         """Make the packet executable after installing its grants outside the packet."""

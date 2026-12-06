@@ -148,8 +148,6 @@ class PostgresJournal:
         session_id: str,
         work: Work,
         server_grant: ServerGrantTarget | None = None,
-        *,
-        finish: bool = False,
     ) -> None:
         delivery = None
         if self._storage is not None:
@@ -164,7 +162,7 @@ class PostgresJournal:
                     raise DispatchRefused(f"storage could not prepare the work: {error}") from error
 
         def add(outbox: Outbox) -> Outbox:
-            update: dict[str, object] = {"finish": outbox.finish or finish}
+            update: dict[str, object] = {}
             if all(w.attempt != work.attempt for w in outbox.all_work):
                 update["work"] = (*outbox.work, work)
                 if server_grant is not None:

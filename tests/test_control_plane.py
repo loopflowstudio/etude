@@ -624,8 +624,11 @@ def test_operator_quotes_and_admits_under_the_shared_ceiling(
             )
         assert error.value.status == 422 and secret not in str(error.value)
         operator_request(signer, "PUT", "/api/ondemands/gpu", body=demand)
+        with pytest.raises(EtudeError) as obsolete:
+            operator_request(signer, "PUT", "/api/ondemands/gpu", body={**demand, "slots": 1})
+        assert obsolete.value.status == 422
         with pytest.raises(EtudeError) as pool_route:
-            operator_request(signer, "PUT", "/api/pools/gpu", body={"slots": 1})
+            operator_request(signer, "PUT", "/api/pools/gpu", body={})
         assert (pool_route.value.status, pool_route.value.code) == (409, "ondemand_name_in_use")
         for invalid_storage in ({"region": ""}, {"prefix": "\x00"}):
             with pytest.raises(EtudeError, match="^invalid_request$") as db_error:

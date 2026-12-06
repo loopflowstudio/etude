@@ -24,7 +24,7 @@ import pytest
 from etude import join
 from etude.launch.executor import Executor, ProviderService
 from etude.launch.provisioner.machines import OwnedMachine
-from etude.launch.records import Pool
+from etude.launch.records import Capacity, Pool
 from etude.launch.scheduler.loop import Scheduler
 from etude.launch.schemas import MachineHeartbeat
 from etude.push import (
@@ -183,7 +183,7 @@ def served(
     *,
     postgres: str | None = None,
     pool: str = "local",
-    slots: int = 1,
+    capacity: Capacity | None = None,
 ) -> Iterator[Served]:
     """An Etude Server with pool `pool` served by one host on this computer, kept moving.
 
@@ -201,7 +201,7 @@ def served(
         psycopg.connect(postgres, autocommit=True) as loop_db,
     ):
         scheduler = pool_scheduler(db, url)
-        scheduler.add_pool(Pool(name=pool, slots=slots))
+        scheduler.add_pool(Pool(name=pool, capacity=capacity))
         scheduler.set_default(pool)
         host = join_host(postgres, url, pool, tmp_path / "machine")
         # The joined host strips these before running work.
