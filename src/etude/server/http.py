@@ -61,14 +61,23 @@ from etude.server.pages import (
     report_page,
     waiting_run_page,
 )
-from etude.server.public_api import public_experiments, public_leaderboard
-from etude.server.store import ServerStore
+from etude.server.public_api import (
+    public_experiments,
+    public_leaderboard,
+    public_notebook,
+    public_page,
+    public_reports,
+)
+from etude.server.store import ServerStore, Snapshot
 from etude.spec import Record
 from etude.storage_timeout import StorageUnavailable
 
 _DISCONNECTED = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 _MACHINE_ROUTE = re.compile(r"/api/machines/([^/]+)")
 _PUBLIC_LEADERBOARD_ROUTE = re.compile(r"/api/public/v1/experiments/([^/]+)/leaderboard")
+_PUBLIC_PAGE_ROUTE = re.compile(r"/api/public/v1/experiments/([^/]+)/page")
+_NOTEBOOK_ROUTE = re.compile(r"/(?:experiments/([^/]+)/report|reports/([^/]+))\.ipynb")
+_REPORT_SLUG_ROUTE = re.compile(r"/reports/([^/]+)")
 _PUBLIC_CACHE = "public, max-age=30, stale-while-revalidate=300"
 _MACHINE_SOURCE_ROUTE = re.compile(r"/api/machines/([^/]+)/sources/([0-9a-f]{64})")
 _CANCEL_ROUTE = re.compile(r"/runs/([^/]+)/cancel")
@@ -86,6 +95,10 @@ _READS = {
     "/api/usage": ("usage", frozenset({"run", "machine"})),
     "/api/limits": ("measured_limits", frozenset({"experiment"})),
     "/api/machines": ("machines", frozenset({"all"})),
+    "/api/reports": (
+        "reports",
+        frozenset({"experiment", "query", "verdict", "tag", "revisit", "has_revisit", "written"}),
+    ),
 }
 type _GrantKind = type[AttemptGrant] | type[ExperimentGrant] | type[MachineGrant]
 _EVIDENCE_ROUTES: dict[str, tuple[str, int, _GrantKind]] = {
@@ -337,12 +350,51 @@ class _ServerHandler(BaseHTTPRequestHandler):
         cache = _PUBLIC_CACHE if (public and not observe) else "no-store"
         html: str | None
         rail: str | None = None
-        report = REPORT_ROUTE.fullmatch(path)
+        report = REPORT_ROUTE.fullmatch(path) or (
+            _REPORT_SLUG_ROUTE.fullmatch(path)
+            if path != "/reports/status" and not path.endswith(".ipynb")
+            else None
+        )
         try:
             if public and path == "/api/public/v1/experiments":
                 with store.snapshot() as snapshot:
                     payload = public_experiments(snapshot).model_dump_json()
                 return self._reply(200, payload, "application/json", cache_control=cache, cors=True)
+            if public and path == "/api/public/v1/reports":
+                with store.snapshot() as snapshot:
+                    payload = public_reports(
+                        snapshot,
+                        experiment=query.get("experiment", [""])[0] or None,
+                        query=query.get("query", [""])[0] or None,
+                        verdict=query.get("verdict", [""])[0] or None,
+                        tag=query.get("tag", [""])[0] or None,
+                        revisit=query.get("revisit", [""])[0] or None,
+                        has_revisit=query.get("has_revisit") == ["1"],
+                        written=query.get("written") == ["1"],
+                    ).model_dump_json()
+                return self._reply(200, payload, "application/json", cache_control=cache, cors=True)
+            if public and (page_match := _PUBLIC_PAGE_ROUTE.fullmatch(path)):
+                with store.snapshot() as snapshot:
+                    page_json = public_page(snapshot, page_match[1])
+                if page_json is None:
+                    return self._reply(404, "Not found.", cors=True)
+                return self._reply(
+                    200, page_json, "application/json", cache_control=cache, cors=True
+                )
+            if nb_match := _NOTEBOOK_ROUTE.fullmatch(path):
+                nb_exp = nb_match[1] or nb_match[2]
+                origin = self.server.origin or self.server.listen_origin
+                with store.snapshot() as snapshot:
+                    nb_json = public_notebook(snapshot, nb_exp, server_origin=origin)
+                if nb_json is None:
+                    return self._reply(404, "Not found.")
+                return self._reply(
+                    200,
+                    nb_json,
+                    "application/x-ipynb+json",
+                    cache_control=cache,
+                    cors=public,
+                )
             if public and (leaderboard := _PUBLIC_LEADERBOARD_ROUTE.fullmatch(path)):
                 with store.snapshot() as snapshot:
                     found = public_leaderboard(snapshot, leaderboard[1])
@@ -665,6 +717,16 @@ class _ServerHandler(BaseHTTPRequestHandler):
                 return control.measured_limits(now, _one(query, "experiment"))
             case "machines":
                 return control.machine_statuses(now, ended=_one(query, "all") == "1")
+            case "reports":
+                return Snapshot(control.db).query_reports(
+                    experiment=_one(query, "experiment"),
+                    query=_one(query, "query"),
+                    verdict=_one(query, "verdict"),
+                    tag=_one(query, "tag"),
+                    revisit=_one(query, "revisit"),
+                    has_revisit=_one(query, "has_revisit") == "1",
+                    written=_one(query, "written") == "1",
+                )
             case "observe":
                 return control.observe(now, ObservationRequest.model_validate_json(data))
             case "unset_limit":

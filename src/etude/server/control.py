@@ -360,6 +360,10 @@ class PostgresLauncherStore(LauncherStore):
         self._clock = clock
         self._locks: dict[str, tuple[str, Callable[[], datetime]]] = {}
 
+    @property
+    def db(self) -> Connection[TupleRow]:
+        return self._db
+
     def _query(self, statement: str, *args: object) -> Cursor[DictRow]:
         return self._db.cursor(row_factory=dict_row).execute(statement, args)
 
