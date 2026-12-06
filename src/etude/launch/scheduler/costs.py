@@ -161,7 +161,7 @@ def group_shares(
     *,
     reservation_hours: int,
     reservation_window: float | None = None,
-    weights: Mapping[str, Decimal] | None = None,
+    weights: Mapping[str, Decimal],
 ) -> dict[str, Decimal]:
     """Price the overlapping places, prorating any fixed reservation over its window."""
     places = list(peers)
@@ -173,7 +173,7 @@ def group_shares(
                 start=now,
                 active_until=end,
                 held_until=end,
-                weight=Decimal(1) if weights is None else weights[run],
+                weight=weights[run],
             )
         )
     window = reservation_window if reservation_window is not None else max(seconds.values())
@@ -203,7 +203,7 @@ def shared_limits(
     *,
     window: float,
     reservation_hours: int,
-    weights: Mapping[str, Decimal] | None = None,
+    weights: Mapping[str, Decimal],
 ) -> dict[str, int]:
     """Size dollar-only attempts by what they can afford alongside other places."""
     timed_end = max(timed.values(), default=0)
@@ -211,7 +211,7 @@ def shared_limits(
     # Beyond other places, only the new dollar-only caps can fund more time.
     bound = max(timed_end, peer_end) + affordable_seconds(price, sum(dollars.values(), Decimal(0)))
     # The cheapest cap per unit weight expires first.
-    ratios = {run: cap if weights is None else cap / weights[run] for run, cap in dollars.items()}
+    ratios = {run: cap / weights[run] for run, cap in dollars.items()}
 
     def fit(end: float, rounding: int = 0) -> dict[str, int]:
         limits: dict[str, int] = {}

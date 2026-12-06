@@ -449,12 +449,18 @@ def test_waiting_run_funds_only_the_extension(tmp_path: Path, rate: str, window:
 
 
 def test_unfunded_place_is_replaced_before_another_offer(tmp_path: Path) -> None:
-    b = bench(capacity=THREE_CPUS, max_machines=1, usd_per_hour="0.69", startup_seconds=120)
-    poor = JOB.model_copy(update={"max_usd": Decimal("0.01")})
+    b = bench(capacity=Capacity(vcpus=4), max_machines=1, usd_per_hour="0.69", startup_seconds=120)
+    poor = JOB.model_copy(update={"resources": Resources(vcpus=2), "max_usd": Decimal("0.01")})
+    wide = poor.model_copy(update={"resources": Resources(vcpus=3)})
     funded = JOB.model_copy(update={"max_usd": Decimal("0.72")})
-    runs = submit(b.scheduler, [*poor.runs(0), *funded.runs(1, 2, 3)], rent="l4", place=True)
-    assert b.scheduler.read(runs[0]).phase == "queued"
-    assert all(b.scheduler.attempts(r)[0].limit_seconds == 3600 for r in runs[1:])
+    # The wide run only fits on the second pass. Dropping it must recover both
+    # the skipped seeds and the seeds whose budgets have yet to be read.
+    requests = [*poor.runs(0), *wide.runs(1), *funded.runs(2, 3, 4, 5)]
+    quote = quote_runs(b.scheduler, requests, rent="l4")
+    assert [machine.resources for machine in quote.machines] == [SHARE] * 4
+    runs = submit(b.scheduler, requests, rent="l4", place=True)
+    assert all(b.scheduler.read(run).phase == "queued" for run in runs[:2])
+    assert all(b.scheduler.attempts(run)[0].limit_seconds == 3600 for run in runs[2:])
     assert b.service.creates == b.service.offers == 1
 
 

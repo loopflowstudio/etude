@@ -740,16 +740,12 @@ For owned pools, the scheduler places work onto eligible joined machines before
 renting from any on-demand supply. `_free_owned` skips machines that are `off`,
 stale (heartbeat older than 120 seconds), or incompatible with the job's
 hardware (`runtime.cuda` requires `accelerator == 'cuda'`) or required labels.
-On both owned and rented machines, `PostgresLauncherStore._place` locks target
-`machines` rows (`FOR UPDATE`, sorted by name to prevent deadlocks), computes
-`effective_capacity` from `Pool`/`OnDemand.capacity`, `Machine.observed_hardware`,
-and session/offer hardware, and verifies every incoming attempt against open
-attempts' `resources` via `UsageVector.can_fit`, raising `Stale` if
-capacity is insufficient. Live sessions are packed tightest-fit first (highest
-dominant utilization) so emptier rentals drain and terminate; owned sessions
-with a single `exclusive` attempt run with `kept=False` (`finish=True`), while
-non-exclusive attempts on a machine with known capacity keep the session open
-(`kept=True`) for co-packing.
+Each placement locks one machine row before its session, in the same order as
+a heartbeat. Under that lock, the store reads the current usable capacity and
+open reservations. It applies the planner's `UsageVector.try_reserve` to each
+attempt and raises `Stale` if the batch no longer fits. Live sessions with the
+highest dominant utilization fill first, allowing emptier rentals to drain.
+An owned session started for shared work stays open for more assignments.
 For every machine (owned and rented), `PostgresJournal` seals the session's
 `Outbox` (packet, `AttemptGrant`s, optional `StorageDelivery`, added work with
 `Work.resources` and control notes) under `ETUDE_SERVER_ENCRYPTION_KEY` in `sessions.outbox`

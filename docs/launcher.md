@@ -589,105 +589,73 @@ sweep/large@0  large  running, steps 1200, shared by 3 runs, ~$0.15, machine l40
 ...
 ```
 
-Attach `resources=etude.Resources(vram_gb=..., ram_gb=..., vcpus=...)` to any
-`TrainingJob`, `EvalJob` or `Job` to pack mixed-size runs onto one machine.
-Each run keeps its own outputs, log, record and delivery.
+Use `etude.Resources` on a `TrainingJob`, `EvalJob` or `Job` to share a
+machine. Each run keeps its own outputs, log and delivery. Resizing a job
+preserves its scientific identity. Eval jobs with different requests form
+separate groups.
 
-- **Defaults and exclusive runs.** Omitting `resources` (or passing
-  `resources=None`) defaults to `Resources(exclusive=True)` and reserves the
-  whole machine. Passing dimensions with `exclusive=True` (such as
-  `Resources(vram_gb=40, exclusive=True)`) reserves the whole machine while
-  refusing machines with less usable capacity. A non-exclusive `Resources(...)`
-  must request a positive amount of at least one dimension (`vram_gb`, `ram_gb`
-  or `vcpus`). When
-  `vcpus` is omitted on a non-exclusive request, Etude derives it proportionally
-  from the requested VRAM share (or RAM share if VRAM is omitted):
-  `max(1, floor(usable_vcpus * share))` (`3` vCPUs for `10 / 40` of 12 vCPUs
-  above). Omitted `ram_gb` or `vram_gb` reserves nothing on that axis. Changing
-  `resources` never changes a job's scientific identity; eval jobs with
-  different `resources` run in separate eval groups.
-- **Usable capacity and headroom.** Etude infers each machine's usable capacity
-  automatically from three sources in order:
-  1. Explicit `--usable-vram-gb`, `--usable-ram-gb` and `--usable-vcpus` on
-     `ondemand add` or `pool add` (replaces default headroom, capped per
-     dimension by the machine's raw observed hardware once it reports so a
-     supply-level flag never overcommits a smaller host in a mixed pool).
-  2. Observed hardware from the host's heartbeat (`etude machine join`, on both
-     owned hosts and booted rentals), applying default headroom of 5% VRAM and
-     10% RAM.
-  3. Provider offer hardware before boot (5% VRAM and 10% RAM headroom).
-     RunPod and EC2 offers use a conservative lower bound from the advertised
-     GPU size. Usable VRAM can grow when the first heartbeat reports the
-     measured hardware.
+| Job request | Reservation |
+| --- | --- |
+| Omit `resources` or pass `None` | The whole machine |
+| `Resources(vram_gb=40, exclusive=True)` | The whole machine, with at least 40 GiB usable VRAM when its size is known |
+| `Resources(vram_gb=10)` | 10 GiB VRAM and a proportional share of known vCPUs. On the machine above, `floor(12 × 10 / 40) = 3` vCPUs. |
 
-  When a supply's offer reports no machine size before boot (such as an
-  unconfigured Colab on-demand) and a job requests a dimension the supply
-  cannot size yet, Etude allocates that pre-boot run the whole machine
-  (`exclusive=True`, weight `1`); once the machine boots and reports its
-  hardware on its heartbeat, later placements co-pack. A request larger than a
-  supply's usable capacity is refused before renting (`launch` and `--quote`
-  fail fast against explicit capacity; offer/observed capacity blocks placement
-  without renting a machine).
-- **Packing order and consolidation.** Runs are placed in queue order, skipping
-  any run that does not fit (first fit) on both new rentals and live machines.
-  Live machines are filled tightest-fit first (highest dominant utilization) so
-  emptier rentals drain and retire. Skipping lets smaller runs backfill; on a
-  supply at its machine limit, a large run can wait behind a stream of smaller
-  runs. Its wait reason in `etude status` and in the selected run's details
-  on `/experiments/NAME` names the supply's usable capacity and occupied resources.
-- **Dominant-resource cost attribution.** Each run's weight is its largest
-  fractional claim across known usable dimensions:
-  `max(vram / usable_vram, ram / usable_ram, vcpus / usable_vcpus)` (`1` for
-  exclusive). In the example above, `large@0` holds `0.50` (`20/40` VRAM,
-  `6/12` vCPUs) and each `fork` seed holds `0.25` (`10/40` VRAM, `3/12`
-  vCPUs), splitting the $1.00 rental (1.25 hours at $0.80/hour with RunPod's
-  15-minute startup reserve) into $0.50, $0.25 and $0.25. Runs placed together
-  each fund only their weighted share of the rental, conserving 100% of the
-  machine's real bill across co-tenants. One `fork` seed alone would need all
-  $1.00 and is refused by `launch` and `--quote` for exceeding its $0.30 cap.
-  When a funded group fits and an underfunded run waits behind it, the funded
-  group launches for its full window and the underfunded run stays queued.
-- **Place lifetime.** Each run placed on a rental holds a **place** on the
-  machine until its attempt's time limit while at least one run is still active
-  there. Occupied time is split by the weights of the runs holding places then,
-  so a peer that fails, is cancelled or finishes early never raises what the
-  remaining runs pay. The trade-off: a run that leaves early keeps paying its
-  weighted share while peers continue — including a short run with a loose
-  `max_hours` (such as an eval beside training). When the last active attempt
-  finishes, all places end. A later batch starts paying from its own placement.
-- **CPU thread isolation and environment.** When a non-exclusive run reserves vCPUs, Etude
-  sets `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`,
-  `NUMEXPR_NUM_THREADS`, `VECLIB_MAXIMUM_THREADS` and `BLIS_NUM_THREADS` to the
-  run's allocated `vcpus` before applying `job.environment`, so explicit job
-  environment overrides win. After `job.environment`, Etude exports
-  `ETUDE_ALLOCATED_VCPUS`, `ETUDE_ALLOCATED_RAM_GB` and
-  `ETUDE_ALLOCATED_VRAM_GB` for each dimension the run actually reserved
-  (unreserved dimensions are omitted). vCPU and RAM reservations cap eval pool sizes
-  even with an explicit worker count. These settings are sizing hints, not OS
-  enforcement of what a job can use.
+A shared request needs a positive quantity on at least one axis. Omitted
+vCPUs derive from the VRAM share, or the RAM share if VRAM is omitted, with a
+one-vCPU floor. Set `ram_gb` when runs compete for host memory. Omitted RAM
+and VRAM reserve nothing on those axes. On multi-GPU machines Etude sums the
+cards' VRAM. The job chooses its device.
 
-**Tuning concurrency on a shared machine.** Each layer parallelizes a different
-axis; derived budgets shrink automatically and are ceilings, not independent
-knobs:
+**Capacity and placement.** Before boot, Etude uses the provider's offer.
+Once a heartbeat reports a dimension, the measurement takes precedence. Both
+sources leave 5% of VRAM and 10% of RAM free. RunPod and EC2 advertise
+conservative VRAM estimates, so usable VRAM can grow at boot. To override
+headroom on any axis, set `--usable-vram-gb`, `--usable-ram-gb` or
+`--usable-vcpus` on `pool add` or `ondemand add`. Each override is capped at
+the machine's observed hardware.
 
-| Layer | Parallelizes | Raise when | Stop raising when |
-| --- | --- | --- | --- |
-| Co-packed runs (`Resources(...)`) | Separate training/eval runs sharing one host's VRAM, RAM and vCPUs | GPU memory and compute sit underutilized by one run and peer runs fit within usable capacity | Adding a peer causes OOM, saturates GPU/PCIe bandwidth, or shrinks per-run vCPUs below what data loading needs |
-| Allocated vCPUs (`Resources.vcpus` or derived `ETUDE_ALLOCATED_VCPUS`) | CPU cores reserved per co-packed run (derived from `floor(usable_vcpus * share)` when omitted) | Data loading, simulation or eval stepping inside this run is CPU-bound while other runs leave vCPUs idle | GPU forward/backward dominates step time, or raising `vcpus` crowds out co-tenants on the machine |
-| Eval workers (`EvalJob(workers=K)`) | Separate Python eval processes and accelerator queues inside one eval run | Accelerator utilization is low and `ETUDE_ALLOCATED_VRAM_GB` / `ETUDE_ALLOCATED_RAM_GB` fit another model copy | Throughput flattens, memory gets tight, or `ETUDE_EVAL_CPUS` (`max(1, allocated_vcpus // K)`) leaves too few cores per worker |
-| App / BLAS threads (`OMP_NUM_THREADS`, etc.) | Multi-threaded CPU work inside one worker (defaults to `ETUDE_ALLOCATED_VCPUS` for training; `1` on GPU / `ETUDE_EVAL_CPUS` on CPU for eval) | CPU-only math or pure-CPU simulation stalls the run and spare cores remain under `ETUDE_ALLOCATED_VCPUS` | Total active threads exceed `ETUDE_ALLOCATED_VCPUS` (or `ETUDE_EVAL_CPUS`), causing context-switch contention with co-tenants |
+If the offer omits a requested dimension, as on an unconfigured Colab rental,
+the first run holds the whole machine until it finishes. Later placements can
+share once the size is known. Both launch and quote refuse requests exceeding
+every target's explicit capacity. When an offer or heartbeat reveals a machine
+is too small, the scheduler skips it.
 
-**Current packing limits (v1):**
+The scheduler fills the busiest eligible machines first, ranked by their
+largest fraction of reserved VRAM, RAM or vCPUs. It considers runs in queue
+order and skips those that do not fit. A large run can wait behind smaller
+ones when the supply reaches its machine limit. Check `etude status` or select
+the queued run on the experiment's Status tab for the wait reason.
 
-- On a machine with several GPUs, Etude sums their VRAM into one machine total
-  and sets no `CUDA_VISIBLE_DEVICES`, so the job chooses its GPU.
-- An omitted `ram_gb` reserves no host memory (`0` in fit checks and no
-  `ETUDE_ALLOCATED_RAM_GB` exported), so set `ram_gb` whenever co-packed jobs
-  can compete for host RAM.
+**Rental cost.** A run's billing weight is its largest fraction of usable
+VRAM, RAM or vCPUs, or 1 for an exclusive reservation. In the example,
+`large@0` uses half the VRAM and half the vCPUs. Each fork uses a quarter of
+both. One hour of work plus 15 minutes of startup at $0.80/hour costs $1.00,
+split $0.50, $0.25 and $0.25. A fork alone would owe the full $1.00 and
+exceed its $0.30 cap. Use `etude launch` for timed runs that can fund their
+share together. A funded group can start while underfunded runs wait.
 
-Use `etude launch` for runs with `max_hours` whose `max_usd` covers only their
-weighted share. See [Several runs on one machine](dev/providers.md#several-runs-on-one-machine)
-for window sizing, provider rounding and retries.
+If a run finishes early, fails or is cancelled, it keeps paying its share up
+to its attempt limit while peers are active. When the last active run
+finishes, all places end. A later batch pays from its own placement.
+[Rental windows, rounding and retries](dev/providers.md#several-runs-on-one-machine)
+
+**Thread and worker sizing.** On shared runs, Etude sets `OMP_NUM_THREADS`,
+`OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `NUMEXPR_NUM_THREADS`,
+`VECLIB_MAXIMUM_THREADS` and `BLIS_NUM_THREADS` to the reserved vCPUs when
+known. Override these defaults in `job.environment`. The job can read its
+reservations from `ETUDE_ALLOCATED_VCPUS`, `ETUDE_ALLOCATED_RAM_GB` and
+`ETUDE_ALLOCATED_VRAM_GB`. Etude exports only reserved dimensions. These
+values guide sizing. The OS does not enforce them.
+
+| Tune | When to raise it | What limits it |
+| --- | --- | --- |
+| Runs sharing a machine | One run leaves GPU compute and memory idle | Total VRAM, RAM, vCPUs and GPU bandwidth |
+| A run's vCPUs | Data loading or simulation is CPU-bound | Cores needed by other runs |
+| Eval workers | One worker leaves the accelerator idle | Pending matches, model copies and the run's CPU and RAM reservations, even with an explicit worker count |
+| BLAS threads | CPU math benefits from spare cores | The run's vCPUs, or each eval worker's share of them |
+
+For per-worker budgets and thread defaults on GPU and CPU, see
+[Workers and routing](evaluation.md#workers-and-routing).
 
 ## Spending limits
 

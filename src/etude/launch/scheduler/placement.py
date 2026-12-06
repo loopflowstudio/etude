@@ -4,6 +4,7 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, S
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from itertools import chain
 from math import ceil, inf, isinf
 
 from etude.errors import LauncherError
@@ -107,6 +108,63 @@ class Placement(Record):
         return self.model_copy(update={"seconds": seconds, "waiting_usd": extra})
 
 
+@dataclass(frozen=True)
+class _Candidate:
+    waiting: WaitingRun
+    allocation: ResolvedAllocation
+    timed_limit: tuple[int, Limit] | None
+
+
+def _price_group(
+    group: Mapping[str, _Candidate],
+    price: Decimal,
+    now: datetime,
+    peers: Collection[Place],
+    startup_reserve: float,
+    reservation_hours: int,
+    window: float,
+) -> tuple[PlannedRun, ...] | _Candidate:
+    """Return the funded group or the one candidate to drop before repacking."""
+    limits = {key: c.timed_limit for key, c in group.items() if c.timed_limit is not None}
+    occupied = {key: seconds + startup_reserve for key, (seconds, _) in limits.items()}
+    weights = {key: c.allocation.cost_weight for key, c in group.items()}
+    dollars = {key: c.waiting.budget.usd for key, c in group.items() if key not in limits}
+    if dollars:
+        shared = shared_limits(
+            occupied,
+            dollars,
+            price,
+            now,
+            peers,
+            window=window,
+            reservation_hours=reservation_hours,
+            weights=weights,
+        )
+        if unfunded := [key for key, seconds in shared.items() if seconds == 0]:
+            return group[min(unfunded, key=lambda key: dollars[key] / weights[key])]
+        occupied.update(shared)
+        for key, seconds in shared.items():
+            limits[key] = seconds, "over_budget" if seconds + 1 <= window else "out_of_time"
+
+    shares = group_shares(
+        occupied, price, now, peers, reservation_hours=reservation_hours, weights=weights
+    )
+    worst = max(group, key=lambda key: shares[key] - group[key].waiting.budget.usd)
+    if shares[worst] > group[worst].waiting.budget.usd:
+        return group[worst]
+    return tuple(
+        PlannedRun(
+            run=c.waiting.run,
+            usd=shares[key],
+            seconds=limits[key][0],
+            limit=limits[key][1],
+            resources=c.allocation.resources,
+            cost_weight=c.allocation.cost_weight,
+        )
+        for key, c in group.items()
+    )
+
+
 def funded_group(
     candidates: Iterable[WaitingRun],
     capacity: Capacity,
@@ -122,13 +180,11 @@ def funded_group(
     full_rate_for_timed: bool = False,
 ) -> tuple[PlannedRun, ...] | PlacementWait:
     """Pack in queue order, reconsidering skipped runs when a reservation is dropped."""
-    type Candidate = tuple[WaitingRun, ResolvedAllocation, tuple[int, Limit] | None]
-    eligible: dict[str, Candidate] = {}
     oversize: PlacementWait | None = None
     unfunded_run: WaitingRun | None = None
     work_window = window - startup_reserve
 
-    def qualifying() -> Iterator[Candidate]:
+    def qualifying() -> Iterator[_Candidate]:
         nonlocal oversize, unfunded_run
         for candidate in candidates:
             allocation = resolve_allocation(
@@ -158,98 +214,33 @@ def funded_group(
                 if limit is None or limit[0] > work_window:
                     unfunded_run = unfunded_run or candidate
                     continue
-            yield candidate, allocation, limit
+            yield _Candidate(candidate, allocation, limit)
 
     waiting = qualifying()
-
-    def choices() -> Iterator[Candidate]:
-        yield from tuple(eligible.values())
-        for item in waiting:
-            eligible[item[0].run.id] = item
-            yield item
-
+    eligible: dict[str, _Candidate] = {}
     while True:
         usage = used
-        group: dict[str, WaitingRun] = {}
-        weights: dict[str, Decimal] = {}
-        limits: dict[str, tuple[int, Limit]] = {}
-        available = choices()
-        # Every share reserves a vCPU when the machine can size them. Once that
-        # axis fills, defer the rest of the queue and its budget reads.
-        while not usage.has_exclusive and (capacity.vcpus is None or usage.vcpus < capacity.vcpus):
-            choice = next(available, None)
-            if choice is None:
-                break
-            candidate, allocation, limit = choice
-            if not usage.can_fit(allocation.resources, capacity):
-                continue
-            key = candidate.run.id
-            usage = usage.reserve(allocation.resources)
-            group[key] = candidate
-            weights[key] = allocation.cost_weight
-            if limit is not None:
-                limits[key] = limit
+        group: dict[str, _Candidate] = {}
+        # Replay already sized runs before reading more budgets from the queue.
+        available = chain(tuple(eligible.values()), waiting)
+        while not usage.is_full(capacity) and (item := next(available, None)) is not None:
+            key = item.waiting.run.id
+            eligible[key] = item
+            reserved = usage.try_reserve(item.allocation.resources, capacity)
+            if reserved is not None:
+                group[key] = item
+                usage = reserved
         if not group:
-            if used.open_count and (
-                eligible
-                or used.has_exclusive
-                or (capacity.vcpus is not None and used.vcpus >= capacity.vcpus)
-            ):
-                held = ", ".join(
-                    f"{held:g}/{total:g} {unit}"
-                    for held, total, unit in (
-                        (used.vram_gb, capacity.vram_gb, "GiB VRAM"),
-                        (used.ram_gb, capacity.ram_gb, "GiB RAM"),
-                        (used.vcpus, capacity.vcpus, "vCPUs"),
-                    )
-                    if total is not None
-                )
-                reserved = (
-                    "the whole machine is reserved" if used.has_exclusive else f"{held} reserved"
-                )
+            if used.occupied and (eligible or used.is_full(capacity)):
                 return PlacementWait(
-                    message=f"{supply_name} has insufficient free capacity ({reserved})"
+                    message=f"{supply_name} has insufficient free capacity ({used.describe(capacity)})"
                 )
             break
-
-        occupied = {key: seconds + startup_reserve for key, (seconds, _) in limits.items()}
-        dollars = {key: c.budget.usd for key, c in group.items() if key not in limits}
-        if dollars:
-            shared = shared_limits(
-                occupied,
-                dollars,
-                price,
-                now,
-                peers,
-                window=window,
-                reservation_hours=reservation_hours,
-                weights=weights,
-            )
-            occupied.update(shared)
-            for key, seconds in shared.items():
-                limits[key] = seconds, "over_budget" if seconds + 1 <= window else "out_of_time"
-        unfunded = [key for key in group if limits[key][0] == 0]
-        if unfunded:
-            worst = min(unfunded, key=lambda key: dollars[key] / weights[key])
-        else:
-            shares = group_shares(
-                occupied, price, now, peers, reservation_hours=reservation_hours, weights=weights
-            )
-            worst = max(group, key=lambda key: shares[key] - group[key].budget.usd)
-            if shares[worst] <= group[worst].budget.usd:
-                return tuple(
-                    PlannedRun(
-                        run=candidate.run,
-                        usd=shares[key],
-                        seconds=limits[key][0],
-                        limit=limits[key][1],
-                        resources=eligible[key][1].resources,
-                        cost_weight=weights[key],
-                    )
-                    for key, candidate in group.items()
-                )
-        unfunded_run = unfunded_run or group[worst]
-        del eligible[worst]
+        priced = _price_group(group, price, now, peers, startup_reserve, reservation_hours, window)
+        if not isinstance(priced, _Candidate):
+            return priced
+        unfunded_run = unfunded_run or priced.waiting
+        del eligible[priced.waiting.run.id]
     if unfunded_run is not None:
         return PlacementWait(
             message=unfunded_run.funding_refusal(price, reservation_hours), blocked=True

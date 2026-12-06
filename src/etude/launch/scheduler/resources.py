@@ -80,23 +80,13 @@ class ResolvedAllocation:
     cost_weight: Decimal
 
 
-def _fractions(vram: float, ram: float, vcpus: int, cap: Capacity) -> Iterator[Decimal]:
-    for used, total in ((vram, cap.vram_gb), (ram, cap.ram_gb), (vcpus, cap.vcpus)):
-        if used and total:
-            yield Decimal(str(used)) / Decimal(str(total))
-
-
 def resolve_allocation(
     request: Resources | None, cap: Capacity, *, supply_name: str = ""
 ) -> ResolvedAllocation | PlacementWait:
     """Freeze the reservation and billing weight against the capacity known now."""
     unknown = False
     if request is not None:
-        for needed, usable, unit in (
-            (request.vram_gb, cap.vram_gb, "GiB VRAM"),
-            (request.ram_gb, cap.ram_gb, "GiB RAM"),
-            (request.vcpus, cap.vcpus, "vCPUs"),
-        ):
+        for needed, usable, unit in _dimensions(request, cap):
             if not needed:
                 continue
             if usable is None:
@@ -126,7 +116,7 @@ def resolve_allocation(
     reserved = Resources(
         vram_gb=request.vram_gb or None, ram_gb=request.ram_gb or None, vcpus=vcpus
     )
-    weight = max(_fractions(reserved.vram_gb or 0, reserved.ram_gb or 0, vcpus or 0, cap))
+    weight = _dominant_share(reserved, cap)
     return ResolvedAllocation(
         resources=reserved,
         cost_weight=min(Decimal(1), max(_MIN_WEIGHT, weight.quantize(_MIN_WEIGHT))),
@@ -139,42 +129,71 @@ class UsageVector:
     ram_gb: float = 0
     vcpus: int = 0
     has_exclusive: bool = False
-    open_count: int = 0
+
+    @property
+    def occupied(self) -> bool:
+        return self.has_exclusive or bool(self.vram_gb or self.ram_gb or self.vcpus)
 
     @classmethod
     def from_attempts(cls, attempts: Iterable[Resources | None]) -> "UsageVector":
         used = cls()
         for resources in attempts:
-            used = used.reserve(resources)
+            used = used._add(resources)
         return used
 
-    def reserve(self, resources: Resources | None) -> "UsageVector":
+    def _add(self, resources: Resources | None) -> "UsageVector":
         if resources is None:
-            return replace(self, open_count=self.open_count + 1, has_exclusive=True)
+            return replace(self, has_exclusive=True)
         return UsageVector(
             vram_gb=self.vram_gb + (resources.vram_gb or 0),
             ram_gb=self.ram_gb + (resources.ram_gb or 0),
             vcpus=self.vcpus + (resources.vcpus or 0),
             has_exclusive=self.has_exclusive or resources.exclusive,
-            open_count=self.open_count + 1,
         )
 
-    def can_fit(self, resources: Resources | None, cap: Capacity) -> bool:
+    def is_full(self, cap: Capacity) -> bool:
+        # Every new share reserves at least one vCPU when the machine can size them.
+        return self.has_exclusive or (cap.vcpus is not None and self.vcpus >= cap.vcpus)
+
+    def try_reserve(self, resources: Resources | None, cap: Capacity) -> "UsageVector | None":
         if resources is None or resources.exclusive:
-            return self.open_count == 0
+            return None if self.occupied else self._add(resources)
         if self.has_exclusive:
-            return False
-        combined = self.reserve(resources)
-        return all(
-            not used or (total is not None and total > 0 and used <= total + _EPS)
-            for used, total in (
-                (combined.vram_gb, cap.vram_gb),
-                (combined.ram_gb, cap.ram_gb),
-                (combined.vcpus, cap.vcpus),
-            )
+            return None
+        combined = self._add(resources)
+        for used, total, _ in _dimensions(combined, cap):
+            if used and (total is None or total == 0 or used > total + _EPS):
+                return None
+        return combined
+
+    def describe(self, cap: Capacity) -> str:
+        if self.has_exclusive:
+            return "the whole machine is reserved"
+        amounts = ", ".join(
+            f"{used:g}/{total:g} {unit}"
+            for used, total, unit in _dimensions(self, cap)
+            if total is not None
         )
+        return f"{amounts} reserved"
 
     def dominant_utilization(self, cap: Capacity) -> Decimal:
         if self.has_exclusive:
             return Decimal(1)
-        return max(_fractions(self.vram_gb, self.ram_gb, self.vcpus, cap), default=Decimal(0))
+        return _dominant_share(self, cap)
+
+
+def _dimensions(
+    vector: Resources | UsageVector, cap: Capacity
+) -> Iterator[tuple[float, float | None, str]]:
+    yield vector.vram_gb or 0, cap.vram_gb, "GiB VRAM"
+    yield vector.ram_gb or 0, cap.ram_gb, "GiB RAM"
+    yield vector.vcpus or 0, cap.vcpus, "vCPUs"
+
+
+def _dominant_share(vector: Resources | UsageVector, cap: Capacity) -> Decimal:
+    fractions = (
+        Decimal(str(used)) / Decimal(str(total))
+        for used, total, _ in _dimensions(vector, cap)
+        if used and total
+    )
+    return max(fractions, default=Decimal(0))

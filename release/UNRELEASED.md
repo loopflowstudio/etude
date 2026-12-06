@@ -29,97 +29,35 @@ Status tab show `cancelled`, and run details show `Cancelled before starting.`
 ## Granular VRAM, RAM and vCPU scheduling
 
 ```python
-from decimal import Decimal
-
 import etude
 
-
-def training_jobs() -> list[etude.TrainingJob[Config]]:
-    return [
-        etude.TrainingJob(
-            name="large",
-            train=train,
-            config=Config(width=512),
-            seeds=(0,),
-            max_hours=1,
-            max_usd=Decimal("0.60"),
-            resources=etude.Resources(vram_gb=20, ram_gb=24, vcpus=6),
-        ),
-        etude.TrainingJob(
-            name="fork",
-            train=train,
-            config=Config(width=256),
-            seeds=(0, 1),
-            max_hours=1,
-            max_usd=Decimal("0.30"),
-            resources=etude.Resources(vram_gb=10),
-        ),
-    ]
+job = etude.TrainingJob(
+    name="fork", train=train, config=config, max_hours=1, resources=etude.Resources(vram_gb=10)
+)
 ```
 
-```sh
-# One hardware-class on-demand packs mixed runs without -s2/-s4/-s8 template copies
-uv run etude ondemand add l40s --provider runpod --gpu "NVIDIA L40S" \
-    --usable-vram-gb 40 --usable-ram-gb 60 --usable-vcpus 12 \
-    --max 2 --max-usd-per-hour 1.20
-uv run etude launch sweep.py --rent l40s --quote
-```
+`TrainingJob`, `EvalJob` and `Job` can now share an owned or rented machine.
+Each run reserves its declared VRAM, RAM and vCPUs. When vCPUs are omitted,
+Etude derives them from the requested memory share. Each run's largest
+fractional reservation determines its share of the rental bill. Resizing a
+job preserves its scientific identity.
 
-Fixed integer `--slots` is replaced with `(vram_gb, ram_gb, vcpus, exclusive)`
-resource-vector scheduling. One hardware-class on-demand or owned pool packs
-mixed-footprint `TrainingJob` and `EvalJob` runs in queue order (first fit),
-consolidates onto the tightest-fit live machines, splits rental costs by
-dominant resource weight, refuses oversized requests before renting, and
-isolates co-tenant CPU threads and eval pool lanes.
+Run `etude server upgrade` and update joined workers before scheduling shared
+jobs. Older workers ignore allocations and keep their old concurrency limits.
+Existing jobs without `resources` reserve the whole machine. Historical
+attempts retain a billing weight of 1.
 
-### Upgrade
-
-The server upgrade above also installs the resource scheduling schema.
-Existing pools and on-demands infer capacity from hardware. Their old slot
-counts no longer control concurrency. Existing jobs without `resources`
-reserve the whole machine, and historical attempts retain a billing weight
-of 1. Update joined workers before scheduling shared jobs. Older workers can
-read new work packets, but they ignore allocations and keep their old
-concurrency limits.
-
-| Before | Now |
+| Setting | Upgrade |
 | --- | --- |
-| `etude ondemand add NAME ... --slots N` | `etude ondemand add NAME ... [--usable-vram-gb G] [--usable-ram-gb G] [--usable-vcpus N]` (optional; auto-inferred when omitted) |
-| `etude pool add NAME --slots N` | `etude pool add NAME [--usable-vram-gb G] [--usable-ram-gb G] [--usable-vcpus N]` |
-| `Pool(slots=N)`, `OnDemand(slots=N)` | `Pool(capacity=Capacity(...))`, `OnDemand(capacity=Capacity(...))` (`None` infers from hardware) |
-| `PUT /api/pools/{name}`, `PUT /api/ondemands/{name}` with `"slots"` | `"capacity": {"vram_gb": ..., "ram_gb": ..., "vcpus": ...}` (`"slots"` returns `422`) |
-| equal `1/N` cost split across co-tenants | dominant-resource weighted split (`max(vram/cap_vram, ram/cap_ram, vcpus/cap_vcpus)`) |
+| `pool add` or `ondemand add` with `--slots N` | Remove `--slots`. Etude infers capacity from hardware. Override individual limits with `--usable-vram-gb`, `--usable-ram-gb` and `--usable-vcpus`. |
+| `Pool(slots=N)` or `OnDemand(slots=N)` | Omit `capacity` to infer it or pass `capacity=Capacity(...)`. |
+| `"slots"` in a pool or on-demand HTTP request | Omit the field or send a `"capacity"` object with `vram_gb`, `ram_gb` or `vcpus`. Requests containing `"slots"` return `422`. |
 
-- **Default behavior is exclusive.** Omitting `resources` (or passing
-  `resources=None`) defaults to `Resources(exclusive=True)` and reserves the
-  whole machine. Passing dimensions with `exclusive=True` sets minimum machine
-  floors while keeping the machine exclusive.
-- **Partial non-exclusive requests.** Omitted `vcpus` derives proportionally
-  from VRAM (or RAM if VRAM is omitted): `max(1, floor(usable_vcpus * share))`.
-  Omitted `ram_gb` or `vram_gb` reserves nothing. Changing `resources` never
-  changes `job_id`, while eval jobs with different `resources` run in separate
-  groups.
-- **Automatic usable capacity.** Precedence is explicit `--usable-*` flags
-  (capped per dimension by raw observed hardware once a machine reports) >
-  observed `MachineHardware` from heartbeats (5% VRAM, 10% RAM headroom) >
-  provider offer hardware (5% VRAM, 10% RAM headroom). Unconfigured supplies
-  whose offer reports no size before boot (such as Colab) allocate the pre-boot
-  run `exclusive=True` and co-pack later placements once the booted heartbeat
-  reports hardware.
-- **Worker thread isolation and Status visibility.** Non-exclusive attempts
-  receive `OMP_NUM_THREADS` / `OPENBLAS_NUM_THREADS` / `MKL_NUM_THREADS` /
-  `NUMEXPR_NUM_THREADS` / `VECLIB_MAXIMUM_THREADS` / `BLIS_NUM_THREADS` set to
-  allocated `vcpus` (overridable by `job.environment`), plus Etude-owned
-  `ETUDE_ALLOCATED_VCPUS`, `ETUDE_ALLOCATED_RAM_GB` and
-  `ETUDE_ALLOCATED_VRAM_GB` for reserved dimensions. Allocated vCPUs and RAM
-  cap eval lane sizes even with an explicit worker count. The `/experiments/NAME`
-  Status tab displays the selected queued run's `Waiting · ...` reason
-  alongside committed spend, and `/machines` shows observed hardware for
-  rentals once they report it.
-
-See [Sharing a machine](../docs/launcher.md#sharing-a-machine),
-[Workers and routing](../docs/evaluation.md#workers-and-routing) and
-[Several runs on one machine](../docs/dev/providers.md#several-runs-on-one-machine).
+The experiment Status tab shows why a selected run is waiting. The Machines
+page shows a rental's observed hardware after its first heartbeat. For a
+mixed-size quote and per-run thread and eval-worker sizing, see
+[Sharing a machine](../docs/launcher.md#sharing-a-machine) and
+[Workers and routing](../docs/evaluation.md#workers-and-routing).
 
 ## Cloud rentals join Etude Server over HTTPS
 

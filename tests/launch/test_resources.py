@@ -86,23 +86,25 @@ def test_mixed_allocations_fill_cpu_before_vram_and_ram() -> None:
     for request in queue:
         allocation = resolve_allocation(request, CAPACITY)
         assert isinstance(allocation, ResolvedAllocation)
-        assert used.can_fit(allocation.resources, CAPACITY)
-        used = used.reserve(allocation.resources)
+        reserved = used.try_reserve(allocation.resources, CAPACITY)
+        assert reserved is not None
+        used = reserved
         weights.append(allocation.cost_weight)
     assert weights == [Decimal("0.25")] * 2 + [Decimal("0.111111")] * 4 + [Decimal("0.041667")] * 4
-    assert used == UsageVector(vram_gb=88, ram_gb=64, vcpus=24, open_count=10)
+    assert used == UsageVector(vram_gb=88, ram_gb=64, vcpus=24)
     assert used.dominant_utilization(CAPACITY) == 1
-    assert not used.can_fit(Resources(vcpus=1), CAPACITY)
-    assert not used.can_fit(None, CAPACITY)
-    assert not UsageVector.from_attempts([None]).can_fit(queue[0], CAPACITY)
+    assert used.try_reserve(Resources(vcpus=1), CAPACITY) is None
+    assert used.try_reserve(None, CAPACITY) is None
+    assert UsageVector.from_attempts([None]).try_reserve(queue[0], CAPACITY) is None
 
 
 def test_exact_memory_fit_tolerates_float_representation() -> None:
     cap = Capacity(vram_gb=0.3)
     part = Resources(vram_gb=0.1)
     used = UsageVector.from_attempts([part, part])
-    assert used.can_fit(part, cap)
-    assert not used.reserve(part).can_fit(part, cap)
+    full = used.try_reserve(part, cap)
+    assert full is not None
+    assert full.try_reserve(part, cap) is None
 
 
 def test_dollar_limits_group_by_budget_per_weight() -> None:

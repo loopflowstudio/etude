@@ -1555,9 +1555,10 @@ class PostgresLauncherStore(LauncherStore):
                 raise ValueError("an allocation must belong to its placement's machine and session")
             resources = attempt.resources
             current = resolve_allocation(requests[attempt.run], capacity, supply_name=supply.name)
+            reserved = used.try_reserve(resources, capacity)
             if (
                 isinstance(current, PlacementWait)
-                or not used.can_fit(resources, capacity)
+                or reserved is None
                 or (
                     resources is not None
                     and not resources.exclusive
@@ -1569,7 +1570,7 @@ class PostgresLauncherStore(LauncherStore):
                 raise Stale(
                     f"machine {machine.name!r} has insufficient capacity or its capacity changed"
                 )
-            used = used.reserve(resources)
+            used = reserved
             try:
                 self._db.execute(
                     """INSERT INTO launcher_attempts(id,run,session,machine,number,position,

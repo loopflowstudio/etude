@@ -1866,7 +1866,7 @@ class Scheduler:
             used = self._store.machine_usage(session.machine)
             if (
                 isinstance(supply, Pool)
-                and not used.open_count
+                and not used.occupied
                 and not any(
                     a.resources is not None and not a.resources.exclusive and not a.added
                     for a in self._store.attempts(session=session.id)
