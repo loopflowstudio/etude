@@ -42,3 +42,7 @@ Open, for a person (public API, fixed once released):
 ## Implementation pass 3
 
 - An explicit eval worker count still overrides ordinary host sizing, but not a shared run's reserved vCPUs or RAM. Keep the existing one-worker floor because sizing estimates cannot prove that a match will not fit. Treat missing or invalid allocation hints as unreserved. Strip author-supplied allocation values even on whole-machine runs or for omitted dimensions.
+
+## Implementation pass 4
+
+- Keep wire decoding compatible during upgrade, and document updating joined workers before sending shared jobs. A prior worker ignores `Work.resources` and keeps its previous concurrency and thread behavior.

@@ -33,7 +33,7 @@ uv run ruff format --check .
 uv run python scripts/check_migrations.py
 ```
 
-End-to-end scenario verified headlessly against real Postgres + `Scheduler` + `Pages` + `attempts.py` + `eval/pool.py` + CLI:
+Acceptance scenario, covered by focused headless checks across Postgres, the scheduler, Web, the worker, eval and the CLI:
 1. Configure `etude ondemand add colab-g4 --provider colab --gpu G4 --usable-vram-gb 90 --usable-ram-gb 140 --usable-vcpus 24 --max 2`.
 2. Quote and launch a mixed batch:
    - `2x TrainingJob(..., resources=Resources(vram_gb=20, ram_gb=24, vcpus=6))`
@@ -88,7 +88,7 @@ End-to-end scenario verified headlessly against real Postgres + `Scheduler` + `P
 - `Scheduler._record_price` in `loop.py`: **Probe finding:** for initially unquoted rentals (Colab), reprice pending attempts using `price * attempt.cost_weight / total_weight` instead of `price / len(pending)`.
 
 ### 5. Bin-Packing Scheduler & Postgres Control Plane (`placement.py`, `loop.py`, `control.py`, `store.py`, `migrations/`)
-- **Alembic migration `src/etude/server/migrations/versions/resource_vector_scheduling.py`** (`down_revision = "ephemeral_rental_join"`):
+- **Alembic migration `src/etude/server/migrations/versions/resource_vector_scheduling.py`** (`down_revision = "admin_member_roles_and_cleanup"`):
   - `ALTER TABLE pools ADD COLUMN capacity jsonb, ALTER COLUMN slots SET DEFAULT 1;` (expand-before-contract: old writers still pass `slots`, new writers omit `slots`).
   - `UPDATE ondemands SET body = body - 'slots' WHERE body ? 'slots';`
   - `ALTER TABLE launcher_attempts ADD COLUMN resources jsonb, ADD COLUMN cost_weight numeric NOT NULL DEFAULT 1 CHECK (cost_weight > 0);`
@@ -163,7 +163,7 @@ End-to-end scenario verified headlessly against real Postgres + `Scheduler` + `P
 1. **Done · `9e616cd`.** Author requests, hardware projection, reservation arithmetic and weighted costs, with 19 focused tests passing, including two Postgres cases. Mixed fixture weighs the large and small attempts 6:1 because both are vCPU-dominant. Live placement and persisted weights still use the previous scheduling path until pass 2.
 2. **Done · `065553c3`.** Live first-fit packing, tightest-fit consolidation, explicit capacity admission, the Postgres migration and row-locked fence, weighted Colab repricing, provider VRAM, CLI/listing cutover and uncapped dispatch. The ten-run fixture uses one rental and bills 6:1 with spend conserved. A concurrent heartbeat invalidates a stale reservation, and EXPLAIN confirms the open-attempt index. Unknown offer capacity remains exclusive until that reservation ends. The real worker ran two admitted attempts together. Focused tests, scoped types/lint/format and immutable migration checks passed.
 3. **Done · `b5703a55`.** Workers use the stored share for thread defaults and allocation variables. Real child processes verify author overrides, omitted dimensions, CPU/RAM lane caps (including explicit worker counts), and SIGTERM cleanup before session completion. Whole-machine eval overrides still work. Focused tests, scoped types and lint/format passed.
-4. **Web Status & Machines UI and final docs review** (`src/etude/server/pages.py`, `src/etude/server/machines.py`, `tests/test_provisioner.py`, `tests/test_machines.py`, affected docs). Render placement waits with spending context on the experiment Status tab and show observed rental hardware when known. Verify the documented CLI and release upgrade examples against the cutover. Leave repository-wide checks to CI.
+4. **Done · `fd37d02`.** Status shows the selected queued run's wait beside committed spend and clears it after placement. Machines replaces offer hardware on the first rental heartbeat without adding a query. Six targeted tests, scoped types/lint/format, and the documented L40S quote ($0.50/$0.25/$0.25, no rental) passed. Repository-wide and wheel checks remain with CI.
 
 ---
 
