@@ -60,6 +60,7 @@ from etude.report import (
     Pace,
     Ranking,
     Report,
+    ReportTier,
     Score,
     Scorecard,
     Series,
@@ -337,13 +338,28 @@ class ArticleBlock(Record):
     caption: str | None = None
 
 
+class RelatedReport(Record):
+    """Summary link to a synthesized source experiment or parent digest/milestone."""
+
+    experiment: str
+    title: str
+    tier: ReportTier = "experiment"
+    verdict: Verdict | None = None
+    summary: str | None = None
+    headline: str | None = None
+    report_url: str
+
+
 class Article(Record):
     """Pre-rendered editorial article built from `Report.lead` and `Report.body`."""
 
     title: str
     summary: str | None = None
+    tier: ReportTier = "experiment"
     verdict: Verdict | None = None
     tags: tuple[str, ...] = ()
+    sources: tuple[RelatedReport, ...] = ()
+    summarized_by: tuple[RelatedReport, ...] = ()
     revisit: tuple[str, ...] = ()
     colab_url: str | None = None
     toc: tuple[Heading, ...] = ()
@@ -1066,8 +1082,17 @@ def _build_article(experiment: str, report: Report) -> Article | None:
     return Article(
         title=report.resolved_title(experiment),
         summary=report.resolved_summary(),
+        tier=report.tier,
         verdict=report.verdict,
         tags=report.tags,
+        sources=tuple(
+            RelatedReport(
+                experiment=source,
+                title=source,
+                report_url=f"/reports/{source}",
+            )
+            for source in report.sources
+        ),
         revisit=report.revisit,
         colab_url=report.colab_url,
         toc=tuple(toc),

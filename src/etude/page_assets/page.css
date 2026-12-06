@@ -1604,6 +1604,17 @@ nav[aria-label="Run tabs"] a[aria-current] { border-color: var(--accent); color:
   max-width: 66ch;
   text-wrap: pretty;
 }
+.ledger-lineage {
+  margin: 3px 0 5px;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--ink-2);
+}
+.ledger-lineage a {
+  color: var(--accent-ink);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
 .ledger-revisit {
   margin: 4px 0 6px;
   font-size: 13px;
@@ -1630,6 +1641,71 @@ nav[aria-label="Run tabs"] a[aria-current] { border-color: var(--accent); color:
   color: var(--ink-2);
 }
 .ledger-headline { font-weight: 600; color: var(--ink); font-size: 14px; line-height: 20px; }
+.tier-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-xs);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 600;
+  border: 1px solid var(--border-strong);
+  color: var(--ink);
+  background: var(--surface-muted);
+}
+.tier-badge[data-tier="milestone"] {
+  background: var(--velvet);
+  color: var(--velvet-ink);
+  border-color: var(--velvet);
+}
+.tier-badge[data-tier="digest"] {
+  background: var(--surface);
+  color: var(--ink);
+  border-color: var(--border-strong);
+}
+.article-parents {
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--ink-2);
+  margin-bottom: 8px;
+}
+.article-parents a {
+  color: var(--accent-ink);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.sources-section {
+  max-width: 64ch;
+  margin: 32px 0 8px;
+  padding-top: 18px;
+  border-top: 1px solid var(--border);
+}
+.sources-section h2 {
+  font-family: var(--font-serif);
+  font-size: 22px;
+  line-height: 28px;
+  font-weight: 400;
+  margin: 0 0 10px;
+}
+.sources-list { display: flex; flex-direction: column; }
+.source-row { padding: 12px 0; border-bottom: 1px solid var(--border); }
+.source-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.source-head a { font-weight: 600; color: var(--ink); text-decoration: none; }
+.source-head a:hover { text-decoration: underline; }
+.source-headline {
+  margin-left: auto;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+.source-summary {
+  margin: 4px 0 0;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--ink-2);
+  max-width: 66ch;
+}
 @media (max-width: 1020px) {
   .article-layout { grid-template-columns: minmax(0, 1fr); }
   .article-aside { position: static; order: -1; }

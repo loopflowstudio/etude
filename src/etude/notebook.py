@@ -382,8 +382,12 @@ def build_notebook(
     title = report.resolved_title(experiment)
     summary = report.resolved_summary()
     header = f"# {title}"
+    if report.tier != "experiment":
+        header += f"\n\n*{report.tier.title()}*"
     if summary:
         header += f"\n\n{summary}"
+    if report.sources:
+        header += "\n\n**Synthesizes:** " + ", ".join(f"`{s}`" for s in report.sources)
 
     cells: list[dict[str, object]] = [
         {"cell_type": "markdown", "metadata": {}, "source": _code_lines(header)},

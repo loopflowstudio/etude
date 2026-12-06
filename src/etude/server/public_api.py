@@ -86,18 +86,22 @@ def public_reports(
     *,
     experiment: str | None = None,
     query: str | None = None,
+    tier: str | None = None,
     verdict: str | None = None,
     tag: str | None = None,
+    summarizes: str | None = None,
     revisit: str | None = None,
     has_revisit: bool = False,
     written: bool = False,
 ) -> ReportCatalog:
-    """Query public report summaries, verdicts, tags, and revisit triggers."""
+    """Query public report summaries, tiers, verdicts, tags, and revisit triggers."""
     return snapshot.query_reports(
         experiment=experiment,
         query=query,
+        tier=tier,
         verdict=verdict,
         tag=tag,
+        summarizes=summarizes,
         revisit=revisit,
         has_revisit=has_revisit,
         written=written,
@@ -114,6 +118,15 @@ def public_page(snapshot: Snapshot, experiment: str) -> str | None:
     if payload is None:
         return None
     cleaned = {k: v for k, v in payload.items() if k != "generated_ms"}
+    article = cleaned.get("article")
+    if isinstance(article, dict):
+        sources, summarized_by = snapshot.report_lineage(experiment)
+        if sources or summarized_by:
+            cleaned["article"] = {
+                **article,
+                "sources": sources,
+                "summarized_by": summarized_by,
+            }
     return json.dumps(cleaned, allow_nan=False)
 
 

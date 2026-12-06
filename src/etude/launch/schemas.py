@@ -570,8 +570,11 @@ class ReportCatalogEntry(Record):
     experiment: str
     title: str
     summary: str | None = None
+    tier: Literal["milestone", "digest", "experiment"] = "experiment"
     verdict: str | None = None
     tags: tuple[str, ...] = ()
+    sources: tuple[str, ...] = ()
+    summarized_by: tuple[str, ...] = ()
     revisit: tuple[str, ...] = ()
     has_narrative: bool = False
     state: Literal["open", "completed"]

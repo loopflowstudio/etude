@@ -2,7 +2,7 @@
 
 import json
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future, wait
 from dataclasses import dataclass
 from datetime import datetime
@@ -25,8 +25,10 @@ class ReportSummary:
     runs_label: str | None
     title: str | None = None
     summary: str | None = None
+    tier: str = "experiment"
     verdict: str | None = None
     tags: tuple[str, ...] = ()
+    sources: tuple[str, ...] = ()
     revisit: tuple[str, ...] = ()
     has_narrative: bool = False
     colab_url: str | None = None
@@ -41,8 +43,10 @@ class ServedReport:
     runs_label: str
     title: str
     summary: str | None
+    tier: str
     verdict: str | None
     tags: tuple[str, ...]
+    sources: tuple[str, ...]
     revisit: tuple[str, ...]
     has_narrative: bool
     colab_url: str | None
@@ -123,6 +127,27 @@ def extract_page_data(html: str) -> dict[str, JsonValue] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+def inject_lineage(
+    html: str,
+    *,
+    sources: Sequence[JsonValue],
+    summarized_by: Sequence[JsonValue],
+) -> str:
+    """Attach live resolved synthesis lineage JSON to a served report HTML document."""
+    if not sources and not summarized_by:
+        return html
+    payload = json.dumps(
+        {"sources": list(sources), "summarized_by": list(summarized_by)},
+        allow_nan=False,
+    ).replace("<", r"\u003c")
+    tag = f'<script type="application/json" id="lineage">{payload}</script>'
+    marker = "</body>"
+    pos = html.rfind(marker)
+    if pos < 0:
+        return html + tag
+    return html[:pos] + tag + html[pos:]
+
+
 def render_report(page: Page, *, built: datetime) -> ServedReport:
     control = (
         f"{_REFRESH_CONTROL_START}Refresh report</button> "
@@ -141,8 +166,10 @@ def render_report(page: Page, *, built: datetime) -> ServedReport:
         else str(len(page.training.runs)),
         title=page.report.resolved_title(page.experiment),
         summary=page.report.resolved_summary(),
+        tier=page.report.tier,
         verdict=page.report.verdict,
         tags=page.report.tags,
+        sources=page.report.sources,
         revisit=page.report.revisit,
         has_narrative=page.report.has_narrative(),
         colab_url=page.report.colab_url,
