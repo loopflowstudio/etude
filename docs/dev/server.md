@@ -176,6 +176,7 @@ index `active_user_keys_by_owner` on
   `admin_member_roles_and_cleanup` revokes every key created before it. Create
   an admin key first (`etude server key create --owner OWNER --role admin`);
   reissue a key for each owner with queued work before restarting the provisioner.
+  Rejoin owned machines with fresh join tokens.
   Queued work whose owner has no active key fails at dispatch (`DispatchRefused`,
   an `attempt dispatch refused` diagnostic); `--resume` relaunches it.
 - **Changing roles with in-flight runs:** a worker's `AttemptGrant` is signed
@@ -479,7 +480,7 @@ admitted = control_request(
 | `DELETE /api/limits/{experiment}` | `ControlGrant` (`admin`, ask) | Remove the spending ceiling (`404 limit_not_found`). |
 | `POST /api/quote` | `ControlGrant` (`admin`/`member`, read) | Dry-run placement on `pool`, `rent`, or both using cached offers (`offer_observed_at`) and current pool availability. A missing offer returns `409 ondemand_offer_unavailable`; insufficient capacity or funding returns `409 quote_unavailable`. |
 | `POST /api/launch` | `ControlGrant` (`admin`/`member`, ask) | Queue structured runs on `pool`, `rent`, or both (with optional `declaration`, per-run `resume=True`, and base64 `source_archive` staged in `source_archives`). Requests over 32 MiB return `413 payload_too_large`. Admission checks any ceiling under a per-experiment lock and returns `409 experiment_limit_exceeded` if exceeded. A `member` passing `resume=True` for another owner's run returns `403 run_owner_mismatch`. |
-| `POST /api/observation` | `ControlGrant` (`admin`/`member`, ask) | Record a launcher observation or diagnostic event. |
+| `POST /api/observation` | `ControlGrant` (`admin`/`member`, read) | Return run standings for an experiment, with retained console updates after the supplied stream positions. |
 | `POST /api/ondemands/{name}/rent` | `ControlGrant` (`admin`, ask) | Store a `rental_requests` row (`hours`, optional `max_usd`) and return its `RentalRequest`; `404 ondemand_not_found`. The provisioner takes each request once and settles it with the kept machine or a refusal; `GET /api/status` lists waiting requests and those refused in the last day. A request taken by a provisioner that then stopped is refused, never retried. |
 | `GET /api/status` | `ControlGrant` (`admin`/`member`, read) | Return `default_target`, `pools` (with member machines & `off`), `machines` (joined + active rentals), `storages`, `providers`, `ondemands` (with cached `offer`, `offer_observed_at` and nullable `wait`), `spending`, `runs`, `rentals`, `observed_at`, the last completed pass, and up to 20 sanitized diagnostics ordered by `last_seen_at`. |
 | `GET /api/runs` | `ControlGrant` (`admin`/`member`, read) | Filtered `RunStandings` (`experiment`, `job`, `done`, or repeated `run`) returning `Standing` (`RunRecord` + `Status`). `finishing=1` includes pending machine shutdowns for the named runs or for all work when no runs are named. |

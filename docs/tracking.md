@@ -360,7 +360,7 @@ an admin key for setup and reissue keys for each run owner before restarting
 the provisioner. Dispatch needs an active admin or member key for that owner:
 a queued run whose owner has none fails with `run owner has no active admin or
 member key` (see `etude logs --run RUN`). Create the key, then relaunch the run
-with `--resume`.
+with `--resume`. Rejoin owned machines with fresh join tokens.
 
 For routine rotation or a role change, create the replacement key first.
 The provisioner signs each new worker's grant with the owner's newest active
