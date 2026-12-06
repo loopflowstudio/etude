@@ -1,0 +1,53 @@
+<!doctype html><meta charset="utf-8"><title>QA: resource-vector scheduling (7d3458)</title>
+<style>body{font:15px/1.5 system-ui;max-width:60rem;margin:2rem auto;padding:0 1rem}code,pre{background:#f3f0e8;padding:.1rem .3rem}pre{padding:.6rem;overflow:auto}h2{margin-top:2rem}.bad{color:#a33}.ok{color:#276}</style>
+<h1>QA: resource-vector scheduling</h1>
+<p>Lab: <code>/tmp/eqa.qsnmJX</code> (bundled Postgres, Web on 8794, provisioner, this Mac joined as <code>mac-mini</code> in pool <code>mini</code>). Real CLI, real server, real worker processes. No fixtures, no rentals. Everything is stopped. Screenshots are in <code>/tmp/eqa.qsnmJX/shots</code>.</p>
+
+<h2>Scenarios</h2>
+<h3>1. Returning user: previous release's data, then this branch <span class="ok">works</span></h3>
+<p>On <code>c2a8024b</code>: <code>pool add mini --slots 2</code>, an on-demand with <code>--slots 4</code>, one finished run, one queued run (machine off). Stopped everything, switched the lab to this checkout.</p>
+<ul>
+<li>New server before <code>server upgrade</code>: <code>Etude Server schema needs etude server upgrade</code>, exits.</li>
+<li>After upgrade: pool and on-demand list without slots, the queued run stayed queued, then ran to <code>succeeded</code> on the new code. Its attempt row has <code>resources</code> NULL, weight 1.</li>
+<li><code>pool add --slots 2</code> now answers <code>No such option: --slots</code>. A pool that ran two runs at once now runs one whole-machine run at a time. The release note says so.</li>
+</ul>
+<h3>2. Mixed batch on a pool <span class="ok">works</span></h3>
+<p>Pool <code>--usable-vcpus 8 --usable-ram-gb 64</code>; <code>big</code> (40 GiB RAM, 6 vCPUs) and three <code>small</code> (4 GiB, 2 vCPUs).</p>
+<pre>pack/big@0    running, shared by 2 runs
+pack/small@0  running, shared by 2 runs
+pack/small@1  queued (waiting for mini: mini has insufficient free capacity (44/64 GiB RAM, 8/8 vCPUs reserved))
+pack/small@2  same</pre>
+<p>When big and small@0 ended, small@1 and small@2 started together. Job-side environment: <code>OMP/MKL/OPENBLAS/NUMEXPR/VECLIB/BLIS_NUM_THREADS</code> = reserved vCPUs (6, 2), <code>ETUDE_ALLOCATED_VCPUS</code> and <code>_RAM_GB</code> set, no <code>_VRAM_GB</code> (none reserved). Rows: weights 0.75 and 0.25, whole-machine runs weight 1. <code>launch --quote</code> on the pool prints the reservations, <code>$0.00</code>, nothing placed.</p>
+<h3>3. VRAM requests with the pool's VRAM set <span class="ok">works</span></h3>
+<p><code>--usable-vram-gb 40</code> and three <code>Resources(vram_gb=10)</code> seeds: all three ran together, vCPUs derived as 2 each. At 40/40 GiB the next run waits with <code>(40/40 GiB VRAM, ...)</code>.</p>
+<h3>4. Oversize <span class="ok">works</span></h3>
+<ul>
+<li>Explicit capacity, <code>l40s</code> on-demand with <code>--usable-vram-gb 40</code>: both <code>launch</code> and <code>--quote</code> exit 1 with <code>capacity_exceeded: job requests 120 GiB VRAM, but l40s has 40 usable GiB VRAM</code>. Nothing rented.</li>
+<li>Pool with explicit 64 GiB RAM: <code>job requests 200 GiB RAM, but mini has 64 usable GiB RAM</code>.</li>
+<li>Pool with no explicit capacity: the run queues, status says <code>job requests 200 GiB RAM, but mini has 115.2 usable GiB RAM</code> (observed hardware less 10%).</li>
+<li>A batch refusal does not say which run is too big.</li>
+</ul>
+<h3>5. Web <span class="ok">works</span></h3>
+<p>Machines: <code>1x Apple M4 Max (Metal) · 16 CPUs · 128 GB</code>. Status tab, with the queued run selected: <code>Waiting · mini has insufficient free capacity (0/64 GiB RAM, 5/8 vCPUs reserved)</code> beside <code>$0.00 committed</code>.</p>
+<h3>6. Cancel one of three co-packed runs <span class="ok">works 3 of 4 tries</span></h3>
+<p>Cancel during setup and mid-run: only that run is <code>cancelled</code>, neighbours keep running.</p>
+<p class="bad">First try: cancelling <code>vram2/g@0</code> was followed by the session ending at the same second. All three attempts were recorded, the two neighbours as <code>lost (machine_lost)</code>, and they retried in a new session. The old worker process and its two training children kept running for about 4 more minutes beside the retry. I could not reproduce it in three more tries with the same steps and left no cause, so I changed no code. It may be a heartbeat gap at the turnover between two back-to-back sessions, which this branch did not touch.</p>
+
+<h2>Fixed</h2>
+<p>No product code. The QA skill now records the working steps for pool packing and the RunPod quote limit.</p>
+
+<h2>Not reached</h2>
+<ul>
+<li><b>Any live rental.</b> No spend was authorized. Weighted billing across a real rental, offer-derived VRAM (RunPod, EC2), and Colab repricing are covered only by tests. A RunPod quote needs a non-loopback HTTPS server origin, so a loopback lab cannot quote an offer. Only explicit-capacity refusals could be checked.</li>
+<li>Multi-GPU hosts, eval worker lanes under a share (<code>etude eval</code> on a packed machine).</li>
+<li><code>PUT /api/pools</code> with <code>slots</code> returning 422 (my key was not a grant; the unit tests pin it).</li>
+</ul>
+
+<h2>Still wrong, worst first</h2>
+<ol>
+<li><b>Session loss on cancel (above).</b> Intermittent, not understood, high cost if real: neighbours lose a retry, and an orphaned worker trains beside the new attempt.</li>
+<li><b>An owned Mac cannot share on VRAM.</b> It reports no GPU memory, so <code>Resources(vram_gb=10)</code> reserves the whole machine and the runs serialize. The wait says <code>(the whole machine is reserved)</code>, which reads as if the neighbour asked for the machine. Nothing points at <code>--usable-vram-gb</code>, which fixes it (verified). This is the plan's deferred "silent whole-machine" finding, and it hits the first machine most users own.</li>
+<li>Oversize refusal on a batch does not name the job.</li>
+<li><code>etude check</code> lists each job's time and dollar limits but not its resources.</li>
+<li>A cold start after the upgrade took about 2.5 minutes to place the first run (the next took 41 s); I did not find out why.</li>
+</ol>
