@@ -59,3 +59,8 @@ Open, for a person (public API, fixed once released):
 ## Compression pass
 
 - Keep the public records, stored fields and CLI unchanged. Combine the internal fit check and reservation, keep lazy budget reads in queue order, and make the launcher guide the source for the worked sharing example.
+
+## Sync with main after v0.6.0
+
+- Keep main's unreleased notes and append only the resource-scheduling entry, leaving the v0.6.0 history in the shipped release.
+- Keep wait reasons and committed spending on private pages. Keep joined-host utilization and show observed hardware for booted rentals. Put the unmerged resource revision after main's source-archive revision to keep one migration head.
