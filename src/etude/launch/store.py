@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from typing import Protocol
@@ -12,6 +13,7 @@ from etude.launch.records import (
     LogSelection,
     LogStream,
     Machine,
+    Offer,
     OnDemand,
     Pool,
     Provider,
@@ -27,6 +29,14 @@ from etude.launch.scheduler.resources import UsageVector
 from etude.launch.schemas import Finished
 from etude.launch.usage import Transfer
 from etude.records import RunRecord, RunWriter, Tally
+
+
+@dataclass(frozen=True)
+class OfferTarget:
+    """On-demand settings and their store revision, captured before polling the provider."""
+
+    demand: OnDemand
+    revision: int
 
 
 class LauncherStore(Protocol):
@@ -59,6 +69,9 @@ class LauncherStore(Protocol):
     def ondemand(self, name: str) -> OnDemand: ...
     def rental_supply(self, name: str) -> RentalSupply: ...
     def ondemands(self) -> tuple[OnDemand, ...]: ...
+    def offers_due(self, before: datetime) -> tuple[str, ...]: ...
+    def offer_target(self, name: str) -> OfferTarget: ...
+    def record_ondemand_offer(self, target: OfferTarget, offer: Offer, at: datetime) -> bool: ...
     def supply(self, name: str) -> Supply: ...
     def set_pool_startup(self, name: str, seconds: float | None) -> None: ...
     def default_target(self) -> Target: ...

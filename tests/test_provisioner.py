@@ -35,10 +35,12 @@ from etude.launch.provisioner.machines import Bill, Safeguards
 from etude.launch.provisioner.providers.colab.machines import ColabKernels
 from etude.launch.provisioner.providers.runpod.api import RunPodAPI
 from etude.launch.records import (
+    GPU,
     Capacity,
     Diagnostic,
     Machine,
     MachineTemplate,
+    Offer,
     OnDemand,
     Provider,
     Session,
@@ -46,6 +48,7 @@ from etude.launch.records import (
 )
 from etude.launch.schemas import (
     AttemptRecord,
+    ControlQuote,
     ControlStatus,
     Finished,
     LaunchAdmission,
@@ -325,6 +328,92 @@ def test_hosted_machine_limit_wait_clears_when_the_first_run_finishes(
         assert "Waiting ·" not in _get(f"{experiment}/status?run={second.uid}")
         status = ControlStatus.model_validate(control_request(signer, "GET", "/api/status"))
         assert status.ondemands[0].wait is None
+
+
+def test_provisioner_refreshes_legacy_offer_for_a_packed_quote(
+    postgres_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert main(["server", "upgrade"]) == 0
+    clock = Clock()
+    clock.now = datetime.now(UTC)
+    key = IssuerKey.generate()
+    create_key(postgres_database, key, owner="alice", role="admin")
+    cloud = FakeService(clock)
+    provider_offer = cloud.offer
+
+    def offer() -> Offer:
+        return provider_offer().model_copy(
+            update={"hardware": GPU(id="NVIDIA L4", vram_gb=24, min_vcpus=6)}
+        )
+
+    monkeypatch.setattr(cloud, "offer", offer)
+    reach = ProviderService(lambda demand: cloud, Safeguards(), startup_seconds=0)
+    monkeypatch.setattr(provisioner, "rental_services", lambda *a, **kw: {"runpod": reach})
+    with (
+        live_server(postgres_database) as origin,
+        psycopg.connect(postgres_database, autocommit=True) as db,
+    ):
+        monkeypatch.setenv("ETUDE_SERVER_URL", origin)
+        signer = ServerSigner(origin, key)
+        _configure(signer)
+        stale_at = clock() - timedelta(minutes=10)
+        stale = Offer(
+            hardware=GPU(id="NVIDIA L4", min_vcpus=6), available=True, usd_per_hour=Decimal(10)
+        )
+        db.execute(
+            """UPDATE ondemands SET body=body - 'capacity', offer=%s::jsonb, offer_observed_at=%s
+               WHERE name='gpu'""",
+            (stale.model_dump_json(), stale_at),
+        )
+        job = Job(
+            experiment="demo",
+            command="train",
+            max_hours=1,
+            max_usd=Decimal(7),
+            resources=Resources(vram_gb=10),
+        )
+        order = {
+            "experiment": "demo",
+            "rent": "gpu",
+            "runs": [
+                RunRequest(id=f"train@{seed}", seed=seed, job=job).model_dump(mode="json")
+                for seed in (0, 1)
+            ],
+        }
+        with pytest.raises(EtudeError, match="quote_unavailable"):
+            control_request(signer, "POST", "/api/quote", body=order)
+
+        run_provisioner(postgres_database, once=True, clock=clock)
+
+        assert db.execute(
+            "SELECT offer_observed_at, body ? 'capacity' FROM ondemands WHERE name='gpu'"
+        ).fetchone() == (clock(), False)
+        quote = ControlQuote.model_validate(
+            control_request(signer, "POST", "/api/quote", body=order)
+        )
+        assert quote.offer_observed_at == clock()
+        assert {machine.run: machine.alongside for machine in quote.machines} == {
+            "demo/train@0": ("demo/train@1",),
+            "demo/train@1": ("demo/train@0",),
+        }
+        assert cloud.offers == 1 and cloud.creates == 0
+
+        def offer_after_edit() -> Offer:
+            db.execute(
+                """UPDATE ondemands SET body=jsonb_set(body, '{max_machines}', '2'),
+                   offer=NULL, offer_observed_at=NULL, wait=NULL, updated_at=now() WHERE name='gpu'"""
+            )
+            return offer()
+
+        monkeypatch.setattr(cloud, "offer", offer_after_edit)
+        clock.advance(60)
+        run_provisioner(postgres_database, once=True, clock=clock)
+        status = ControlStatus.model_validate(control_request(signer, "GET", "/api/status"))
+        (demand,) = status.ondemands
+        assert demand.offer is None and demand.max_machines == 2
+        (diagnostic,) = status.diagnostics
+        assert diagnostic.supply == "gpu" and "offer discarded" in diagnostic.message
+        assert cloud.offers == 2 and cloud.creates == 0
 
 
 def _configure(

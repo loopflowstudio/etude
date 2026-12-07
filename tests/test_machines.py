@@ -2413,10 +2413,9 @@ def test_thin_cli_reads_and_asks_about_runs_through_etude_server(
             Provider(name="fake", kind="runpod", registry="", storage="bucket")
         )
         pool.scheduler.add_ondemand(OnDemand(name="l4", template=L4, max_machines=2))
-        (demand,) = pool.scheduler.ondemands()
         offer = Offer(available=True, hardware=None, usd_per_hour=Decimal("0.5"))
         store = PostgresLauncherStore(pool.db, owner="fixture")
-        assert store.record_ondemand_offer(demand, offer, datetime.now(UTC))
+        assert store.record_ondemand_offer(store.offer_target("l4"), offer, datetime.now(UTC))
         store.set_pool(Pool(name="mini", storage="bucket"))
         capsys.readouterr()
 
@@ -2628,10 +2627,9 @@ def test_thin_gpu_launches_through_a_stored_ondemand_from_one_status_read(
             Provider(name="fake", kind="runpod", registry="", storage="bucket")
         )
         pool.scheduler.add_ondemand(OnDemand(name="l4", template=L4, max_machines=1))
-        (demand,) = pool.scheduler.ondemands()
         offer = Offer(available=True, hardware=None, usd_per_hour=Decimal("0.5"))
         store = PostgresLauncherStore(pool.db, owner="fixture")
-        assert store.record_ondemand_offer(demand, offer, datetime.now(UTC))
+        assert store.record_ondemand_offer(store.offer_target("l4"), offer, datetime.now(UTC))
         set_ceiling(pool.scheduler, "demo", Decimal("5"))
         job = Job(command="true", max_hours=1, max_usd=Decimal(1), experiment="demo", name="g")
         runs = [RunRequest(job=job, seed=0)]

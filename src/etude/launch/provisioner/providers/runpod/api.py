@@ -87,7 +87,7 @@ class RunPodAPI(PodHTTP):
             raise ProviderUnavailable(f"no price for {gpu}")
         try:
             # The catalog advertises decimal GB, not the runner's measured GiB.
-            vram_gib = float(row.get("memoryInGb") or 0) * (10**9 / 2**30)
+            vram_gib = float(row.get("memory") or 0) * (10**9 / 2**30)
         except (TypeError, ValueError):
             vram_gib = 0
         hardware = GPU(

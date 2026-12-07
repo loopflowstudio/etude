@@ -1652,34 +1652,29 @@ class Scheduler:
         )
         return None
 
-    def refresh_offers(
-        self,
-        due: Callable[[datetime], Sequence[OnDemand]],
-        retain: Callable[[OnDemand, Offer, datetime], bool],
-    ) -> None:
+    def refresh_offers(self) -> None:
         """Retain a provider observation for callers that can only read the database."""
-        for ondemand in due(self._clock() - _OFFER_TTL):
-            self._refresh_offer(ondemand, retain)
+        for name in self._store.offers_due(self._clock() - _OFFER_TTL):
+            self._refresh_offer(name)
 
-    def _refresh_offer(
-        self, ondemand: OnDemand, retain: Callable[[OnDemand, Offer, datetime], bool]
-    ) -> None:
-        with self._store.lock(ondemand.name, self._clock) as acquired:
+    def _refresh_offer(self, name: str) -> None:
+        with self._store.lock(name, self._clock) as acquired:
             if not acquired:
                 return
-            # Check again after taking placement authority. An edit could have
-            # changed the template while the due offers were being read.
-            if ondemand != self._store.ondemand(ondemand.name):
-                return
+            target = self._store.offer_target(name)
             try:
-                at, offer = self._observed_offer(ondemand)
+                at, offer = self._observed_offer(target.demand)
             except (OSError, EtudeError, LauncherError, StorageUnavailable, ValueError) as error:
-                self._trouble.setdefault(ondemand.name, self._offer_wait(error))
-                self._diagnose(
-                    "offer", f"{ondemand.name}: offer pending", error, supply=ondemand.name
-                )
+                self._trouble.setdefault(name, self._offer_wait(error))
+                self._diagnose("offer", f"{name}: offer pending", error, supply=name)
                 return
-            retain(ondemand, offer, at)
+            if not self._store.record_ondemand_offer(target, offer, at):
+                self._diagnose(
+                    "offer",
+                    f"{name}: offer discarded because settings changed or a same-age or newer "
+                    "offer was already retained",
+                    supply=name,
+                )
 
     @staticmethod
     def _offer_wait(error: Exception) -> PlacementWait:

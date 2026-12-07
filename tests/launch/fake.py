@@ -165,7 +165,7 @@ def quote_runs(
 ) -> ControlQuote:
     store = scheduler._store
     assert isinstance(store, PostgresLauncherStore)
-    scheduler.refresh_offers(store.offers_due, store.record_ondemand_offer)
+    scheduler.refresh_offers()
     return store.quote_request(_order(runs, pool, rent), scheduler.now())
 
 

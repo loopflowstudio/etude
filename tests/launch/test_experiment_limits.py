@@ -187,8 +187,9 @@ def training_jobs() -> list[TrainingJob]:
         )
         assert b.store.runs() == (prior,)
         set_ceiling(b.scheduler, "ppo", Decimal(2))
-        demand = b.store.ondemand("l4")
-        assert b.store.record_ondemand_offer(demand, b.service.offer(), b.clock())
+        assert b.store.record_ondemand_offer(
+            b.store.offer_target("l4"), b.service.offer(), b.clock()
+        )
         revised = RunRequest(
             id=prior.id,
             seed=prior.seed,

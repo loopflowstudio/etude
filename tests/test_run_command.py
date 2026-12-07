@@ -117,7 +117,7 @@ def rental(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[Be
     b.service.finish_seconds = 5
     _pace_rental(b, monkeypatch)
     stored = b.store.storage("test")
-    assert b.store.record_ondemand_offer(b.store.ondemand("l4"), b.service.offer(), b.clock())
+    assert b.store.record_ondemand_offer(b.store.offer_target("l4"), b.service.offer(), b.clock())
 
     def open_records(uri: str | Path, *, region: str | None = None) -> Storage:
         if uri == stored.uri:
@@ -1372,9 +1372,10 @@ def test_gpu_quote_and_run_use_cached_offers_and_leave_config_intact(
     client.server().add_ondemand(
         OnDemand(name="ec2-l4", template=L4.model_copy(update={"provider": "aws", "gpu": "L4"}))
     )
-    other = b.store.ondemand("ec2-l4")
     assert b.store.record_ondemand_offer(
-        other, Offer(available=True, hardware=None, usd_per_hour=Decimal("0.80")), b.clock()
+        b.store.offer_target("ec2-l4"),
+        Offer(available=True, hardware=None, usd_per_hour=Decimal("0.80")),
+        b.clock(),
     )
     configured = b.scheduler.ondemands()
     command = ["run", str(file), "--gpu", "L4"]

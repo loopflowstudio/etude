@@ -542,8 +542,9 @@ def test_quote_prints_planned_first_wave_costs_and_rents_nothing(
     b = bench(max_machines=1)
     b.scheduler.add_pool(Pool(name="lab"))
     b.join("mini", pool="lab")
-    demand = b.store.ondemand("l4")
-    assert b.store.record_ondemand_offer(demand, b.service.offer(), datetime.now(UTC))
+    assert b.store.record_ondemand_offer(
+        b.store.offer_target("l4"), b.service.offer(), datetime.now(UTC)
+    )
     path = tmp_path / "job.py"
     path.write_text(
         r"""from etude.jobs import TrainingJob

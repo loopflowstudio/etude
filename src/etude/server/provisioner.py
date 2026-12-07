@@ -411,7 +411,7 @@ def run_provisioner(
             with observe(store.retain_transfer_json):
                 rent_requested(store, scheduler, clock)
                 scheduler.tick()
-                scheduler.refresh_offers(store.offers_due, store.record_ondemand_offer)
+                scheduler.refresh_offers()
                 scheduler.bill()
                 at = clock()
                 hour = at.astimezone(UTC).replace(minute=0, second=0, microsecond=0)

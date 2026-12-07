@@ -725,13 +725,16 @@ stdlib deadline guardians. It uses supply placement `locks` and versioned
   starting a rental.
 - **Offer refresh, control asks and billing**: refreshes `ondemands.offer` and
   `ondemands.offer_observed_at` for missing offers or offers at least 60 seconds
-  old, acts on `cancel_requested_at` and `terminate_requested_at`, and settles
-  exits and retries. An attempt's exit, run state and billing ledger commit
-  together in Postgres, even when Web is down. The exit does not advance the
-  worker's producer sequence or console cursor. The provisioner attributes
-  rental costs to individual runs in UTC hours, including startup and
-  delivery time. Provider bills replace the covered portion of each estimate
-  as they arrive.
+  old. A refresh captures the on-demand's settings revision before asking the
+  provider. Settings edits advance the revision in Postgres, and observations
+  discarded after an edit or a fresher write appear in diagnostics.
+  The provisioner also acts on `cancel_requested_at` and
+  `terminate_requested_at` and settles exits and retries. An attempt's exit,
+  run state and billing ledger commit together in Postgres, even when Web is
+  down. The exit does not advance the worker's producer sequence or console
+  cursor. The provisioner attributes rental costs to individual runs in UTC
+  hours, including startup and delivery time. Provider bills replace the
+  covered portion of each estimate as they arrive.
 
 ### Postgres retention
 
@@ -777,7 +780,7 @@ Hosted reports stage Parquet from Postgres for sandboxed DuckDB reads.
 | `storages` | S3 and R2 bucket locations (provider, bucket, prefix, region; never credentials) |
 | `providers` | Cloud provider accounts (`kind`, `storage`, optional `registry` or `usd_per_unit`; never credentials) |
 | `pools` | Owned-machine pool definitions (nullable `capacity` jsonb, `off`, optional `storage`, timing allowances; legacy `slots` column defaults to `1` during expand-before-contract) |
-| `ondemands` | Cloud rental templates, machine/hourly limits, optional `capacity`, cached `offer` and `offer_observed_at`, and latest pass's `wait` |
+| `ondemands` | Cloud rental templates, machine/hourly limits, optional `capacity`, settings `revision`, cached `offer` and `offer_observed_at`, and latest pass's `wait` |
 | `limits` | Shared per-experiment dollar ceilings (`max_usd`) |
 | `source_archives`, `source_uploads` | Bounded launch archives keyed by SHA256, with upload receipts per storage and object key |
 | `launcher_runs` | Scheduler submissions linked 1:1 to the owner and identity in `runs(uid)`, with a target supply, optional staged archive and cancellation time |

@@ -216,6 +216,13 @@ def test_owned_dispatch_upgrade_keeps_the_original_rental_storage(postgres_datab
         assert db.execute("SELECT body ? 'slots' FROM ondemands WHERE name='l4'").fetchone() == (
             False,
         )
+        now = datetime.now(UTC)
+        assert store.record_ondemand_offer(
+            store.offer_target("l4"), Offer.unavailable("fixture"), now
+        )
+        assert db.execute(
+            "SELECT offer_observed_at, body ? 'capacity' FROM ondemands WHERE name='l4'"
+        ).fetchone() == (now, False)
 
 
 def test_upgrade_retires_launch_leases_but_keeps_admission_logs(
@@ -524,12 +531,17 @@ def test_postgres_admission_stages_source_and_termination_retains_the_rental(
         web.set_provider(Provider(name="fake", kind="runpod", registry="", storage=storage.name))
         demand = OnDemand(name="l4", template=L4, storage=storage.name)
         web.add_ondemand(demand)
-        assert worker.record_ondemand_offer(demand, Offer.unavailable("fixture"), now)
+        target = worker.offer_target(demand.name)
+        assert worker.record_ondemand_offer(target, Offer.unavailable("fixture"), now)
         updated = demand.model_copy(update={"max_machines": 2})
-        web.change_ondemand(updated)
-        assert not worker.record_ondemand_offer(
-            demand, Offer.unavailable("stale settings"), now + timedelta(seconds=1)
-        )
+        with db.transaction():
+            web.change_ondemand(updated)
+            web.change_ondemand(demand)
+        later = now + timedelta(seconds=1)
+        assert not worker.record_ondemand_offer(target, Offer.unavailable("stale settings"), later)
+        target = worker.offer_target(demand.name)
+        assert worker.record_ondemand_offer(target, Offer.unavailable("new settings"), later)
+        assert not worker.record_ondemand_offer(target, Offer.unavailable("stale observation"), now)
         job = Job(command="train", max_hours=3, max_usd=Decimal(3), experiment="demo")
         archived = job.model_copy(update={"repo": "fixture", "revision": "ab123"})
         admission = web.submit_request(
@@ -1102,7 +1114,7 @@ def test_control_api_quotes_and_admits_under_the_shared_ceiling(
         now = datetime.now(UTC)
         launcher = PostgresLauncherStore(db)
         assert launcher.record_ondemand_offer(
-            launcher.ondemand("gpu"),
+            launcher.offer_target("gpu"),
             Offer.unavailable(
                 f"region is full\nProvider request https://provider.invalid/{secret} was refused"
             ),
@@ -1125,7 +1137,7 @@ def test_control_api_quotes_and_admits_under_the_shared_ceiling(
             },
         )
         assert launcher.record_ondemand_offer(
-            launcher.ondemand("gpu"),
+            launcher.offer_target("gpu"),
             Offer(available=True, hardware=None, usd_per_hour=Decimal(1)),
             now,
         )

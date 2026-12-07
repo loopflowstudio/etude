@@ -288,8 +288,9 @@ def test_reads_need_only_one_request_and_no_provider_keys(
 ) -> None:
     b, (run,) = _active_rentals(1)
     b.scheduler.logs(run=run, refresh=True)
-    demand = b.store.ondemand("l4")
-    assert b.store.record_ondemand_offer(demand, b.service.offer(), datetime.now(UTC))
+    assert b.store.record_ondemand_offer(
+        b.store.offer_target("l4"), b.service.offer(), datetime.now(UTC)
+    )
     monkeypatch.delenv("RUNPOD_API_KEY", raising=False)
     machine = b.store.sessions()[0].machine
     reads = {

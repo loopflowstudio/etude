@@ -86,7 +86,7 @@ from etude.launch.schemas import (
 )
 from etude.launch.source import address_runs, resubmitted_run, submitted_run, validate_commit
 from etude.launch.storage.bucket import longest_grant
-from etude.launch.store import LauncherStore
+from etude.launch.store import LauncherStore, OfferTarget
 from etude.launch.usage import Transfer, Usage
 from etude.push import AttemptExit, AttemptStatus, ConsoleObservation, ExperimentCapture
 from etude.records import RunRecord, RunWriter, Tally
@@ -2362,26 +2362,34 @@ class PostgresLauncherStore(LauncherStore):
             ("the provisioner stopped while renting; etude machines shows whether it did", at),
         )
 
-    def record_ondemand_offer(self, demand: OnDemand, offer: Offer, at: datetime) -> bool:
-        """Discard a quote if configuration changed while the provider was answering."""
-        return (
-            self._db.execute(
-                """UPDATE ondemands SET offer=%s,offer_observed_at=%s
-                   WHERE name=%s AND body=%s
-                   AND (offer_observed_at IS NULL OR offer_observed_at<%s)""",
-                (_json(offer), at, demand.name, _json(demand), at),
-            ).rowcount
-            == 1
-        )
-
-    def offers_due(self, before: datetime) -> tuple[OnDemand, ...]:
+    def offers_due(self, before: datetime) -> tuple[str, ...]:
         return tuple(
-            OnDemand.model_validate(body)
-            for (body,) in self._db.execute(
-                """SELECT body FROM ondemands WHERE offer_observed_at IS NULL
+            name
+            for (name,) in self._db.execute(
+                """SELECT name FROM ondemands WHERE offer_observed_at IS NULL
                    OR offer_observed_at<=%s ORDER BY name""",
                 (before,),
             )
+        )
+
+    def offer_target(self, name: str) -> OfferTarget:
+        row = self._db.execute(
+            "SELECT body,revision FROM ondemands WHERE name=%s", (name,)
+        ).fetchone()
+        if row is None:
+            raise LauncherError(f"no on-demand named {name!r}")
+        return OfferTarget(demand=OnDemand.model_validate(row[0]), revision=row[1])
+
+    def record_ondemand_offer(self, target: OfferTarget, offer: Offer, at: datetime) -> bool:
+        """Retain an observation only for the settings and freshness it describes."""
+        return (
+            self._db.execute(
+                """UPDATE ondemands SET offer=%s,offer_observed_at=%s
+                   WHERE name=%s AND revision=%s
+                   AND (offer_observed_at IS NULL OR offer_observed_at<%s)""",
+                (_json(offer), at, target.demand.name, target.revision, at),
+            ).rowcount
+            == 1
         )
 
     def record_provisioner_pass(self, at: datetime, waits: Mapping[str, PlacementWait]) -> None:

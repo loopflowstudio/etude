@@ -837,7 +837,7 @@ host reports), else observed `MachineHardware` from the host's heartbeat
 (applying 5% VRAM and 10% RAM headroom), else the provider's `Offer` hardware
 (5% VRAM and 10% RAM headroom). `GPU.vram_gb` carries per-GPU memory in GiB
 (matching `MachineGPU.memory_gb`, multiplied by `count` for machine total).
-RunPod converts advertised `memoryInGb` from decimal GB to GiB. EC2 reads
+RunPod converts the GPU catalog's `memory` from decimal GB to GiB. EC2 reads
 `gpuInfo/totalGpuMemoryInMiB / 1024 / count` and treats that nominal rating as
 decimal GB before converting it to GiB. Both give a conservative lower bound
 for pre-boot placement, so usable VRAM can grow on the first heartbeat. For

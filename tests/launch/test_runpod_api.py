@@ -73,7 +73,7 @@ def test_a_quote_reads_price_stock_and_conservative_vram(
     count: int, gpu: str, advertised_gb: int, observed_mib: int
 ) -> None:
     gpus = [
-        {"id": gpu, "price": {"secure": 0.59}, "availability": "HIGH", "memoryInGb": advertised_gb},
+        {"id": gpu, "price": {"secure": 0.59}, "availability": "HIGH", "memory": advertised_gb},
         {"id": "NVIDIA A40", "price": {"secure": 0.4}, "availability": "NONE"},
     ]
     provider = Provider(replies={"GET catalog/gpus": (200, {"gpus": gpus})})
