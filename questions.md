@@ -19,3 +19,7 @@
    - *Needs a person only if:* the grant's sanitized copy was meant to be the record of what the attempt was told, distinct from the spec. Nothing in the code reads it that way.
 
 5. **Not decided here (separate outcomes):** shedding finished work from a kept session's outbox, and a per-job config limit at admission. Both are in `plan.md` under Deferred findings.
+
+6. **Show Config on private evaluation run pages.** Evaluation run pages previously routed every tab except Files to Console, while the experiment's detail panel already supported Config. Expose the existing Config tab on the run page directly so the large EvalJob fixture and its operators can reach the stored config.
+
+7. **Keep the existing final-delivery allowance.** The outer five-second shutdown deadline applies when the loop reaches the courier drain and final heartbeat. It cannot shorten an in-flight heartbeat, which can now take up to 30 seconds to return and exhaust that allowance. Document the distinction in `docs/dev/server.md` and `release/UNRELEASED.md`.

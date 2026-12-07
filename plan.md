@@ -58,7 +58,7 @@ Wire limits live in `src/etude/push.py`:
 - **Hosted grant context (`src/etude/launch/schemas.py`, `describe_attempt`)**: `config=None`. The field is already `str | None`, so there is no schema change. The same function feeds the scheduler's settled `AttemptExit`, which therefore also stops storing a copy per attempt in `attempts.controller_exit`.
 - **Run page (`src/etude/server/store.py` detail query, `projection.RunDetail`, `pages._attempt_panel`)**: when `attempt.context.config` is `None`, render `launcher_runs.spec ->> 'config'` (already joinable through `run_uid`, see `RUN_PLACEMENT_JOIN` in `server/control.py`). Sanitize at render with `etude.errors.sanitize`, as `describe_attempt` did before. Select it only for the tabs that show config; the existing comment at `store.py:773` says headers must render without reading job config.
 - **Size message (`src/etude/push.py`)**: `describe_payload_limit(actual: int, limit: int) -> str`, rounding the actual size up to 0.1 of the limit's unit (MiB, or KiB below 1 MiB). Used by `control_request`, `put_heartbeat` (today a literal `"64 KiB"`), `_exchange`, `server/journal._encode_outbox` (today a literal `"4 MiB"`) and `publisher.py:351` (today `MAX_FILE_BYTES // 2**20`).
-- **Heartbeat transfer time (`src/etude/join.py`)**: `_HEARTBEAT_EXCHANGE_SECONDS = 30` for `put_heartbeat` in `_Host.heartbeat()`. Clean shutdown stays capped at `_SHUTDOWN_SECONDS = 5` through the enclosing `limit_time(allowance)`.
+- **Heartbeat transfer time (`src/etude/join.py`)**: `_HEARTBEAT_EXCHANGE_SECONDS = 30` for `put_heartbeat` in `_Host.heartbeat()`. Final delivery shares a five-second allowance measured from the stop signal. An in-flight heartbeat can exhaust that allowance and take up to 30 seconds to return.
 - **No Postgres migration**: `sessions.outbox` (`bytea`) and `launcher_runs.spec` (`jsonb`) have no length checks; `EncryptionKeyring` handles 32 MiB.
 - **Worker execution**: `work.config` is written to a file (`src/etude/launch/worker/attempts.py:226-228`), never an environment variable.
 - **Docs (written)**: `docs/limits.md`, `docs/dev/server.md`, `docs/dev/launcher.md`, `docs/dev/providers.md`, `release/UNRELEASED.md`.
@@ -81,17 +81,8 @@ Wire limits live in `src/etude/push.py`:
 
 ## Passes
 
-### Pass 1 — Config crosses once; limits rise; one size message
-
-1. **`src/etude/launch/schemas.py`**: `describe_attempt` sets `config=None`; update its docstring.
-2. **`src/etude/server/store.py`, `projection.py`, `pages.py`**: the run detail carries the launched spec's config for the config-bearing tabs; `_attempt_panel` prefers `attempt.context.config` and falls back to it, sanitized.
-3. **`src/etude/push.py`**: `MAX_QUOTE_REQUEST_BYTES = 16 * 1024 * 1024`, `MAX_MACHINE_REPLY_BYTES = 32 * 1024 * 1024`; add `describe_payload_limit` and use it in `control_request`, `put_heartbeat` and `_exchange`; `_exchange` reads limit + 1 and raises `OSError` past it.
-4. **`src/etude/server/http.py`**: `_MAX_CONTROL_REQUEST_BYTES = 1024 * 1024` for `/api/observation` and `/api/ondemands/{name}/rent`.
-5. **`src/etude/server/journal.py`, `src/etude/publisher.py`**: size messages through `describe_payload_limit`.
-6. **`src/etude/join.py`**: `_HEARTBEAT_EXCHANGE_SECONDS = 30` for `put_heartbeat`.
-7. **Tests** (`tests/test_control_plane.py`, `tests/test_machines.py`, `tests/test_server.py`): the Review targets above, plus exact constants, server `413` at each limit + 1, client preflight detail for `/api/launch` and `/api/quote`, and the updated outbox refusal text in `test_heartbeat_repeats_a_dispatch_only_until_applied`.
-8. **Docs**: written ahead of implementation (`docs/limits.md`, `docs/dev/server.md`, `docs/dev/launcher.md`, `docs/dev/providers.md`, `release/UNRELEASED.md`); re-check against final error text if anything shifts during implementation.
-9. **Verify**: `uv run pytest`, `uv run mypy`, `uv run ruff check .`, `uv run ruff format --check .`.
+- **Pass 1 built in `f42cb4f2`.** The 640-match fixture passed signed quote and launch, Postgres sealing, host placement, observation and Config rendering. Focused pytest, mypy and Ruff checks passed. Workspace-wide checks are deferred to CI.
+- **Implementation finding.** The final delivery allowance cannot shorten an in-flight heartbeat. `docs/dev/server.md` and `release/UNRELEASED.md` now describe the actual timing. Private evaluation run pages expose the Config tab directly, using the existing indexed join and three-select snapshot.
 
 ## Deferred findings
 
