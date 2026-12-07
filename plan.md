@@ -28,13 +28,11 @@ Then `uv run pytest`, `uv run mypy`, `uv run ruff check .`, `uv run ruff format 
 
 ## Review targets
 
-Checkable once code exists; the next `concept-review` marks each met or unmet.
+All five targets from the plan review were met in `f42cb4f2` (concept review, built pass 1, 2026-12-07); none is open.
 
-- **Config crosses once (counting test).** For the large `EvalJob` fixture, `len(MachineReply JSON) < 1.25 * len(QuoteRequest JSON)`, and the `ServerGrantTarget` placed at `.server/<attempt>.json` has `context.config is None`.
-- **Observations stay small.** The `AttemptObservation` the worker posts for that run, console excluded, is under 64 KiB. `MAX_OBSERVATION_BYTES` is unchanged at 8 MiB.
-- **The page still shows the config.** A launched run's Config tab renders the sanitized `launcher_runs.spec` config when `attempt.context.config` is `None`; an attempt stored before this change (context carries config) and a CLI-published attempt (`etude train`, no launcher row) render as before.
-- **No second formatter.** One `describe_payload_limit` in `push.py` writes every size-limit message in `push.py`, `publisher.py` and `server/journal.py`; no `"4 MiB"`, `"64 KiB"` or `// 2**20` literal remains in a message.
-- **No truncated reply.** A 200 reply one byte over `MAX_MACHINE_REPLY_BYTES` raises `OSError` naming the limit.
+- Config crosses once, observations stay small, the page still shows the config: `test_large_eval_job_quotes_dispatches_and_shows_launched_config` in `tests/test_machines.py`, plus the `etude train` Config tab check in `tests/test_server.py`.
+- No second formatter: `describe_payload_limit` writes every size message in `push.py`, `publisher.py` and `server/journal.py`.
+- No truncated reply: `test_machine_reply_limit_checks_for_one_more_byte`.
 
 ## Source of truth & affected surfaces
 
@@ -82,6 +80,7 @@ Wire limits live in `src/etude/push.py`:
 ## Passes
 
 - **Pass 1 built in `f42cb4f2`.** The 640-match fixture passed signed quote and launch, Postgres sealing, host placement, observation and Config rendering. Focused pytest, mypy and Ruff checks passed. Workspace-wide checks are deferred to CI.
+- **Concept review of pass 1: advance.** The ten focused tests passed again in review. The full suite, mypy and Ruff over the workspace were not run; CI owns them.
 - **Implementation finding.** The final delivery allowance cannot shorten an in-flight heartbeat. `docs/dev/server.md` and `release/UNRELEASED.md` now describe the actual timing. Private evaluation run pages expose the Config tab directly, using the existing indexed join and three-select snapshot.
 
 ## Deferred findings
@@ -92,3 +91,5 @@ For `ship-review`; none blocks this outcome.
 - **No limit bounds one job.** `/api/quote` bounds a launch's runs together; `/api/launch` admits 64 MiB; the outbox bounds a session's work together. A single run with a config between 32 and 64 MiB is admitted by `launch` and fails at dispatch. Separate outcome: one per-job config limit checked at admission, from which the wire limits follow. Adding `max_length` to `Job.config` would also validate stored rows, so it needs its own look.
 - **`etude train` attempts still resend their config with every observation** (`publisher.py:391`). Unchanged by this work; the same fix as above would need a server-side home for a CLI run's config.
 - **`MAX_MACHINE_REPLY_BYTES` bounds every 200 reply `_exchange` reads**, including `POST /api/files` and `/api/attempts`, not only heartbeats. Naming only.
+- **The Config tab waits for an attempt.** `_attempt_panel` (`src/etude/server/pages.py:878`) returns "Waiting for an attempt observation." or "No attempt observation received." before it reaches `chart.config`, so a queued or dispatch-refused launched run hides a config the server already holds. Not a regression. Separate outcome, about ten lines and one page test: on the Config tab, render the run's config and source before the attempt check.
+- **Two size checks for an experiment declaration.** `src/etude/experiment_declaration.py:24` raises without the measured size; `push.post_experiment` checks the same bound again. Keep one.

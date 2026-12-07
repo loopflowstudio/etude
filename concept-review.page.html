@@ -1,107 +1,89 @@
 <h1>Concept review: large job configs on the control plane</h1>
 
-<p><strong>Area:</strong> how a job's config text travels from <code>etude launch</code> to a worker and back, for one laptop launching a 640-match Manabot <code>EvalJob</code> on the hosted server with a rented or joined machine. <strong>Stage:</strong> plan review; no code exists on this branch yet.</p>
+<p><strong>Area:</strong> how a job's config text travels from <code>etude launch</code> to a worker and back to the run page, for one laptop launching a 640-match Manabot <code>EvalJob</code> on the hosted server with a rented or joined machine. <strong>Stage:</strong> built review of pass 1.</p>
 
-<p><strong>Verdict:</strong> the plan raised three limits to make room for copies of one string. Two of those copies should not exist. <code>plan.md</code> now removes them and raises two limits instead of three. Nothing irreversible is involved.</p>
+<p><strong>Verdict: advance.</strong> All five review targets hold, and the acceptance tests pass here (10 selected tests across <code>tests/test_control_plane.py</code>, <code>tests/test_machines.py</code>, <code>tests/test_server.py</code> and <code>tests/launch/test_publisher.py</code>). The full suite, mypy and Ruff over the workspace were not run in this pass; they are left to CI. One new concept mismatch was found and is below the bar: the Config tab still waits for an attempt before showing a config the server has held since launch.</p>
 
 <h2>Domain concepts and where the code holds them</h2>
 
 <table>
   <thead><tr><th>Domain concept</th><th>Code</th><th>Match?</th></tr></thead>
   <tbody>
-    <tr><td>A job's config, decided at launch</td><td><code>Job.config</code>, stored in <code>launcher_runs.spec</code></td><td>Yes. One owner on the server.</td></tr>
-    <tr><td>What a host is told to run</td><td><code>Work.config</code> in the session <code>Outbox</code>; written to the <code>ETUDE_CONFIG</code> file</td><td>Yes.</td></tr>
-    <tr><td>Display context for an attempt (machine, hardware, attempt count)</td><td><code>AttemptContext</code>, carried in the grant and in every observation</td><td><strong>No.</strong> It also carries the whole config, so the server sends its own text to the host to have it posted back.</td></tr>
-    <tr><td>How big a job's config may be</td><td>Nothing. <code>/api/quote</code> bounds a launch's runs together, <code>/api/launch</code> admits 64 MiB, the outbox bounds a session's work together</td><td><strong>No.</strong> Three sums, no per-job limit. Deferred.</td></tr>
-    <tr><td>What a session currently holds</td><td><code>Outbox</code>, cumulative, never sheds finished work</td><td><strong>Partly.</strong> It is everything the session ever held. Deferred.</td></tr>
+    <tr><td>A launched job's config</td><td><code>Job.config</code> in <code>launcher_runs.spec</code>; the run page selects <code>r.spec ->> 'config'</code></td><td>Yes. One owner, read where it lives.</td></tr>
+    <tr><td>What a host is told to run</td><td><code>Work.config</code> in the session <code>Outbox</code>, written to the <code>ETUDE_CONFIG</code> file</td><td>Yes. The only copy that crosses.</td></tr>
+    <tr><td>Display context for an attempt</td><td><code>AttemptContext</code>: machine, hardware, attempt count, source. <code>config</code> is <code>None</code> for launched runs</td><td>Yes for launched runs. <code>etude train</code> still carries its config here, because only the author's process has it.</td></tr>
+    <tr><td>When a run's config is visible</td><td><code>_attempt_panel</code> returns a waiting message when no attempt exists, before it looks at <code>chart.config</code></td><td><strong>No.</strong> The config is a run fact now; the page still shows it as an attempt fact. Deferred.</td></tr>
+    <tr><td>How big one job's config may be</td><td>Nothing. Quote bounds a launch, the outbox bounds a session</td><td><strong>No.</strong> Deferred, unchanged from the plan review.</td></tr>
+    <tr><td>What a session currently holds</td><td><code>Outbox</code>, cumulative</td><td><strong>Partly.</strong> Deferred, unchanged.</td></tr>
   </tbody>
 </table>
 
-<h2>Biggest mismatch: one config, three trips</h2>
+<h2>Review targets</h2>
 
-<p>The server builds the attempt's display context from the spec it already stores, config included:</p>
+<table>
+  <thead><tr><th>Target</th><th>Status</th><th>Evidence</th></tr></thead>
+  <tbody>
+    <tr><td>Config crosses once</td><td>Met</td><td><code>test_large_eval_job_quotes_dispatches_and_shows_launched_config</code>: a 2–3 MiB <code>QuoteRequest</code>, heartbeat reply under 1.25× it, and the placed <code>.server/&lt;attempt&gt;.json</code> has <code>context.config is None</code> while <code>packet.json</code> work carries the full config.</td></tr>
+    <tr><td>Observations stay small</td><td>Met</td><td>Same test: observation under 64 KiB; <code>MAX_OBSERVATION_BYTES == 8 MiB</code> asserted, and one byte over is a 413.</td></tr>
+    <tr><td>The page still shows the config</td><td>Met</td><td>Same test renders the sanitized spec config (<code>[redacted URL]</code>, escaped <code>&lt;rules&gt;</code>), then prefers a config an older worker still posts. <code>tests/test_server.py</code> checks an <code>etude train</code> run's Config tab. The observing page does not select the spec config; the query uses the <code>launcher_runs_run_uid_key</code> index and the page stays at three selects.</td></tr>
+    <tr><td>No second formatter</td><td>Met</td><td><code>describe_payload_limit</code> in <code>push.py</code> writes every size message in <code>push.py</code>, <code>publisher.py</code> and <code>server/journal.py</code>. No <code>"4 MiB"</code>, <code>"64 KiB"</code> or <code>2**20</code> remains in those files.</td></tr>
+    <tr><td>No truncated reply</td><td>Met</td><td><code>test_machine_reply_limit_checks_for_one_more_byte</code>: a reply at the limit returns, one byte over raises <code>OSError</code> with <code>64.1 KiB (limit 64 KiB)</code>.</td></tr>
+  </tbody>
+</table>
 
-<lf-file path="src/etude/launch/schemas.py" lines="249-258"></lf-file>
-
-<p>That context rides in the grant beside the work, which is the second copy in the outbox and why a 2.1 MiB request seals a 4 MiB+ outbox:</p>
-
-<lf-file path="src/etude/server/journal.py" lines="164-168"></lf-file>
-
-<p>The worker then copies it into every observation it posts. A push happens whenever the console or progress changes and at least every 60 seconds, each inside <code>post_observation</code>'s 5 second allowance:</p>
-
-<lf-file path="src/etude/publisher.py" lines="299-326"></lf-file>
-
-<p>Its only reader is the run page:</p>
-
-<lf-file path="src/etude/server/pages.py" lines="880-887"></lf-file>
+<h2>The change that carried the outcome</h2>
 
 <lf-component name="before-after">
   <div slot="before">
-    <h4>Plan as written</h4>
+    <h4>Before</h4>
     <ul>
-      <li>Outbox carries the config twice; raise <code>MAX_MACHINE_REPLY_BYTES</code> to 32 MiB to fit.</li>
-      <li>Observations echo the config; raise <code>MAX_OBSERVATION_BYTES</code> 8 → 32 MiB to fit. The 5 s upload allowance was left alone, so a 32 MiB observation would need about 51 Mbit/s up.</li>
-      <li>The failing 2.1 MiB job needs every joined host upgraded, because its outbox passes the 4 MiB an 0.7.0 host reads.</li>
-      <li>Dedup excluded as "would alter <code>job_id</code> / wire schemas". It does neither.</li>
+      <li>The server copied the spec's config into every hosted grant, so the outbox held it twice and a 2.1 MiB request sealed over 4 MiB.</li>
+      <li>The worker posted that copy back in every <code>AttemptObservation</code>.</li>
+      <li>The run page read the config from the last observation.</li>
     </ul>
   </div>
   <div slot="after">
-    <h4>Plan now (proposed, not built)</h4>
-    <pre><code>def describe_attempt(session: Session, spec: Job) -> AttemptContext:
-    return AttemptContext(
-        machine=session.machine,
-        hardware=str(session.hardware) if session.hardware else None,
-        max_attempts=spec.max_attempts,
-        until=spec.until,
-        source=spec.revision,
-        config=None,  # the run's spec owns it; the page reads it there
-    )</code></pre>
+    <h4>Built</h4>
     <ul>
-      <li>Outbox is about the size of the quote request. The failing job seals ~2.2 MiB and reaches un-upgraded joined hosts.</li>
-      <li><code>MAX_OBSERVATION_BYTES</code> stays 8 MiB; observations for launched runs shrink to kilobytes.</li>
-      <li>The Config tab falls back to <code>launcher_runs.spec ->> 'config'</code>, sanitized at render.</li>
-      <li>Quote 16 MiB and reply 32 MiB still rise, for genuinely large launches.</li>
+      <li>Hosted grants carry no config. The outbox is about the size of the quote request and still fits hosts on <code>etude-sdk</code> 0.7.0 for the failing job.</li>
+      <li>Observations for launched runs are kilobytes.</li>
+      <li>The run page reads the spec, sanitized at render, and prefers an observation's own config when one is present.</li>
     </ul>
   </div>
 </lf-component>
 
-<p>The field is already <code>str | None</code>, so no schema, migration or client upgrade is involved: the server issues the grant and old workers pass the context through. <code>etude train</code> attempts keep sending their config, since the author's process is the only one that has it.</p>
+<lf-diff path="src/etude/launch/schemas.py"></lf-diff>
 
-<h2>Review targets</h2>
+<lf-diff path="src/etude/server/store.py"></lf-diff>
 
-<p>The plan had none. I added five, all checkable once code exists: config crosses once (a byte-counting test, reply &lt; 1.25× request), observations under 64 KiB without console, the Config tab still renders for launched, older and <code>etude train</code> attempts, one size-message formatter, and no truncated reply. They are in <code>plan.md</code> under <em>Review targets</em>.</p>
+<h2>Biggest remaining mismatch: the Config tab waits for an attempt</h2>
+
+<p>The page now has the config from the moment of launch, but the panel returns before it reaches it when no attempt has been observed. A queued run, or one whose dispatch failed, shows "Waiting for an attempt observation." or "No attempt observation received." on its Config tab, with the text sitting in <code>chart.config</code>.</p>
+
+<lf-file path="src/etude/server/pages.py" lines="878-897"></lf-file>
+
+<p>Before this change that was correct: the config only arrived with an observation. It is no regression, and the 640-match outcome does not depend on it, so it does not meet the bar for another pass. The fix is small (render config and source from the run before the attempt check, on the Config tab), and it is the place where a refused oversized dispatch would let an operator see what was too big.</p>
 
 <h2>Findings</h2>
 
-<lf-component name="decision" id="f1" title="Hosted grants stop carrying config" recommendation="Fix here">
-  <p><strong>This work.</strong> Applied to <code>plan.md</code>. About one line in <code>describe_attempt</code>, a column in the run detail query and a fallback in <code>_attempt_panel</code>. Reversible; after a server rollback, attempts observed in between show "No config received." though the text is still in the spec.</p>
+<lf-component name="decision" id="f1" title="Config tab is gated on an attempt observation" recommendation="File Task">
+  <p><strong>Separate outcome, small.</strong> About ten lines in <code>_attempt_panel</code> and one page test. Reversible. Recorded in <code>plan.md</code> under Deferred findings.</p>
 </lf-component>
 
-<lf-component name="decision" id="f2" title="One size-limit message, four call sites" recommendation="Fix here">
-  <p><strong>This work.</strong> The plan added <code>describe_payload_limit</code> for two callers and justified its sub-MiB branch by a test monkeypatch. Two more hand-written messages exist (<code>"machine heartbeat exceeds 64 KiB"</code> in <code>push.put_heartbeat</code>, <code>MAX_FILE_BYTES // 2**20</code> in <code>publisher.py:351</code>). The plan now routes all of them through it, which also gives the KiB branch a real user.</p>
-  <lf-file path="src/etude/server/journal.py" lines="36-44"></lf-file>
+<lf-component name="decision" id="f2" title="Two size checks for an experiment declaration" recommendation="File Task">
+  <p><strong>Note.</strong> <code>src/etude/experiment_declaration.py:24</code> still raises "experiment declaration exceeds the server's file limit" without the measured size, and <code>push.post_experiment</code> checks the same bound again with the new message. Outside the three files the target named. One of the two checks should go.</p>
 </lf-component>
 
-<lf-component name="decision" id="f3" title="A kept session's outbox only grows" recommendation="File Task">
-  <p><strong>Separate outcome.</strong> <code>add</code> appends work and nothing removes it, so the reply limit is a budget for the session's whole life and each addition resends every earlier config. With this change a kept rental holds roughly fifteen 2.1 MiB jobs before the next is refused and marked failed (arithmetic from the limit, not measured; it would have been about seven with the doubled config). The refusal names the newest run. Fixing it changes what a host does with an outbox, so it wants its own Task. Cost: host and server protocol, medium.</p>
+<lf-component name="decision" id="f3" title="An in-flight heartbeat can outlast the shutdown allowance" recommendation="Drop">
+  <p><strong>Note.</strong> A heartbeat already in flight can take up to 30 s to return while final delivery has 5 s from the stop signal. Documented in <code>docs/dev/server.md</code> and <code>release/UNRELEASED.md</code>. It only bites during a multi-megabyte reply on a slow link at the moment of shutdown; steady-state replies are <code>unchanged</code>.</p>
 </lf-component>
 
-<lf-component name="decision" id="f4" title="No limit bounds one job" recommendation="File Task">
-  <p><strong>Separate outcome.</strong> A run with a config between 32 and 64 MiB is admitted by <code>/api/launch</code> and fails at dispatch. A per-job limit checked at admission would be the one number the wire limits follow from. Adding <code>max_length</code> to <code>Job.config</code> also validates stored rows, so it needs a look at what is already in Postgres. Cost: small code, some care.</p>
+<lf-component name="decision" id="f4" title="Carried from the plan review" recommendation="File Task">
+  <p><strong>Separate outcomes.</strong> A kept session's outbox only grows (host protocol change); no limit bounds one job (per-job admission limit; adding <code>max_length</code> to <code>Job.config</code> would also validate stored rows); <code>etude train</code> attempts resend config with each observation; <code>MAX_MACHINE_REPLY_BYTES</code> bounds every 200 reply <code>_exchange</code> reads, not only heartbeats.</p>
 </lf-component>
 
-<lf-component name="decision" id="f5" title="etude train still resends its config with each observation" recommendation="Drop">
-  <p><strong>Note.</strong> Unchanged by this work and bounded by today's limits. Fixing it needs a server-side home for a CLI run's config.</p>
-</lf-component>
+<h2>Open questions</h2>
 
-<h2>Open question</h2>
-
-<div data-choice="q1" data-label="1. Grant context without config">
-  <p>1. Was the sanitized config in the grant meant as a record of what the attempt was told, separate from the spec? Nothing in the code reads it that way, so the plan treats it as a display copy and removes it.</p>
-  <button data-value="a">a. Display copy, remove it</button>
-  <button data-value="b">b. Keep it; raise the observation limit instead</button>
-</div>
-
-<h2>Loop decision</h2>
-
-<p><strong>advance</strong> to implement on the revised plan. The choice in question 1 is reversible and recorded in <code>questions.md</code>.</p>
+<ol>
+  <li>Was the grant's sanitized config meant as the record of what the attempt was told, separate from the spec? Nothing reads it that way, and the change is one line to reverse. No answer is needed to ship.</li>
+</ol>
