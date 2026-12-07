@@ -176,6 +176,21 @@ def test_editorial_report_page_article_and_notebook(tmp_path: Path) -> None:
     assert page.article.lead.caption == "Loosening beta unlocks +12.5 points at matched latency."
     assert [h.text for h in page.article.toc] == ["Why"]
 
+    # Explicit Report.title must still strip a leading Markdown H1 to avoid duplicate headings.
+    titled_report = report.model_copy(update={"title": "Mirror beta"})
+    titled_page = build_page(
+        "mirror_beta",
+        ExperimentDeclaration(
+            experiment="mirror_beta",
+            declared_at=datetime.now(UTC),
+            report=titled_report,
+        ),
+        RunListing.read(storage),
+    )
+    assert titled_page.article is not None
+    assert [h.text for h in titled_page.article.toc] == ["Why"]
+    assert "<h1" not in (titled_page.article.blocks[0].html or "")
+
     html = render(page)
     assert "Mirror beta" in html
     assert "value head Brier drops below 0.15" in html
@@ -461,6 +476,7 @@ def test_server_structured_report_queries_cli_and_public_colab_api(
             st_child, _, child_html = _fetch(f"{pub_origin}/reports/{exp}")
             assert st_child == 200
             assert 'id="lineage"' in child_html
+            assert child_html.index('id="lineage"') < child_html.index('id="data"')
             assert "Search & World Sampling Digest" in child_html
             child_view = open_experiment(exp, server=pub_origin)
             assert child_view.page.article is not None
