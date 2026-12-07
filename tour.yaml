@@ -1,0 +1,12 @@
+at: 4926265c8f383ec3e702c5b014eccadcc55dd68c
+first:
+  - path: release/UNRELEASED.md
+    why: user-visible change and limits
+  - path: src/etude/push.py
+    why: limit constants and shared size message
+  - path: src/etude/launch/schemas.py
+    why: grants stop carrying config
+  - path: src/etude/server/
+    why: quote route, outbox, config page
+  - path: tests/test_machines.py
+    why: large EvalJob end-to-end test
