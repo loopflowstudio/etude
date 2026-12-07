@@ -1,11 +1,13 @@
 """Player trees share checkpoint loading while retaining independent results."""
 
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
 from etude.checkpoints import CheckpointRef, PolicyKey
 from etude.errors import EtudeError
+from etude.eval.match import environment
 from etude.eval.query import statsdb
 from etude.eval.records import (
     Aligned,
@@ -16,6 +18,7 @@ from etude.eval.records import (
     Final,
     Line,
     Match,
+    RoundRobin,
     Seated,
     Seating,
     TournamentRun,
@@ -25,14 +28,59 @@ from etude.eval.records import (
     relocate_player,
     restore,
 )
+from etude.eval.result import Tables
 from etude.eval.tournament import evaluating, played, scores
-from etude.jobs import ExperimentState, checkpoint_inputs, hold_group
+from etude.jobs import (
+    EvalGroup,
+    EvalJob,
+    ExperimentState,
+    checkpoint_inputs,
+    evaluation_group,
+    hold_group,
+)
 from etude.page import build_page
 from etude.records import ArtifactRef
+from etude.spec import Resources
 from etude.storage import DirectoryStorage
 from tests.eval.arithmetic import Shift, checkpoint, play_batch
 from tests.eval.trees import Ensemble, Tagged
-from tests.test_eval_groups import group, job, plain, tournament
+
+
+def plain(match: Match) -> Tables:
+    return {"scores": [{"seat": 0, "score": 7}]}
+
+
+def tournament(name: str, *, games: int = 1) -> RoundRobin:
+    return RoundRobin(
+        name=name, environment=environment("grouped"), config={"lane": name}, games=games
+    )
+
+
+def job(
+    name: str, *, games: int = 1, workers: int | None = None, resources: Resources | None = None
+) -> EvalJob:
+    return EvalJob(
+        tournament=tournament(name, games=games),
+        enter=(checkpoint("left"), checkpoint("right")),
+        play=plain,
+        workers=workers,
+        resources=resources,
+        repo=None,
+        max_hours=0.1,
+        max_usd=Decimal(1),
+    )
+
+
+def group(*jobs: EvalJob) -> EvalGroup:
+    return EvalGroup(
+        evaluations=tuple(
+            spec
+            for current in jobs
+            for spec in evaluation_group(
+                current.lower(ExperimentState(experiment="grouped"))
+            ).evaluations
+        )
+    )
 
 
 def test_nested_players_keep_identity_while_sharing_checkpoint_bytes() -> None:
