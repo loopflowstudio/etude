@@ -110,8 +110,9 @@ failure recovery requires.
   Postgres. Renting cloud machines requires `ETUDE_SERVER_URL` to be set on the
   provisioner to an HTTPS origin reachable from rented machines (unset refuses
   before any provider call; an unreachable origin fails join and deletes the
-  rental). A dispatch whose heartbeat reply would exceed 4 MiB is also refused
-  before any provider call. Postgres stages launch source archives. The provisioner
+  rental). A dispatch whose heartbeat reply would exceed 32 MiB is also refused
+  before any provider call (for example,
+  `exp/eval@0: session outbox is 32.1 MiB (limit 32 MiB)`). Postgres stages launch source archives. The provisioner
   uploads them to the target bucket before renting, or Web serves them to the
   assigned joined machine over authenticated HTTP. Neither laptops nor
   `etude server run` need bucket write keys. Staged bytes expire when no
@@ -175,10 +176,12 @@ failure recovery requires.
   the later of the recorded session end and the end of the last published
   billing hour. Settlement stops billing polls for that rental, so rows
   published after settlement are omitted.
-- `etude launch` caps the full JSON request at 64 MiB. Base64 encoding leaves
-  room for less than 48 MiB of gzip-compressed source alongside run metadata.
-  Oversized launches fail before upload, for example with
-  `etude: payload_too_large: launch request is 64.1 MiB (limit 64 MiB)`.
+- `etude launch` caps the full JSON request at 64 MiB (`--quote` caps its JSON
+  request at 16 MiB). Base64 encoding leaves room for less than 48 MiB of
+  gzip-compressed source alongside run metadata. Oversized launches and quotes
+  fail before upload, for example with
+  `etude: payload_too_large: launch request is 64.1 MiB (limit 64 MiB)` or
+  `etude: payload_too_large: quote request is 16.1 MiB (limit 16 MiB)`.
   Mark unneeded files `export-ignore` in `.gitattributes` to omit them.
   Submissions exceeding the experiment spending limit are rejected atomically
   before queuing.
