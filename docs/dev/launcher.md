@@ -747,8 +747,8 @@ attempt and raises `Stale` if the batch no longer fits. Live sessions with the
 highest dominant utilization fill first, allowing emptier rentals to drain.
 An owned session started for shared work stays open for more assignments.
 For every machine (owned and rented), `PostgresJournal` seals the session's
-`Outbox` (packet, `AttemptGrant`s without a duplicate `context.config`,
-optional `StorageDelivery`, added work with `Work.resources` and control notes)
+`Outbox` (packet, `AttemptGrant`s, optional `StorageDelivery`, added work with
+`Work.resources` and control notes)
 under `ETUDE_SERVER_ENCRYPTION_KEY` in `sessions.outbox` alongside
 `sessions.outbox_sha256`, refusing dispatches whose heartbeat reply would
 exceed 32 MiB (`MAX_MACHINE_REPLY_BYTES`) before calling a provider. Web

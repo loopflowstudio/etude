@@ -449,8 +449,7 @@ plus any spending ceiling for rentals. The request limits are 64 MiB for
 writes. Cancel, off/on and terminate take an empty body. The launch cap covers
 the entire JSON request, including the base64-encoded source archive. Oversized
 requests return `413 payload_too_large`. For launch and quote, the client
-reports the request size and limit in MiB before uploading (for example,
-`etude: payload_too_large: quote request is 16.1 MiB (limit 16 MiB)`).
+reports the request size and limit in MiB before uploading.
 
 Every run in an admission names the same experiment as the request. A launch
 with repository-backed jobs supplies one archive and one frozen repository and

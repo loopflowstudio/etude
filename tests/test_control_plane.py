@@ -887,21 +887,22 @@ def test_control_server_rejects_oversized_json_before_reading(postgres: str) -> 
             )
 
 
-@pytest.mark.parametrize(("action", "limit_mib"), [("launch", 2), ("quote", 2)])
+@pytest.mark.parametrize("action", ["launch", "quote"])
 def test_control_client_reports_oversized_json_before_sending(
-    monkeypatch: pytest.MonkeyPatch, action: str, limit_mib: int
+    monkeypatch: pytest.MonkeyPatch, action: str
 ) -> None:
-    monkeypatch.setattr(push, f"MAX_{action.upper()}_REQUEST_BYTES", limit_mib * 1024 * 1024)
+    limit = 1024 * 1024
+    monkeypatch.setattr(push, f"MAX_{action.upper()}_REQUEST_BYTES", limit)
     monkeypatch.setattr(push, "_response", lambda *_: pytest.fail("sent an oversized request"))
     signer = ServerSigner("https://etude.example", IssuerKey.generate())
     # The field fits exactly. Its JSON encoding puts the request just over the limit.
-    body = {"source": "x" * (limit_mib * 1024 * 1024)}
+    body = {"source": "x" * limit}
 
     with pytest.raises(EtudeError) as error:
         control_request(signer, "POST", f"/api/{action}", body=body)
 
     assert (error.value.status, error.value.code) == (413, "payload_too_large")
-    assert error.value.detail == f"{action} request is {limit_mib}.1 MiB (limit {limit_mib} MiB)"
+    assert error.value.detail == f"{action} request is 1.1 MiB (limit 1 MiB)"
 
 
 @pytest.mark.parametrize("size", [1024, 1025])
@@ -916,7 +917,8 @@ def test_machine_source_uses_the_launch_limit(monkeypatch: pytest.MonkeyPatch, s
     if size == 1024:
         assert push.get_machine_source(signer, "mini", digest, seconds=None) == archive
     else:
-        with pytest.raises(OSError, match=r"at least 1\.1 KiB \(limit 1 KiB\)"):
+        message = rf"source archive {digest}: read 1\.1 KiB \(limit 1 KiB\)"
+        with pytest.raises(OSError, match=message):
             push.get_machine_source(signer, "mini", digest, seconds=None)
 
 

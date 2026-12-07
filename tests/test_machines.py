@@ -42,8 +42,7 @@ from etude.aws import Keys
 from etude.cli import main
 from etude.errors import EtudeError, LauncherError
 from etude.eval.match import environment
-from etude.eval.records import Code, Match, RoundRobin
-from etude.eval.result import Tables
+from etude.eval.records import Code, RoundRobin
 from etude.experiment_declaration import ExperimentDeclaration
 from etude.home import home
 from etude.jobs import EvalJob, ExperimentState, evaluation_group
@@ -127,6 +126,7 @@ from etude.server.provisioner import rent_requested, run_provisioner
 from etude.server.schema import _migrations, head
 from etude.server.store import Snapshot
 from etude.spec import Job, RunRequest, Runtime, Until, expand_runs
+from tests.eval.games import play
 from tests.launch.counting import query_plan
 from tests.launch.fake import L4, Clock, FakeService, set_ceiling, submit
 from tests.launch.test_runpod_machines import Storage as BucketFixture
@@ -1646,10 +1646,6 @@ def _joined_pool(
             joined.close()
 
 
-def _play_large_eval(match: Match) -> Tables:
-    return {"scores": [{"seat": 0, "score": 1}]}
-
-
 def test_large_eval_job_quotes_dispatches_and_shows_launched_config(
     postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1662,8 +1658,8 @@ def test_large_eval_job_quotes_dispatches_and_shows_launched_config(
             config={"rules": "fixture <rules> https://example.test/private " + "x" * 3100},
             games=640,
         ),
-        enter=(Code(name="left"), Code(name="right")),
-        play=_play_large_eval,
+        enter=(Code(name="player50"), Code(name="player100")),
+        play=play,
         repo=None,
         max_hours=1,
     )
@@ -1672,8 +1668,7 @@ def test_large_eval_job_quotes_dispatches_and_shows_launched_config(
     (evaluation,) = evaluation_group(run.job).evaluations
     assert len(evaluation.matches) == 640
     order = QuoteRequest(experiment=experiment, runs=runs, pool="mini")
-    quote_size = len(order.model_dump_json().encode())
-    assert 2 * 1024 * 1024 < quote_size < 3 * 1024 * 1024
+    assert len(order.model_dump_json().encode()) > 2 * 1024 * 1024
 
     with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
         server = client.ServerClient(ServerSigner(pool.url, KEY))
@@ -1683,7 +1678,7 @@ def test_large_eval_job_quotes_dispatches_and_shows_launched_config(
         (attempt,) = pool.scheduler.attempts(address)
         host = pool.joined.host
         reply = host.heartbeat(MachineHeartbeat(hardware=HARDWARE))
-        assert len(reply.model_dump_json().encode()) < 1.25 * quote_size
+        assert len(reply.model_dump_json().encode()) <= 4 * 1024 * 1024  # Fits a 0.7.0 host.
         # Exercise host file placement without starting the evaluator.
         worker = Mock(pid=123)
         worker.poll.return_value = None
@@ -1713,11 +1708,7 @@ def test_large_eval_job_quotes_dispatches_and_shows_launched_config(
             context=target.context,
             console=None,
         )
-        assert push.MAX_OBSERVATION_BYTES == 8 * 1024 * 1024
         assert len(observation.model_dump_json().encode()) < 64 * 1024
-        assert (
-            _post(pool.url, target.token, None, b"", length=push.MAX_OBSERVATION_BYTES + 1) == 413
-        )
         post_observation(target, observation)
         uid = work.run_uid
         assert uid is not None

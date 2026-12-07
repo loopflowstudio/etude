@@ -3095,6 +3095,7 @@ while not Path({str(finish)!r}).exists():
             )
             assert _post(origin, "invalid", "run.json", b"{}") == 401
             assert _post(origin, "invalid", None, b"{}") == 401
+            assert MAX_OBSERVATION_BYTES == 8 * 1024 * 1024
             assert _post(origin, token, None, b"{}", length=MAX_OBSERVATION_BYTES + 1) == 413
             assert _post(origin, token, None, b"{}") == 422
             expired = grant.model_copy(update={"exp": 0}).sign(KEY)

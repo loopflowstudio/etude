@@ -616,6 +616,13 @@ def put_heartbeat(signer: ServerSigner, name: str, body: bytes, *, seconds: floa
     return _send("PUT", signer.origin, token, _machine_route(name), body, seconds=seconds)
 
 
+def _read_reply(response: HTTPResponse, limit: int, subject: str) -> bytes:
+    body = response.read(limit + 1)
+    if len(body) > limit:
+        raise OSError(f"{subject}: read {describe_payload_limit(len(body), limit)}")
+    return body
+
+
 def get_machine_source(
     signer: ServerSigner, name: str, digest: str, *, seconds: float | None
 ) -> bytes:
@@ -632,12 +639,7 @@ def get_machine_source(
                     f"Etude Server refused source {digest} (HTTP {response.status}, {code})"
                 )
             # Source bytes were admitted inside a launch, not as pushed evidence.
-            body = response.read(MAX_LAUNCH_REQUEST_BYTES + 1)
-        if len(body) > MAX_LAUNCH_REQUEST_BYTES:
-            raise OSError(
-                f"source archive {digest} is at least "
-                f"{describe_payload_limit(len(body), MAX_LAUNCH_REQUEST_BYTES)}"
-            )
+            body = _read_reply(response, MAX_LAUNCH_REQUEST_BYTES, f"source archive {digest}")
         if sha256(body).hexdigest() != digest:
             raise OSError(f"source archive {digest} arrived with another digest")
         return body
@@ -780,13 +782,7 @@ def _exchange(
 ) -> bytes:
     with _response(method, origin, token, route, body, headers) as response:
         if response.status == 200:
-            reply = response.read(MAX_MACHINE_REPLY_BYTES + 1)
-            if len(reply) > MAX_MACHINE_REPLY_BYTES:
-                raise OSError(
-                    "Etude Server reply is at least "
-                    f"{describe_payload_limit(len(reply), MAX_MACHINE_REPLY_BYTES)}"
-                )
-            return reply
+            return _read_reply(response, MAX_MACHINE_REPLY_BYTES, "Etude Server reply")
         if response.status == 401:
             refusal = response.read(128)
             if refusal == b"server_rental_expired":
