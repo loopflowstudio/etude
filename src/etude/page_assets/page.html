@@ -473,6 +473,79 @@ function renderArticle(vis) {
         const refs = M.references(E.score, sel, opp, panelFilter);
         const opts = {xLabel: panelClock, yFormat: scoreFormat, ref: E.info?.reference, range: E.info?.range, height: isHero ? 290 : 250, refs: S.lines === "on" ? refs : []};
         later(() => line(chartHost, series(shownJobs, j => jobPoints(j, panelClock, evalVal)), opts));
+      } else if (panel.kind === "ranking") {
+        const ref = E.info?.reference;
+        const latestKey = pts => { const ok = evaluated(pts); return ok.length ? ok[ok.length - 1].key : null; };
+        const curveFor = (j, extra = {}) => jobPoints(j, panelClock, M.evalValue(E.score, sel, {...panelFilter, ...extra}, opp));
+        const vals = values(E, sel, panel.by);
+        if (!vals.length) {
+          chartHost.appendChild(node("div", "na", absentNote(E, panel.by) ?? noResults));
+        } else {
+          const commonKey = (() => {
+            const sets = shownJobs.map(j => new Set(evaluated(curveFor(j)).map(p => p.key)));
+            const shared = sets.length ? [...sets[0]].filter(k => sets.every(s => s.has(k))) : [];
+            return shared.length ? Math.max(...shared) : null;
+          })();
+          const rows = vals.map(v => {
+            const by = shownJobs.map(j => {
+              const pts = curveFor(j, {[panel.by]: v}), k = commonKey ?? latestKey(curveFor(j));
+              return [j, pts.find(p => p.key === k && !p.missing && !p.skip)];
+            });
+            const got = by.filter(([, p]) => p);
+            return {v, by, mean: got.length ? mean(got.map(([, p]) => p.y)) : -Infinity};
+          }).sort((a, b) => b.mean - a.mean);
+          const ys = rows.flatMap(r => r.by.filter(([, p]) => p).map(([, p]) => p.y));
+          const lo = Math.min(0, ...ys), hi = Math.max(...ys, ref ?? -Infinity, lo + 1e-9);
+          for (const r of rows) {
+            const row = node("div", "rk"); row.appendChild(node("span", null, show(r.v)));
+            const bars = node("div", "bars");
+            for (const [j, p] of r.by) {
+              const b = node("div", "bar"), track = node("div", "track"), fill = node("b");
+              fill.style.width = p ? ((p.y - lo) / (hi - lo) * 100) + "%" : "0";
+              if (j.baseline) { fill.className = "dot"; fill.style.color = color(j); } else { fill.style.background = color(j); }
+              track.appendChild(fill); if (ref != null) { const e = node("em"); e.style.left = ((ref - lo) / (hi - lo) * 100) + "%"; track.appendChild(e); }
+              b.append(track, node("span", null, p ? scoreFormat(p.y) : "n/r")); bars.appendChild(b);
+            }
+            row.appendChild(bars);
+            row.onpointermove = evt => showTip(evt, r.by.map(([j, p]) => ({color: color(j), dotted: j.baseline, value: p ? scoreFormat(p.y) : "not recorded", label: j.label + (p ? " · " + pointMeta(p, scoreFormat) : "")})), `${panel.by} = ${show(r.v)}`);
+            row.onpointerleave = hideTip;
+            chartHost.appendChild(row);
+          }
+        }
+      } else if (panel.kind === "matrix") {
+        const ref = E.info?.reference;
+        const curveFor = (j, extra = {}) => jobPoints(j, panelClock, M.evalValue(E.score, sel, {...panelFilter, ...extra}, opp));
+        const colsAt = values(E, sel, panel.columns, panel.rows), rowsAt = values(E, sel, panel.rows, panel.columns);
+        const job = shownJobs[0];
+        if (!job || !colsAt.length || !rowsAt.length) {
+          chartHost.appendChild(node("div", "na", absentNote(E, panel.rows, panel.columns) ?? noResults));
+        } else {
+          const done = evaluated(curveFor(job)).map(p => p.key);
+          const key = done[done.length - 1];
+          if (key == null) {
+            chartHost.appendChild(node("div", "na", `${job.label} has no evaluated checkpoint yet`));
+          } else {
+            const at = (r, col) => curveFor(job, {[panel.rows]: r, [panel.columns]: col}).find(p => p.key === key);
+            const grid = node("div", "matrix"); grid.style.gridTemplateColumns = `minmax(80px, auto) repeat(${colsAt.length}, minmax(38px, 1fr))`;
+            const wrap = node("div", "mwrap"); wrap.appendChild(grid); chartHost.appendChild(wrap);
+            grid.appendChild(node("div", "rl", `${panel.rows} ↓ · ${panel.columns} →`));
+            for (const col of colsAt) grid.appendChild(node("div", "cl", show(col)));
+            const found = rowsAt.flatMap(r => colsAt.map(col => at(r, col))).filter(p => p && !p.missing && !p.skip).map(p => p.y);
+            const paint = painter(found, ref);
+            for (const r of rowsAt) {
+              grid.appendChild(node("div", "rl", show(r)));
+              for (const col of colsAt) {
+                const p = at(r, col), ok = p && !p.missing && !p.skip;
+                const cell = node("div", "cell" + (ok ? "" : " none"));
+                if (ok) paintCell(cell, p, ref, paint); else cell.textContent = "·";
+                cell.onpointermove = evt => showTip(evt, ok ? [{value: pointText(p, scoreFormat), label: pointMeta(p, scoreFormat)}] : [{value: "not recorded", label: p?.meta || ""}], `${job.label} · ${panel.columns} ${show(col)} · ${panel.rows} ${show(r)}`);
+                cell.onpointerleave = hideTip;
+                grid.appendChild(cell);
+              }
+            }
+            rampLegend(chartHost, ref, found, `· ${job.label}`);
+          }
+        }
       } else if (panel.kind === "scorecard") {
         const view = D.scorecards.views.find(v => v.panel === block.panel_index && v.score === number && v.selection === sel && inView(v));
         if (view) {
