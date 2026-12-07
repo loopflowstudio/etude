@@ -20,7 +20,8 @@ from tests.train.tracking import open_run
 @pytest.mark.parametrize(
     ("command", "count", "forbidden"),
     [
-        (["server", "--help"], 8, ("numpy", "pydantic", "psycopg", "alembic")),
+        (["queue", "--help"], 8, ("numpy", "pydantic", "psycopg", "alembic")),
+        (["inquiry", "--help"], 8, ("numpy", "pydantic", "psycopg", "alembic")),
         (["report", "--help"], 8, ("numpy", "pydantic")),
         (["run", "--help"], 8, ("numpy", "pydantic")),
         (

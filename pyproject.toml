@@ -21,16 +21,6 @@ dependencies = [
 [project.urls]
 Repository = "https://github.com/loopflowstudio/etude"
 
-[project.optional-dependencies]
-server = [
-    "websockets>=15,<17",
-    "psycopg[binary,pool]>=3.2,<4",
-    "alembic>=1.14,<2",
-    "sqlalchemy>=2,<3",
-    "cryptography>=44,<52",
-    "pgserver>=0.1.4,<0.2; python_version == '3.12' and (sys_platform == 'darwin' or (sys_platform == 'linux' and platform_machine == 'x86_64'))",
-]
-
 [project.scripts]
 etude = "etude.cli:main"
 
@@ -42,7 +32,6 @@ dev = [
     "pytest>=8,<10",
     "mypy>=1.15,<3",
     "ruff>=0.11,<1",
-    "etude-sdk[server]",
 ]
 
 [tool.mypy]

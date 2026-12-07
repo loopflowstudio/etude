@@ -51,21 +51,14 @@ supplies models and games. When a script owns its evaluation loop, open
 `evaluating(...)` from `etude.eval.tournament`; see
 [Owning the loop](docs/evaluation.md#owning-the-loop).
 
-Etude has two installable roles. The base `etude-sdk` install runs local
-experiments, executes jobs as **workers** on joined owned machines or rented
-compute, and acts as a stateless HTTP CLI against Etude Server (S3 and R2 bucket
-reads and syncs are in base too). The **server** (`etude-sdk[server]` and
-Postgres, local or external) runs as two processes: `etude server run` serves
-the browser UI, evidence ingest and API with zero cloud or bucket keys, and
-`etude server provisioner` runs the scheduler that dispatches work to joined
-owned machines and rented GPUs (including Google Colab).
-
-For a local server, run `uv run --extra server etude server up` (add `--join` to
-also enroll this host in a `local` pool) and export the printed
-`ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY`. For a shared deployment with isolated
-credentials, run `etude server upgrade`, `etude server run` and
-`etude server provisioner` separately. Each run prints a `server:` link to its
-curves, config, checkpoints and report.
+`etude-sdk` (MIT) runs local experiments, executes jobs as **workers** on
+joined owned machines or rented compute, renders standalone HTML reports, and
+acts as a stateless HTTP CLI against an Etude Server (including S3 and R2
+bucket reads, syncs, and the `etude queue` / `etude inquiry` planning verbs).
+Point the CLI at your server by exporting `ETUDE_SERVER_URL` and
+`ETUDE_SERVER_KEY`; each run prints a `server:` link to its curves, config,
+checkpoints and report. The hosted server, scheduler and cloud provisioner
+(`etude-server`) live separately from the open-source SDK.
 
 Start with [a complete runnable experiment](docs/getting-started.md). Continue
 with [training](docs/training.md), [evaluation](docs/evaluation.md),

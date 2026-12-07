@@ -5,19 +5,14 @@ from __future__ import annotations
 import base64
 import json
 import threading
-import time
 from datetime import UTC, datetime
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from urllib.error import HTTPError
-from urllib.request import Request
 
 import pytest
 
-from etude.cli import main as cli_main
 from etude.experiment_declaration import ExperimentDeclaration
-from etude.launch.schemas import ReportCatalog
 from etude.markdown import (
     exclude_sections,
     extract_lead_paragraph,
@@ -25,15 +20,8 @@ from etude.markdown import (
     extract_title,
     render_markdown,
 )
-from etude.notebook import build_notebook, open_experiment, publish_notebook
+from etude.notebook import build_notebook, publish_notebook
 from etude.page import build_page, render
-from etude.push import (
-    AttemptGrant,
-    IssuerKey,
-    ServerSigner,
-    post_experiment,
-)
-from etude.records import RunRecord
 from etude.report import (
     Curve,
     Markdown,
@@ -45,31 +33,7 @@ from etude.report import (
     markdown_file,
 )
 from etude.run import RunListing
-from etude.server.http import EtudeServer
-from etude.server.keys import create_key, generate_encryption_key
-from etude.server.store import ServerStore
 from etude.storage import DirectoryStorage
-from etude.tls import open_http
-from tests.postgres import fresh_database
-
-_KEY = IssuerKey.generate()
-
-
-def _fetch(url: str) -> tuple[int, dict[str, str], str]:
-    req = Request(url, method="GET")
-    try:
-        with open_http(req, timeout=5) as response:
-            return (
-                int(response.status),
-                {k.lower(): v for k, v in response.headers.items()},
-                response.read().decode("utf-8"),
-            )
-    except HTTPError as error:
-        return (
-            int(error.code),
-            {k.lower(): v for k, v in error.headers.items()},
-            error.read().decode("utf-8"),
-        )
 
 
 def _sample_bootstrap(xs: list[float]) -> float:
@@ -282,214 +246,3 @@ def test_publish_notebook_to_github_creates_and_updates() -> None:
     finally:
         server.shutdown()
         server.server_close()
-
-
-def test_server_structured_report_queries_cli_and_public_colab_api(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    monkeypatch.setenv("ETUDE_SERVER_ENCRYPTION_KEY", generate_encryption_key())
-    url = fresh_database()
-    create_key(url, _KEY, owner="researcher")
-
-    with ServerStore.open(url) as store:
-        private = EtudeServer(
-            ("127.0.0.1", 0),
-            store,
-            None,
-            request_timeout=5.0,
-            request_limit=8,
-            public=False,
-        )
-        public = EtudeServer(
-            ("127.0.0.1", 0),
-            store,
-            None,
-            request_timeout=5.0,
-            request_limit=8,
-            public=True,
-        )
-        t1 = threading.Thread(target=private.serve_forever, daemon=True)
-        t2 = threading.Thread(target=public.serve_forever, daemon=True)
-        t1.start()
-        t2.start()
-        try:
-            priv_origin = private.listen_origin
-            pub_origin = public.listen_origin
-
-            # Seed one run + rich editorial declaration with revisit triggers.
-            exp = "value_search_v1"
-            uid = "runuidvalue00000000001"
-            now = int(time.time())
-            grant = AttemptGrant.verify(
-                AttemptGrant(
-                    v=1,
-                    kid=_KEY.kid,
-                    origin=priv_origin,
-                    iat=now,
-                    exp=now + 120,
-                    run=f"{exp}/train@0",
-                    run_uid=uid,
-                    attempt="att-1",
-                    attempt_number=1,
-                ).sign(_KEY),
-                store.issuer_key,
-                priv_origin,
-            )
-            rec = RunRecord(uid=uid, id=f"{exp}/train@0", experiment=exp, job="train", seed=0)
-            body = rec.model_dump_json().encode()
-            store.accept_file(grant, "run.json", sha256(body).hexdigest(), datetime.now(UTC), body)
-
-            report = Report(
-                title="Value-guided search vs flat rollouts",
-                summary="Learned V lost to random rollouts because V ordering was near noise.",
-                verdict="rejected",
-                tags=("search", "value"),
-                revisit=(
-                    "value head Brier drops below 0.15 on undecided states",
-                    "tree rollouts run batched on GPU",
-                ),
-                colab_url="https://colab.research.google.com/github/manabot-gg/lab-notebooks/blob/main/value_search_v1.ipynb",
-                body=(Markdown(text="## What we tried\n\nReplaced rollout leaves with V."),),
-            )
-            decl = ExperimentDeclaration(
-                experiment=exp,
-                declared_at=datetime.now(UTC),
-                report=report,
-            )
-            signer = ServerSigner(origin=priv_origin, key=_KEY)
-            post_experiment(signer, decl.capture(), seconds=10.0)
-            # Build and cache the report HTML.
-            built_html = store.report(exp, refresh=True)
-            assert "value head Brier drops below 0.15" in built_html
-
-            # 1. Signed CLI `etude reports --revisit ...` queries the structured Postgres DB.
-            monkeypatch.setenv("ETUDE_SERVER_URL", priv_origin)
-            monkeypatch.setenv("ETUDE_SERVER_KEY", _KEY.text())
-            code = cli_main(["reports", "--revisit", "Brier", "--verdict", "rejected", "--json"])
-            assert code == 0
-            catalog = ReportCatalog.model_validate_json(capsys.readouterr().out)
-            assert len(catalog.reports) == 1
-            entry = catalog.reports[0]
-            assert entry.experiment == exp
-            assert entry.verdict == "rejected"
-            assert entry.tags == ("search", "value")
-            assert entry.has_narrative is True
-            assert "value head Brier drops below 0.15 on undecided states" in entry.revisit
-
-            # Non-matching revisit query returns empty cleanly.
-            assert cli_main(["reports", "--revisit", "nonexistent", "--json"]) == 0
-            empty = ReportCatalog.model_validate_json(capsys.readouterr().out)
-            assert empty.reports == ()
-
-            # 2. Public `--public` server serves /api/public/v1/reports, /page, and .ipynb!
-            monkeypatch.delenv("ETUDE_SERVER_KEY", raising=False)
-            assert cli_main(["reports", "--server", pub_origin, "--has-revisit", "--json"]) == 0
-            pub_catalog = ReportCatalog.model_validate_json(capsys.readouterr().out)
-            assert len(pub_catalog.reports) == 1
-            assert pub_catalog.reports[0].title == "Value-guided search vs flat rollouts"
-
-            # 3. `etude.open_experiment` opens the public cached Page with zero credentials + _repr_html_!
-            view = open_experiment(exp, server=pub_origin)
-            assert view.page.experiment == exp
-            assert view.page.article is not None
-            assert view.page.article.revisit == report.revisit
-            iframe_html = view.report()._repr_html_()
-            assert "<iframe" in iframe_html and "Value-guided search" in iframe_html
-
-            # 4. Generated .ipynb endpoint works on both public and private servers.
-            st, headers, nb_raw = _fetch(f"{pub_origin}/experiments/{exp}/report.ipynb")
-            assert st == 200
-            assert "application/x-ipynb+json" in headers["content-type"]
-            nb = json.loads(nb_raw)
-            assert nb["nbformat"] == 4
-            assert "value head Brier drops below 0.15" in nb_raw
-
-            # 5. `/reports/<slug>` route serves the report directly and `/reports` renders ledger + revisit!
-            st_slug, _, slug_html = _fetch(f"{pub_origin}/reports/{exp}")
-            assert st_slug == 200 and "Value-guided search" in slug_html
-            st_idx, _, idx_html = _fetch(f"{pub_origin}/reports")
-            assert st_idx == 200
-            assert "Value-guided search vs flat rollouts" in idx_html
-            assert "Revisit when:" in idx_html
-            assert "value head Brier drops below 0.15" in idx_html
-
-            # 6. Private server refuses /api/public/v1/reports and /page.
-            st_priv_rep, _, _ = _fetch(f"{priv_origin}/api/public/v1/reports")
-            st_priv_page, _, _ = _fetch(f"{priv_origin}/api/public/v1/experiments/{exp}/page")
-            assert st_priv_rep == 404
-            assert st_priv_page == 404
-
-            # 7. Synthesis tiers (digest + milestone) and live bidirectional lineage.
-            digest_exp = "search_digest"
-            digest_decl = ExperimentDeclaration(
-                experiment=digest_exp,
-                declared_at=datetime.now(UTC),
-                report=Report(
-                    title="Search & World Sampling Digest",
-                    summary="Looser beta beat value-guided cutoffs across every deal split.",
-                    tier="digest",
-                    verdict="promoted",
-                    tags=("search",),
-                    sources=(exp,),
-                    body=(Markdown(text="## Overview\n\nSynthesizes the search batch."),),
-                ),
-            )
-            post_experiment(signer, digest_decl.capture(), seconds=10.0)
-            store.report(digest_exp, refresh=True)
-
-            milestone_exp = "tla_milestone"
-            milestone_decl = ExperimentDeclaration(
-                experiment=milestone_exp,
-                declared_at=datetime.now(UTC),
-                report=Report(
-                    title="TLA Milestone Retrospective",
-                    summary="Everything we learned scaling from Elemental to TLA-v3.",
-                    tier="milestone",
-                    tags=("tla",),
-                    sources=(digest_exp,),
-                    body=(Markdown(text="## State of play\n\nThree batches moved the needle."),),
-                ),
-            )
-            post_experiment(signer, milestone_decl.capture(), seconds=10.0)
-            store.report(milestone_exp, refresh=True)
-
-            # Catalog sorts milestones -> digests -> experiments and computes reverse backlinks.
-            assert cli_main(["reports", "--server", pub_origin, "--json"]) == 0
-            all_cat = ReportCatalog.model_validate_json(capsys.readouterr().out)
-            assert [r.experiment for r in all_cat.reports] == [milestone_exp, digest_exp, exp]
-            assert [r.tier for r in all_cat.reports] == ["milestone", "digest", "experiment"]
-            assert all_cat.reports[0].sources == (digest_exp,)
-            assert all_cat.reports[1].sources == (exp,)
-            assert all_cat.reports[1].summarized_by == (milestone_exp,)
-            assert all_cat.reports[2].summarized_by == (digest_exp,)
-
-            # Filter by --tier and --summarizes.
-            assert cli_main(["reports", "--server", pub_origin, "--tier", "digest", "--json"]) == 0
-            digests = ReportCatalog.model_validate_json(capsys.readouterr().out)
-            assert [r.experiment for r in digests.reports] == [digest_exp]
-            assert cli_main(["reports", "--server", pub_origin, "--summarizes", exp, "--json"]) == 0
-            parents = ReportCatalog.model_validate_json(capsys.readouterr().out)
-            assert [r.experiment for r in parents.reports] == [digest_exp]
-
-            # Child page gets live `summarized_by` without rebuilding the child report!
-            st_child, _, child_html = _fetch(f"{pub_origin}/reports/{exp}")
-            assert st_child == 200
-            assert 'id="lineage"' in child_html
-            assert child_html.index('id="lineage"') < child_html.index('id="data"')
-            assert "Search & World Sampling Digest" in child_html
-            child_view = open_experiment(exp, server=pub_origin)
-            assert child_view.page.article is not None
-            assert [p.experiment for p in child_view.page.article.summarized_by] == [digest_exp]
-
-            # Ledger renders tier badges, synthesis counts, and parent backlinks.
-            st_idx2, _, idx_html2 = _fetch(f"{pub_origin}/reports")
-            assert st_idx2 == 200
-            assert "Milestone" in idx_html2 and "Digest" in idx_html2
-            assert "Synthesizes 1 experiment" in idx_html2
-            assert "Part of" in idx_html2
-        finally:
-            private.shutdown()
-            private.server_close()
-            public.shutdown()
-            public.server_close()

@@ -1,9 +1,0 @@
-**
-!LICENSE
-!README.md
-!deploy/server/Dockerfile
-!pyproject.toml
-!uv.lock
-!src/
-!src/**
-**/__pycache__/

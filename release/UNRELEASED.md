@@ -2,6 +2,14 @@
 
 These notes help existing Etude users upgrade their experiments to the next release.
 
+## Open-source SDK / hosted server boundary
+
+`etude-sdk` (MIT) now ships only the client, tracking, evaluation, standalone report
+renderer, worker runtime, and stateless HTTP CLI (including `etude queue` and
+`etude inquiry`). The `etude-sdk[server]` extra, `etude server` subcommands,
+Postgres migrations, scheduler, and cloud provider drivers have moved out of this
+repository into the separate `etude-server` package.
+
 ## Upgrading clients of Etude Server
 
 ```text
