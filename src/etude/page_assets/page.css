@@ -1221,7 +1221,7 @@ nav[aria-label="Run tabs"] a[aria-current] { border-color: var(--accent); color:
   line-height: 29px;
 }
 .prose p { margin: 0 0 20px; }
-.prose h2 {
+.prose h1, .prose h2 {
   font-family: var(--font-serif);
   font-size: 22px;
   line-height: 28px;

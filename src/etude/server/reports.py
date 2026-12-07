@@ -141,11 +141,11 @@ def inject_lineage(
         allow_nan=False,
     ).replace("<", r"\u003c")
     tag = f'<script type="application/json" id="lineage">{payload}</script>'
-    marker = "</body>"
-    pos = html.rfind(marker)
-    if pos < 0:
-        return html + tag
-    return html[:pos] + tag + html[pos:]
+    for marker in (_PAGE_DATA_START, "</head>", "</body>"):
+        pos = html.find(marker) if marker != "</body>" else html.rfind(marker)
+        if pos >= 0:
+            return html[:pos] + tag + html[pos:]
+    return html + tag
 
 
 def render_report(page: Page, *, built: datetime) -> ServedReport:

@@ -1053,7 +1053,7 @@ def _build_article(experiment: str, report: Report) -> Article | None:
             rendered = render_markdown(
                 item.text,
                 seen_slugs=slugs,
-                strip_first_h1=first_markdown and report.title is None,
+                strip_first_h1=first_markdown,
             )
             first_markdown = False
             toc.extend(rendered.headings)

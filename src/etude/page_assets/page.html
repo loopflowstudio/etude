@@ -456,6 +456,7 @@ function renderArticle(vis) {
       const panelFilter = {...F, ...(panel.filter || {})};
       const number = panelScore(D, panel, section.score), E = {score: number, info: D.scores[number]};
       const sel = M.panelSelection(block.panel_index, section.sel);
+      if (isHero && sel == null) return;
       const opp = resolvePinnedOpponent(E, sel, panel.opponent);
       const title = panel.title || (panel.kind === "matrix" ? `${panel.columns} × ${panel.rows}` : panel.kind === "ranking" ? `By ${panel.by}` : panel.kind === "scorecard" ? "Scenario scores" : "Score");
       const where = sel == null ? "" : selName(D.selections[sel]);
@@ -519,6 +520,12 @@ function renderArticle(vis) {
     if (block.kind === "metric") {
       const panel = metricPanelByIndex(block.metric_index);
       if (!panel) return;
+      if (panel.kind === "series") {
+        const present = TRAINED ? panel.keys.filter(k => logged.has(k)) : [];
+        if (isHero && !present.length) return;
+      } else if (isHero && !TRAINED) {
+        return;
+      }
       const plate = node("figure", isHero ? "hero-plate" : "figure-plate");
       const panelClock = panel.clock && clockNames.includes(panel.clock) ? panel.clock : S.mlclock;
       const panelJobs = panel.jobs?.length ? vis.filter(j => panel.jobs.includes(j.key) || panel.jobs.includes(j.label)) : vis;
