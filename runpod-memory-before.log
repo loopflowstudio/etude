@@ -1,0 +1,24 @@
+FFFF                                                                     [100%]
+=================================== FAILURES ===================================
+__ test_a_quote_reads_price_stock_and_conservative_vram[NVIDIA L4-24-23034-1] __
+tests/launch/test_runpod_api.py:89: in test_a_quote_reads_price_stock_and_conservative_vram
+    assert before is not None and after is not None and 0 < before <= after
+E   assert (None is not None)
+__ test_a_quote_reads_price_stock_and_conservative_vram[NVIDIA L4-24-23034-2] __
+tests/launch/test_runpod_api.py:89: in test_a_quote_reads_price_stock_and_conservative_vram
+    assert before is not None and after is not None and 0 < before <= after
+E   assert (None is not None)
+_ test_a_quote_reads_price_stock_and_conservative_vram[NVIDIA L40S-48-46068-1] _
+tests/launch/test_runpod_api.py:89: in test_a_quote_reads_price_stock_and_conservative_vram
+    assert before is not None and after is not None and 0 < before <= after
+E   assert (None is not None)
+_ test_a_quote_reads_price_stock_and_conservative_vram[NVIDIA L40S-48-46068-2] _
+tests/launch/test_runpod_api.py:89: in test_a_quote_reads_price_stock_and_conservative_vram
+    assert before is not None and after is not None and 0 < before <= after
+E   assert (None is not None)
+=========================== short test summary info ============================
+FAILED tests/launch/test_runpod_api.py::test_a_quote_reads_price_stock_and_conservative_vram[NVIDIA L4-24-23034-1]
+FAILED tests/launch/test_runpod_api.py::test_a_quote_reads_price_stock_and_conservative_vram[NVIDIA L4-24-23034-2]
+FAILED tests/launch/test_runpod_api.py::test_a_quote_reads_price_stock_and_conservative_vram[NVIDIA L40S-48-46068-1]
+FAILED tests/launch/test_runpod_api.py::test_a_quote_reads_price_stock_and_conservative_vram[NVIDIA L40S-48-46068-2]
+4 failed, 27 deselected in 0.26s

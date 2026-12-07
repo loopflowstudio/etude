@@ -1,0 +1,6 @@
+Observed: 2026-12-07 20:50:03.914549+00:00
+colab-g4-s8 offer at None offer VRAM None capacity VRAM None wait: provider refused: Colab has no G4 capacity right now (HTTP 503)
+colab-l4-4x-s2 offer at None offer VRAM None capacity VRAM None wait: none
+colab-l4-4x-s3 offer at None offer VRAM None capacity VRAM None wait: none
+rp-l40s-s6 offer at 2026-12-07 20:49:41.229152+00:00 offer VRAM None capacity VRAM None wait: none
+rp-pro6000-s8 offer at 2026-12-07 20:49:42.164200+00:00 offer VRAM None capacity VRAM 80.0 wait: none

@@ -1,0 +1,74 @@
+F                                                                        [100%]
+=================================== FAILURES ===================================
+__________ test_provisioner_refreshes_legacy_offer_for_a_packed_quote __________
+
+postgres_database = 'postgresql://etude@/postgres?host=%2Ftmp%2Ftmpw879kwbs'
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x10ba88590>
+
+    def test_provisioner_refreshes_legacy_offer_for_a_packed_quote(
+        postgres_database: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        assert main(["server", "upgrade"]) == 0
+        clock = Clock()
+        clock.now = datetime.now(UTC)
+        key = IssuerKey.generate()
+        create_key(postgres_database, key, owner="alice", role="admin")
+        cloud = FakeService(clock)
+        provider_offer = cloud.offer
+    
+        def offer() -> Offer:
+            return provider_offer().model_copy(
+                update={"hardware": GPU(id="NVIDIA L4", vram_gb=24, min_vcpus=6)}
+            )
+    
+        monkeypatch.setattr(cloud, "offer", offer)
+        reach = ProviderService(lambda demand: cloud, Safeguards(), startup_seconds=0)
+        monkeypatch.setattr(provisioner, "rental_services", lambda *a, **kw: {"runpod": reach})
+        with (
+            live_server(postgres_database) as origin,
+            psycopg.connect(postgres_database, autocommit=True) as db,
+        ):
+            monkeypatch.setenv("ETUDE_SERVER_URL", origin)
+            signer = ServerSigner(origin, key)
+            _configure(signer)
+            stale_at = clock() - timedelta(minutes=10)
+            stale = Offer(
+                hardware=GPU(id="NVIDIA L4", min_vcpus=6), available=True, usd_per_hour=Decimal(10)
+            )
+            db.execute(
+                """UPDATE ondemands SET body=body - 'capacity', offer=%s::jsonb, offer_observed_at=%s
+                   WHERE name='gpu'""",
+                (stale.model_dump_json(), stale_at),
+            )
+            job = Job(
+                experiment="demo",
+                command="train",
+                max_hours=1,
+                max_usd=Decimal(7),
+                resources=Resources(vram_gb=10),
+            )
+            order = {
+                "experiment": "demo",
+                "rent": "gpu",
+                "runs": [
+                    RunRequest(id=f"train@{seed}", seed=seed, job=job).model_dump(mode="json")
+                    for seed in (0, 1)
+                ],
+            }
+            with pytest.raises(EtudeError, match="quote_unavailable"):
+                control_request(signer, "POST", "/api/quote", body=order)
+    
+            run_provisioner(postgres_database, once=True, clock=clock)
+    
+>           assert db.execute(
+                "SELECT offer_observed_at, body ? 'capacity' FROM ondemands WHERE name='gpu'"
+            ).fetchone() == (clock(), False)
+E           AssertionError: assert (datetime.dat...les')), False) == (datetime.dat...e.utc), False)
+E             
+E             At index 0 diff: datetime.datetime(2026, 12, 7, 12, 35, 34, 574768, tzinfo=zoneinfo.ZoneInfo(key='America/Los_Angeles')) != datetime.datetime(2026, 12, 7, 20, 45, 34, 574768, tzinfo=datetime.timezone.utc)
+E             Use -v to get more diff
+
+tests/test_provisioner.py:388: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_provisioner.py::test_provisioner_refreshes_legacy_offer_for_a_packed_quote
+1 failed, 20 deselected in 1.01s
