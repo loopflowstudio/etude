@@ -3626,7 +3626,7 @@ from etude.eval.result import Tables
 from etude.report import Report, Score, Series
 
 class Config(BaseModel):
-    pass
+    tag: str = "cli-config <visible>"
 
 def train(config: Config) -> None:
     assert not any(name.startswith("ETUDE_SERVER_") for name in os.environ)
@@ -3709,6 +3709,7 @@ def eval_jobs(state: ExperimentState) -> EvalJob:
                     in (capture.err if command == "train" else capture.out).splitlines()
                 )
                 if kind != "evaluation":
+                    assert "cli-config &lt;visible&gt;" in _get(f"{link}?tab=config")
                     writers = {
                         RunWriter.model_validate_json(path.read_bytes()).host
                         for path in (source / address / "metrics").glob("*.json")

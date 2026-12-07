@@ -25,7 +25,7 @@ from etude.launch.schemas import (
     Work,
 )
 from etude.launch.storage.bucket import BucketStorage
-from etude.push import MAX_MACHINE_REPLY_BYTES, ServerGrantTarget
+from etude.push import MAX_MACHINE_REPLY_BYTES, ServerGrantTarget, describe_payload_limit
 from etude.server.keys import EncryptionKeyring, outbox_context
 from etude.storage_timeout import StorageUnavailable
 
@@ -39,8 +39,11 @@ def _encode_outbox(outbox: Outbox, runs: str) -> bytes:
         update={"stop": tuple(dict.fromkeys((*outbox.stop, *(w.attempt for w in outbox.all_work))))}
     )
     reply = MachineReply(sessions=(stopped,), digest="0" * 64, usage_accepted=outbox.packet.session)
-    if len(reply.model_dump_json().encode()) > MAX_MACHINE_REPLY_BYTES:
-        raise Refused(f"{runs}: session outbox exceeds 4 MiB")
+    size = len(reply.model_dump_json().encode())
+    if size > MAX_MACHINE_REPLY_BYTES:
+        raise Refused(
+            f"{runs}: session outbox is {describe_payload_limit(size, MAX_MACHINE_REPLY_BYTES)}"
+        )
     return outbox.model_dump_json().encode()
 
 

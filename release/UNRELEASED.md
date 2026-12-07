@@ -21,7 +21,7 @@ delivery without hitting the previous 1 MiB and 4 MiB ceilings:
 | --- | --- | --- | --- |
 | `POST /api/quote` (`etude launch --quote`) | 1 MiB | 16 MiB | Client refuses before upload with `quote request is X.Y MiB (limit 16 MiB)`; server returns `413 payload_too_large`. |
 | Session outbox / `MachineReply` (`PUT /api/machines/{name}`) | 4 MiB | 32 MiB | Provisioner refuses before renting with `<runs>: session outbox is X.Y MiB (limit 32 MiB)`; host refuses oversized replies with `OSError` instead of truncating. |
-| Heartbeat exchange allowance (`etude machine join`) | 5 s | 30 s | Clean shutdown remains capped at 5 s. |
+| Heartbeat exchange allowance (`etude machine join`) | 5 s | 30 s | The final heartbeat and courier drain share a five-second allowance from the stop signal. A heartbeat already in flight can take up to 30 seconds to return. |
 
 Launched runs also send their job config to a host once instead of twice:
 hosted `AttemptGrant`s leave `context.config` unset so the config travels only

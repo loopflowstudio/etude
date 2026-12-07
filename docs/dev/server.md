@@ -360,12 +360,13 @@ differs, and returns it with `MachineReply.digest`. Matching sessions are listed
 in `MachineReply.unchanged`. Web stamps `sessions.outbox_sent_at` on the first
 reply carrying the body. A host echoes the digest in `SessionReport.outbox`
 after applying the change, so a lost reply is retried and older hosts that do
-not acknowledge a digest keep receiving whole outboxes. Each heartbeat exchange
-allows up to 30 seconds (clean shutdown stays capped at 5 seconds), and the
-host refuses any reply over 32 MiB (`MAX_MACHINE_REPLY_BYTES`) rather than
-truncating it. A live heartbeat after a
-clean stop starts a new join on an owned host. If an owned machine row was
-deleted, the next heartbeat recreates it.
+not acknowledge a digest keep receiving whole outboxes. Hosts allow up to 30
+seconds per heartbeat exchange and reject replies over 32 MiB
+(`MAX_MACHINE_REPLY_BYTES`). On clean shutdown, the courier drain and final
+heartbeat share five seconds from the stop signal. An exchange already in
+flight can use that entire allowance and take up to 30 seconds to return.
+A live heartbeat after a clean stop starts a new join on an owned host. If an
+owned machine row was deleted, the next heartbeat recreates it.
 An ephemeral host retries an unknown key like an outage, since another Web
 replica may not have refreshed its issuer cache since enrollment. Only
 `401 server_key_revoked` ends the heartbeat loop on an authentication refusal.
@@ -871,8 +872,9 @@ publishers resolve the same machine name in `etude.identity`. Machine pages
 read the snapshot clock, open
 experiments, joined/rented machines and active runs in four selects; `/runs/UID`
 joins `launcher_runs` inside its detail snapshot to stay at three selects,
-selecting `launcher_runs.spec ->> 'config'` only for tabs that render config
-(sanitized at render when `attempt.context.config` is `None`). The
+selecting `launcher_runs.spec ->> 'config'` only on private tabs that render
+config, including the Config tab on evaluation runs. It sanitizes the
+spec's config at render when `attempt.context.config` is `None`. The
 machine query reads heartbeats from the last 14 days and leaves older rows in
 Postgres.
 The active-run query shares the ten-minute liveness window used for open

@@ -10,6 +10,7 @@ from html import escape
 from itertools import groupby
 from urllib.parse import quote
 
+from etude.errors import sanitize
 from etude.identity import SAFE_NAME, run_address
 from etude.page import (
     CardChart,
@@ -79,7 +80,7 @@ class Pages:
         )
 
     def run(self, uid: str, *, tab: str, observe: bool = False) -> str | None:
-        chart = self.snapshot.detail(uid, tab=tab, observe=observe)
+        chart = self.snapshot.detail(uid, tab=tab, observe=observe, public=self.public)
         if chart is None:
             return _waiting_for_push() if observe else None
         address = chart.address
@@ -131,8 +132,11 @@ class Pages:
             heading += f'<p>Evaluation scores are in the <a href="/experiments/{quote(chart.experiment)}#report">experiment report</a>.</p>'
             if self.public:
                 return _document(address, heading + notice)
-            links = '<p><a href="?tab=console">Console</a> · <a href="?tab=files">Files</a></p>'
-            section = _attempt_panel(chart, "files" if tab == "files" else "console")
+            links = (
+                '<p><a href="?tab=console">Console</a> · <a href="?tab=config">Config</a>'
+                ' · <a href="?tab=files">Files</a></p>'
+            )
+            section = _attempt_panel(chart, tab if tab in ("config", "files") else "console")
             return _document(address, heading + links + notice + section)
         if tab == "overview":
             heading += _continuation(chart)
@@ -395,7 +399,9 @@ class Pages:
                 f"<td>{escape(row.owner)}</td>{actions_cell}</tr>"
             )
             if row.uid == selected:
-                found = self.snapshot.detail(selected, tab=tab, observe=observe, mounted=curves)
+                found = self.snapshot.detail(
+                    selected, tab=tab, observe=observe, public=self.public, mounted=curves
+                )
                 assert found is not None
                 evaluation = found.kind == "evaluation"
                 if tab == "curves":
@@ -878,16 +884,17 @@ def _attempt_panel(chart: RunDetail, tab: str, *, public: bool = False) -> str:
             waiting = "<p>Waiting for an attempt observation.</p>"
         return waiting + checkpoints if tab == "overview" else waiting
     context = attempt.context
-    config = ""
+    section = ""
     if context.source:
-        config += f"<p>Source <code>{escape(context.source)}</code></p>"
-    if context.config is not None:
-        config += (
-            f'<section class="sec"><h2>Config</h2><pre>{escape(context.config)}</pre></section>'
-        )
+        section += f"<p>Source <code>{escape(context.source)}</code></p>"
+    config = context.config
+    if config is None and chart.config is not None:
+        config = sanitize(chart.config)
+    if config is not None:
+        section += f'<section class="sec"><h2>Config</h2><pre>{escape(config)}</pre></section>'
     if tab == "config":
-        return config or "<p>No config received.</p>"
-    return config + checkpoints + _attempt_console(chart)
+        return section or "<p>No config received.</p>"
+    return section + checkpoints + _attempt_console(chart)
 
 
 def _attempt_console(chart: RunDetail) -> str:
