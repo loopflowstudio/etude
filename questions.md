@@ -9,3 +9,13 @@
 
 3. **Keeping `POST /api/observation` and `POST /api/ondemands/{name}/rent` at 1 MiB.**
    - *Assumption:* Those routes previously reused `MAX_QUOTE_REQUEST_BYTES` only because it happened to be 1 MiB; neither carries `RunRequest` payloads, so keeping them at `_MAX_CONTROL_REQUEST_BYTES = 1024 * 1024` preserves tight bounds.
+
+# Concept review (plan pass, 2026-12-07)
+
+4. **Hosted grants stop carrying the job config; the run page reads it from `launcher_runs.spec`.**
+   - *What changed in the plan:* `describe_attempt` sets `config=None`, so the outbox carries each config once and observations stop echoing it. `MAX_OBSERVATION_BYTES` stays 8 MiB, reversing assumption 2's raise to 32 MiB. The 30 s heartbeat allowance stays.
+   - *Why:* the earlier plan excluded this as "would alter `job_id` / wire schemas". It does neither: `AttemptContext` is not part of `job_id`, and `config` is already `str | None`. Without it, a worker re-uploads the whole config in every `AttemptObservation` (whenever the console or progress changes, at least every 60 s) inside `post_observation`'s 5 s allowance, and raising that route to 32 MiB would have let those uploads grow fourfold.
+   - *Reversible:* yes, one line in `describe_attempt`. After a server rollback, attempts observed in between show "No config received." on the Config tab; the text is still in the spec.
+   - *Needs a person only if:* the grant's sanitized copy was meant to be the record of what the attempt was told, distinct from the spec. Nothing in the code reads it that way.
+
+5. **Not decided here (separate outcomes):** shedding finished work from a kept session's outbox, and a per-job config limit at admission. Both are in `plan.md` under Deferred findings.
