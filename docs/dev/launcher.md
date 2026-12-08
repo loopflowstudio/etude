@@ -1004,13 +1004,14 @@ via a short-lived presigned `PUT` URL (treating `412 Precondition Failed` on
 `If-None-Match: *` as already present), and `POST /api/launch` sends only the
 digest and byte length without writing `source_archives`. The provisioner skips
 bucket staging when `source_uploads` already records the receipt. For
-storage-less joined pools (and older servers without `/api/source-uploads`),
-the client sends inline base64 `source_archive` bytes staged in Postgres
+storage-less joined pools without a rental fallback (and older servers without
+`/api/source-uploads`), the client sends inline base64 `source_archive` bytes staged in Postgres
 `source_archives`; the joined machine fetches its archive from
 `GET /api/machines/{name}/sources/{sha256}` and caches it by digest. Once no
 unfinished run references an inline archive, the provisioner deletes its bytes
 from `source_archives`. Finished runs keep their digest and size, and upload
-receipts remain in `source_uploads`.
+receipts remain in `source_uploads`. If the launch targets both a storage-less
+pool and a rental, Web relays the archive from the rental's bucket to joined machines.
 
 A run displayed by `etude status` includes a source line, for example:
 

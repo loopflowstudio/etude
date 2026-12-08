@@ -22,7 +22,7 @@ from alembic import command
 from sqlalchemy import create_engine, make_url
 
 from etude import push
-from etude.aws import Credentials
+from etude.aws import Credentials, Keys
 from etude.cache import Content
 from etude.cli import main
 from etude.errors import EtudeError, LauncherError
@@ -44,7 +44,7 @@ from etude.launch.records import (
 )
 from etude.launch.scheduler.costs import Place
 from etude.launch.scheduler.loop import Scheduler
-from etude.launch.schemas import LaunchAdmission, LaunchOrder
+from etude.launch.schemas import LaunchAdmission, LaunchOrder, SourceUploadPlan, SourceUploadRequest
 from etude.launch.store import LauncherStore
 from etude.launch.usage import Transfer
 from etude.push import (
@@ -55,6 +55,8 @@ from etude.push import (
     ServerSigner,
     control_request,
 )
+from etude.s3 import Bucket
+from etude.server import http as server_http
 from etude.server.billing import billing_hours
 from etude.server.control import PostgresLauncherStore
 from etude.server.keys import configured_encryption_keyring, create_key, revoke_key, run_issuer
@@ -63,6 +65,7 @@ from etude.server.schema import _migrations, head
 from etude.server.secrets import read_secret
 from etude.server.store import Snapshot
 from etude.spec import Job, RunRequest
+from etude.transport import HTTPReply
 from tests.launch.counting import Counting, query_plan
 from tests.launch.fake import L4, Clock, FakeService, submit
 from tests.postgres import fresh_database
@@ -299,7 +302,9 @@ def test_postgres_stages_archives_up_to_the_launch_limit() -> None:
     digest = sha256(archive).hexdigest()
     with psycopg.connect(fresh_database(), autocommit=True) as db:
         store = PostgresLauncherStore(db, owner="fixture", clock=Clock())
-        assert store._stage_source_archive(archive) == digest
+        assert store._stage_source_archive(archive) == Content(
+            sha256=digest, size_bytes=len(archive)
+        )
         row = db.execute("SELECT size_bytes FROM source_archives").fetchone()
         assert row == (len(archive),)
 
@@ -325,7 +330,7 @@ def test_prune_source_archives_keeps_finished_identity_and_receipts() -> None:
         admission = store.submit_request(order)
         assert isinstance(admission, LaunchAdmission)
         first, second = admission.runs
-        assert store.record_source_upload(digest, storage, storage.source_key(digest))
+        assert store.record_source_upload(Content.of(archive), storage)
 
         store.request_cancel(first.uid, now)
         with Counting(store).record() as counts:
@@ -351,7 +356,8 @@ def test_prune_source_archives_keeps_finished_identity_and_receipts() -> None:
         ).fetchall() == [(digest,)]
         readings = store.standings(now, done=True).runs
         assert {reading.record.id for reading in readings} == {first.address, second.address}
-        assert all(reading.record.launch.archive is None for reading in readings)
+        assert all(reading.record.launch.archive == Content.of(archive) for reading in readings)
+        assert db.execute("SELECT count(*) FROM source_archives").fetchone() == (0,)
 
         resumed = store.submit_request(
             order.model_copy(update={"runs": (RunRequest(id=first.address, job=job, resume=True),)})
@@ -359,9 +365,7 @@ def test_prune_source_archives_keeps_finished_identity_and_receipts() -> None:
         assert isinstance(resumed, LaunchAdmission)
         assert resumed.runs[0].uid == first.uid
         assert store.run(first.address).launch.archive == Content.of(archive)
-        assert (
-            store.pending_source_archive(digest, storage.name, storage.source_key(digest)) is None
-        )
+        assert store.has_source_upload(digest, storage)
 
 
 def test_prune_source_archives_skips_a_digest_being_readmitted() -> None:
@@ -391,6 +395,143 @@ def test_prune_source_archives_skips_a_digest_being_readmitted() -> None:
             assert sweeper.prune_source_archives(limit=1) == 0
         assert sweeper.prune_source_archives(limit=1) == 0
         assert sweeper.run(first.address).launch.archive == Content.of(b"source bytes")
+
+
+def test_old_source_writer_can_replace_the_archive_on_resume() -> None:
+    with psycopg.connect(fresh_database(), autocommit=True) as db:
+        store = PostgresLauncherStore(db, owner="fixture")
+        store.add_pool(Pool(name="lab"))
+        job = Job(command="train", experiment="demo", repo="fixture", revision="ab123", max_hours=1)
+        order = LaunchOrder(
+            experiment="demo",
+            pool="lab",
+            runs=(RunRequest(id="first", job=job),),
+            source_archive=b64encode(b"first source").decode(),
+        )
+        admission = store.submit_request(order)
+        assert isinstance(admission, LaunchAdmission)
+        (run,) = admission.runs
+        new = b"replacement source"
+        content = Content.of(new)
+        # A previous writer stages the replacement body but doesn't know about the size column.
+        with db.transaction():
+            db.execute(
+                "INSERT INTO source_archives(sha256,body) VALUES (%s,%s)", (content.sha256, new)
+            )
+            db.execute(
+                "UPDATE launcher_runs SET source_archive_sha256=%s WHERE id=%s",
+                (content.sha256, run.address),
+            )
+        store.request_cancel(run.uid, Clock()())
+        assert store.prune_source_archives(limit=2) == 2
+        assert store.run(run.address).launch.archive == content
+
+
+@pytest.mark.parametrize("repoint", [False, True])
+def test_source_upload_admission_keeps_bucket_io_outside_postgres(
+    postgres_database: str, monkeypatch: pytest.MonkeyPatch, repoint: bool
+) -> None:
+    assert main(["server", "upgrade"]) == 0
+    content = Content.of(b"the frozen source")
+    storage = Storage(
+        name="primary", provider="s3", bucket="example", prefix="runs", region="us-east-1"
+    )
+    key = IssuerKey.generate()
+    create_key(postgres_database, key, owner="alice")
+    with (
+        psycopg.connect(postgres_database, autocommit=True) as db,
+        live_server(postgres_database) as origin,
+    ):
+        store = PostgresLauncherStore(db)
+        store.add_storage(storage)
+        store.add_pool(Pool(name="lab", storage=storage.name))
+        signer = ServerSigner(origin, key)
+        present = False
+
+        def send(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
+            with psycopg.connect(postgres_database, autocommit=True) as independent:
+                assert independent.execute(
+                    "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND state='idle in transaction'"
+                ).fetchone() == (0,)
+                if present and repoint:
+                    PostgresLauncherStore(independent).set_storage(
+                        storage.model_copy(update={"bucket": "replacement"})
+                    )
+            if not present:
+                return HTTPReply(404, b"")
+            return HTTPReply(
+                200,
+                b"",
+                {
+                    "content-length": str(content.size_bytes),
+                    "x-amz-checksum-sha256": b64encode(bytes.fromhex(content.sha256)).decode(),
+                },
+            )
+
+        counts = Counting(store)
+        bucket = Bucket(
+            storage.bucket,
+            "us-east-1",
+            Keys(access_key="test", secret_key="test"),
+            counts.transport("bucket", send),
+        )
+        monkeypatch.setattr(server_http, "open_source_bucket", lambda _: bucket)
+        request = SourceUploadRequest(
+            sha256=content.sha256, size_bytes=content.size_bytes, pool="lab"
+        )
+        with counts.record():
+            plan = SourceUploadPlan.model_validate(
+                control_request(signer, "POST", "/api/source-uploads", body=request)
+            )
+            (upload,) = plan.uploads
+            assert not upload.present and upload.key == storage.source_key(content.sha256)
+            assert upload.headers["Content-Length"] == str(content.size_bytes)
+            assert counts.snapshot().bucket == 1
+
+        order = LaunchOrder(
+            experiment="demo",
+            pool="lab",
+            runs=(
+                RunRequest(
+                    id="first",
+                    job=Job(
+                        command="train",
+                        experiment="demo",
+                        repo="fixture",
+                        revision="ab123",
+                        max_hours=1,
+                    ),
+                ),
+            ),
+            source_archive_sha256=content.sha256,
+            source_archive_size_bytes=content.size_bytes,
+        )
+        with pytest.raises(EtudeError, match="source_archive_not_staged"):
+            control_request(signer, "POST", "/api/launch", body=order)
+        present = True
+        if repoint:
+            with pytest.raises(EtudeError, match="source_archive_not_staged"):
+                control_request(signer, "POST", "/api/launch", body=order)
+            assert db.execute("SELECT count(*) FROM source_uploads").fetchone() == (0,)
+            assert not store.waiting("lab")
+            return
+
+        with counts.record():
+            reply = LaunchAdmission.model_validate(
+                control_request(signer, "POST", "/api/launch", body=order)
+            )
+            assert counts.snapshot().bucket == 1
+        assert store.run(reply.runs[0].address).launch.archive == content
+        assert db.execute("SELECT count(*) FROM source_archives").fetchone() == (0,)
+        assert store.source_upload_size(content.sha256, storage) == content.size_bytes
+        lookup = query_plan(store, lambda: store.source_upload_size(content.sha256, storage))
+        assert any("Index Scan using source_uploads_pkey" in row for row in lookup), lookup
+        with counts.record():
+            hit = SourceUploadPlan.model_validate(
+                control_request(signer, "POST", "/api/source-uploads", body=request)
+            )
+            assert hit.uploads[0].present and hit.uploads[0].upload_url is None
+            assert counts.snapshot().bucket == 0
 
 
 def test_prune_transfers_preserves_unfinished_and_recent_run_usage() -> None:
@@ -547,10 +688,10 @@ def test_postgres_admission_stages_source_and_termination_retains_the_rental(
             (plain.address, None),
         ]
         worker.request_cancel(plain.uid, now)
-        assert worker.pending_source_archive(digest, storage.name, "source.tar") == archive
-        assert worker.record_source_upload(digest, storage, "source.tar")
-        assert worker.pending_source_archive(digest, storage.name, "source.tar") is None
-        assert worker.pending_source_archive(digest, storage.name, "other.tar") == archive
+        assert worker.staged_source_archive(digest) == archive
+        assert not worker.has_source_upload(digest, storage)
+        assert worker.record_source_upload(Content.of(archive), storage)
+        assert worker.has_source_upload(digest, storage)
 
         older = Transfer(
             id="earlier",
@@ -632,12 +773,13 @@ def test_postgres_admission_stages_source_and_termination_retains_the_rental(
             unused = storage.model_copy(update={"name": "unused"})
             unused_route = f"/api/storages/{unused.name}"
             control_request(signer, "PUT", unused_route, body=unused)
-            assert worker.record_source_upload(digest, unused, "source.tar")
+            assert worker.record_source_upload(Content.of(archive), unused)
             control_request(
                 signer, "PUT", unused_route, body=change.model_copy(update={"name": unused.name})
             )
-            assert not worker.record_source_upload(digest, unused, "source.tar")
-            assert worker.pending_source_archive(digest, unused.name, "source.tar") == archive
+            assert not worker.record_source_upload(Content.of(archive), unused)
+            assert not worker.has_source_upload(digest, worker.storage(unused.name))
+            assert worker.staged_source_archive(digest) == archive
             db.execute(
                 """INSERT INTO billing_hours(rental_machine,hour_start,run,experiment,usd,estimated)
                    SELECT %s,hour,%s,'demo',1,true
@@ -1174,10 +1316,7 @@ def test_control_api_quotes_and_admits_under_the_shared_ceiling(
         assert db.execute("SELECT sha256,body FROM source_archives").fetchall() == [
             (sha256(archive).hexdigest(), archive)
         ]
-        assert (
-            launcher.pending_source_archive(sha256(archive).hexdigest(), "primary", "source.tar")
-            == archive
-        )
+        assert launcher.staged_source_archive(sha256(archive).hexdigest()) == archive
         mark = log.stat().st_size
         status = control_request(signer, "GET", "/api/status")
         queries = log.read_bytes()[mark:].decode()

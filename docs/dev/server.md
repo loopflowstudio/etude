@@ -48,7 +48,8 @@ Run Process 1 with `etude-sdk[server]`, `ETUDE_SERVER_DATABASE_URL`
 storage-backed pools or cloud rentals—object-only S3/R2 bucket environment
 variables (`R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` or
 `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`)
-used solely to check and presign direct source archive uploads. Web never reads
+used to check and presign direct source archive uploads and to relay those
+archives to joined machines without storage on hybrid launches. Web never reads
 `R2_API_TOKEN`, GPU provider keys, `~/.aws`, AWS CLI credentials or EC2 IMDS;
 storage-less pools need no bucket keys on Web. Run Process 2 in a
 separate container or host with `etude-sdk[server]` (which includes Google
@@ -487,7 +488,9 @@ writing `source_archives`. For storage-less pools (`uploads: []`) and older
 `v0.7.0` servers (where `POST /api/source-uploads` is absent), the client sends
 inline base64 `source_archive` in `POST /api/launch` (omitting the new digest
 and size fields) and Web stages those bytes in Postgres (`source_archives`) for
-`GET /api/machines/{name}/sources/{sha256}`.
+`GET /api/machines/{name}/sources/{sha256}`. When a storage-less pool is paired
+with a rental, the client stages in the rental's bucket. Web fetches and verifies
+those bytes for a joined machine only while it has an open attempt for that digest.
 
 <!-- implementation-reference -->
 ```python

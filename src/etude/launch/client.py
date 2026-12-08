@@ -249,7 +249,10 @@ class ServerClient:
         declaration: ExperimentCapture | None = None,
         require_ceiling: bool = False,
     ) -> tuple[str, ...]:
-        """Freeze and stage the runs' source, then queue them for the provisioner's next pass."""
+        """Freeze the runs' source, stage it directly in their buckets, and queue the runs.
+
+        For storage-less targets or servers without the upload-plan route, stage inline.
+        """
         frozen = tuple(freeze(run) for run in expand_runs(runs))
         experiment = _experiment(frozen)
         sources = {(run.job.repo, run.job.revision) for run in frozen if run.job.repo is not None}

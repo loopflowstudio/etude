@@ -101,6 +101,7 @@ from etude.server.reports import (
     stale_report,
 )
 from etude.server.schema import check
+from etude.server.sources import open_source_bucket, read_source
 from etude.storage import ObjectVersion
 from etude.storage_timeout import StorageUnavailable
 from etude.train.block import decode
@@ -743,21 +744,31 @@ class ServerStore:
 
     def machine_source(self, grant: MachineGrant, digest: str) -> bytes:
         """A source archive, only for the machine holding an open attempt that runs it."""
-        with self.pool.connection() as db:
+        with self.pool.connection(timeout=remaining()) as db:
             self._authorize(db, grant.kid, machine=grant.name)
-            row = db.execute(
-                """SELECT a.body, EXISTS (
-                       SELECT FROM launcher_attempts t JOIN launcher_runs r ON r.id=t.run
-                       WHERE t.machine=%s AND t.outcome IS NULL
-                         AND r.source_archive_sha256=a.sha256)
-                   FROM source_archives a WHERE a.sha256=%s""",
-                (grant.name, digest),
-            ).fetchone()
-        if row is None:
-            raise EtudeError("source_not_found", 404)
-        if not row[1]:
-            raise EtudeError("server_machine_scope_refused", 403)
-        return bytes(row[0])
+            allowed = (
+                db.execute(
+                    """SELECT FROM launcher_attempts t JOIN launcher_runs r ON r.id=t.run
+                   WHERE t.machine=%s AND t.outcome IS NULL AND r.source_archive_sha256=%s
+                   LIMIT 1""",
+                    (grant.name, digest),
+                ).fetchone()
+                is not None
+            )
+            control = PostgresLauncherStore(db)
+            if allowed and (body := control.staged_source_archive(digest)) is not None:
+                return body
+            locations = control.source_upload_locations(digest)
+            if not allowed:
+                inline = db.execute("SELECT FROM source_archives WHERE sha256=%s", (digest,))
+                if locations or inline.fetchone() is not None:
+                    raise EtudeError("server_machine_scope_refused", 403)
+                raise EtudeError("source_not_found", 404)
+        for storage in locations:
+            body = read_source(open_source_bucket(storage), storage, digest)
+            if body is not None:
+                return body
+        raise EtudeError("source_not_found", 404)
 
     @contextmanager
     def _attempt(self, grant: AttemptGrant) -> Iterator[tuple[Connection, int, str | None]]:

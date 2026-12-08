@@ -7,7 +7,7 @@ import sys
 import tarfile
 import threading
 from base64 import b64encode
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack, suppress
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -25,6 +25,7 @@ import psycopg
 import pytest
 
 from etude.aws import Keys
+from etude.cache import Content
 from etude.cli import main
 from etude.errors import EtudeError, LauncherError
 from etude.launch import client
@@ -465,7 +466,9 @@ def test_ephemeral_rental_boots_through_machine_join_and_exits_cleanly(
             def get_url(self, key: str, until: datetime) -> str:
                 return f"{bucket_origin}/{quote_path(key)}"
 
-            def put_url(self, key: str, until: datetime) -> str:
+            def put_url(
+                self, key: str, until: datetime, *, headers: Mapping[str, str] | None = None
+            ) -> str:
                 return self.get_url(key, until)
 
             def grant(self, prefix: str, until: datetime, name: str) -> Grant:
@@ -940,7 +943,8 @@ def test_provisioner_prunes_after_source_delivery_retries_and_browser_requests(
         run_provisioner(postgres_database, once=True, clock=clock)
         bill_query = "SELECT run,sum(usd),bool_or(estimated) FROM billing_hours GROUP BY run"
         assert db.execute(bill_query).fetchall() == [(run.uid, Decimal("0.20"), False)]
-        assert store.run(run.id).launch.archive is None
+        assert store.run(run.id).launch.archive == Content.of(archive)
+        assert db.execute("SELECT count(*) FROM source_archives").fetchone() == (0,)
         assert "billed-run-result" in {event.id for event in store.usage(run=run.id).events}
         (limit,) = store.experiment_spending("demo")
         assert limit.committed_usd == Decimal("0.20") and limit.reserved_usd == 0
