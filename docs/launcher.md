@@ -37,15 +37,10 @@ The base `etude-sdk` install runs local experiments, executes jobs as workers,
 reads and syncs S3/R2 buckets, and acts as a stateless HTTP CLI against Etude
 Server. Remote and pool commands require `ETUDE_SERVER_URL` and
 `ETUDE_SERVER_KEY` pointing at an [Etude Server](tracking.md#etude-server)
-(`etude-sdk[server]`). `etude server provisioner` holds cloud provider and
-bucket credentials (including Google Colab), while `etude server run` takes
-object-only bucket environment variables when serving storage-backed targets so
-it can presign direct source archive uploads (never cloud provider keys or
-`R2_API_TOKEN`); laptops launching work still need no bucket write keys. S3 and
-EC2 use the [AWS credential sources](tracking.md#storage) Etude reads on the
-provisioner; R2 uses `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and
-`R2_SECRET_ACCESS_KEY`, plus `R2_API_TOKEN` on the provisioner for granting
-rented or storage-backed machines temporary access.
+(`etude-sdk[server]`). Web signs bucket-backed source uploads with S3 or R2
+object credentials from its environment. The provisioner holds provider keys
+and grants machines temporary bucket access. See the
+[server setup](tracking.md#control-plane) and [AWS credential sources](tracking.md#storage).
 
 ## Running an experiment
 
@@ -892,12 +887,8 @@ server on your laptop, run `uv run --extra server etude server up` (add `--join`
 for a same-host `local` pool) and export the printed `ETUDE_SERVER_URL` and
 `ETUDE_SERVER_KEY`; see [Etude Server setup](tracking.md#etude-server).
 
-For isolated credentials or a shared deployment, split the server across two
-processes: `etude server run` serves HTTP, UI and Postgres reads/writes with
-zero cloud provider keys and zero `R2_API_TOKEN` (taking only object-only
-bucket environment variables when serving storage-backed targets for presigned
-source uploads); `etude server provisioner` holds cloud/bucket secrets and runs
-the scheduler for both owned pools and rentals. `run`,
+For a shared deployment, run `etude server run` for HTTP and the UI, and
+`etude server provisioner` for scheduling owned pools and rentals. `run`,
 `launch`, `continue` and `status RUN` print the `server:` link to `/runs/UID`.
 
 ## Upgrading Etude

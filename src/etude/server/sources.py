@@ -11,7 +11,7 @@ from etude.cache import Content
 from etude.deadline import remaining
 from etude.errors import EtudeError
 from etude.launch.records import Storage
-from etude.launch.schemas import SourceUploadTarget
+from etude.launch.schemas import SourceUploadPlan, SourceUploadTarget
 from etude.s3 import Bucket, open_bucket
 from etude.storage_timeout import StorageUnavailable
 
@@ -74,7 +74,22 @@ def verify_source(bucket: Bucket, key: str, content: Content) -> bool:
     return True
 
 
-def presign_source_put(bucket: Bucket, storage: Storage, content: Content) -> SourceUploadTarget:
+def plan_source_upload(content: Content, receipts: dict[Storage, bool]) -> SourceUploadPlan:
+    targets = []
+    for storage, confirmed in receipts.items():
+        key = storage.source_key(content.sha256)
+        if not confirmed:
+            bucket = open_source_bucket(storage)
+            if not verify_source(bucket, key, content):
+                targets.append(_presign_source_put(bucket, storage, content))
+                continue
+        targets.append(SourceUploadTarget(storage=storage.name, key=key, present=True))
+    return SourceUploadPlan(
+        sha256=content.sha256, size_bytes=content.size_bytes, uploads=tuple(targets)
+    )
+
+
+def _presign_source_put(bucket: Bucket, storage: Storage, content: Content) -> SourceUploadTarget:
     """Bind a short-lived PUT to this one object and its size and checksum."""
     key = storage.source_key(content.sha256)
     expires_at = datetime.now(UTC).replace(microsecond=0) + timedelta(minutes=15)

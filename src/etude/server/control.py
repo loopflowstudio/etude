@@ -82,7 +82,6 @@ from etude.launch.schemas import (
     QuoteRequest,
     RentalOrder,
     RentalRequest,
-    SourceUploadRequest,
     TerminationRequest,
     describe_attempt,
 )
@@ -1010,14 +1009,22 @@ class PostgresLauncherStore(LauncherStore):
             offer_observed_at=offer_at,
         )
 
-    def source_storages(self, request: SourceUploadRequest) -> tuple[Storage, ...]:
-        if request.storage is not None:
-            storage = self._record(Storage, "SELECT * FROM storages WHERE name=%s", request.storage)
-            if storage is None:
+    def source_receipts(
+        self, content: Content, pool: str | None, rent: str | None, *, storage: str | None = None
+    ) -> dict[Storage, bool]:
+        """Snapshot the destinations and whether each has a verified receipt of this size."""
+        if storage is None:
+            target = Scheduler(self, {}, clock=self._clock).target(pool, rent)
+            destinations = self._target_storages(target)
+        else:
+            named = self._record(Storage, "SELECT * FROM storages WHERE name=%s", storage)
+            if named is None:
                 raise EtudeError("storage_not_found", 404)
-            return (storage,)
-        target = Scheduler(self, {}, clock=self._clock).target(request.pool, request.rent)
-        return self._target_storages(target)
+            destinations = (named,)
+        return {
+            dest: self.has_source_upload(content.sha256, dest, size_bytes=content.size_bytes)
+            for dest in destinations
+        }
 
     def _target_storages(self, target: Target, *, lock: bool = False) -> tuple[Storage, ...]:
         # Lock configuration only for admission, after the object checks have finished.
@@ -2312,18 +2319,23 @@ class PostgresLauncherStore(LauncherStore):
         ).fetchone()
         return None if row is None else bytes(row[0])
 
-    def _source_upload(self, digest: str, storage: Storage) -> TupleRow | None:
-        return self._db.execute(
+    def has_source_upload(
+        self, digest: str, storage: Storage, *, size_bytes: int | None = None
+    ) -> bool:
+        """Legacy receipts allow placement but need a HEAD before a digest-only admission."""
+        row = self._db.execute(
             "SELECT size_bytes FROM source_uploads WHERE sha256=%s AND storage=%s AND key=%s",
             (digest, storage.name, storage.source_key(digest)),
         ).fetchone()
-
-    def has_source_upload(self, digest: str, storage: Storage) -> bool:
-        return self._source_upload(digest, storage) is not None
-
-    def source_upload_size(self, digest: str, storage: Storage) -> int | None:
-        row = self._source_upload(digest, storage)
-        return None if row is None or row[0] is None else int(row[0])
+        if row is None:
+            return False
+        if size_bytes is None:
+            return True
+        if row[0] is None:
+            return False
+        if row[0] != size_bytes:
+            raise EtudeError("source_archive_size_mismatch", 422, detail=storage.name)
+        return True
 
     def source_upload_locations(self, digest: str) -> tuple[Storage, ...]:
         return self._records(
@@ -2343,13 +2355,11 @@ class PostgresLauncherStore(LauncherStore):
         # Two hybrid targets can list the same buckets in opposite order. Upsert
         # their receipt rows in one order so concurrent launches don't deadlock.
         for storage in sorted(storages, key=lambda storage: storage.name):
-            size = self.source_upload_size(content.sha256, storage)
-            if size is None:
-                if storage not in verified:
-                    raise EtudeError("source_archive_not_staged", 422, detail=storage.name)
-                self._save_source_upload(content, storage)
-            elif size != content.size_bytes:
-                raise EtudeError("source_archive_size_mismatch", 422, detail=storage.name)
+            if self.has_source_upload(content.sha256, storage, size_bytes=content.size_bytes):
+                continue
+            if storage not in verified:
+                raise EtudeError("source_archive_not_staged", 422, detail=storage.name)
+            self._save_source_upload(content, storage)
 
     def _save_source_upload(self, content: Content, storage: Storage) -> None:
         if not self._db.execute(

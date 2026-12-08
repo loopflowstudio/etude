@@ -678,6 +678,17 @@ def _join_exchange(origin: str, token: str, request: MachineJoinRequest) -> Mach
         raise LauncherError(f"Etude Server refused machine join (HTTP {response.status})")
 
 
+def check_payload_size(label: str, size: int, limit: int) -> None:
+    if size > limit:
+        mib = 1024 * 1024
+        actual_mib = ceil(size * 10 / mib) / 10
+        raise EtudeError(
+            "payload_too_large",
+            413,
+            detail=f"{label} is {actual_mib:.1f} MiB (limit {limit // mib} MiB)",
+        )
+
+
 def control_request(
     signer: ServerSigner,
     method: ControlMethod,
@@ -702,15 +713,8 @@ def control_request(
         "/api/launch": MAX_LAUNCH_REQUEST_BYTES,
         "/api/quote": MAX_QUOTE_REQUEST_BYTES,
     }.get(path)
-    if limit is not None and len(data) > limit:
-        mib = 1024 * 1024
-        actual_mib = ceil(len(data) * 10 / mib) / 10
-        action = path.removeprefix("/api/")
-        raise EtudeError(
-            "payload_too_large",
-            413,
-            detail=f"{action} request is {actual_mib:.1f} MiB (limit {limit // mib} MiB)",
-        )
+    if limit is not None:
+        check_payload_size(f"{path.removeprefix('/api/')} request", len(data), limit)
     token = signer.control_grant(method, path, data)
 
     def exchange() -> dict[str, object]:

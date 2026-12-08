@@ -249,11 +249,8 @@ def training_jobs() -> etude.TrainingJob[Config]:
     )
 ```
 
-Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` to point at your Etude Server
-(with `etude server run` and `etude server provisioner` running, object-only
-bucket env keys on Web for storage-backed targets, and your provider and bucket
-credentials configured on the provisioner). Quote first and
-set the experiment ceiling before renting.
+Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` for your running Etude Server.
+Quote first and set the experiment ceiling before renting.
 
 ```sh
 uv run etude run experiment.py --gpu L4 --quote

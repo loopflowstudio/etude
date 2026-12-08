@@ -34,9 +34,7 @@ from etude.launch.schemas import (
     ObservationRequest,
     QuoteRequest,
     RentalOrder,
-    SourceUploadPlan,
     SourceUploadRequest,
-    SourceUploadTarget,
 )
 from etude.page import read_font_asset
 from etude.push import (
@@ -77,7 +75,7 @@ from etude.server.public_api import (
     public_reports,
 )
 from etude.server.reports import inject_lineage
-from etude.server.sources import open_source_bucket, presign_source_put, verify_source
+from etude.server.sources import open_source_bucket, plan_source_upload, verify_source
 from etude.server.store import ServerStore, Snapshot
 from etude.spec import Record
 from etude.storage_timeout import StorageUnavailable
@@ -701,43 +699,13 @@ class _ServerHandler(BaseHTTPRequestHandler):
             return self._reply(404)
         try:
             with limit_time(self.server.request_timeout):
-                store = self.server.store
-                token = self._bearer("missing_server_grant", invalid="invalid_server_grant")
-                audience = self.server.origin or self.server.listen_origin
-                grant = ControlGrant.verify(token, store.issuer_key, audience)
-                if (grant.method, grant.path) != (method, self.path):
-                    raise EtudeError("server_grant_refused", 403)
-                # Quotes and observations carry structured questions, so they POST a read.
-                read = method == "GET" or action in ("quote", "observe")
-                admin = not read and action not in ("launch", "source_uploads", "cancel_run")
-                self._check_client_version(grant, admin=admin)
-                size = 0
-                if limit or "Content-Length" in self.headers or "Transfer-Encoding" in self.headers:
-                    size = self._content_length(limit, too_large="payload_too_large")
-                data = self._read_body(size) if size else b""
-                if len(data) != size:
-                    raise EtudeError("incomplete_server_request", 422)
-                if sha256(data).hexdigest() != grant.sha256:
-                    raise EtudeError("server_grant_refused", 403)
-                if limit and self.headers.get_content_type() != "application/json":
-                    raise EtudeError("expected_json", 415)
-                result: Record | SpendingRefused | None
-                match action:
-                    case "source_uploads":
-                        result = self._plan_source_upload(
-                            grant, SourceUploadRequest.model_validate_json(data)
-                        )
-                    case "launch":
-                        result = self._launch(grant, LaunchOrder.model_validate_json(data))
-                    case _:
-                        with store.control(grant=grant, read=read, admin=admin) as control:
-                            result = self._control(control, action, name, data)
+                result = self._dispatch_control(method, action, name, limit)
                 if isinstance(result, SpendingRefused):
                     raise result
                 if isinstance(result, LaunchAdmission):
                     # After commit: the launch may have declared the experiment's report.
                     for experiment in sorted({run.experiment for run in result.runs}):
-                        store.redraw_experiment(experiment)
+                        self.server.store.redraw_experiment(experiment)
         except SpendingRefused as error:
             details = error.limit.model_dump(mode="json", exclude={"estimated", "set_at"})
             return self._reply(
@@ -775,57 +743,62 @@ class _ServerHandler(BaseHTTPRequestHandler):
             200, result.model_dump_json() if result is not None else "{}", "application/json"
         )
 
-    def _source_receipts(
-        self, grant: ControlGrant, request: SourceUploadRequest
-    ) -> dict[Storage, bool]:
-        """Snapshot target definitions and receipts. Never hold them across bucket requests."""
-        with self.server.store.control(grant=grant, read=True) as control:
-            receipts = {}
-            for storage in control.source_storages(request):
-                size = control.source_upload_size(request.sha256, storage)
-                if size is not None and size != request.size_bytes:
-                    raise EtudeError("source_archive_size_mismatch", 422, detail=storage.name)
-                receipts[storage] = size is not None
-            return receipts
+    def _dispatch_control(
+        self, method: ControlMethod, action: str, name: str, limit: int
+    ) -> Record | SpendingRefused | None:
+        store = self.server.store
+        token = self._bearer("missing_server_grant", invalid="invalid_server_grant")
+        audience = self.server.origin or self.server.listen_origin
+        grant = ControlGrant.verify(token, store.issuer_key, audience)
+        if (grant.method, grant.path) != (method, self.path):
+            raise EtudeError("server_grant_refused", 403)
+        # Structured reads can carry a POST body.
+        read = method == "GET" or action in ("quote", "observe", "source_uploads")
+        admin = not read and action not in ("launch", "cancel_run")
+        self._check_client_version(grant, admin=admin)
+        size = 0
+        if limit or "Content-Length" in self.headers or "Transfer-Encoding" in self.headers:
+            size = self._content_length(limit, too_large="payload_too_large")
+        data = self._read_body(size) if size else b""
+        if len(data) != size:
+            raise EtudeError("incomplete_server_request", 422)
+        if sha256(data).hexdigest() != grant.sha256:
+            raise EtudeError("server_grant_refused", 403)
+        with store.control(grant=grant, read=read, admin=admin) as control:
+            if limit and self.headers.get_content_type() != "application/json":
+                raise EtudeError("expected_json", 415)
+            request: SourceUploadRequest | LaunchOrder
+            if action == "source_uploads":
+                request = SourceUploadRequest.model_validate_json(data)
+                content = Content(sha256=request.sha256, size_bytes=request.size_bytes)
+                receipts = control.source_receipts(
+                    content, request.pool, request.rent, storage=request.storage
+                )
+            elif action == "launch":
+                request = LaunchOrder.model_validate_json(data, extra="forbid")
+                if request.source_archive_sha256 is None:
+                    return control.submit_request(request)
+                archive = order_archive(request)
+                assert isinstance(archive, Content)
+                content = archive
+                receipts = control.source_receipts(content, request.pool, request.rent)
+                unchecked = [storage for storage, confirmed in receipts.items() if not confirmed]
+                if not unchecked:
+                    return control.submit_request(request)
+            else:
+                return self._control(control, action, name, data)
 
-    def _plan_source_upload(
-        self, grant: ControlGrant, request: SourceUploadRequest
-    ) -> SourceUploadPlan:
-        content = Content(sha256=request.sha256, size_bytes=request.size_bytes)
-        targets = []
-        for storage, confirmed in self._source_receipts(grant, request).items():
-            key = storage.source_key(content.sha256)
-            if not confirmed:
-                bucket = open_source_bucket(storage)
-                if not verify_source(bucket, key, content):
-                    targets.append(presign_source_put(bucket, storage, content))
-                    continue
-            targets.append(SourceUploadTarget(storage=storage.name, key=key, present=True))
-        return SourceUploadPlan(
-            sha256=content.sha256, size_bytes=content.size_bytes, uploads=tuple(targets)
-        )
-
-    def _launch(self, grant: ControlGrant, order: LaunchOrder) -> LaunchAdmission | SpendingRefused:
-        verified = []
-        if order.source_archive_sha256 is not None:
-            content = order_archive(order)
-            assert isinstance(content, Content)
-            request = SourceUploadRequest(
-                sha256=content.sha256,
-                size_bytes=content.size_bytes,
-                pool=order.pool,
-                rent=order.rent,
-            )
-            for storage, confirmed in self._source_receipts(grant, request).items():
-                if confirmed:
-                    continue
-                if not verify_source(
-                    open_source_bucket(storage), storage.source_key(content.sha256), content
-                ):
-                    raise EtudeError("source_archive_not_staged", 422, detail=storage.name)
-                verified.append(storage)
-        with self.server.store.control(grant=grant) as control:
-            return control.submit_request(order, verified=verified)
+        # Bucket I/O starts after releasing the connection. Admission locks and
+        # rechecks the destinations before saving the receipts.
+        if isinstance(request, SourceUploadRequest):
+            return plan_source_upload(content, receipts)
+        for storage in unchecked:
+            if not verify_source(
+                open_source_bucket(storage), storage.source_key(content.sha256), content
+            ):
+                raise EtudeError("source_archive_not_staged", 422, detail=storage.name)
+        with store.control(grant=grant) as control:
+            return control.submit_request(request, verified=unchecked)
 
     def _upgrade_hint(self) -> str | None:
         current = sdk_version()

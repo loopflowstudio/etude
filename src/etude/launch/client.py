@@ -22,7 +22,6 @@ from base64 import b64encode
 from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal
-from math import ceil
 from pathlib import Path
 from urllib.parse import quote as quote_path
 from urllib.parse import urlencode
@@ -82,6 +81,7 @@ from etude.push import (
     ControlMethod,
     ExperimentCapture,
     ServerSigner,
+    check_payload_size,
     control_request,
 )
 from etude.s3 import AlreadyThere, open_bucket, put
@@ -260,21 +260,12 @@ class ServerClient:
             raise LauncherError("one launch runs one repository revision")
         archive = None
         staged = None
-        for repo, revision in sources:
+        if sources:
+            ((repo, revision),) = sources
             assert revision is not None  # freeze resolves it
             body = source_archive(repo, revision)
-            if len(body) > MAX_LAUNCH_REQUEST_BYTES:
-                mib = 1024 * 1024
-                size = ceil(len(body) * 10 / mib) / 10
-                raise EtudeError(
-                    "payload_too_large",
-                    413,
-                    detail=f"source archive is {size:.1f} MiB (limit {MAX_LAUNCH_REQUEST_BYTES // mib} MiB)",
-                )
-            content = Content.of(body)
-            if self._upload_source(body, content, pool=pool, rent=rent):
-                staged = content
-            else:
+            staged = self._upload_source(body, pool=pool, rent=rent)
+            if staged is None:
                 archive = b64encode(body).decode()
         order = LaunchOrder(
             experiment=experiment,
@@ -290,10 +281,10 @@ class ServerClient:
         reply = self._request(LaunchAdmission, "POST", "/api/launch", body=order)
         return tuple(run.address for run in reply.runs)
 
-    def _upload_source(
-        self, body: bytes, content: Content, *, pool: str | None, rent: str | None
-    ) -> bool:
-        """True if staged in storage, false if the launch must carry the archive itself."""
+    def _upload_source(self, body: bytes, *, pool: str | None, rent: str | None) -> Content | None:
+        """Return the staged identity, or None when the launch must carry the bytes."""
+        check_payload_size("source archive", len(body), MAX_LAUNCH_REQUEST_BYTES)
+        content = Content.of(body)
         request = SourceUploadRequest(
             sha256=content.sha256, size_bytes=content.size_bytes, pool=pool, rent=rent
         )
@@ -304,7 +295,7 @@ class ServerClient:
             if error.status == 405 or (
                 error.status == 404 and error.code == "server_request_refused"
             ):
-                return False
+                return None
             raise
         except ValidationError:
             # A malformed reply may contain a usable signed link.
@@ -312,13 +303,12 @@ class ServerClient:
         if (plan.sha256, plan.size_bytes) != (content.sha256, content.size_bytes):
             raise LauncherError("Etude Server planned uploads for another source archive")
         for upload in plan.uploads:
-            if not upload.present:
-                assert upload.upload_url is not None  # validated by the plan
+            if upload.upload_url is not None:
                 try:
                     put(upload.upload_url, body, headers=upload.headers)
                 except AlreadyThere:
                     pass  # A concurrent launch staged this immutable object.
-        return bool(plan.uploads)
+        return content if plan.uploads else None
 
     def cancel(self, run: str) -> Status:
         path = f"/api/runs/{quote_path(run, safe='')}/cancel"

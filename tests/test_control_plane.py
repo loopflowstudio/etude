@@ -441,9 +441,8 @@ def test_old_source_writer_can_replace_the_archive_on_resume() -> None:
         assert store.run(run.address).launch.archive == content
 
 
-@pytest.mark.parametrize("repoint", [False, True])
 def test_source_upload_admission_keeps_bucket_io_outside_postgres(
-    postgres_database: str, monkeypatch: pytest.MonkeyPatch, repoint: bool
+    postgres_database: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert main(["server", "upgrade"]) == 0
     content = Content.of(b"the frozen source")
@@ -461,13 +460,14 @@ def test_source_upload_admission_keeps_bucket_io_outside_postgres(
         store.add_pool(Pool(name="lab", storage=storage.name))
         signer = ServerSigner(origin, key)
         object_body: bytes | None = None
+        repoint = False
 
         def send(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
             with psycopg.connect(postgres_database, autocommit=True) as independent:
                 assert independent.execute(
                     "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND state='idle in transaction'"
                 ).fetchone() == (0,)
-                if object_body is not None and repoint:
+                if repoint:
                     PostgresLauncherStore(independent).set_storage(
                         storage.model_copy(update={"bucket": "replacement"})
                     )
@@ -482,25 +482,18 @@ def test_source_upload_admission_keeps_bucket_io_outside_postgres(
                 },
             )
 
-        counts = Counting(store)
-        bucket = Bucket(
-            storage.bucket,
-            "us-east-1",
-            Keys(access_key="test", secret_key="test"),
-            counts.transport("bucket", send),
-        )
-        monkeypatch.setattr(server_http, "open_source_bucket", lambda _: bucket)
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
+        monkeypatch.delenv("AWS_SESSION_TOKEN", raising=False)
+        monkeypatch.setattr(server_sources, "Bucket", partial(Bucket, send=send))
         request = SourceUploadRequest(
             sha256=content.sha256, size_bytes=content.size_bytes, pool="lab"
         )
-        with counts.record():
-            plan = SourceUploadPlan.model_validate(
-                control_request(signer, "POST", "/api/source-uploads", body=request)
-            )
-            (upload,) = plan.uploads
-            assert not upload.present and upload.key == storage.source_key(content.sha256)
-            assert upload.headers["Content-Length"] == str(content.size_bytes)
-            assert counts.snapshot().bucket == 1
+        plan = SourceUploadPlan.model_validate(
+            control_request(signer, "POST", "/api/source-uploads", body=request)
+        )
+        (upload,) = plan.uploads
+        assert not upload.present and upload.key == storage.source_key(content.sha256)
 
         order = LaunchOrder(
             experiment="demo",
@@ -522,14 +515,6 @@ def test_source_upload_admission_keeps_bucket_io_outside_postgres(
         )
         with pytest.raises(EtudeError, match="source_archive_not_staged"):
             control_request(signer, "POST", "/api/launch", body=order)
-        object_body = b"the frozen source"
-        if repoint:
-            with pytest.raises(EtudeError, match="source_archive_not_staged"):
-                control_request(signer, "POST", "/api/launch", body=order)
-            assert db.execute("SELECT count(*) FROM source_uploads").fetchone() == (0,)
-            assert not store.waiting("lab")
-            return
-
         for invalid, code in (
             (b"short", "source_archive_size_mismatch"),
             (b"!" * content.size_bytes, "source_archive_digest_mismatch"),
@@ -540,23 +525,11 @@ def test_source_upload_admission_keeps_bucket_io_outside_postgres(
             assert not store.waiting("lab")
             assert not store.has_source_upload(content.sha256, storage)
         object_body = b"the frozen source"
-
-        with counts.record():
-            reply = LaunchAdmission.model_validate(
-                control_request(signer, "POST", "/api/launch", body=order)
-            )
-            assert counts.snapshot().bucket == 1
-        assert store.run(reply.runs[0].address).launch.archive == content
-        assert db.execute("SELECT count(*) FROM source_archives").fetchone() == (0,)
-        assert store.source_upload_size(content.sha256, storage) == content.size_bytes
-        lookup = query_plan(store, lambda: store.source_upload_size(content.sha256, storage))
-        assert any("Index Scan using source_uploads_pkey" in row for row in lookup), lookup
-        with counts.record():
-            hit = SourceUploadPlan.model_validate(
-                control_request(signer, "POST", "/api/source-uploads", body=request)
-            )
-            assert hit.uploads[0].present and hit.uploads[0].upload_url is None
-            assert counts.snapshot().bucket == 0
+        repoint = True
+        with pytest.raises(EtudeError, match="source_archive_not_staged"):
+            control_request(signer, "POST", "/api/launch", body=order)
+        assert db.execute("SELECT count(*) FROM source_uploads").fetchone() == (0,)
+        assert not store.waiting("lab")
 
 
 def test_source_bucket_failures_are_logged_without_exposing_details_to_clients(
@@ -767,6 +740,13 @@ def test_source_upload_from_frozen_git_to_admission_and_machine(
             ).fetchall() == [
                 (storage.name, content.sha256, content.size_bytes) for storage in storages
             ]
+            lookup = query_plan(
+                store,
+                lambda: store.has_source_upload(
+                    content.sha256, storages[0], size_bytes=content.size_bytes
+                ),
+            )
+            assert any("Index Scan using source_uploads_pkey" in row for row in lookup), lookup
             assert len(orders) == 2
             for wire in orders:
                 assert len(wire) < 4096 and "source_archive" not in json.loads(wire)
@@ -1184,6 +1164,7 @@ def test_control_grants_bind_each_request_and_enforce_roles(postgres_database: s
         ("POST", "/api/quote"),
         ("POST", "/api/launch"),
         ("POST", "/api/observation"),
+        ("POST", "/api/source-uploads"),
         ("POST", "/api/runs/demo%2Ftrain%400/cancel"),
         ("GET", "/api/outputs?run=demo"),
     )

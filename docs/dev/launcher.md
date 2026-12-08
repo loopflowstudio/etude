@@ -997,21 +997,16 @@ commit's `.gitattributes` to omit them. Repeated launches of a commit on the sam
 produce the same SHA256, so Postgres and the bucket can reuse the archive.
 Workers read both gzip and legacy uncompressed tar from `sources/SHA256.tar`.
 
-For storage-backed targets, the submitting client asks `POST /api/source-uploads`
-whether the archive is already staged in each target bucket. Cache hits upload
-zero bytes; misses upload the raw gzip bytes directly to `sources/SHA256.tar`
-via a short-lived presigned `PUT` URL (treating `412 Precondition Failed` on
-`If-None-Match: *` as already present), and `POST /api/launch` sends only the
-digest and byte length without writing `source_archives`. The provisioner skips
-bucket staging when `source_uploads` already records the receipt. For
-storage-less joined pools without a rental fallback (and older servers without
-`/api/source-uploads`), the client sends inline base64 `source_archive` bytes staged in Postgres
-`source_archives`; the joined machine fetches its archive from
-`GET /api/machines/{name}/sources/{sha256}` and caches it by digest. Once no
-unfinished run references an inline archive, the provisioner deletes its bytes
-from `source_archives`. Finished runs keep their digest and size, and upload
-receipts remain in `source_uploads`. If the launch targets both a storage-less
-pool and a rental, Web relays the archive from the rental's bucket to joined machines.
+The client stages one copy per target bucket and submits the digest and byte
+length. A receipt in `source_uploads` lets the next launch and the provisioner
+skip bucket I/O. A storage-less pool with a rental fallback uses the rental's
+bucket. Without a bucket, or against an older server, the launch carries the
+archive inline.
+
+A storage-less joined machine reads `GET /api/machines/{name}/sources/{sha256}`
+and caches the verified bytes. Once no unfinished run needs an inline copy,
+the provisioner prunes it from `source_archives`. The run retains its archive
+identity. See the [upload protocol](server.md#control-plane-api).
 
 A run displayed by `etude status` includes a source line, for example:
 

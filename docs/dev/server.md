@@ -24,8 +24,7 @@ owned host (`etude machine join`) or cloud rental (`--ephemeral`) │
 ```bash
 # Process 1 — internet-facing Web/API/UI (zero cloud provider keys or R2_API_TOKEN)
 export ETUDE_SERVER_ENCRYPTION_KEY="$(uv run --extra server etude server encryption-key generate)"
-# Required only when targets use S3/R2 storage (for presigned direct source uploads;
-# env-only allowlist — never R2_API_TOKEN, provider keys, ~/.aws, AWS CLI or IMDS):
+# For storage-backed targets, export object credentials in the Web environment.
 # export R2_ACCOUNT_ID=... R2_ACCESS_KEY_ID=... R2_SECRET_ACCESS_KEY=...
 # or: export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...
 uv run --extra server etude server upgrade
@@ -43,20 +42,15 @@ export ETUDE_SECRETS_DIR=/run/secrets/etude
 uv run --extra server etude server provisioner
 ```
 
-Run Process 1 with `etude-sdk[server]`, `ETUDE_SERVER_DATABASE_URL`
-(or `--database-url`), `ETUDE_SERVER_ENCRYPTION_KEY`, and—when serving
-storage-backed pools or cloud rentals—object-only S3/R2 bucket environment
-variables (`R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` or
-`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`)
-used to check and presign direct source archive uploads and to relay those
-archives to joined machines without storage on hybrid launches. Web never reads
-`R2_API_TOKEN`, GPU provider keys, `~/.aws`, AWS CLI credentials or EC2 IMDS;
-storage-less pools need no bucket keys on Web. Run Process 2 in a
-separate container or host with `etude-sdk[server]` (which includes Google
-Colab), the same database URL and encryption key (for wrapping session outboxes
-and signing worker `AttemptGrant`s for `ETUDE_SERVER_URL`), and mounted
-cloud/bucket secret files or AWS credentials. With both database options
-omitted, `etude server upgrade` creates and migrates `$ETUDE_HOME/postgres`
+Both processes use `etude-sdk[server]`, the same database URL
+(`ETUDE_SERVER_DATABASE_URL` or `--database-url`) and encryption key.
+For bucket-backed launches, give Web the object credentials shown above.
+Include `AWS_SESSION_TOKEN` for temporary AWS credentials. Web reads these
+from its environment. AWS profiles, CLI and instance credentials are available
+only to the provisioner. Storage-less pools need no Web bucket credentials.
+
+With both database options omitted, `etude server upgrade` creates and
+migrates `$ETUDE_HOME/postgres`
 using `pgserver` with Python 3.12 on macOS and Linux x86_64, and subsequent
 server commands attach over a private Unix socket. Save the server's
 `etudeenc_` encryption key and pass each `admin` or `member` issuer key as
@@ -82,17 +76,10 @@ and machine enrollment.
   database URL and configure a trusted CA. Use a libpq build that can
   enforce TLS 1.3 and verify the negotiated group against the actual endpoint
   if you require hybrid key agreement. See [libpq's TLS configuration](https://www.postgresql.org/docs/current/libpq-ssl.html).
-- Isolate the two server processes. Run `etude server run` (`etude-sdk[server]`)
-  as the internet-facing HTTP process with `ETUDE_SERVER_DATABASE_URL`,
-  `ETUDE_SERVER_ENCRYPTION_KEY`, and—when serving storage-backed pools or cloud
-  rentals—object-only bucket environment variables (`R2_ACCOUNT_ID`,
-  `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` for R2; `AWS_ACCESS_KEY_ID`,
-  `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN` for S3). Never give Web
-  GPU provider keys or `R2_API_TOKEN`; Web does not read `~/.aws`, AWS CLI
-  credentials or EC2 IMDS. Storage-less pools require no bucket keys on Web.
-  Run `etude server provisioner` (`etude-sdk[server]`) on a private network with
-  no HTTP listener, and supply cloud/bucket secrets through mounted files
-  (`ETUDE_SECRETS_DIR` or `*_FILE`) or `etude.aws` credential sources.
+- Isolate the two processes on separate hosts or containers. Keep GPU provider
+  credentials and `R2_API_TOKEN` on the private provisioner, which has no HTTP
+  listener. Supply its secrets through mounted files (`ETUDE_SECRETS_DIR` or
+  `*_FILE`) or the supported AWS credential sources.
 - On AWS S3, grant Web `s3:GetObject` and `s3:PutObject` for the source keys and
   `s3:ListBucket` on the source bucket so a missing source returns `404` rather
   than `403` to `HEAD`. See [S3 permissions for HeadObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html).
@@ -161,14 +148,9 @@ credentials.
 - The **web server** (`etude server run`, `etude-sdk[server]`) uses Postgres to
   serve run state, curves, console tails, DuckDB reports, `/machines`, evidence
   ingest, `ControlGrant` control-plane routes, and `MachineGrant` heartbeats
-  and source-archive downloads. It holds zero cloud provider keys and zero
-  `R2_API_TOKEN`, places nothing, settles nothing, and makes zero outbound cloud
-  provider calls. For storage-backed targets it reads object-only bucket keys
-  from an explicit environment allowlist (never `~/.aws`, AWS CLI or IMDS) to
-  check and presign direct `PUT` source uploads (`POST /api/source-uploads` and
-  digest-referenced `POST /api/launch`, always outside Postgres transactions)
-  and to stream bucket-staged sources to storage-less joined hosts in hybrid
-  `pool` + `rent` launches. Shared deployments put the UI behind an
+  and source-archive downloads. For storage-backed targets Web checks and signs
+  uploads outside Postgres transactions. It can also relay a bucket archive
+  to an assigned machine in a storage-less pool. Shared deployments put the UI behind an
   authentication proxy or on a private network.
 - The **provisioner** (`etude server provisioner`, `etude-sdk[server]`,
   including Google Colab) runs headless with no HTTP listener. It is the sole
@@ -473,36 +455,27 @@ uploading.
 Every run in an admission names the same experiment as the request. A launch
 with repository-backed jobs supplies one archive and one frozen repository and
 revision for those jobs. Jobs that run in an empty directory need no archive.
-For storage-backed targets, the client calls `POST /api/source-uploads` with the
-archive's SHA256 digest, byte length (1 byte to 64 MiB) and target. On a cache
-hit (`present: true`), zero bytes are uploaded; on a miss, Web returns a
-short-lived (15-minute) presigned `PUT` URL and required signed headers
-(`Content-Length`, `If-None-Match: *`, and `x-amz-checksum-sha256`) per target
-storage so the client uploads raw binary `.tar.gz` bytes directly to S3 or R2
-(treating HTTP `412 Precondition Failed` on `If-None-Match: *` as already
-staged). The client then sends a tiny digest-only `POST /api/launch` with
-`source_archive_sha256` and `source_archive_size_bytes` (omitting
-`source_archive`), which Web verifies against `source_uploads` or an out-of-transaction
-bucket `HEAD` before recording `source_uploads` and admitting the runs without
-writing `source_archives`. For storage-less pools (`uploads: []`) and older
-`v0.7.0` servers (where `POST /api/source-uploads` is absent), the client sends
-inline base64 `source_archive` in `POST /api/launch` (omitting the new digest
-and size fields) and Web stages those bytes in Postgres (`source_archives`) for
-`GET /api/machines/{name}/sources/{sha256}`. When a storage-less pool is paired
-with a rental, the client stages in the rental's bucket. Web fetches and verifies
-those bytes for a joined machine only while it has an open attempt for that digest.
-If the bucket request fails, Web returns `503 source_storage_unavailable` and
-logs the sanitized bucket error to stderr. An expired request returns
-`408 server_request_timeout`.
+For storage-backed launches, the client sends the archive digest, length and
+target to `POST /api/source-uploads`. For each missing copy, Web signs a
+15-minute PUT covering `Content-Length`, `If-None-Match: *` and
+`x-amz-checksum-sha256`. The client uploads the gzip bytes directly to that
+bucket. A 412 means another writer reached the same key first.
+
+Admission verifies the digest and length against a receipt or bucket HEAD
+before saving the receipt and queuing the runs. A storage-less target returns
+`uploads: []`. There, and on older servers without the route, the client
+sends the archive inline. A storage-less pool paired with a rental uses the
+rental bucket. Web verifies the bytes before relaying them to a machine with
+an open attempt for that digest. Bucket failures return
+`503 source_storage_unavailable` and a sanitized diagnostic on Web's stderr.
+An expired request returns `408 server_request_timeout`.
 
 <!-- implementation-reference -->
 ```python
 from decimal import Decimal
 
-from etude.cache import Content
-from etude.launch.source import resolve, source_archive
+from etude.launch.client import ServerClient
 from etude.push import ServerSigner, control_request
-from etude.s3 import AlreadyThere, put
 from etude.spec import Job, RunRequest
 
 signer = ServerSigner.configured()
@@ -532,56 +505,18 @@ control_request(
 )
 control_request(signer, "PUT", "/api/limits/exp-demo", body={"max_usd": "5.00"})
 
-repo = "."
-commit = resolve(repo, "HEAD")
 job = Job(
     command="uv run train.py",
     max_hours=1,
     max_usd=Decimal(3),
     experiment="exp-demo",
-    repo=repo,
-    revision=commit,
+    repo=".",
+    revision="HEAD",
 )
-runs = [RunRequest(job=job, id="exp-demo/base@0", seed=0).model_dump(mode="json")]
-quote = control_request(
-    signer,
-    "POST",
-    "/api/quote",
-    body={"experiment": "exp-demo", "rent": "gpu-l4", "runs": runs},
-)
-# {"experiment": "exp-demo", "ask_usd": "3.00", "offer_observed_at": "...", ...}
-
-archive = source_archive(repo, commit)
-content = Content.of(archive)
-plan = control_request(
-    signer,
-    "POST",
-    "/api/source-uploads",
-    body={"sha256": content.sha256, "size_bytes": content.size_bytes, "rent": "gpu-l4"},
-)
-# {"sha256": "...", "size_bytes": 18432,
-#  "uploads": [{"storage": "primary", "key": "etude/sources/....tar", "present": False,
-#               "upload_url": "https://...", "headers": {...}, "expires_at": "..."}]}
-for target in plan["uploads"]:
-    if not target["present"]:
-        try:
-            put(target["upload_url"], archive, headers=target["headers"])
-        except AlreadyThere:
-            pass
-
-admitted = control_request(
-    signer,
-    "POST",
-    "/api/launch",
-    body={
-        "experiment": "exp-demo",
-        "rent": "gpu-l4",
-        "runs": runs,
-        "source_archive_sha256": content.sha256,
-        "source_archive_size_bytes": content.size_bytes,
-    },
-)
-# {"runs": [{"uid": "...", "address": "exp-demo/base@0", "state": "queued"}], ...}
+run = RunRequest(job=job, id="exp-demo/base@0", seed=0)
+client = ServerClient(signer)
+quote = client.quote([run], rent="gpu-l4")
+addresses = client.launch(run, rent="gpu-l4")
 ```
 
 | Route | Auth & Kind | Purpose & key error states |
@@ -768,18 +703,10 @@ stdlib deadline guardians. It uses supply placement `locks` and versioned
   without recording provider deletion. A final heartbeat closes dispatch,
   and `confirm_ended` or `record_refusal` revokes the key and burns any unused
   tokens in the same transaction.
-- **Source archive staging**: for storage-backed targets, clients obtain
-  presigned `PUT` URLs from `POST /api/source-uploads`, upload compressed source
-  bytes directly to S3 or R2 on cache misses, and submit digest-referenced
-  launches (`source_archive_sha256`, `source_archive_size_bytes`) that record
-  `source_uploads` without writing `source_archives`; the provisioner skips
-  staging when a receipt is already present. Inline `source_archive` bytes
-  (from storage-less pools or older clients) stay in Postgres (`source_archives`)
-  while unfinished runs reference them, and the provisioner uploads them to the
-  target bucket when needed. For storage-less joined pools, the host downloads
-  the archive from Web via `GET /api/machines/{name}/sources/{sha256}` (reading
-  `source_archives`, or fetching and verifying from a recorded bucket in hybrid
-  `pool` + `rent` launches) and caches it by SHA256.
+- **Source archive staging**: The provisioner reuses a bucket upload receipt
+  during placement. It uploads legacy inline bytes when the target needs a
+  copy. A storage-less joined host fetches its archive from Web and caches it
+  by SHA256.
 - **Claim before create**: uncertain create errors leave the session claimed
   and recover via `find(session.id)` on the next pass rather than creating a
   duplicate machine.

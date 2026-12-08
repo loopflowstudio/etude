@@ -80,11 +80,9 @@ failure recovery requires.
   index and are staged from Postgres for sandboxed DuckDB reports (oversized
   files are skipped with a diagnostic and stay in the portable bucket or run
   directory). Install `etude-sdk[server]` on the server and provisioner hosts;
-  `etude server run` needs `ETUDE_SERVER_DATABASE_URL`,
-  `ETUDE_SERVER_ENCRYPTION_KEY`, and—only when serving storage-backed targets—object-only
-  S3/R2 bucket environment variables to check and presign direct source archive
-  uploads (never cloud provider keys, `R2_API_TOKEN`, `~/.aws`, AWS CLI or
-  IMDS; storage-less pools need no bucket keys on Web). Every launched machine (owned pools and cloud rentals alike)
+  configure Web with `ETUDE_SERVER_DATABASE_URL` and
+  `ETUDE_SERVER_ENCRYPTION_KEY`. Bucket-backed launches also require object
+  credentials in the Web environment. Every launched machine
   connects outbound over HTTPS via `etude machine join` (`--ephemeral` on
   rentals), streams attempt state, console, sealed training metrics and
   evaluation files to Etude Server (with a 5-second closing retry within the
@@ -113,16 +111,10 @@ failure recovery requires.
   provisioner to an HTTPS origin reachable from rented machines (unset refuses
   before any provider call; an unreachable origin fails join and deletes the
   rental). A dispatch whose heartbeat reply would exceed 4 MiB is also refused
-  before any provider call. For storage-backed targets, Web checks
-  `source_uploads` or the bucket and mints short-lived presigned `PUT` links so
-  the CLI uploads compressed source archives directly to S3 or R2 (uploading
-  zero bytes on repeat launches of the same commit, and writing zero archive
-  bytes to Postgres; missing Web bucket keys fail closed with
-  `503 source_storage_unavailable`). Storage-less pools (and pre-0.8 servers)
-  stage inline archives in Postgres, which Web serves to the assigned joined
-  machine over authenticated HTTP; staged Postgres bytes expire when no
-  unfinished run references them. Laptops still need no bucket write keys to
-  launch.
+  before any provider call. Storage-backed launches upload each missing
+  archive directly to its bucket using a signed PUT. Storage-less targets and
+  older servers accept inline archives. Postgres retains inline bytes while
+  an unfinished run needs them.
   See [Postgres retention](dev/server.md#postgres-retention) for transfer
   limits. When `ETUDE_SERVER_URL` is configured, dispatch fails before
   starting work if the run owner has no active `admin` or `member` key.
@@ -187,8 +179,8 @@ failure recovery requires.
   up to the full 64 MiB archive limit (no base64 expansion or Web proxy hop).
   Storage-less pools and older servers base64-encode the archive inside the
   64 MiB `POST /api/launch` JSON limit, leaving less than 48 MiB for compressed
-  source alongside run metadata. Oversized launches fail locally before any
-  network call with `413 payload_too_large` (for example,
+  source alongside run metadata. The client checks each payload before sending
+  it and reports `413 payload_too_large` (for example,
   `etude: payload_too_large: source archive is 64.1 MiB (limit 64 MiB)`).
   Mark unneeded files `export-ignore` in `.gitattributes` to omit them.
   Submissions exceeding the experiment spending limit are rejected atomically
