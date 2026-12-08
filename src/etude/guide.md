@@ -54,7 +54,9 @@ uv run etude report experiment.py --open
   cancel or resume its own runs; `admin` also configures targets, spending
   limits and machines). Set `ETUDE_SERVER_URL` and that `ETUDE_SERVER_KEY` where you train or
   launch. Remote and pool CLI commands talk to `ETUDE_SERVER_URL` over HTTP;
-  cloud and bucket write secrets stay on `etude server provisioner`. Use
+  cloud provider keys and `R2_API_TOKEN` stay on `etude server provisioner`,
+  while `etude server run` takes object-only bucket env keys when serving
+  storage-backed targets for presigned direct source uploads. Use
   `etude push experiment FILE` to update a hosted report declaration.
 - To run on a machine you own behind NAT (zero SSH), add a pool with
   `etude pool add NAME [--usable-vram-gb G] [--usable-ram-gb G] [--usable-vcpus N] [--storage STORAGE]`,
@@ -248,8 +250,9 @@ def training_jobs() -> etude.TrainingJob[Config]:
 ```
 
 Set `ETUDE_SERVER_URL` and `ETUDE_SERVER_KEY` to point at your Etude Server
-(with `etude server run` and `etude server provisioner` running, and your
-provider and bucket credentials configured on the provisioner). Quote first and
+(with `etude server run` and `etude server provisioner` running, object-only
+bucket env keys on Web for storage-backed targets, and your provider and bucket
+credentials configured on the provisioner). Quote first and
 set the experiment ceiling before renting.
 
 ```sh

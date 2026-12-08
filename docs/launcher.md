@@ -37,11 +37,15 @@ The base `etude-sdk` install runs local experiments, executes jobs as workers,
 reads and syncs S3/R2 buckets, and acts as a stateless HTTP CLI against Etude
 Server. Remote and pool commands require `ETUDE_SERVER_URL` and
 `ETUDE_SERVER_KEY` pointing at an [Etude Server](tracking.md#etude-server)
-(`etude-sdk[server]`), with `etude server provisioner` holding cloud provider
-and bucket write credentials (including Google Colab). S3 and EC2 use the
-[AWS credential sources](tracking.md#storage) Etude reads; R2 uses
-`R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`, plus
-`R2_API_TOKEN` for granting rented or storage-backed machines temporary access.
+(`etude-sdk[server]`). `etude server provisioner` holds cloud provider and
+bucket credentials (including Google Colab), while `etude server run` takes
+object-only bucket environment variables when serving storage-backed targets so
+it can presign direct source archive uploads (never cloud provider keys or
+`R2_API_TOKEN`); laptops launching work still need no bucket write keys. S3 and
+EC2 use the [AWS credential sources](tracking.md#storage) Etude reads on the
+provisioner; R2 uses `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and
+`R2_SECRET_ACCESS_KEY`, plus `R2_API_TOKEN` on the provisioner for granting
+rented or storage-backed machines temporary access.
 
 ## Running an experiment
 
@@ -781,7 +785,7 @@ explicitly lists that whole prefix so experiment-folder sources
 | `limit set EXPERIMENT --max-usd D` | Stores or changes an experiment label's spending limit on Etude Server (`0` freezes paid spend). |
 | `limit unset EXPERIMENT` | Removes a stored spending limit for an experiment label. |
 | `limits` | Reads every stored limit and its committed total in one request to Etude Server. |
-| `launch FILE.py` | Queues runs and their source archives on Etude Server for the provisioner and returns their addresses. |
+| `launch FILE.py` | Stages the source archive (directly to S3/R2 when storage-backed, skipping already-staged commits) and queues runs on Etude Server for the provisioner, returning their addresses. |
 | `launch FILE.py --quote` | Previews placement against cached offers without submitting or renting. |
 | `status`, `runs`, `machines`, `pools`, `ondemands`, `providers`, `storages`, `limits` | Reads one Etude Server snapshot and prints its read time. |
 | `logs --run RUN`, `--machine MACHINE`, `--experiment EXPERIMENT` or `--job JOB` | Reads retained logs in one request, including finished runs. Prints the snapshot time and when each stream was collected. |
@@ -789,7 +793,7 @@ explicitly lists that whole prefix so experiment-folder sources
 | `wait` | Polls Etude Server until selected runs finish and the machines rented for them read `deleted`. |
 | `logs --run RUN --follow --timeout SECONDS` | Polls Etude Server for new logs and prints them incrementally. |
 | `server up [--join]` | Migrates Postgres (`$ETUDE_HOME/postgres` or `--database-url`), runs `server run` and `server provisioner` in the foreground, and prints client export commands. With `--join`, also creates pool `local` if needed and runs `machine join`. |
-| `server run`, `server upgrade`, `server provisioner` | Serves the Postgres-backed Etude Server (zero cloud/bucket keys), applies Alembic migrations, and runs the headless scheduler/provisioner for pools and rentals (`$ETUDE_HOME/postgres` locally, or `ETUDE_SERVER_DATABASE_URL`). |
+| `server run`, `server upgrade`, `server provisioner` | Serves the Postgres-backed Etude Server (no cloud provider keys; object-only bucket env keys when storage-backed), applies Alembic migrations, and runs the headless scheduler/provisioner for pools and rentals (`$ETUDE_HOME/postgres` locally, or `ETUDE_SERVER_DATABASE_URL`). |
 | `machine join [NAME] [--token TOKEN] [--label TAG] [--ephemeral]` | Joins a machine to Etude Server over outbound HTTPS, polls for assigned work, and runs jobs in isolated child workers. `--token` (or `ETUDE_JOIN_TOKEN`) exchanges a one-time join token; owned hosts save `$ETUDE_HOME/machine.json`, while `--ephemeral` holds a single-session rental credential in memory and exits when the session closes. |
 | `machine off NAME`, `machine on NAME` | Stops or restores new run placement on a joined machine. |
 | `cancel RUN` | Records a cancellation request on Etude Server for the provisioner to settle. |
@@ -841,7 +845,7 @@ prototype's `coin-20.json`, for example). A name in both is the attempt's file.
 Etude Server returns the latest attempt's location (`GET /api/outputs?run=RUN`).
 Your laptop uses its own bucket credentials to look up the named file, then
 copies it through `etude.cache`, checking its recorded SHA256 and length before
-publishing into `DIRECTORY`. Web never touches the bucket, and these laptop
+publishing into `DIRECTORY`. Web returns only the location, and these laptop
 transfers do not appear in `etude usage`. In a pool without storage, `etude fetch`
 names the joined machine where the files stay. A wrong name lists up to 20 of
 the names that exist. A storage failure is one line and exit status 1.
@@ -890,8 +894,10 @@ for a same-host `local` pool) and export the printed `ETUDE_SERVER_URL` and
 
 For isolated credentials or a shared deployment, split the server across two
 processes: `etude server run` serves HTTP, UI and Postgres reads/writes with
-zero cloud or bucket credentials; `etude server provisioner` holds cloud/bucket
-secrets and runs the scheduler for both owned pools and rentals. `run`,
+zero cloud provider keys and zero `R2_API_TOKEN` (taking only object-only
+bucket environment variables when serving storage-backed targets for presigned
+source uploads); `etude server provisioner` holds cloud/bucket secrets and runs
+the scheduler for both owned pools and rentals. `run`,
 `launch`, `continue` and `status RUN` print the `server:` link to `/runs/UID`.
 
 ## Upgrading Etude

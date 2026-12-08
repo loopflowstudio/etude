@@ -639,15 +639,20 @@ protocols and roadmap.
 
 Run the server as two separate processes to manage spending limits, owned pools,
 queued runs and cloud rentals. The internet-facing web process holds no cloud
-provider or bucket credentials; a separate headless provisioner process runs the
-one scheduler for both owned pools and cloud rentals, reads secrets from files,
-and talks to cloud providers and Postgres.
+provider keys and no `R2_API_TOKEN`—only optional object-only S3/R2 bucket
+environment variables when serving storage-backed targets so it can presign
+direct source archive uploads. A separate headless provisioner process runs the
+one scheduler for both owned pools and cloud rentals, reads cloud and bucket
+secrets from files, and talks to cloud providers and Postgres.
 
 ```text
-# Process 1 — Web/API/UI (etude-sdk[server]; zero cloud or bucket keys)
+# Process 1 — Web/API/UI (etude-sdk[server]; no cloud provider keys or R2_API_TOKEN)
 $ export ETUDE_SERVER_DATABASE_URL="postgresql://etude@db.example/etude?sslmode=verify-full"
 $ export ETUDE_SERVER_ENCRYPTION_KEY="etudeenc_..."
 $ export ETUDE_SERVER_URL="https://etude.example.com"
+# Required when launching to S3/R2-backed pools or rentals (env-only; never ~/.aws, CLI or IMDS):
+$ export R2_ACCOUNT_ID="..." R2_ACCESS_KEY_ID="..." R2_SECRET_ACCESS_KEY="..."
+# (or AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY for S3; omit for storage-less pools)
 $ uv run --extra server etude server upgrade
 $ uv run --extra server etude server run
 http://127.0.0.1:8765/  (external Postgres)
@@ -675,8 +680,15 @@ environment variables, or the [AWS credential sources](#storage) Etude uses for
 S3 and EC2, and never stores them in Postgres. Replacing a mounted secret file
 takes effect automatically on the next pass without restarting.
 
-The CLI sends gzip-compressed source archives to Web in a signed launch request.
-Web stages them in Postgres, so neither process needs bucket write keys.
+For storage-backed targets, the CLI asks Web (`POST /api/source-uploads`)
+whether the compressed source archive is already in the target bucket. Repeat
+launches of the same commit upload zero bytes; on a miss, Web returns a
+short-lived presigned `PUT` link, the CLI uploads the raw `.tar.gz` bytes
+directly to S3 or R2, and `POST /api/launch` sends only the digest and byte
+length—so laptops still need no bucket write keys and Postgres stores no
+archive bytes. For storage-less pools (or older servers), the CLI sends the
+archive inline in `POST /api/launch` and Web stages it in Postgres with zero
+bucket keys anywhere.
 See the [control-plane API reference](dev/server.md#control-plane-api).
 
 What appears in the browser:

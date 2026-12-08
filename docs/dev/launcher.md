@@ -4,9 +4,10 @@ This reference is for maintainers changing launcher ownership and recovery; auth
 
 ```text
 author CLI (reconciler + thin HTTP client, ControlGrant)
-  │  POST /api/launch (runs with Job.resources + base64 gzip archive, 64 MiB total)
+  │  POST /api/source-uploads ──▶ direct binary PUT to S3/R2 on miss (up to 64 MiB .tar.gz)
+  │  POST /api/launch (runs with Job.resources + archive digest/size, or inline base64 for storage-less pools)
   ▼
-etude server run (Web; zero cloud/bucket keys) ──▶ Postgres (machines.hardware, sessions, launcher_attempts)
+etude server run (Web; no provider keys; env-only object bucket keys for presigning) ──▶ Postgres (machines.hardware, sessions, launcher_attempts)
                                                      ▲  │
 etude server provisioner (sole Scheduler) ───────────┘  │
   │  resources.py (Capacity + UsageVector) + FOR UPDATE capacity fence in PostgresLauncherStore._place
@@ -156,9 +157,11 @@ All launcher state lives in Postgres and is accessed through Etude Server
   command (`status`, `runs`, `logs`, `pools`, `ondemands`, `machines`,
   `providers`, `storages`, `availability`, `usage`, `limits`) is one HTTP
   request to Web with zero provider or bucket calls behind it.
-- **Web (`etude server run`)** validates grants, reads/writes Postgres, stages
-  source archives and experiment declarations, and relays heartbeats and wrapped
-  outboxes for joined machines. It holds zero cloud or bucket keys.
+- **Web (`etude server run`)** validates grants, reads/writes Postgres,
+  verifies and presigns direct S3/R2 source archive uploads for storage-backed
+  targets (using env-only object bucket keys; zero cloud provider keys or
+  `R2_API_TOKEN`), stages inline archives for storage-less pools and experiment
+  declarations, and relays heartbeats and wrapped outboxes for joined machines.
 - **Provisioner (`etude server provisioner`)** runs the one `Scheduler` loop
   against `PostgresLauncherStore` for owned pools and cloud rentals alike,
   recording `provisioner_last_pass_at` in `launcher_settings` on each pass.
@@ -994,12 +997,20 @@ commit's `.gitattributes` to omit them. Repeated launches of a commit on the sam
 produce the same SHA256, so Postgres and the bucket can reuse the archive.
 Workers read both gzip and legacy uncompressed tar from `sources/SHA256.tar`.
 
-The provisioner uploads the archive before renting a machine. Storage-backed
-pools use the same bucket delivery. A storage-less joined machine fetches its archive from
+For storage-backed targets, the submitting client asks `POST /api/source-uploads`
+whether the archive is already staged in each target bucket. Cache hits upload
+zero bytes; misses upload the raw gzip bytes directly to `sources/SHA256.tar`
+via a short-lived presigned `PUT` URL (treating `412 Precondition Failed` on
+`If-None-Match: *` as already present), and `POST /api/launch` sends only the
+digest and byte length without writing `source_archives`. The provisioner skips
+bucket staging when `source_uploads` already records the receipt. For
+storage-less joined pools (and older servers without `/api/source-uploads`),
+the client sends inline base64 `source_archive` bytes staged in Postgres
+`source_archives`; the joined machine fetches its archive from
 `GET /api/machines/{name}/sources/{sha256}` and caches it by digest. Once no
-unfinished run references an archive, the provisioner deletes its bytes from
-`source_archives`. Finished runs keep their digest, and upload receipts remain
-in `source_uploads`.
+unfinished run references an inline archive, the provisioner deletes its bytes
+from `source_archives`. Finished runs keep their digest and size, and upload
+receipts remain in `source_uploads`.
 
 A run displayed by `etude status` includes a source line, for example:
 
