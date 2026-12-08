@@ -44,9 +44,9 @@ MAX_OBSERVATION_BYTES = 8 * 1024 * 1024
 MAX_FILE_BYTES = 32 * 1024 * 1024
 MAX_MACHINE_REQUEST_BYTES = 64 * 1024
 # A heartbeat reply carries the open session's outbox: its work and attempt grants.
-MAX_MACHINE_REPLY_BYTES = 4 * 1024 * 1024
+MAX_MACHINE_REPLY_BYTES = 32 * 1024 * 1024
 MAX_LAUNCH_REQUEST_BYTES = 64 * 1024 * 1024
-MAX_QUOTE_REQUEST_BYTES = 1024 * 1024
+MAX_QUOTE_REQUEST_BYTES = 16 * 1024 * 1024
 MACHINE_JOIN_ROUTE = "/api/machines/join"
 CLIENT_VERSION_HEADER = "X-Etude-Client-Version"
 CLIENT_UPGRADE_REQUIRED = "client_upgrade_required"
@@ -55,6 +55,13 @@ _BLOCK = r"blocks/[0-9]{20}\.[0-9a-f]+/"
 _EVAL_INDEX = re.compile(_BLOCK + r"block\.json")
 _EVAL_TABLE = re.compile(_BLOCK + r"[A-Za-z0-9_]+\.parquet")
 _ARTIFACT = re.compile(r"artifacts/[0-9a-f]{64}\.json")
+
+
+def describe_payload_limit(actual: int, limit: int) -> str:
+    """Round the measured size up so one byte over the limit is visible."""
+    unit, label = (1024 * 1024, "MiB") if limit >= 1024 * 1024 else (1024, "KiB")
+    size = ceil(actual * 10 / unit) / 10
+    return f"{size:.1f} {label} (limit {limit / unit:g} {label})"
 
 
 @cache
@@ -561,7 +568,9 @@ def post_experiment(
     """Sign and send the declaration while the issuer holds the key."""
     data = capture.body.encode()
     if len(data) > MAX_FILE_BYTES:
-        raise ValueError("experiment declaration exceeds the server's file limit")
+        raise ValueError(
+            f"experiment declaration is {describe_payload_limit(len(data), MAX_FILE_BYTES)}"
+        )
     now = int(time.time())
     grant = ExperimentGrant(
         v=1,
@@ -600,9 +609,18 @@ def _machine_route(name: str) -> str:
 def put_heartbeat(signer: ServerSigner, name: str, body: bytes, *, seconds: float | None) -> bytes:
     """Send one serialized heartbeat with a fresh grant and return the server's reply body."""
     if len(body) > MAX_MACHINE_REQUEST_BYTES:
-        raise LauncherError("machine heartbeat exceeds 64 KiB")
+        raise LauncherError(
+            f"machine heartbeat is {describe_payload_limit(len(body), MAX_MACHINE_REQUEST_BYTES)}"
+        )
     token = _machine_grant(signer, name)
     return _send("PUT", signer.origin, token, _machine_route(name), body, seconds=seconds)
+
+
+def _read_reply(response: HTTPResponse, limit: int, subject: str) -> bytes:
+    body = response.read(limit + 1)
+    if len(body) > limit:
+        raise OSError(f"{subject}: read {describe_payload_limit(len(body), limit)}")
+    return body
 
 
 def get_machine_source(
@@ -621,9 +639,7 @@ def get_machine_source(
                     f"Etude Server refused source {digest} (HTTP {response.status}, {code})"
                 )
             # Source bytes were admitted inside a launch, not as pushed evidence.
-            body = response.read(MAX_LAUNCH_REQUEST_BYTES + 1)
-        if len(body) > MAX_LAUNCH_REQUEST_BYTES:
-            raise OSError(f"source archive {digest} exceeds the launch request limit")
+            body = _read_reply(response, MAX_LAUNCH_REQUEST_BYTES, f"source archive {digest}")
         if sha256(body).hexdigest() != digest:
             raise OSError(f"source archive {digest} arrived with another digest")
         return body
@@ -703,13 +719,11 @@ def control_request(
         "/api/quote": MAX_QUOTE_REQUEST_BYTES,
     }.get(path)
     if limit is not None and len(data) > limit:
-        mib = 1024 * 1024
-        actual_mib = ceil(len(data) * 10 / mib) / 10
         action = path.removeprefix("/api/")
         raise EtudeError(
             "payload_too_large",
             413,
-            detail=f"{action} request is {actual_mib:.1f} MiB (limit {limit // mib} MiB)",
+            detail=f"{action} request is {describe_payload_limit(len(data), limit)}",
         )
     token = signer.control_grant(method, path, data)
 
@@ -768,7 +782,7 @@ def _exchange(
 ) -> bytes:
     with _response(method, origin, token, route, body, headers) as response:
         if response.status == 200:
-            return response.read(MAX_MACHINE_REPLY_BYTES)
+            return _read_reply(response, MAX_MACHINE_REPLY_BYTES, "Etude Server reply")
         if response.status == 401:
             refusal = response.read(128)
             if refusal == b"server_rental_expired":

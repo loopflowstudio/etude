@@ -49,6 +49,7 @@ from etude.launch.store import LauncherStore
 from etude.launch.usage import Transfer
 from etude.push import (
     MAX_LAUNCH_REQUEST_BYTES,
+    MAX_QUOTE_REQUEST_BYTES,
     ControlGrant,
     ControlMethod,
     IssuerKey,
@@ -66,8 +67,9 @@ from etude.spec import Job, RunRequest
 from tests.launch.counting import Counting, query_plan
 from tests.launch.fake import L4, Clock, FakeService, submit
 from tests.postgres import fresh_database
-from tests.served import live_server, operating
+from tests.served import KEY, live_server, operating
 from tests.test_server import _dump_postgres, _get, _observation_version
+from tests.test_server import postgres as postgres
 from tests.test_server import postgres_database as postgres_database
 
 
@@ -857,11 +859,6 @@ def test_control_grants_bind_each_request_and_enforce_roles(postgres_database: s
             403,
             {"code": "server_grant_refused"},
         )
-        token = signer.control_grant("POST", "/api/launch")
-        assert MAX_LAUNCH_REQUEST_BYTES == 64 * 1024 * 1024
-        assert _control_http(
-            origin, "POST", "/api/launch", token, content_length=MAX_LAUNCH_REQUEST_BYTES + 1
-        ) == (413, {"code": "payload_too_large"})
         for key in (revoked, admin):
             if key is admin:
                 revoke_key(postgres_database, admin.kid)
@@ -872,36 +869,56 @@ def test_control_grants_bind_each_request_and_enforce_roles(postgres_database: s
             )
 
 
-@pytest.mark.parametrize(("action", "limit_mib"), [("launch", 2), ("quote", 1)])
+def test_control_server_rejects_oversized_json_before_reading(postgres: str) -> None:
+    assert MAX_LAUNCH_REQUEST_BYTES == 64 * 1024 * 1024
+    assert MAX_QUOTE_REQUEST_BYTES == 16 * 1024 * 1024
+    with live_server(postgres) as origin:
+        client = ServerSigner(origin, KEY)
+        for route, limit in (
+            ("/api/launch", MAX_LAUNCH_REQUEST_BYTES),
+            ("/api/quote", MAX_QUOTE_REQUEST_BYTES),
+            ("/api/observation", 1024 * 1024),
+            ("/api/ondemands/test/rent", 1024 * 1024),
+        ):
+            token = client.control_grant("POST", route)
+            assert _control_http(origin, "POST", route, token, content_length=limit + 1) == (
+                413,
+                {"code": "payload_too_large"},
+            )
+
+
+@pytest.mark.parametrize("action", ["launch", "quote"])
 def test_control_client_reports_oversized_json_before_sending(
-    monkeypatch: pytest.MonkeyPatch, action: str, limit_mib: int
+    monkeypatch: pytest.MonkeyPatch, action: str
 ) -> None:
-    monkeypatch.setattr(push, "MAX_LAUNCH_REQUEST_BYTES", 2 * 1024 * 1024)
+    limit = 1024 * 1024
+    monkeypatch.setattr(push, f"MAX_{action.upper()}_REQUEST_BYTES", limit)
     monkeypatch.setattr(push, "_response", lambda *_: pytest.fail("sent an oversized request"))
     signer = ServerSigner("https://etude.example", IssuerKey.generate())
     # The field fits exactly. Its JSON encoding puts the request just over the limit.
-    body = {"source": "x" * (limit_mib * 1024 * 1024)}
+    body = {"source": "x" * limit}
 
     with pytest.raises(EtudeError) as error:
         control_request(signer, "POST", f"/api/{action}", body=body)
 
     assert (error.value.status, error.value.code) == (413, "payload_too_large")
-    assert error.value.detail == f"{action} request is {limit_mib}.1 MiB (limit {limit_mib} MiB)"
+    assert error.value.detail == f"{action} request is 1.1 MiB (limit 1 MiB)"
 
 
-@pytest.mark.parametrize("size", [64, 65])
+@pytest.mark.parametrize("size", [1024, 1025])
 def test_machine_source_uses_the_launch_limit(monkeypatch: pytest.MonkeyPatch, size: int) -> None:
-    monkeypatch.setattr(push, "MAX_LAUNCH_REQUEST_BYTES", 64)
+    monkeypatch.setattr(push, "MAX_LAUNCH_REQUEST_BYTES", 1024)
     archive = b"x" * size
     response = SimpleNamespace(status=200, read=BytesIO(archive).read)
     monkeypatch.setattr(push, "_response", lambda *_: nullcontext(response))
     signer = ServerSigner("https://etude.example", IssuerKey.generate())
 
     digest = sha256(archive).hexdigest()
-    if size == 64:
+    if size == 1024:
         assert push.get_machine_source(signer, "mini", digest, seconds=None) == archive
     else:
-        with pytest.raises(OSError, match="exceeds the launch request limit"):
+        message = rf"source archive {digest}: read 1\.1 KiB \(limit 1 KiB\)"
+        with pytest.raises(OSError, match=message):
             push.get_machine_source(signer, "mini", digest, seconds=None)
 
 

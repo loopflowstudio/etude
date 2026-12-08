@@ -101,6 +101,7 @@ _TURN_ROUTE = re.compile(r"/machines/([^/]+)/(off|on)")
 _RENT_ROUTE = re.compile(r"/api/ondemands/([^/]+)/rent")
 _CONFIG_ROUTE = re.compile(r"/api/(storages|providers|ondemands|limits|pools)/([^/]+)")
 _MACHINE_NAME = TypeAdapter(MachineName)
+_MAX_CONTROL_REQUEST_BYTES = 1024 * 1024
 # Each read answers one request from one snapshot; its query names its filters.
 _READS = {
     "/api/status": ("status", frozenset()),
@@ -524,10 +525,10 @@ class _ServerHandler(BaseHTTPRequestHandler):
         if path == "/api/launch":
             return self._control_request("POST", "launch", limit=MAX_LAUNCH_REQUEST_BYTES)
         if path == "/api/observation":
-            return self._control_request("POST", "observe", limit=MAX_QUOTE_REQUEST_BYTES)
+            return self._control_request("POST", "observe", limit=_MAX_CONTROL_REQUEST_BYTES)
         if match := _RENT_ROUTE.fullmatch(path):
             return self._control_request(
-                "POST", "rent", unquote(match[1]), limit=MAX_QUOTE_REQUEST_BYTES
+                "POST", "rent", unquote(match[1]), limit=_MAX_CONTROL_REQUEST_BYTES
             )
         control_path = path.removeprefix("/api")
         if match := _CANCEL_ROUTE.fullmatch(control_path):

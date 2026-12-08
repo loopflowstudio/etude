@@ -1512,7 +1512,7 @@ class Snapshot:
         return row[0], str(row[1])
 
     def detail(
-        self, uid: str, *, tab: str, observe: bool, mounted: str | None = None
+        self, uid: str, *, tab: str, observe: bool, public: bool, mounted: str | None = None
     ) -> RunDetail | None:
         payload = "NULL"
         if not observe and tab in ("overview", "charts", "curves"):
@@ -1545,6 +1545,14 @@ class Snapshot:
             else "ARRAY[]::text[]"
         )
         overview = tab == "overview" and not observe
+        config = "NULL"
+        if not observe and not public:
+            if tab == "config":
+                config = "r.spec ->> 'config'"
+            elif overview:
+                config = (
+                    "CASE WHEN e.kind IS DISTINCT FROM 'evaluation' THEN r.spec ->> 'config' END"
+                )
         facts = (
             "latest,pace,continuation"
             if overview
@@ -1568,7 +1576,8 @@ class Snapshot:
                            {payload} AS payload,e.latest_attempt_number AS attempt_number,producer_seq AS sequence,
                            e.state,summary,reached,attempt_progress AS progress,run_clock,
                            {facts},{parent} AS parent,
-                           {attempt} AS attempt,{marks} AS checkpoints,e.experiment,e.kind,{files} AS files,
+                           {attempt} AS attempt,{config} AS config,
+                           {marks} AS checkpoints,e.experiment,e.kind,{files} AS files,
                            (e.accepted_rev>0 OR e.latest_attempt_number>0) AS has_evidence,
                            {RUN_PLACEMENT_COLUMNS},
                            nullif(concat_ws('; ', waits.snapshot -> 'waits' -> r.pool ->> 'message',

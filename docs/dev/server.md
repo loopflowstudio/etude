@@ -286,11 +286,11 @@ The server retains the submitted bytes and validates the fields it understands.
 
 | Route | Body |
 | --- | --- |
-| `POST /api/attempts` | `AttemptObservation` JSON with the producer sequence, execution state, progress, display context and sanitized console tail. Never writes `launcher_attempts`. |
+| `POST /api/attempts` | `AttemptObservation` JSON (up to 8 MiB) with the producer sequence, execution state, progress, display context and sanitized console tail. Hosted grants omit `context.config` so workers do not echo job configs on every observation; the run page reads launched configs from `launcher_runs.spec`. Never writes `launcher_attempts`. |
 | `POST /api/experiments` | Issuer-authorized `ExperimentDeclaration` JSON, up to 32 MiB. The signed body names the experiment. |
 | `POST /api/files` | Bounded binary run files, including `run.json`, outcomes, sealed metrics, checkpoint descriptors and evaluation Parquet tables and indexes. Headers give the run-relative key, SHA256 and modification time. |
 | `POST /api/machines/join` | `MachineJoinRequest` JSON (`name`, `ephemeral: bool = False`) up to 64 KiB, authorized by `Authorization: Bearer etudejoin_…`. Checks scope before burning (`403 join_token_scope_refused` if `ephemeral` disagrees with whether `join_tokens.session` is set). For owned-host join tokens (`session IS NULL`), binds `join_tokens.pool` onto `machines.pool` and rejects rentals (`409 machine_name_in_use`). For rental session tokens (`session IS NOT NULL`), verifies the session is open on `machines.kind='rented'` (`401 join_token_expired` otherwise) without altering `kind`, `ondemand` or `pool`. Returns a fresh `MachineCredential` with `Cache-Control: no-store`. |
-| `PUT /api/machines/{name}` | `MachineHeartbeat` JSON up to 64 KiB with labels, hardware, optional utilization telemetry, an optional clean-stop marker, and `sessions` mapping session IDs to `SessionReport` (including `outbox`, the SHA256 digest last applied). Accepts `kind='joined'` machines for `admin` or pinned `machine` keys, and accepts `kind='rented'` machines only when authenticated by a `role='machine'` key pinned to `name` (`admin` keys get `409 machine_name_in_use`; `member` keys get `403 server_key_role_refused`). Stores reports, stamps `sessions.outbox_sent_at` on first outbox delivery, and returns `MachineReply` (up to 4 MiB) with changed `Outbox` bodies in `sessions` and unchanged open session IDs in `unchanged`. |
+| `PUT /api/machines/{name}` | `MachineHeartbeat` JSON up to 64 KiB with labels, hardware, optional utilization telemetry, an optional clean-stop marker, and `sessions` mapping session IDs to `SessionReport` (including `outbox`, the SHA256 digest last applied). Accepts `kind='joined'` machines for `admin` or pinned `machine` keys, and accepts `kind='rented'` machines only when authenticated by a `role='machine'` key pinned to `name` (`admin` keys get `409 machine_name_in_use`; `member` keys get `403 server_key_role_refused`). Stores reports, stamps `sessions.outbox_sent_at` on first outbox delivery, and returns `MachineReply` (up to 32 MiB) with changed `Outbox` bodies in `sessions` and unchanged open session IDs in `unchanged`. |
 | `GET /api/machines/{name}/sources/{sha256}` | `MachineGrant` (`admin` or pinned `machine` key; `member` gets `403 server_key_role_refused`) with empty body. Streams `source_archives.body` only while `{name}` holds an open attempt referencing `sha256` (`403` otherwise, `404` if absent). |
 
 A one-time join token is `"etudejoin_" + base64url(os.urandom(48))` (384 bits);
@@ -360,9 +360,13 @@ differs, and returns it with `MachineReply.digest`. Matching sessions are listed
 in `MachineReply.unchanged`. Web stamps `sessions.outbox_sent_at` on the first
 reply carrying the body. A host echoes the digest in `SessionReport.outbox`
 after applying the change, so a lost reply is retried and older hosts that do
-not acknowledge a digest keep receiving whole outboxes. A live heartbeat after a
-clean stop starts a new join on an owned host. If an owned machine row was
-deleted, the next heartbeat recreates it.
+not acknowledge a digest keep receiving whole outboxes. Hosts allow up to 30
+seconds per heartbeat exchange and reject replies over 32 MiB
+(`MAX_MACHINE_REPLY_BYTES`). On clean shutdown, the courier drain and final
+heartbeat share five seconds from the stop signal. An exchange already in
+flight can use that entire allowance and take up to 30 seconds to return.
+A live heartbeat after a clean stop starts a new join on an owned host. If an
+owned machine row was deleted, the next heartbeat recreates it.
 An ephemeral host retries an unknown key like an outage, since another Web
 replica may not have refreshed its issuer cache since enrollment. Only
 `401 server_key_revoked` ends the heartbeat loop on an authentication refusal.
@@ -440,7 +444,8 @@ and clients below the server's minimum version floor receive
 Quote and launch requests accept `pool`, `rent`, or both (resolving
 `default_target` when omitted), enforcing `max_hours` for pools and `max_usd`
 plus any spending ceiling for rentals. The request limits are 64 MiB for
-`/api/launch`, 1 MiB for `/api/quote` and 64 KiB for configuration and machine
+`/api/launch`, 16 MiB for `/api/quote`, 1 MiB for `/api/observation` and
+`/api/ondemands/{name}/rent`, and 64 KiB for configuration and machine
 writes. Cancel, off/on and terminate take an empty body. The launch cap covers
 the entire JSON request, including the base64-encoded source archive. Oversized
 requests return `413 payload_too_large`. For launch and quote, the client
@@ -532,7 +537,7 @@ admitted = control_request(
 | `PUT /api/default` | `ControlGrant` (`admin`, ask) | Set `default_pool` and/or `default_rent` (`Target`). |
 | `PUT /api/limits/{experiment}` | `ControlGrant` (`admin`, ask) | Store or update the shared spending ceiling (`max_usd`) for `experiment`. |
 | `DELETE /api/limits/{experiment}` | `ControlGrant` (`admin`, ask) | Remove the spending ceiling (`404 limit_not_found`). |
-| `POST /api/quote` | `ControlGrant` (`admin`/`member`, read) | Dry-run placement on `pool`, `rent`, or both using cached offers (`offer_observed_at`) and current pool availability. A missing offer returns `409 ondemand_offer_unavailable`; insufficient capacity or funding returns `409 quote_unavailable`. |
+| `POST /api/quote` | `ControlGrant` (`admin`/`member`, read) | Dry-run placement on `pool`, `rent`, or both using cached offers (`offer_observed_at`) and current pool availability. Requests over 16 MiB return `413 payload_too_large`. A missing offer returns `409 ondemand_offer_unavailable`; insufficient capacity or funding returns `409 quote_unavailable`. |
 | `POST /api/launch` | `ControlGrant` (`admin`/`member`, ask) | Queue structured runs on `pool`, `rent`, or both (with optional `declaration`, per-run `resume=True`, and base64 `source_archive` staged in `source_archives`). Requests over 64 MiB return `413 payload_too_large`. Admission checks any ceiling under a per-experiment lock and returns `409 experiment_limit_exceeded` if exceeded. A `member` passing `resume=True` for another owner's run returns `403 run_owner_mismatch`. |
 | `POST /api/observation` | `ControlGrant` (`admin`/`member`, read) | Return run standings for an experiment, with retained console updates after the supplied stream positions. |
 | `POST /api/ondemands/{name}/rent` | `ControlGrant` (`admin`, ask) | Store a `rental_requests` row (`hours`, optional `max_usd`) and return its `RentalRequest`; `404 ondemand_not_found`. The provisioner takes each request once and settles it with the kept machine or a refusal; `GET /api/status` lists waiting requests and those refused in the last day. A request taken by a provisioner that then stopped is refused, never retried. |
@@ -674,9 +679,12 @@ stdlib deadline guardians. It uses supply placement `locks` and versioned
   providers) dispatches through `PostgresJournal`. `prepare`/`add`/`stop`/`finish`
   stage `StorageDelivery` (when bucket-backed) and seal the session's `Outbox`
   under `ETUDE_SERVER_ENCRYPTION_KEY` (AAD `[session, machine]`) into
-  `sessions.outbox` alongside `sessions.outbox_sha256`. A dispatch that would
-  make the heartbeat reply exceed 4 MiB (`MAX_MACHINE_REPLY_BYTES`), including
-  enough room to stop every placed attempt, is refused before calling a provider.
+  `sessions.outbox` alongside `sessions.outbox_sha256`. Hosted attempt grants
+  leave `context.config` unset so each job's config crosses once in
+  `Work.config` and workers do not echo it in `AttemptObservation`. A dispatch
+  that would make the heartbeat reply exceed 32 MiB (`MAX_MACHINE_REPLY_BYTES`),
+  including enough room to stop every placed attempt, is refused before calling
+  a provider with `<runs>: session outbox is X.Y MiB (limit 32 MiB)`.
   `observe` reads `sessions.report`:
   - **Owned machines (`owned=True`)**: treat a heartbeat older than 120 seconds
     as `alive=False`; `_free_owned` skips machines that are `off`, stale, or
@@ -862,7 +870,10 @@ share the standard-library probes in `etude.hardware`. Join and local
 publishers resolve the same machine name in `etude.identity`. Machine pages
 read the snapshot clock, open
 experiments, joined/rented machines and active runs in four selects; `/runs/UID`
-joins `launcher_runs` inside its detail snapshot to stay at three selects. The
+joins `launcher_runs` inside its detail snapshot to stay at three selects,
+selecting `launcher_runs.spec ->> 'config'` only on private tabs that render
+config, including the Config tab on evaluation runs. It sanitizes the
+spec's config at render when `attempt.context.config` is `None`. The
 machine query reads heartbeats from the last 14 days and leaves older rows in
 Postgres.
 The active-run query shares the ten-minute liveness window used for open

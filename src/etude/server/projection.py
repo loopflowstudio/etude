@@ -121,6 +121,7 @@ class RunDetail(_RunStatus):
     continuation: Continuation | None
     parent: RunLink | None
     attempt: Json[AttemptObservation | AttemptExit] | None
+    config: str | None
     checkpoints: str | None
     kind: str | None
     files: tuple[str, ...]

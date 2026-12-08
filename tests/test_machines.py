@@ -16,7 +16,7 @@ import time
 from base64 import b64encode
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager, ExitStack, closing, contextmanager
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -27,6 +27,7 @@ from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 from urllib.parse import quote, urlsplit
 
 import psycopg
@@ -40,8 +41,11 @@ from etude import hardware, join, push
 from etude.aws import Keys
 from etude.cli import main
 from etude.errors import EtudeError, LauncherError
+from etude.eval.match import environment
+from etude.eval.records import Code, RoundRobin
 from etude.experiment_declaration import ExperimentDeclaration
 from etude.home import home
+from etude.jobs import EvalJob, ExperimentState, evaluation_group
 from etude.launch import client
 from etude.launch.errors import DispatchRefused, Refused
 from etude.launch.executor import Executor, ProviderService
@@ -82,6 +86,7 @@ from etude.launch.usage import Transfer
 from etude.launch.worker import courier
 from etude.push import (
     MACHINE_JOIN_ROUTE,
+    MAX_MACHINE_REPLY_BYTES,
     MAX_MACHINE_REQUEST_BYTES,
     AttemptContext,
     AttemptObservation,
@@ -97,11 +102,13 @@ from etude.push import (
     ServerSigner,
     control_request,
     decode_base64url,
+    post_file,
     post_machine_join,
     post_observation,
     put_heartbeat,
 )
 from etude.records import Clock as RecordClock
+from etude.records import RunRecord
 from etude.s3 import Bucket
 from etude.server import provisioner
 from etude.server.control import PostgresLauncherStore
@@ -117,7 +124,9 @@ from etude.server.keys import (
 )
 from etude.server.provisioner import rent_requested, run_provisioner
 from etude.server.schema import _migrations, head
-from etude.spec import Job, RunRequest, Runtime, Until
+from etude.server.store import Snapshot
+from etude.spec import Job, RunRequest, Runtime, Until, expand_runs
+from tests.eval.games import play
 from tests.launch.counting import query_plan
 from tests.launch.fake import L4, Clock, FakeService, set_ceiling, submit
 from tests.launch.test_runpod_machines import Storage as BucketFixture
@@ -131,6 +140,7 @@ from tests.test_server import (
     _get,
     _post,
     _wait_for,
+    _wait_projection,
 )
 from tests.test_server import postgres as postgres
 from tests.test_server import postgres_database as postgres_database
@@ -1017,13 +1027,14 @@ def test_heartbeat_repeats_a_dispatch_only_until_applied(
         )
         with monkeypatch.context() as small:
             small.setattr("etude.server.journal.MAX_MACHINE_REPLY_BYTES", 2048)
-            with pytest.raises(Refused, match="exp/run: session outbox exceeds 4 MiB"):
+            refusal = r"exp/run: session outbox is \d+\.\d KiB \(limit 2 KiB\)"
+            with pytest.raises(Refused, match=refusal):
                 large = packet.model_copy(update={"work": (work,)})
                 journal.prepare(large)
             assert MachineReply.model_validate_json(poll(beat)) == MachineReply()
             journal.prepare(packet)
             first = poll(beat)
-            with pytest.raises(DispatchRefused, match="exp/run: session outbox exceeds 4 MiB"):
+            with pytest.raises(DispatchRefused, match=refusal):
                 journal.add("change", work)
             assert poll(beat) == first
         assert poll(beat) == first  # lost reply, or an older host
@@ -1520,17 +1531,36 @@ def _assert_busy_machine(page: str, name: str) -> None:
 
 
 def test_machine_join_rejects_an_oversized_live_heartbeat(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    monkeypatch.setenv("ETUDE_HOME", str(tmp_path))
     monkeypatch.setenv("ETUDE_SERVER_URL", _ORIGIN)
     monkeypatch.setenv("ETUDE_SERVER_KEY", KEY.text())
     monkeypatch.setattr(join, "_probe_hardware", lambda: HARDWARE)
+    monkeypatch.setattr(join, "_sample_telemetry", lambda **_: None)
     monkeypatch.setattr("etude.push._exchange", lambda *args: pytest.fail("unexpected push"))
     # JSON false takes one more byte than true. Only the clean stop fits.
     sample = MachineHeartbeat(labels=("x",), hardware=HARDWARE, ended=True)
     label = "x" * (MAX_MACHINE_REQUEST_BYTES - len(sample.model_dump_json().encode()) + 1)
     assert main(["machine", "join", "mini", "--label", label]) == 1
-    assert "machine heartbeat exceeds 64 KiB" in capsys.readouterr().err
+    assert "machine heartbeat is 64.1 KiB (limit 64 KiB)" in capsys.readouterr().err
+
+
+def test_machine_reply_limit_checks_for_one_more_byte(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert MAX_MACHINE_REPLY_BYTES == 32 * 1024 * 1024
+    limit = 64 * 1024
+    monkeypatch.setattr(push, "MAX_MACHINE_REPLY_BYTES", limit)
+    signer = ServerSigner(_ORIGIN, KEY)
+    body = MachineHeartbeat(hardware=HARDWARE).model_dump_json().encode()
+    reply = _IDLE.encode().ljust(limit)
+    for payload in (reply, reply + b" "):
+        response = SimpleNamespace(status=200, read=BytesIO(payload).read)
+        monkeypatch.setattr(push, "_response", lambda *_: nullcontext(response))
+        if len(payload) == limit:
+            assert put_heartbeat(signer, "mini", body, seconds=None) == reply
+        else:
+            with pytest.raises(OSError, match=r"64\.1 KiB \(limit 64 KiB\)"):
+                put_heartbeat(signer, "mini", body, seconds=None)
 
 
 def test_machine_join_without_a_server_says_how_to_configure_one(
@@ -1614,6 +1644,102 @@ def _joined_pool(
             yield _JoinedPool(scheduler, joined, rentals, db, url)
         finally:
             joined.close()
+
+
+def test_large_eval_job_quotes_dispatches_and_shows_launched_config(
+    postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # One ordinary authored config, repeated in each of 640 match records.
+    experiment = "match_scale"
+    job = EvalJob(
+        tournament=RoundRobin(
+            name="comparison",
+            environment=environment("local"),
+            config={"rules": "fixture <rules> https://example.test/private " + "x" * 3100},
+            games=640,
+        ),
+        enter=(Code(name="player50"), Code(name="player100")),
+        play=play,
+        repo=None,
+        max_hours=1,
+    )
+    runs = tuple(expand_runs(job.lower(ExperimentState(experiment=experiment))))
+    (run,) = runs
+    (evaluation,) = evaluation_group(run.job).evaluations
+    assert len(evaluation.matches) == 640
+    order = QuoteRequest(experiment=experiment, runs=runs, pool="mini")
+    assert len(order.model_dump_json().encode()) > 2 * 1024 * 1024
+
+    with _joined_pool(postgres, tmp_path, monkeypatch) as pool:
+        server = client.ServerClient(ServerSigner(pool.url, KEY))
+        assert len(server.quote(runs, pool="mini").machines) == 1
+        (address,) = server.launch(runs, pool="mini")
+        pool.scheduler.tick()
+        (attempt,) = pool.scheduler.attempts(address)
+        host = pool.joined.host
+        reply = host.heartbeat(MachineHeartbeat(hardware=HARDWARE))
+        assert len(reply.model_dump_json().encode()) <= 4 * 1024 * 1024  # Fits a 0.7.0 host.
+        # Exercise host file placement without starting the evaluator.
+        worker = Mock(pid=123)
+        worker.poll.return_value = None
+        monkeypatch.setattr(join, "Popen", lambda *args, **kwargs: worker)
+        host.apply(reply)
+        assert host.reports()[attempt.session].outbox == reply.digest
+
+        root = tmp_path / "machine/sessions" / attempt.session
+        packet = Packet.model_validate_json((root / "packet.json").read_bytes())
+        (work,) = packet.work
+        assert work.config == run.job.config
+        target = ServerGrantTarget.model_validate_json(
+            (root / ".server" / f"{attempt.id}.json").read_bytes()
+        )
+        assert target.context.config is None
+        started = datetime.now(UTC)
+        observation = AttemptObservation(
+            producer_seq=1,
+            phase="running",
+            started_at=started,
+            finished_at=None,
+            outcome=None,
+            cause=None,
+            exit_code=None,
+            clocks={},
+            tally=None,
+            context=target.context,
+            console=None,
+        )
+        assert len(observation.model_dump_json().encode()) < 64 * 1024
+        post_observation(target, observation)
+        uid = work.run_uid
+        assert uid is not None
+        record = RunRecord(uid=uid, id=address, experiment=experiment, kind="evaluation")
+        post_file(target, "run.json", record.model_dump_json().encode(), started)
+        _wait_projection(postgres, uid)
+        url = pool.url + push.run_path(uid)
+        assert 'href="?tab=config">Config</a>' in _get(url)
+        log = tmp_path / "sql.log"
+        mark = log.stat().st_size
+        _get(url + "?tab=config&observe=1")
+        assert b"r.spec ->> 'config'" not in log.read_bytes()[mark:]
+        mark = log.stat().st_size
+        page = _get(url + "?tab=config")
+        assert "fixture &lt;rules&gt; [redacted URL]" in page
+        assert "example.test/private" not in page
+        assert log.read_bytes()[mark:].count(b": SELECT") == 3
+        snapshot = Snapshot(pool.db)
+        plan = query_plan(
+            snapshot.control,
+            lambda: snapshot.detail(uid, tab="config", observe=False, public=False),
+        )
+        assert any("launcher_runs_run_uid_key" in step for step in plan), plan
+
+        # A worker with a retained grant may still send its own sanitized snapshot.
+        legacy_context = target.context.model_copy(update={"config": '{"rules":"prior snapshot"}'})
+        legacy = observation.model_copy(update={"producer_seq": 2, "context": legacy_context})
+        post_observation(target, legacy)
+        page = _get(url + "?tab=config")
+        assert "prior snapshot" in page
+        assert "fixture &lt;rules&gt;" not in page
 
 
 def _until(step: Callable[[], None], done: Callable[[], bool]) -> None:

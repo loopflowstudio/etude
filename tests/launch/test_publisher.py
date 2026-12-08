@@ -418,9 +418,8 @@ def test_oversized_parquet_skips_only_its_block(
         assert receiver.observations[-1].outcome == "succeeded"
         assert "outcome.json" in receiver.evidence
         diagnostic = capsys.readouterr().err
-        assert (
-            diagnostic.count("32 MiB file limit") == 1 and f"{folder}/scores.parquet" in diagnostic
-        )
+        assert diagnostic.count("file is 32.1 MiB (limit 32 MiB)") == 1
+        assert f"{folder}/scores.parquet" in diagnostic
 
         (root / folder / "scores.parquet").write_bytes(b"replacement scores")
         assert attempt._publish(final=True) == (False, None)

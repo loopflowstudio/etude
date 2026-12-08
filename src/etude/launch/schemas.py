@@ -18,7 +18,6 @@ from typing import Annotated, Literal
 from pydantic import ConfigDict, Field, field_validator, model_validator
 
 from etude.cache import Content
-from etude.errors import sanitize
 from etude.identity import SAFE_NAME
 from etude.launch.logging import LIMIT, TRUNCATED, Console
 from etude.launch.records import (
@@ -247,14 +246,14 @@ class Finished(Record):
 
 
 def describe_attempt(session: Session, spec: Job) -> AttemptContext:
-    """Display context shared by the hosted grant and the settled exit."""
+    """Describe the placement and source. The server already holds the config in the spec."""
     return AttemptContext(
         machine=session.machine,
         hardware=str(session.hardware) if session.hardware else None,
         max_attempts=spec.max_attempts,
         until=spec.until,
         source=spec.revision,
-        config=sanitize(spec.config) if spec.config else spec.config,
+        config=None,
     )
 
 
