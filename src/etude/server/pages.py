@@ -223,10 +223,9 @@ class Pages:
                 else "Default"
             )
             tier_badge = (
-                f'<span class="tier-badge" data-tier="{escape(entry.tier)}">'
-                f"{escape(entry.tier.title())}</span>"
-                if entry.tier != "experiment"
-                else ""
+                '<span class="tier-badge" data-tier="paper">Research paper</span>'
+                if entry.tier == "paper"
+                else '<span class="authorship-label" data-authorship="agent">Agent-generated</span>'
             )
             verdict = (
                 f'<span class="verdict" data-v="{escape(entry.verdict)}">'
@@ -304,9 +303,8 @@ class Pages:
             'aria-label="Filter reports">'
             '<div class="seg" id="reports-scope" role="group" aria-label="Report filters">'
             '<button type="button" data-filter="all" aria-pressed="true">All</button>'
-            '<button type="button" data-filter="tier:milestone" aria-pressed="false">Milestones</button>'
-            '<button type="button" data-filter="tier:digest" aria-pressed="false">Digests</button>'
-            '<button type="button" data-filter="tier:experiment" aria-pressed="false">Experiments</button>'
+            '<button type="button" data-filter="tier:paper" aria-pressed="false">Research papers</button>'
+            '<button type="button" data-filter="tier:experiment" aria-pressed="false">Experiment reports</button>'
             '<button type="button" data-filter="written" aria-pressed="false">Written</button>'
             '<button type="button" data-filter="revisit" aria-pressed="false">Has revisit</button>'
             '<button type="button" data-filter="promoted" aria-pressed="false">Promoted</button>'
