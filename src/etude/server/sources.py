@@ -54,7 +54,7 @@ def _storage_request() -> Iterator[None]:
         raise
     except (StorageUnavailable, OSError):
         remaining()  # Bucket can translate a deadline expiry into StorageUnavailable.
-        raise EtudeError("source_storage_unavailable", 503) from None
+        raise
 
 
 def _checksum(digest: str) -> str:

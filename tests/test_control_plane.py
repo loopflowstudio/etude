@@ -559,6 +559,86 @@ def test_source_upload_admission_keeps_bucket_io_outside_postgres(
             assert counts.snapshot().bucket == 0
 
 
+def test_source_bucket_failures_are_logged_without_exposing_details_to_clients(
+    postgres_database: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert main(["server", "upgrade"]) == 0
+    content = Content.of(b"frozen source")
+    prefix = "fixture-secret-in-key"
+    monkeypatch.setenv("FIXTURE_TOKEN", prefix)
+    storage = Storage(
+        name="primary", provider="s3", bucket="example", prefix=prefix, region="us-east-1"
+    )
+    reply = HTTPReply(403, b"<Error><Code>AccessDenied</Code></Error>")
+    methods: list[str] = []
+
+    def send(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
+        methods.append(method)
+        return reply
+
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "fixture-access-key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "fixture-secret-key")
+    monkeypatch.delenv("AWS_SESSION_TOKEN", raising=False)
+    monkeypatch.setattr(server_sources, "Bucket", partial(Bucket, send=send))
+    key = IssuerKey.generate()
+    create_key(postgres_database, key, owner="alice")
+    with (
+        psycopg.connect(postgres_database, autocommit=True) as db,
+        live_server(postgres_database) as origin,
+    ):
+        store = PostgresLauncherStore(db)
+        store.add_storage(storage)
+        store.add_pool(Pool(name="lab"))
+        store.set_provider(Provider(name="fake", kind="runpod", registry="", storage=storage.name))
+        store.add_ondemand(OnDemand(name="gpu", template=L4))
+        signer = ServerSigner(origin, key)
+        order = LaunchOrder(
+            experiment="demo",
+            pool="lab",
+            rent="gpu",
+            runs=(
+                RunRequest(
+                    id="first",
+                    job=Job(
+                        command="train",
+                        experiment="demo",
+                        repo="fixture",
+                        revision="ab123",
+                        max_hours=1,
+                        max_usd=Decimal(1),
+                    ),
+                ),
+            ),
+            source_archive_sha256=content.sha256,
+            source_archive_size_bytes=content.size_bytes,
+        )
+        request = SourceUploadRequest(
+            sha256=content.sha256, size_bytes=content.size_bytes, pool="lab", rent="gpu"
+        )
+        for path, body in (("/api/source-uploads", request), ("/api/launch", order)):
+            with pytest.raises(EtudeError, match="^source_storage_unavailable$") as refused:
+                control_request(signer, "POST", path, body=body)
+            assert refused.value.status == 503
+            log = capsys.readouterr().err
+            assert "Denied: HEAD [redacted]/sources/" in log and "status 403 AccessDenied" in log
+            assert prefix not in log
+
+        reply = HTTPReply(200, b"", {"content-length": str(content.size_bytes)})
+        control_request(signer, "POST", "/api/launch", body=order)
+        host = join_host(postgres_database, origin, "lab", tmp_path / "host")
+        pool_scheduler(db, origin).tick()
+        reply = HTTPReply(500, b"<Error><Code>InternalError</Code></Error>")
+        with pytest.raises(OSError, match=r"\(HTTP 503, source_storage_unavailable\)$"):
+            push.get_machine_source(host.signer, host.name, content.sha256, seconds=5)
+        log = capsys.readouterr().err
+        assert "StorageUnavailable: GET [redacted]/sources/" in log
+        assert "status 500 InternalError" in log and prefix not in log
+        assert methods == ["HEAD", "HEAD", "HEAD", "GET", "GET", "GET"]
+
+
 @pytest.mark.parametrize("target", ["two-buckets", "hybrid-race", "inline"])
 def test_source_upload_from_frozen_git_to_admission_and_machine(
     postgres_database: str,

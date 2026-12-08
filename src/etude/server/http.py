@@ -309,6 +309,8 @@ class _ServerHandler(BaseHTTPRequestHandler):
             raise
         except Exception as error:
             print(explain(error), file=sys.stderr, flush=True)
+            if isinstance(error, StorageUnavailable):
+                return self._reply(503, "source_storage_unavailable")
             return self._reply(503, "Etude Server unavailable.")
         self._reply(200, body, "application/octet-stream")
 
@@ -763,7 +765,12 @@ class _ServerHandler(BaseHTTPRequestHandler):
             raise
         except Exception as error:
             print(explain(error), file=sys.stderr, flush=True)
-            return self._reply(503, '{"code":"server_unavailable"}', "application/json")
+            code = (
+                "source_storage_unavailable"
+                if isinstance(error, StorageUnavailable)
+                else "server_unavailable"
+            )
+            return self._control_error(503, code, None)
         self._reply(
             200, result.model_dump_json() if result is not None else "{}", "application/json"
         )

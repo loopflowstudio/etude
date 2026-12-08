@@ -491,6 +491,9 @@ and size fields) and Web stages those bytes in Postgres (`source_archives`) for
 `GET /api/machines/{name}/sources/{sha256}`. When a storage-less pool is paired
 with a rental, the client stages in the rental's bucket. Web fetches and verifies
 those bytes for a joined machine only while it has an open attempt for that digest.
+If the bucket request fails, Web returns `503 source_storage_unavailable` and
+logs the sanitized bucket error to stderr. An expired request returns
+`408 server_request_timeout`.
 
 <!-- implementation-reference -->
 ```python

@@ -369,6 +369,70 @@ def _order(*, source: bool = True) -> dict[str, object]:
     }
 
 
+@pytest.mark.parametrize("failure", ["HEAD", "GET"])
+def test_queued_source_failure_retains_bucket_diagnostic(
+    postgres_database: str,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: Literal["HEAD", "GET"],
+) -> None:
+    assert main(["server", "upgrade"]) == 0
+    clock = Clock()
+    clock.now = datetime.now(UTC)
+    cloud = FakeService(clock)
+    monkeypatch.setattr(
+        provisioner, "rental_services", lambda *a, **kw: {"runpod": lambda _: cloud}
+    )
+    key = IssuerKey.generate()
+    create_key(postgres_database, key, owner="alice", role="admin")
+    content = Content.of(b"frozen source")
+    methods: list[tuple[str, str]] = []
+
+    def send(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
+        methods.append((method, urlsplit(url).netloc.split(".")[0]))
+        if method == failure:
+            return HTTPReply(403, b"<Error><Code>AccessDenied</Code></Error>")
+        return HTTPReply(404, b"")
+
+    def bucket(name: str, *args: object, **kwargs: object) -> Bucket:
+        return Bucket(name, "us-east-1", Keys(access_key="test", secret_key="test"), send)
+
+    monkeypatch.setattr(provisioner, "open_bucket", bucket)
+    with (
+        live_server(postgres_database) as origin,
+        psycopg.connect(postgres_database, autocommit=True) as db,
+    ):
+        signer = ServerSigner(origin, key)
+        _configure(signer)
+        store = PostgresLauncherStore(db, owner="alice", clock=clock)
+        primary = store.storage("primary")
+        order = LaunchOrder.model_validate(
+            {
+                **_order(),
+                "source_archive_sha256": content.sha256,
+                "source_archive_size_bytes": content.size_bytes,
+            }
+        )
+        admitted = store.submit_request(order, verified=(primary,))
+        assert isinstance(admitted, LaunchAdmission)
+        replacement = primary.model_copy(update={"name": "next", "bucket": "replacement"})
+        store.add_storage(replacement)
+        demand = store.set_ondemand(store.ondemand("gpu").model_copy(update={"storage": "next"}))
+        assert store.record_ondemand_offer(demand, cloud.offer(), clock())
+        run_provisioner(postgres_database, once=True, clock=clock)
+
+        status = ControlStatus.model_validate(control_request(signer, "GET", "/api/status"))
+        (diagnostic,) = (note for note in status.diagnostics if note.operation == "source upload")
+        (run,) = status.runs
+        assert run.state == "queued" and cloud.creates == 0
+        assert diagnostic.exception == "Denied" and diagnostic.supply == "gpu"
+        assert f"Denied: {failure} runs/sources/" in diagnostic.message
+        assert "status 403 AccessDenied" in diagnostic.message
+        expected = [("HEAD", "replacement")]
+        if failure == "GET":
+            expected.append(("GET", "example"))
+        assert methods == expected
+
+
 def test_provisioner_refuses_a_loopback_origin_before_contacting_cloud(
     postgres_database: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
