@@ -2,11 +2,14 @@
 
 import json
 import time
+from base64 import b64encode
 from collections.abc import Mapping
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 from urllib.parse import urlsplit
 
 import psycopg
@@ -32,6 +35,7 @@ from etude.launch.schemas import (
     ReportCatalog,
     TerminationRequest,
 )
+from etude.launch.source import source_archive
 from etude.launch.usage import Usage
 from etude.publisher import AttemptPublisher, AttemptState
 from etude.push import (
@@ -58,6 +62,8 @@ from etude.report import Report
 from etude.server import http as server_http
 from etude.server.keys import create_join_token, revoke_key
 from etude.spec import Job, RunRequest
+from tests.launch.test_source import git
+from tests.launch.test_source import repository as repository
 from tests.served import HARDWARE, KEY, live_server, pool_scheduler
 from tests.test_server import postgres as postgres
 from tests.test_server import postgres_database as postgres_database
@@ -114,6 +120,67 @@ def test_client_version_floor_accepts_the_bundled_sdk() -> None:
         bundled = server_http._release(sdk_version())
         assert floor is not None and bundled is not None
         assert floor <= bundled, "rentals install the server's bundled etude-sdk"
+
+
+@pytest.mark.parametrize(
+    ("status", "refusal"), [(404, b""), (405, b""), (404, b'{"code":"storage_not_found"}')]
+)
+def test_launch_falls_back_only_when_the_upload_route_is_unsupported(
+    repository: tuple[Path, Path], status: int, refusal: bytes
+) -> None:
+    repo, _ = repository
+    commit = git(repo, "rev-parse", "HEAD")
+    archive = source_archive(str(repo), commit)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            data = self.rfile.read(int(self.headers["Content-Length"]))
+            if self.path == "/api/source-uploads":
+                self.send_response(status)
+                body = refusal
+            elif self.path == "/api/launch":
+                order = json.loads(data)
+                # The released server rejects even null fields it doesn't recognize.
+                if (
+                    order.keys()
+                    != {
+                        "experiment",
+                        "pool",
+                        "rent",
+                        "runs",
+                        "source_archive",
+                        "declaration",
+                        "require_ceiling",
+                    }
+                    or order["source_archive"] != b64encode(archive).decode()
+                ):
+                    return self.send_error(422, "invalid_request")
+                self.send_response(200)
+                body = (
+                    b'{"id":"request","runs":[{"uid":"run","address":"demo/base@0",'
+                    b'"experiment":"demo","rent":null,"state":"queued"}]}'
+                )
+            else:
+                return self.send_error(404)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        try:
+            origin = f"http://127.0.0.1:{server.server_port}"
+            client = ServerClient(ServerSigner(origin, IssuerKey.generate()))
+            job = Job(command="true", experiment="demo", repo=str(repo), revision=commit)
+            if refusal:
+                with pytest.raises(EtudeError, match="storage_not_found"):
+                    client.launch(job, pool="local")
+            else:
+                assert client.launch(job, pool="local") == ("demo/base@0",)
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 def test_newer_replies_keep_every_client_read_working(

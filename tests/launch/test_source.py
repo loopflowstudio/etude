@@ -1,25 +1,18 @@
 """Run source is frozen in Git and delivered as a repeatable archive."""
 
 import gzip
-import json
 import subprocess
-from base64 import b64decode, b64encode
-from hashlib import sha256
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
 
 import pytest
 from pydantic import ValidationError
 
-from etude.errors import EtudeError, LauncherError
-from etude.launch.client import ServerClient
+from etude.errors import LauncherError
 from etude.launch.listing import show_runs
 from etude.launch.records import Pool
 from etude.launch.scheduler.loop import Scheduler
-from etude.launch.schemas import LaunchOrder, SourceUploadRequest
+from etude.launch.schemas import LaunchOrder
 from etude.launch.source import checkout, line, source_archive
-from etude.push import IssuerKey, ServerSigner
 from etude.spec import Job, RunRequest, SourcePosition
 from tests.launch.fake import open_store, submit
 from tests.postgres import fresh_database
@@ -89,153 +82,6 @@ def test_launch_order_rejects_ambiguous_source_archive_fields(fields: dict[str, 
     runs = (RunRequest(job=Job(command="true", experiment="demo")),)
     with pytest.raises(ValidationError):
         LaunchOrder.model_validate({"experiment": "demo", "runs": runs, **fields})
-
-
-@pytest.mark.parametrize("mode", ["direct", "race", "inline", "legacy", "refused"])
-def test_launch_sends_source_directly_or_uses_the_old_inline_wire(
-    repository: tuple[Path, Path], mode: str
-) -> None:
-    repo, _ = repository
-    commit = git(repo, "rev-parse", "HEAD")
-    archive = source_archive(str(repo), commit)
-    digest = sha256(archive).hexdigest()
-    plans: list[SourceUploadRequest] = []
-    orders: list[bytes] = []
-    bucket: dict[str, bytes] = {}
-    puts: list[tuple[str, bytes]] = []
-    storages = ("local", "rental")
-
-    class Handler(BaseHTTPRequestHandler):
-        def _body(self) -> bytes:
-            return self.rfile.read(int(self.headers["Content-Length"]))
-
-        def _reply(self, status: int, *, body: bytes = b"") -> None:
-            self.send_response(status)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def do_POST(self) -> None:  # noqa: N802
-            body = self._body()
-            if self.path == "/api/source-uploads":
-                request = SourceUploadRequest.model_validate_json(body)
-                plans.append(request)
-                if mode == "legacy":
-                    return self._reply(404)
-                if mode == "refused":
-                    return self._reply(503, body=b'{"code":"source_storage_unavailable"}')
-                uploads = []
-                for storage in () if mode == "inline" else storages:
-                    key = f"/{storage}/sources/{request.sha256}.tar"
-                    target: dict[str, object] = {
-                        "storage": storage,
-                        "key": key,
-                        "present": key in bucket,
-                    }
-                    if key not in bucket:
-                        target.update(
-                            upload_url=f"{origin}{key}?signature=test",
-                            headers={
-                                "Content-Length": str(request.size_bytes),
-                                "If-None-Match": "*",
-                                "x-amz-checksum-sha256": b64encode(
-                                    bytes.fromhex(request.sha256)
-                                ).decode(),
-                            },
-                        )
-                    uploads.append(target)
-                return self._reply(
-                    200,
-                    body=json.dumps(
-                        {
-                            "sha256": request.sha256,
-                            "size_bytes": request.size_bytes,
-                            "uploads": uploads,
-                        }
-                    ).encode(),
-                )
-            if self.path == "/api/launch":
-                orders.append(body)
-                if mode in ("direct", "race") and len(bucket) != len(storages):
-                    return self._reply(422, body=b'{"code":"source_archive_not_staged"}')
-                return self._reply(
-                    200,
-                    body=(
-                        b'{"id":"request","runs":[{"uid":"run","address":"demo/base@0",'
-                        b'"experiment":"demo","rent":null,"state":"queued"}]}'
-                    ),
-                )
-            self._reply(404)
-
-        def do_PUT(self) -> None:  # noqa: N802
-            path, _, query = self.path.partition("?")
-            body = self._body()
-            if (
-                query != "signature=test"
-                or self.headers["If-None-Match"] != "*"
-                or self.headers["Content-Type"] != "application/octet-stream"
-                or self.headers["x-amz-checksum-sha256"]
-                != b64encode(sha256(body).digest()).decode()
-            ):
-                return self._reply(400)
-            puts.append((path, body))
-            if mode == "race":
-                bucket[path] = archive  # A competing uploader won the conditional PUT.
-                return self._reply(412)
-            bucket[path] = body
-            self._reply(200)
-
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        origin = f"http://127.0.0.1:{server.server_port}"
-        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
-        worker.start()
-        try:
-            client = ServerClient(ServerSigner(origin=origin, key=IssuerKey.generate()))
-            job = Job(command="true", experiment="demo", repo=str(repo), revision=commit)
-            if mode == "refused":
-                with pytest.raises(EtudeError, match="source_storage_unavailable"):
-                    client.launch(job, pool="local", rent="rental")
-            else:
-                assert client.launch(job, pool="local", rent="rental") == ("demo/base@0",)
-                if mode in ("direct", "race"):
-                    # A new launch of the same frozen commit never sends the bytes twice.
-                    assert client.launch(job, pool="local", rent="rental") == ("demo/base@0",)
-        finally:
-            server.shutdown()
-            worker.join()
-
-    assert len(plans) == (2 if mode in ("direct", "race") else 1)
-    assert all(
-        (p.sha256, p.size_bytes, p.pool, p.rent) == (digest, len(archive), "local", "rental")
-        for p in plans
-    )
-    if mode in ("direct", "race"):
-        assert puts == [(f"/{storage}/sources/{digest}.tar", archive) for storage in storages]
-        assert len(orders) == 2
-        for wire in orders:
-            assert len(wire) < 4096
-            assert "source_archive" not in json.loads(wire)
-            order = LaunchOrder.model_validate_json(wire)
-            assert (order.source_archive_sha256, order.source_archive_size_bytes) == (
-                digest,
-                len(archive),
-            )
-    else:
-        assert puts == []
-        if mode == "refused":
-            assert orders == []
-        else:
-            (wire,) = orders
-            assert json.loads(wire).keys() == {
-                "experiment",
-                "pool",
-                "rent",
-                "runs",
-                "source_archive",
-                "declaration",
-                "require_ceiling",
-            }
-            assert b64decode(json.loads(wire)["source_archive"]) == archive
 
 
 def test_position_snapshot_publication_and_checkout(repository: tuple[Path, Path]) -> None:

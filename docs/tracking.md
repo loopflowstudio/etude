@@ -687,8 +687,8 @@ short-lived presigned `PUT` link, the CLI uploads the raw `.tar.gz` bytes
 directly to S3 or R2, and `POST /api/launch` sends only the digest and byte
 length—so laptops still need no bucket write keys and Postgres stores no
 archive bytes. For storage-less pools (or older servers), the CLI sends the
-archive inline in `POST /api/launch` and Web stages it in Postgres with zero
-bucket keys anywhere.
+archive inline in `POST /api/launch` and Web stages it in Postgres. A pool
+without bucket storage or a rental fallback needs no bucket credentials.
 See the [control-plane API reference](dev/server.md#control-plane-api).
 
 What appears in the browser:

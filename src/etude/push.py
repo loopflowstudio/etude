@@ -620,7 +620,7 @@ def get_machine_source(
                 raise OSError(
                     f"Etude Server refused source {digest} (HTTP {response.status}, {code})"
                 )
-            # Source bytes were admitted inside a launch, not as pushed evidence.
+            # Inline and bucket-staged source archives share the launch size limit.
             body = response.read(MAX_LAUNCH_REQUEST_BYTES + 1)
         if len(body) > MAX_LAUNCH_REQUEST_BYTES:
             raise OSError(f"source archive {digest} exceeds the launch request limit")
