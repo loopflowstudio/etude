@@ -7,7 +7,7 @@ import sys
 import tarfile
 import threading
 from base64 import b64encode
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack, suppress
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -25,6 +25,7 @@ import psycopg
 import pytest
 
 from etude.aws import Keys
+from etude.cache import Content
 from etude.cli import main
 from etude.errors import EtudeError, LauncherError
 from etude.launch import client
@@ -368,6 +369,70 @@ def _order(*, source: bool = True) -> dict[str, object]:
     }
 
 
+@pytest.mark.parametrize("failure", ["HEAD", "GET"])
+def test_queued_source_failure_retains_bucket_diagnostic(
+    postgres_database: str,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: Literal["HEAD", "GET"],
+) -> None:
+    assert main(["server", "upgrade"]) == 0
+    clock = Clock()
+    clock.now = datetime.now(UTC)
+    cloud = FakeService(clock)
+    monkeypatch.setattr(
+        provisioner, "rental_services", lambda *a, **kw: {"runpod": lambda _: cloud}
+    )
+    key = IssuerKey.generate()
+    create_key(postgres_database, key, owner="alice", role="admin")
+    content = Content.of(b"frozen source")
+    methods: list[tuple[str, str]] = []
+
+    def send(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
+        methods.append((method, urlsplit(url).netloc.split(".")[0]))
+        if method == failure:
+            return HTTPReply(403, b"<Error><Code>AccessDenied</Code></Error>")
+        return HTTPReply(404, b"")
+
+    def bucket(name: str, *args: object, **kwargs: object) -> Bucket:
+        return Bucket(name, "us-east-1", Keys(access_key="test", secret_key="test"), send)
+
+    monkeypatch.setattr(provisioner, "open_bucket", bucket)
+    with (
+        live_server(postgres_database) as origin,
+        psycopg.connect(postgres_database, autocommit=True) as db,
+    ):
+        signer = ServerSigner(origin, key)
+        _configure(signer)
+        store = PostgresLauncherStore(db, owner="alice", clock=clock)
+        primary = store.storage("primary")
+        order = LaunchOrder.model_validate(
+            {
+                **_order(),
+                "source_archive_sha256": content.sha256,
+                "source_archive_size_bytes": content.size_bytes,
+            }
+        )
+        admitted = store.submit_request(order, verified=(primary,))
+        assert isinstance(admitted, LaunchAdmission)
+        replacement = primary.model_copy(update={"name": "next", "bucket": "replacement"})
+        store.add_storage(replacement)
+        demand = store.set_ondemand(store.ondemand("gpu").model_copy(update={"storage": "next"}))
+        assert store.record_ondemand_offer(demand, cloud.offer(), clock())
+        run_provisioner(postgres_database, once=True, clock=clock)
+
+        status = ControlStatus.model_validate(control_request(signer, "GET", "/api/status"))
+        (diagnostic,) = (note for note in status.diagnostics if note.operation == "source upload")
+        (run,) = status.runs
+        assert run.state == "queued" and cloud.creates == 0
+        assert diagnostic.exception == "Denied" and diagnostic.supply == "gpu"
+        assert f"Denied: {failure} runs/sources/" in diagnostic.message
+        assert "status 403 AccessDenied" in diagnostic.message
+        expected = [("HEAD", "replacement")]
+        if failure == "GET":
+            expected.append(("GET", "example"))
+        assert methods == expected
+
+
 def test_provisioner_refuses_a_loopback_origin_before_contacting_cloud(
     postgres_database: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -465,7 +530,9 @@ def test_ephemeral_rental_boots_through_machine_join_and_exits_cleanly(
             def get_url(self, key: str, until: datetime) -> str:
                 return f"{bucket_origin}/{quote_path(key)}"
 
-            def put_url(self, key: str, until: datetime) -> str:
+            def put_url(
+                self, key: str, until: datetime, *, headers: Mapping[str, str] | None = None
+            ) -> str:
                 return self.get_url(key, until)
 
             def grant(self, prefix: str, until: datetime, name: str) -> Grant:
@@ -940,7 +1007,8 @@ def test_provisioner_prunes_after_source_delivery_retries_and_browser_requests(
         run_provisioner(postgres_database, once=True, clock=clock)
         bill_query = "SELECT run,sum(usd),bool_or(estimated) FROM billing_hours GROUP BY run"
         assert db.execute(bill_query).fetchall() == [(run.uid, Decimal("0.20"), False)]
-        assert store.run(run.id).launch.archive is None
+        assert store.run(run.id).launch.archive == Content.of(archive)
+        assert db.execute("SELECT count(*) FROM source_archives").fetchone() == (0,)
         assert "billed-run-result" in {event.id for event in store.usage(run=run.id).events}
         (limit,) = store.experiment_spending("demo")
         assert limit.committed_usd == Decimal("0.20") and limit.reserved_usd == 0

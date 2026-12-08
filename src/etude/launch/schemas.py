@@ -43,6 +43,7 @@ from etude.launch.storage.download import Download
 from etude.launch.storage.files import write
 from etude.launch.usage import Transfer
 from etude.push import (
+    MAX_LAUNCH_REQUEST_BYTES,
     AttemptContext,
     ConsoleObservation,
     ExperimentCapture,
@@ -53,6 +54,7 @@ from etude.push import (
 )
 from etude.records import (
     Cause,
+    Digest,
     Outcome,
     RunProgress,
     RunUid,
@@ -430,6 +432,50 @@ class MachineReply(Record):
 # Control-plane requests and replies of Etude Server's launch, quote, cancel and limit routes.
 
 _Name = Annotated[str, Field(pattern=SAFE_NAME.pattern)]
+_SourceSize = Annotated[int, Field(strict=True, ge=1, le=MAX_LAUNCH_REQUEST_BYTES)]
+
+
+class SourceUploadRequest(Record):
+    """Plan staging in one named storage or in the storages a launch can use."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    sha256: Digest
+    size_bytes: _SourceSize
+    pool: _Name | None = None
+    rent: _Name | None = None
+    storage: _Name | None = None
+
+    @model_validator(mode="after")
+    def _one_target(self) -> SourceUploadRequest:
+        if self.storage is not None and (self.pool is not None or self.rent is not None):
+            raise ValueError("storage cannot be combined with pool or rent")
+        return self
+
+
+class SourceUploadTarget(Record):
+    """One storage's existing object or the signed PUT needed to stage it."""
+
+    storage: _Name
+    key: str
+    present: bool
+    upload_url: str | None = Field(default=None, min_length=1, repr=False)
+    headers: dict[str, str] = Field(default_factory=dict, repr=False)
+    expires_at: datetime | None = None
+
+    @model_validator(mode="after")
+    def _needs_upload(self) -> SourceUploadTarget:
+        if self.present == (self.upload_url is not None):
+            raise ValueError("only a missing source needs an upload URL")
+        return self
+
+
+class SourceUploadPlan(Record):
+    """Every storage that needs the archive. An empty list asks for inline staging."""
+
+    sha256: Digest
+    size_bytes: _SourceSize
+    uploads: tuple[SourceUploadTarget, ...]
 
 
 class QuoteRequest(Record):
@@ -450,7 +496,14 @@ class QuoteRequest(Record):
 
 
 class LaunchOrder(QuoteRequest):
-    source_archive: str | None = Field(default=None, min_length=1, repr=False)
+    source_archive: str | None = Field(
+        default=None, min_length=1, repr=False, exclude_if=lambda archive: archive is None
+    )
+    # Older servers forbid unknown fields, even when they are null.
+    source_archive_sha256: Digest | None = Field(default=None, exclude_if=lambda v: v is None)
+    source_archive_size_bytes: _SourceSize | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     declaration: ExperimentCapture | None = None
     require_ceiling: bool = False
 
@@ -458,6 +511,15 @@ class LaunchOrder(QuoteRequest):
     def _declares_the_experiment(self) -> LaunchOrder:
         if self.declaration is not None and self.declaration.experiment != self.experiment:
             raise ValueError("the declaration must name the request's experiment")
+        return self
+
+    @model_validator(mode="after")
+    def _one_archive(self) -> LaunchOrder:
+        digest, size = self.source_archive_sha256, self.source_archive_size_bytes
+        if (digest is None) != (size is None):
+            raise ValueError("a staged source needs both its digest and size")
+        if digest is not None and self.source_archive is not None:
+            raise ValueError("a launch cannot carry both an inline and a staged source archive")
         return self
 
 

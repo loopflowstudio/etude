@@ -23,7 +23,7 @@ import re
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from threading import Lock
@@ -45,6 +45,7 @@ from etude.deadline import remaining
 from etude.errors import EtudeError
 from etude.spec import Record
 from etude.storage_timeout import StorageUnavailable
+from etude.tls import loopback
 from etude.transport import HTTPReply, Send, attribute, diagnose, send_http
 
 type BucketProvider = Literal["s3", "r2"]
@@ -99,6 +100,8 @@ class Denied(StorageUnavailable):
 
 def _failed(what: str, reply: HTTPReply) -> StorageUnavailable:
     code = _xml_text(reply.body, "Code")
+    if code and not re.fullmatch(r"[A-Za-z][A-Za-z0-9]{0,63}", code):
+        code = None
     message = f"{what}: status {reply.status}" + (f" {code}" if code else "")
     if reply.status == 403 or code in CREDENTIAL_ERRORS:
         return Denied(message, code=code)
@@ -151,13 +154,14 @@ class Grant(Record):
 def _retry(method: str, attempt_request: Callable[[], HTTPReply], *, once: bool) -> HTTPReply:
     """Transient attempts share one allowance, including backoff."""
     attempts = 1 if once else 3
+    reading = method in ("GET", "HEAD")
     for attempt in range(1, attempts + 1):
         remaining()
         try:
             reply = attempt_request()
         except OSError as error:
             # A timed-out write may already have succeeded.
-            if attempt == attempts or (method != "GET" and isinstance(error, TimeoutError)):
+            if attempt == attempts or (not reading and isinstance(error, TimeoutError)):
                 raise
             reason = type(error).__name__
         else:
@@ -165,13 +169,20 @@ def _retry(method: str, attempt_request: Callable[[], HTTPReply], *, once: bool)
                 return reply
             reason = f"HTTP {reply.status}"
         diagnose(
-            "storage.read" if method == "GET" else "storage.write",
+            "storage.read" if reading else "storage.write",
             f"attempt {attempt}/{attempts} failed ({reason}); retrying",
         )
         pause = remaining(0.1 * 2 ** (attempt - 1))
         assert pause is not None
         time.sleep(pause)
     raise AssertionError("storage retry loop exhausted without a result")
+
+
+class ObjectHead(Record):
+    """Object metadata without downloading bytes. S3 reports its checksum in base64."""
+
+    size_bytes: int
+    checksum_sha256: str | None = None
 
 
 class ListedObject(Record):
@@ -365,7 +376,7 @@ class Bucket:
             return _retry(
                 method,
                 lambda: self.send(method, signed.url, outgoing, signed.headers),
-                once=once or method not in ("GET", "PUT"),
+                once=once or method not in ("GET", "HEAD", "PUT"),
             )
 
         try:
@@ -390,6 +401,22 @@ class Bucket:
             ) from None
         except OSError:
             raise StorageUnavailable(f"{method} {key or '(list)'}: no reply") from None
+
+    def head(self, key: str, *, checksum: bool = False) -> ObjectHead | None:
+        """Read the size and any requested stored SHA256. None means storage returned 404."""
+        reply = self._ask(
+            "HEAD", key, extra={"x-amz-checksum-mode": "ENABLED"} if checksum else None
+        )
+        if reply.status == 404:
+            return None
+        if reply.status != 200:
+            raise _failed(f"HEAD {key}", reply)
+        length = reply.headers.get("content-length", "")
+        if not re.fullmatch(r"[0-9]{1,20}", length):
+            raise StorageUnavailable(f"HEAD {key}: missing or invalid Content-Length")
+        return ObjectHead(
+            size_bytes=int(length), checksum_sha256=reply.headers.get("x-amz-checksum-sha256")
+        )
 
     def put(self, key: str, body: bytes, *, once: bool = False) -> None:
         """Write an object. With `once`, refuse if it was ever written: raises AlreadyThere.
@@ -625,14 +652,23 @@ class Bucket:
         """Every key under a prefix, in order, from one paginated listing."""
         return [item.key for page in self.list_pages(prefix) for item in page.objects]
 
-    def put_url(self, key: str, until: datetime) -> str:
+    def put_url(
+        self, key: str, until: datetime, *, headers: Mapping[str, str] | None = None
+    ) -> str:
         """Write-only capability for exactly one object, without a prefix grant."""
-        return self._url(key, until, "PUT")
+        return self._url(key, until, "PUT", headers=headers)
 
     def get_url(self, key: str, until: datetime) -> str:
         return self._url(key, until, "GET")
 
-    def _url(self, key: str, until: datetime, method: str) -> str:
+    def _url(
+        self,
+        key: str,
+        until: datetime,
+        method: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+    ) -> str:
         """A capability for one method and object, valid until the deadline."""
         now = self._clock().astimezone(UTC)
         expires = _expiration(now, until)
@@ -642,19 +678,23 @@ class Bucket:
         seconds = int((expires - signed_at).total_seconds())
         region = self.region
         host, path = self._address(key, region)
+        signed = {"host": host, **_link_headers(headers)}
+        names = sorted(signed)
+        signed_names = ";".join(names)
+        canonical_headers = "".join(f"{name}:{' '.join(signed[name].split())}\n" for name in names)
         signer = Signer(self._keys, region)
         query = {
             "X-Amz-Algorithm": "AWS4-HMAC-SHA256",
             "X-Amz-Credential": signer.credential(stamp),
             "X-Amz-Date": stamp,
             "X-Amz-Expires": str(seconds),
-            "X-Amz-SignedHeaders": "host",
+            "X-Amz-SignedHeaders": signed_names,
         }
         if signer.keys.session_token:
             query["X-Amz-Security-Token"] = signer.keys.session_token
         text_query = canonical_query(query)
         canonical = "\n".join(
-            (method, path, text_query, f"host:{host}\n", "host", "UNSIGNED-PAYLOAD")
+            (method, path, text_query, canonical_headers, signed_names, "UNSIGNED-PAYLOAD")
         )
         signature = signer.signature(stamp, canonical)
         return f"https://{host}{path}?{text_query}&X-Amz-Signature={signature}"
@@ -742,6 +782,64 @@ def post(form: PostForm, key: str, body: bytes, send: Send = send_http) -> None:
         raise StorageUnavailable(f"POST {key}: no reply") from None
     if status not in (200, 201, 204):
         raise StorageUnavailable(f"POST {key}: status {status}")
+
+
+def _link_headers(headers: Mapping[str, str] | None) -> dict[str, str]:
+    fields: dict[str, str] = {}
+    for name, value in (headers or {}).items():
+        lower = name.lower()
+        if (
+            lower in fields
+            or lower in {"host", "authorization", "transfer-encoding"}
+            or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name)
+            or not re.fullmatch(r"[\t\x20-\x7e]*", value)
+        ):
+            raise ValueError("invalid, reserved or repeated signed upload header")
+        fields[lower] = value
+    return fields
+
+
+def put(
+    url: str,
+    body: bytes,
+    *,
+    headers: Mapping[str, str] | None = None,
+    send: Send = send_http,
+) -> None:
+    """Upload raw bytes by link. An immutable write refused with 412 is already there."""
+    try:
+        target = urllib.parse.urlsplit(url)
+        valid = (
+            all("!" <= char <= "~" for char in url)
+            and target.hostname is not None
+            and target.port != 0
+            and target.username is None
+            and not target.fragment
+            and (target.scheme == "https" or target.scheme == "http" and loopback(url))
+        )
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ValueError("invalid signed upload URL")
+    fields = _link_headers(headers)
+    length = str(len(body))
+    if fields.get("content-length", length) != length:
+        raise ValueError("signed upload Content-Length differs from the body size")
+    fields.setdefault("content-type", "application/octet-stream")
+    try:
+        reply = _retry("PUT", lambda: send("PUT", url, body, fields), once=False)
+    except TimeoutError:
+        raise StorageUnavailable(
+            "PUT by link: storage request timed out; reply unconfirmed"
+        ) from None
+    except OSError:
+        raise StorageUnavailable("PUT by link: no reply") from None
+    except ValueError:
+        raise StorageUnavailable("PUT by link: invalid request or reply") from None
+    if fields.get("if-none-match") == "*" and reply.status == 412:
+        raise AlreadyThere("PUT by link")
+    if reply.status not in (200, 201, 204):
+        raise _failed("PUT by link", reply)
 
 
 def read(url: str, send: Send = send_http) -> bytes | None:

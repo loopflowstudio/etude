@@ -18,7 +18,7 @@ from etude.launch.records import Storage as Place
 from etude.launch.schemas import Work
 from etude.launch.storage.bucket import BucketStorage
 from etude.launch.worker.courier import _Folder
-from etude.s3 import AlreadyThere, Bucket, BucketProvider, Denied, Grant, open_bucket, post
+from etude.s3 import AlreadyThere, Bucket, BucketProvider, Denied, Grant, open_bucket, post, put
 from etude.spec import Input
 from etude.storage import S3Storage, store_identity
 from etude.storage_timeout import StorageUnavailable
@@ -33,7 +33,7 @@ WHEN = datetime(2013, 5, 24, tzinfo=UTC)
 
 
 class Storage:
-    def __init__(self, replies: list[HTTPReply]) -> None:
+    def __init__(self, replies: list[HTTPReply | OSError]) -> None:
         self.replies = replies
         self.asked: list[tuple[str, str, bytes | None, dict[str, str]]] = []
 
@@ -41,7 +41,10 @@ class Storage:
         self, method: str, url: str, body: bytes | None, headers: dict[str, str]
     ) -> HTTPReply:
         self.asked.append((method, url, body, headers))
-        return self.replies.pop(0)
+        reply = self.replies.pop(0)
+        if isinstance(reply, OSError):
+            raise reply
+        return reply
 
 
 def bucket(storage: Storage) -> Bucket:
@@ -101,6 +104,101 @@ def test_a_reading_link_is_signed_as_amazon_documents() -> None:
         "&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host"
         "&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"
     )
+
+
+def test_a_put_link_signs_the_size_condition_and_checksum() -> None:
+    held = bucket(Storage([]))
+    until = WHEN + timedelta(minutes=15)
+    headers = {"X-Amz-Checksum-Sha256": "abc=", "If-None-Match": "*", "Content-Length": "14"}
+    url = held.put_url("sources/a.tar", until, headers=headers)
+    query = parse_qs(urlsplit(url).query)
+    assert query["X-Amz-SignedHeaders"] == [
+        "content-length;host;if-none-match;x-amz-checksum-sha256"
+    ]
+    assert (
+        held.put_url("sources/a.tar", until, headers=dict(reversed(list(headers.items())))) == url
+    )
+    for name, value in headers.items():
+        changed = held.put_url("sources/a.tar", until, headers={**headers, name: value + "0"})
+        assert parse_qs(urlsplit(changed).query)["X-Amz-Signature"] != query["X-Amz-Signature"]
+
+
+def test_head_retries_reads_without_downloading_the_object() -> None:
+    storage = Storage(
+        [
+            TimeoutError(),
+            HTTPReply(200, b"", {"content-length": "14", "x-amz-checksum-sha256": "abc="}),
+            HTTPReply(404, b""),
+            HTTPReply(200, b""),
+        ]
+    )
+    held = bucket(storage)
+    found = held.head("sources/a.tar", checksum=True)
+    assert found is not None and (found.size_bytes, found.checksum_sha256) == (14, "abc=")
+    assert held.head("sources/missing.tar") is None
+    with pytest.raises(StorageUnavailable, match="Content-Length"):
+        held.head("sources/unreported.tar")
+    assert [
+        (method, body, headers.get("x-amz-checksum-mode"))
+        for method, _, body, headers in storage.asked
+    ] == [
+        ("HEAD", None, "ENABLED"),
+        ("HEAD", None, "ENABLED"),
+        ("HEAD", None, None),
+        ("HEAD", None, None),
+    ]
+
+
+def test_immutable_link_put_retries_a_transient_failure_and_accepts_a_race() -> None:
+    url = "https://example.test/one?signature=secret"
+    storage = Storage([HTTPReply(503, b""), HTTPReply(412, b"")])
+    with pytest.raises(AlreadyThere, match="^PUT by link$"):
+        put(url, b"gzip", headers={"If-None-Match": "*", "Content-Length": "4"}, send=storage)
+    assert len(storage.asked) == 2
+    assert {body for _, _, body, _ in storage.asked} == {b"gzip"}
+    assert {headers["content-type"] for _, _, _, headers in storage.asked} == {
+        "application/octet-stream"
+    }
+    refused = Storage([HTTPReply(412, b"")])
+    with pytest.raises(StorageUnavailable, match="^PUT by link: status 412$"):
+        put(url, b"gzip", send=refused)
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Content-Length": "9"},
+        {"Host": "another.test"},
+        {"Authorization": "secret"},
+        {"Transfer-Encoding": "chunked"},
+        {"One": "a\r\nTwo: b"},
+        {"One": "a", "one": "b"},
+    ],
+)
+def test_link_put_rejects_unsafe_headers_before_sending(headers: dict[str, str]) -> None:
+    storage = Storage([])
+    with pytest.raises(ValueError, match="signed upload"):
+        put("https://example.test/one", b"gzip", headers=headers, send=storage)
+    assert storage.asked == []
+
+
+def test_link_put_timeout_does_not_retry_or_show_the_signed_link() -> None:
+    url = "https://example.test/one?signature=secret"
+    storage = Storage([TimeoutError(url)])
+    with pytest.raises(
+        StorageUnavailable, match="^PUT by link: storage request timed out"
+    ) as error:
+        put(url, b"gzip", send=storage)
+    assert len(storage.asked) == 1
+    assert url not in str(error.value)
+
+
+def test_link_put_refuses_a_cleartext_remote_url_without_showing_it() -> None:
+    url = "http://example.test/one?signature=secret"
+    storage = Storage([])
+    with pytest.raises(ValueError, match="^invalid signed upload URL$"):
+        put(url, b"gzip", send=storage)
+    assert storage.asked == []
 
 
 @pytest.mark.parametrize(

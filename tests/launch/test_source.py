@@ -5,13 +5,15 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from etude.errors import LauncherError
 from etude.launch.listing import show_runs
 from etude.launch.records import Pool
 from etude.launch.scheduler.loop import Scheduler
+from etude.launch.schemas import LaunchOrder
 from etude.launch.source import checkout, line, source_archive
-from etude.spec import Job, SourcePosition
+from etude.spec import Job, RunRequest, SourcePosition
 from tests.launch.fake import open_store, submit
 from tests.postgres import fresh_database
 
@@ -61,6 +63,25 @@ def test_source_archive_is_a_repeatable_gzip_of_the_frozen_commit(
     assert archive[:10] == b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff"
     assert gzip.decompress(archive) == original
     assert source_archive(str(repo), commit) == archive
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"source_archive_sha256": "a" * 64},
+        {"source_archive_size_bytes": 9},
+        {
+            "source_archive_sha256": "a" * 64,
+            "source_archive_size_bytes": 9,
+            "source_archive": "YQ==",
+        },
+        {"source_archive_sha256": "a" * 64, "source_archive_size_bytes": True},
+    ],
+)
+def test_launch_order_rejects_ambiguous_source_archive_fields(fields: dict[str, object]) -> None:
+    runs = (RunRequest(job=Job(command="true", experiment="demo")),)
+    with pytest.raises(ValidationError):
+        LaunchOrder.model_validate({"experiment": "demo", "runs": runs, **fields})
 
 
 def test_position_snapshot_publication_and_checkout(repository: tuple[Path, Path]) -> None:

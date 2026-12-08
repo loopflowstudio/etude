@@ -26,8 +26,11 @@ from pathlib import Path
 from urllib.parse import quote as quote_path
 from urllib.parse import urlencode
 
+from pydantic import ValidationError
+
+from etude.cache import Content
 from etude.deadline import limit_time, remaining
-from etude.errors import LauncherError
+from etude.errors import EtudeError, LauncherError
 from etude.launch.pacing import Pacer, pace_state
 from etude.launch.records import (
     Availability,
@@ -66,13 +69,22 @@ from etude.launch.schemas import (
     RentalOrder,
     RentalRequest,
     ReportCatalog,
+    SourceUploadPlan,
+    SourceUploadRequest,
     TerminationRequest,
 )
 from etude.launch.source import freeze, source_archive
 from etude.launch.storage.bucket import BucketStorage
 from etude.launch.usage import Usage
-from etude.push import ControlMethod, ExperimentCapture, ServerSigner, control_request
-from etude.s3 import open_bucket
+from etude.push import (
+    MAX_LAUNCH_REQUEST_BYTES,
+    ControlMethod,
+    ExperimentCapture,
+    ServerSigner,
+    check_payload_size,
+    control_request,
+)
+from etude.s3 import AlreadyThere, open_bucket, put
 from etude.spec import Job, Record, RunRequest, expand_runs
 
 __all__ = (
@@ -207,7 +219,7 @@ class ServerClient:
     def fetch(self, run: str, name: str, destination: Path) -> Path:
         """Ask where the run's files are, then copy one with this computer's bucket keys.
 
-        Etude Server holds no bucket key, so the bytes never pass through it.
+        Output bytes go straight from storage to this computer.
         """
         files = self._read(RunFiles, "outputs", run=run)
         if files.storage is None:
@@ -237,26 +249,66 @@ class ServerClient:
         declaration: ExperimentCapture | None = None,
         require_ceiling: bool = False,
     ) -> tuple[str, ...]:
-        """Freeze the runs' source here and queue them for the provisioner's next pass."""
+        """Freeze the runs' source, stage it directly in their buckets, and queue the runs.
+
+        For storage-less targets or servers without the upload-plan route, stage inline.
+        """
         frozen = tuple(freeze(run) for run in expand_runs(runs))
+        experiment = _experiment(frozen)
         sources = {(run.job.repo, run.job.revision) for run in frozen if run.job.repo is not None}
         if len(sources) > 1:
             raise LauncherError("one launch runs one repository revision")
         archive = None
-        for repo, revision in sources:
+        staged = None
+        if sources:
+            ((repo, revision),) = sources
             assert revision is not None  # freeze resolves it
-            archive = b64encode(source_archive(repo, revision)).decode()
+            body = source_archive(repo, revision)
+            staged = self._upload_source(body, pool=pool, rent=rent)
+            if staged is None:
+                archive = b64encode(body).decode()
         order = LaunchOrder(
-            experiment=_experiment(frozen),
+            experiment=experiment,
             pool=pool,
             rent=rent,
             runs=frozen,
             source_archive=archive,
+            source_archive_sha256=staged.sha256 if staged is not None else None,
+            source_archive_size_bytes=staged.size_bytes if staged is not None else None,
             declaration=declaration,
             require_ceiling=require_ceiling,
         )
         reply = self._request(LaunchAdmission, "POST", "/api/launch", body=order)
         return tuple(run.address for run in reply.runs)
+
+    def _upload_source(self, body: bytes, *, pool: str | None, rent: str | None) -> Content | None:
+        """Return the staged identity, or None when the launch must carry the bytes."""
+        check_payload_size("source archive", len(body), MAX_LAUNCH_REQUEST_BYTES)
+        content = Content.of(body)
+        request = SourceUploadRequest(
+            sha256=content.sha256, size_bytes=content.size_bytes, pool=pool, rent=rent
+        )
+        try:
+            plan = self._request(SourceUploadPlan, "POST", "/api/source-uploads", body=request)
+        except EtudeError as error:
+            # Before v0.8 the route did not exist. Typed server refusals are not fallbacks.
+            if error.status == 405 or (
+                error.status == 404 and error.code == "server_request_refused"
+            ):
+                return None
+            raise
+        except ValidationError:
+            # A malformed reply may contain a usable signed link.
+            raise LauncherError("Etude Server returned an invalid source upload plan") from None
+        if (plan.sha256, plan.size_bytes) != (content.sha256, content.size_bytes):
+            raise LauncherError("Etude Server planned uploads for another source archive")
+        for upload in plan.uploads:
+            if upload.upload_url is not None:
+                try:
+                    put(upload.upload_url, body, headers=upload.headers)
+                except AlreadyThere:
+                    pass  # A concurrent launch staged this immutable object.
+        return content if plan.uploads else None
 
     def cancel(self, run: str) -> Status:
         path = f"/api/runs/{quote_path(run, safe='')}/cancel"

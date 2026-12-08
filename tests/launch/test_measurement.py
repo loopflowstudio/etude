@@ -6,11 +6,15 @@ import json
 import os
 import subprocess
 import sys
+from base64 import b64encode
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from functools import partial
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -24,7 +28,8 @@ from etude.launch.provisioner.providers.runpod.http import PodHTTP
 from etude.launch.schemas import Packet
 from etude.launch.usage import Transfer
 from etude.push import control_request
-from etude.s3 import Bucket
+from etude.s3 import Bucket, put
+from etude.server import sources as server_sources
 from etude.spec import Job
 from etude.transport import HTTPReply
 from tests.launch.counting import Counting, Counts, query_plan
@@ -180,6 +185,35 @@ def test_several_run_git_and_database_counts(
     b = bench()
     set_ceiling(b.scheduler, "demo", Decimal(3))
     counting = Counting(b.store, b.service)
+    objects: dict[str, bytes] = {}
+
+    def send(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
+        address = urlsplit(url)
+        key = f"{address.netloc}{address.path}"
+        if method == "PUT":
+            assert body is not None
+            if key in objects:
+                return HTTPReply(412, b"")
+            objects[key] = body
+            return HTTPReply(200, b"")
+        found = objects.get(key)
+        if found is None:
+            return HTTPReply(404, b"")
+        return HTTPReply(
+            200,
+            b"",
+            {
+                "content-length": str(len(found)),
+                "x-amz-checksum-sha256": b64encode(sha256(found).digest()).decode(),
+            },
+        )
+
+    transport = counting.transport("bucket", send)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "fixture")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "fixture")
+    monkeypatch.delenv("AWS_SESSION_TOKEN", raising=False)
+    monkeypatch.setattr(server_sources, "Bucket", partial(Bucket, send=transport))
+    monkeypatch.setattr(client_module, "put", partial(put, send=transport))
     with operating(b.url, monkeypatch):
         client = server()
         with counting.record():
@@ -195,7 +229,9 @@ def test_several_run_git_and_database_counts(
             )
             result = counting.snapshot()
     assert len(runs) == 3 and tuple(run.id for run in b.store.runs()) == runs
-    assert result == Counts(http=1, git=58, database=22)  # 19 git calls per run, one archive
+    assert result == Counts(
+        bucket=3, http=2, git=58, database=36
+    )  # 19 git calls per run, one archive, plan HEAD + direct PUT + admit HEAD
 
 
 _REMOTE_FORBIDDEN = (

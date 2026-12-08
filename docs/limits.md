@@ -61,7 +61,7 @@ failure recovery requires.
   is pointed at, stores keys in `$ETUDE_HOME/server/` (`0600`), and supervises
   `web`, `provisioner` and optional `--join` as one single-user trust domain;
   run `etude server run` and `etude server provisioner` separately when Web must
-  not share provider or bucket credentials.
+  not hold cloud provider keys or `R2_API_TOKEN`.
   The UI has no login. Its default bind address is `127.0.0.1`. Put
   authentication or a private network in front of it when exposing it further.
   `uv add etude-sdk` gives terminal progress, local records, single-file HTML
@@ -80,9 +80,9 @@ failure recovery requires.
   index and are staged from Postgres for sandboxed DuckDB reports (oversized
   files are skipped with a diagnostic and stay in the portable bucket or run
   directory). Install `etude-sdk[server]` on the server and provisioner hosts;
-  `etude server run` needs only `ETUDE_SERVER_DATABASE_URL` and
-  `ETUDE_SERVER_ENCRYPTION_KEY`, holding zero cloud provider or bucket
-  credentials. Every launched machine (owned pools and cloud rentals alike)
+  configure Web with `ETUDE_SERVER_DATABASE_URL` and
+  `ETUDE_SERVER_ENCRYPTION_KEY`. Bucket-backed launches also require object
+  credentials in the Web environment. Every launched machine
   connects outbound over HTTPS via `etude machine join` (`--ephemeral` on
   rentals), streams attempt state, console, sealed training metrics and
   evaluation files to Etude Server (with a 5-second closing retry within the
@@ -111,11 +111,10 @@ failure recovery requires.
   provisioner to an HTTPS origin reachable from rented machines (unset refuses
   before any provider call; an unreachable origin fails join and deletes the
   rental). A dispatch whose heartbeat reply would exceed 4 MiB is also refused
-  before any provider call. Postgres stages launch source archives. The provisioner
-  uploads them to the target bucket before renting, or Web serves them to the
-  assigned joined machine over authenticated HTTP. Neither laptops nor
-  `etude server run` need bucket write keys. Staged bytes expire when no
-  unfinished run references them.
+  before any provider call. Storage-backed launches upload each missing
+  archive directly to its bucket using a signed PUT. Storage-less targets and
+  older servers accept inline archives. Postgres retains inline bytes while
+  an unfinished run needs them.
   See [Postgres retention](dev/server.md#postgres-retention) for transfer
   limits. When `ETUDE_SERVER_URL` is configured, dispatch fails before
   starting work if the run owner has no active `admin` or `member` key.
@@ -175,10 +174,14 @@ failure recovery requires.
   the later of the recorded session end and the end of the last published
   billing hour. Settlement stops billing polls for that rental, so rows
   published after settlement are omitted.
-- `etude launch` caps the full JSON request at 64 MiB. Base64 encoding leaves
-  room for less than 48 MiB of gzip-compressed source alongside run metadata.
-  Oversized launches fail before upload, for example with
-  `etude: payload_too_large: launch request is 64.1 MiB (limit 64 MiB)`.
+- `etude launch` caps the gzip-compressed source archive at 64 MiB.
+  Storage-backed targets upload raw binary `.tar.gz` bytes directly to S3 or R2
+  up to the full 64 MiB archive limit (no base64 expansion or Web proxy hop).
+  Storage-less pools and older servers base64-encode the archive inside the
+  64 MiB `POST /api/launch` JSON limit, leaving less than 48 MiB for compressed
+  source alongside run metadata. The client checks each payload before sending
+  it and reports `413 payload_too_large` (for example,
+  `etude: payload_too_large: source archive is 64.1 MiB (limit 64 MiB)`).
   Mark unneeded files `export-ignore` in `.gitattributes` to omit them.
   Submissions exceeding the experiment spending limit are rejected atomically
   before queuing.

@@ -8,13 +8,15 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from functools import partial
 from hashlib import sha256
 from http.client import HTTPConnection
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Literal
+from urllib.parse import parse_qs, urlsplit
 from urllib.parse import quote as quote_path
-from urllib.parse import urlsplit
 
 import psycopg
 import pytest
@@ -22,10 +24,12 @@ from alembic import command
 from sqlalchemy import create_engine, make_url
 
 from etude import push
-from etude.aws import Credentials
+from etude.aws import Credentials, Keys
 from etude.cache import Content
 from etude.cli import main
 from etude.errors import EtudeError, LauncherError
+from etude.launch import client as launch_client
+from etude.launch.client import ServerClient
 from etude.launch.executor import ProviderService
 from etude.launch.provisioner.machines import Safeguards
 from etude.launch.records import (
@@ -44,7 +48,14 @@ from etude.launch.records import (
 )
 from etude.launch.scheduler.costs import Place
 from etude.launch.scheduler.loop import Scheduler
-from etude.launch.schemas import LaunchAdmission, LaunchOrder
+from etude.launch.schemas import (
+    LaunchAdmission,
+    LaunchOrder,
+    MachineHeartbeat,
+    SourceUploadPlan,
+    SourceUploadRequest,
+)
+from etude.launch.source import source_archive
 from etude.launch.store import LauncherStore
 from etude.launch.usage import Transfer
 from etude.push import (
@@ -55,6 +66,9 @@ from etude.push import (
     ServerSigner,
     control_request,
 )
+from etude.s3 import Bucket, put
+from etude.server import http as server_http
+from etude.server import sources as server_sources
 from etude.server.billing import billing_hours
 from etude.server.control import PostgresLauncherStore
 from etude.server.keys import configured_encryption_keyring, create_key, revoke_key, run_issuer
@@ -63,10 +77,13 @@ from etude.server.schema import _migrations, head
 from etude.server.secrets import read_secret
 from etude.server.store import Snapshot
 from etude.spec import Job, RunRequest
+from etude.transport import HTTPReply
 from tests.launch.counting import Counting, query_plan
-from tests.launch.fake import L4, Clock, FakeService, submit
+from tests.launch.fake import L4, Clock, FakeService, stage_archives, submit
+from tests.launch.test_source import git
+from tests.launch.test_source import repository as repository
 from tests.postgres import fresh_database
-from tests.served import live_server, operating
+from tests.served import HARDWARE, join_host, live_server, operating, pool_scheduler
 from tests.test_server import _dump_postgres, _get, _observation_version
 from tests.test_server import postgres_database as postgres_database
 
@@ -299,7 +316,9 @@ def test_postgres_stages_archives_up_to_the_launch_limit() -> None:
     digest = sha256(archive).hexdigest()
     with psycopg.connect(fresh_database(), autocommit=True) as db:
         store = PostgresLauncherStore(db, owner="fixture", clock=Clock())
-        assert store._stage_source_archive(archive) == digest
+        assert store._stage_source_archive(archive) == Content(
+            sha256=digest, size_bytes=len(archive)
+        )
         row = db.execute("SELECT size_bytes FROM source_archives").fetchone()
         assert row == (len(archive),)
 
@@ -325,7 +344,7 @@ def test_prune_source_archives_keeps_finished_identity_and_receipts() -> None:
         admission = store.submit_request(order)
         assert isinstance(admission, LaunchAdmission)
         first, second = admission.runs
-        assert store.record_source_upload(digest, storage, storage.source_key(digest))
+        assert store.record_source_upload(Content.of(archive), storage)
 
         store.request_cancel(first.uid, now)
         with Counting(store).record() as counts:
@@ -351,7 +370,8 @@ def test_prune_source_archives_keeps_finished_identity_and_receipts() -> None:
         ).fetchall() == [(digest,)]
         readings = store.standings(now, done=True).runs
         assert {reading.record.id for reading in readings} == {first.address, second.address}
-        assert all(reading.record.launch.archive is None for reading in readings)
+        assert all(reading.record.launch.archive == Content.of(archive) for reading in readings)
+        assert db.execute("SELECT count(*) FROM source_archives").fetchone() == (0,)
 
         resumed = store.submit_request(
             order.model_copy(update={"runs": (RunRequest(id=first.address, job=job, resume=True),)})
@@ -359,9 +379,7 @@ def test_prune_source_archives_keeps_finished_identity_and_receipts() -> None:
         assert isinstance(resumed, LaunchAdmission)
         assert resumed.runs[0].uid == first.uid
         assert store.run(first.address).launch.archive == Content.of(archive)
-        assert (
-            store.pending_source_archive(digest, storage.name, storage.source_key(digest)) is None
-        )
+        assert store.has_source_upload(digest, storage)
 
 
 def test_prune_source_archives_skips_a_digest_being_readmitted() -> None:
@@ -391,6 +409,374 @@ def test_prune_source_archives_skips_a_digest_being_readmitted() -> None:
             assert sweeper.prune_source_archives(limit=1) == 0
         assert sweeper.prune_source_archives(limit=1) == 0
         assert sweeper.run(first.address).launch.archive == Content.of(b"source bytes")
+
+
+def test_old_source_writer_can_replace_the_archive_on_resume() -> None:
+    with psycopg.connect(fresh_database(), autocommit=True) as db:
+        store = PostgresLauncherStore(db, owner="fixture")
+        store.add_pool(Pool(name="lab"))
+        job = Job(command="train", experiment="demo", repo="fixture", revision="ab123", max_hours=1)
+        order = LaunchOrder(
+            experiment="demo",
+            pool="lab",
+            runs=(RunRequest(id="first", job=job),),
+            source_archive=b64encode(b"first source").decode(),
+        )
+        admission = store.submit_request(order)
+        assert isinstance(admission, LaunchAdmission)
+        (run,) = admission.runs
+        new = b"replacement source"
+        content = Content.of(new)
+        # A previous writer stages the replacement body but doesn't know about the size column.
+        with db.transaction():
+            db.execute(
+                "INSERT INTO source_archives(sha256,body) VALUES (%s,%s)", (content.sha256, new)
+            )
+            db.execute(
+                "UPDATE launcher_runs SET source_archive_sha256=%s WHERE id=%s",
+                (content.sha256, run.address),
+            )
+        store.request_cancel(run.uid, Clock()())
+        assert store.prune_source_archives(limit=2) == 2
+        assert store.run(run.address).launch.archive == content
+
+
+def test_source_upload_admission_keeps_bucket_io_outside_postgres(
+    postgres_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert main(["server", "upgrade"]) == 0
+    content = Content.of(b"the frozen source")
+    storage = Storage(
+        name="primary", provider="s3", bucket="example", prefix="runs", region="us-east-1"
+    )
+    key = IssuerKey.generate()
+    create_key(postgres_database, key, owner="alice")
+    with (
+        psycopg.connect(postgres_database, autocommit=True) as db,
+        live_server(postgres_database) as origin,
+    ):
+        store = PostgresLauncherStore(db)
+        store.add_storage(storage)
+        store.add_pool(Pool(name="lab", storage=storage.name))
+        signer = ServerSigner(origin, key)
+        object_body: bytes | None = None
+        repoint = False
+
+        def send(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
+            with psycopg.connect(postgres_database, autocommit=True) as independent:
+                assert independent.execute(
+                    "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND state='idle in transaction'"
+                ).fetchone() == (0,)
+                if repoint:
+                    PostgresLauncherStore(independent).set_storage(
+                        storage.model_copy(update={"bucket": "replacement"})
+                    )
+            if object_body is None:
+                return HTTPReply(404, b"")
+            return HTTPReply(
+                200,
+                b"",
+                {
+                    "content-length": str(len(object_body)),
+                    "x-amz-checksum-sha256": b64encode(sha256(object_body).digest()).decode(),
+                },
+            )
+
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
+        monkeypatch.delenv("AWS_SESSION_TOKEN", raising=False)
+        monkeypatch.setattr(server_sources, "Bucket", partial(Bucket, send=send))
+        request = SourceUploadRequest(
+            sha256=content.sha256, size_bytes=content.size_bytes, pool="lab"
+        )
+        plan = SourceUploadPlan.model_validate(
+            control_request(signer, "POST", "/api/source-uploads", body=request)
+        )
+        (upload,) = plan.uploads
+        assert not upload.present and upload.key == storage.source_key(content.sha256)
+
+        order = LaunchOrder(
+            experiment="demo",
+            pool="lab",
+            runs=(
+                RunRequest(
+                    id="first",
+                    job=Job(
+                        command="train",
+                        experiment="demo",
+                        repo="fixture",
+                        revision="ab123",
+                        max_hours=1,
+                    ),
+                ),
+            ),
+            source_archive_sha256=content.sha256,
+            source_archive_size_bytes=content.size_bytes,
+        )
+        with pytest.raises(EtudeError, match="source_archive_not_staged"):
+            control_request(signer, "POST", "/api/launch", body=order)
+        for invalid, code in (
+            (b"short", "source_archive_size_mismatch"),
+            (b"!" * content.size_bytes, "source_archive_digest_mismatch"),
+        ):
+            object_body = invalid
+            with pytest.raises(EtudeError, match=code):
+                control_request(signer, "POST", "/api/launch", body=order)
+            assert not store.waiting("lab")
+            assert not store.has_source_upload(content.sha256, storage)
+        object_body = b"the frozen source"
+        repoint = True
+        with pytest.raises(EtudeError, match="source_archive_not_staged"):
+            control_request(signer, "POST", "/api/launch", body=order)
+        assert db.execute("SELECT count(*) FROM source_uploads").fetchone() == (0,)
+        assert not store.waiting("lab")
+
+
+def test_source_bucket_failures_are_logged_without_exposing_details_to_clients(
+    postgres_database: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert main(["server", "upgrade"]) == 0
+    content = Content.of(b"frozen source")
+    prefix = "fixture-secret-in-key"
+    monkeypatch.setenv("FIXTURE_TOKEN", prefix)
+    storage = Storage(
+        name="primary", provider="s3", bucket="example", prefix=prefix, region="us-east-1"
+    )
+    reply = HTTPReply(403, b"<Error><Code>AccessDenied</Code></Error>")
+    methods: list[str] = []
+
+    def send(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
+        methods.append(method)
+        return reply
+
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "fixture-access-key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "fixture-secret-key")
+    monkeypatch.delenv("AWS_SESSION_TOKEN", raising=False)
+    monkeypatch.setattr(server_sources, "Bucket", partial(Bucket, send=send))
+    key = IssuerKey.generate()
+    create_key(postgres_database, key, owner="alice")
+    with (
+        psycopg.connect(postgres_database, autocommit=True) as db,
+        live_server(postgres_database) as origin,
+    ):
+        store = PostgresLauncherStore(db)
+        store.add_storage(storage)
+        store.add_pool(Pool(name="lab"))
+        store.set_provider(Provider(name="fake", kind="runpod", registry="", storage=storage.name))
+        store.add_ondemand(OnDemand(name="gpu", template=L4))
+        signer = ServerSigner(origin, key)
+        order = LaunchOrder(
+            experiment="demo",
+            pool="lab",
+            rent="gpu",
+            runs=(
+                RunRequest(
+                    id="first",
+                    job=Job(
+                        command="train",
+                        experiment="demo",
+                        repo="fixture",
+                        revision="ab123",
+                        max_hours=1,
+                        max_usd=Decimal(1),
+                    ),
+                ),
+            ),
+            source_archive_sha256=content.sha256,
+            source_archive_size_bytes=content.size_bytes,
+        )
+        request = SourceUploadRequest(
+            sha256=content.sha256, size_bytes=content.size_bytes, pool="lab", rent="gpu"
+        )
+        for path, body in (("/api/source-uploads", request), ("/api/launch", order)):
+            with pytest.raises(EtudeError, match="^source_storage_unavailable$") as refused:
+                control_request(signer, "POST", path, body=body)
+            assert refused.value.status == 503
+            log = capsys.readouterr().err
+            assert "Denied: HEAD [redacted]/sources/" in log and "status 403 AccessDenied" in log
+            assert prefix not in log
+
+        reply = HTTPReply(200, b"", {"content-length": str(content.size_bytes)})
+        control_request(signer, "POST", "/api/launch", body=order)
+        host = join_host(postgres_database, origin, "lab", tmp_path / "host")
+        pool_scheduler(db, origin).tick()
+        reply = HTTPReply(500, b"<Error><Code>InternalError</Code></Error>")
+        with pytest.raises(OSError, match=r"\(HTTP 503, source_storage_unavailable\)$"):
+            push.get_machine_source(host.signer, host.name, content.sha256, seconds=5)
+        log = capsys.readouterr().err
+        assert "StorageUnavailable: GET [redacted]/sources/" in log
+        assert "status 500 InternalError" in log and prefix not in log
+        assert methods == ["HEAD", "HEAD", "HEAD", "GET", "GET", "GET"]
+
+
+@pytest.mark.parametrize("target", ["two-buckets", "hybrid-race", "inline"])
+def test_source_upload_from_frozen_git_to_admission_and_machine(
+    postgres_database: str,
+    repository: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    target: Literal["two-buckets", "hybrid-race", "inline"],
+) -> None:
+    assert main(["server", "upgrade"]) == 0
+    repo, _ = repository
+    commit = git(repo, "rev-parse", "HEAD")
+    archive = source_archive(str(repo), commit)
+    content = Content.of(archive)
+    job = Job(
+        command="true",
+        experiment="demo",
+        repo=str(repo),
+        revision=commit,
+        max_hours=1,
+        max_usd=Decimal(1),
+    )
+    member = IssuerKey.generate()
+    create_key(postgres_database, member, owner="alice")
+    rent = None if target == "inline" else "gpu"
+    storages = tuple(
+        Storage(name=name, bucket=name, provider="s3", prefix="runs", region="us-east-1")
+        for name in {"two-buckets": ("lab", "rental"), "hybrid-race": ("rental",), "inline": ()}[
+            target
+        ]
+    )
+    keys = Keys(access_key="fixture", secret_key="fixture")
+    objects: dict[str, bytes] = {}
+    transfers: list[tuple[str, str, int]] = []
+    orders: list[bytes] = []
+
+    def send(method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HTTPReply:
+        address = urlsplit(url)
+        storage = address.netloc.split(".")[0]
+        transfers.append((method, storage, len(body or b"")))
+        key = f"{address.netloc}{address.path}"
+        assert address.path == "/" + by_name[storage].source_key(content.sha256)
+        if method == "PUT":
+            assert body == archive
+            assert headers["content-length"] == str(len(body))
+            assert headers["if-none-match"] == "*"
+            assert headers["content-type"] == "application/octet-stream"
+            assert headers["x-amz-checksum-sha256"] == b64encode(sha256(body).digest()).decode()
+            assert parse_qs(address.query)["X-Amz-SignedHeaders"] == [
+                "content-length;host;if-none-match;x-amz-checksum-sha256"
+            ]
+            # In the race, another uploader writes between the planning HEAD and this PUT.
+            if target == "hybrid-race":
+                objects[key] = archive
+            if key in objects:
+                return HTTPReply(412, b"")
+            objects[key] = body
+            return HTTPReply(200, b"")
+        found = objects.get(key)
+        if found is None:
+            return HTTPReply(404, b"")
+        if method == "GET":
+            return HTTPReply(200, found)
+        assert method == "HEAD" and headers["x-amz-checksum-mode"] == "ENABLED"
+        return HTTPReply(
+            200,
+            b"",
+            {
+                "content-length": str(len(found)),
+                "x-amz-checksum-sha256": b64encode(sha256(found).digest()).decode(),
+            },
+        )
+
+    by_name = {storage.name: storage for storage in storages}
+    buckets = {name: Bucket(name, "us-east-1", keys, send) for name in by_name}
+    read_body = server_http._ServerHandler._read_body
+
+    def capture(handler: server_http._ServerHandler, size: int) -> bytes:
+        body = read_body(handler, size)
+        if handler.path == "/api/launch":
+            orders.append(body)
+        return body
+
+    monkeypatch.setattr(server_http._ServerHandler, "_read_body", capture)
+    monkeypatch.setattr(launch_client, "put", partial(put, send=send))
+    with (
+        psycopg.connect(postgres_database, autocommit=True) as db,
+        live_server(postgres_database) as origin,
+    ):
+        store = PostgresLauncherStore(db)
+        for storage in storages:
+            store.add_storage(storage)
+        store.add_pool(Pool(name="lab", storage="lab" if target == "two-buckets" else None))
+        if rent is not None:
+            store.set_provider(Provider(name="fake", kind="runpod", registry="", storage="rental"))
+            store.add_ondemand(OnDemand(name=rent, template=L4))
+        client = ServerClient(ServerSigner(origin, member))
+        first, second = (RunRequest(id=name, job=job) for name in ("first", "second"))
+        monkeypatch.delenv("AWS_ACCESS_KEY_ID", raising=False)
+        if storages:
+            with pytest.raises(EtudeError, match="source_storage_unavailable") as refused:
+                client.launch(first, pool="lab", rent=rent)
+            assert refused.value.status == 503 and not orders
+
+            monkeypatch.setenv("AWS_ACCESS_KEY_ID", keys.access_key)
+            monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", keys.secret_key)
+            monkeypatch.delenv("AWS_SESSION_TOKEN", raising=False)
+        monkeypatch.setattr(server_sources, "Bucket", partial(Bucket, send=send))
+        (run,) = client.launch(first, pool="lab", rent=rent)
+        record = store.run(run)
+        assert record.launch.archive == content
+        if storages:
+            assert transfers == [
+                (method, storage.name, length)
+                for method, length in (("HEAD", 0), ("PUT", len(archive)), ("HEAD", 0))
+                for storage in storages
+            ]
+            transfers.clear()
+            client.launch(second, pool="lab", rent=rent)
+            stage = stage_archives(store, buckets.__getitem__)
+            for storage in storages:
+                stage(storage.name, [record])
+            assert transfers == []
+            assert db.execute("SELECT count(*) FROM source_archives").fetchone() == (0,)
+            assert db.execute(
+                "SELECT storage,sha256,size_bytes FROM source_uploads ORDER BY storage"
+            ).fetchall() == [
+                (storage.name, content.sha256, content.size_bytes) for storage in storages
+            ]
+            lookup = query_plan(
+                store,
+                lambda: store.has_source_upload(
+                    content.sha256, storages[0], size_bytes=content.size_bytes
+                ),
+            )
+            assert any("Index Scan using source_uploads_pkey" in row for row in lookup), lookup
+            assert len(orders) == 2
+            for wire in orders:
+                assert len(wire) < 4096 and "source_archive" not in json.loads(wire)
+                order = LaunchOrder.model_validate_json(wire)
+                assert order.source_archive_sha256 == content.sha256
+                assert order.source_archive_size_bytes == content.size_bytes
+        else:
+            (wire,) = orders
+            assert json.loads(wire)["source_archive"] == b64encode(archive).decode()
+            assert store.staged_source_archive(content.sha256) == archive
+
+        if target != "two-buckets":
+            scheduler = pool_scheduler(db, origin)
+            host = join_host(postgres_database, origin, "lab", tmp_path / "host")
+            with pytest.raises(OSError, match="server_machine_scope_refused"):
+                push.get_machine_source(host.signer, host.name, content.sha256, seconds=5)
+            assert transfers == []
+            scheduler.tick()  # Place work without starting a worker.
+            (outbox,) = host.host.heartbeat(MachineHeartbeat(hardware=HARDWARE)).sessions
+            assert any(work.run == run and work.archive == content for work in outbox.packet.work)
+            assert (
+                push.get_machine_source(host.signer, host.name, content.sha256, seconds=5)
+                == archive
+            )
+            assert transfers == ([("GET", "rental", 0)] if storages else [])
+            if storages:
+                (key,) = objects
+                objects[key] = b"!" * content.size_bytes
+                with pytest.raises(OSError, match="source_archive_digest_mismatch"):
+                    push.get_machine_source(host.signer, host.name, content.sha256, seconds=5)
 
 
 def test_prune_transfers_preserves_unfinished_and_recent_run_usage() -> None:
@@ -547,10 +933,10 @@ def test_postgres_admission_stages_source_and_termination_retains_the_rental(
             (plain.address, None),
         ]
         worker.request_cancel(plain.uid, now)
-        assert worker.pending_source_archive(digest, storage.name, "source.tar") == archive
-        assert worker.record_source_upload(digest, storage, "source.tar")
-        assert worker.pending_source_archive(digest, storage.name, "source.tar") is None
-        assert worker.pending_source_archive(digest, storage.name, "other.tar") == archive
+        assert worker.staged_source_archive(digest) == archive
+        assert not worker.has_source_upload(digest, storage)
+        assert worker.record_source_upload(Content.of(archive), storage)
+        assert worker.has_source_upload(digest, storage)
 
         older = Transfer(
             id="earlier",
@@ -632,12 +1018,13 @@ def test_postgres_admission_stages_source_and_termination_retains_the_rental(
             unused = storage.model_copy(update={"name": "unused"})
             unused_route = f"/api/storages/{unused.name}"
             control_request(signer, "PUT", unused_route, body=unused)
-            assert worker.record_source_upload(digest, unused, "source.tar")
+            assert worker.record_source_upload(Content.of(archive), unused)
             control_request(
                 signer, "PUT", unused_route, body=change.model_copy(update={"name": unused.name})
             )
-            assert not worker.record_source_upload(digest, unused, "source.tar")
-            assert worker.pending_source_archive(digest, unused.name, "source.tar") == archive
+            assert not worker.record_source_upload(Content.of(archive), unused)
+            assert not worker.has_source_upload(digest, worker.storage(unused.name))
+            assert worker.staged_source_archive(digest) == archive
             db.execute(
                 """INSERT INTO billing_hours(rental_machine,hour_start,run,experiment,usd,estimated)
                    SELECT %s,hour,%s,'demo',1,true
@@ -777,6 +1164,7 @@ def test_control_grants_bind_each_request_and_enforce_roles(postgres_database: s
         ("POST", "/api/quote"),
         ("POST", "/api/launch"),
         ("POST", "/api/observation"),
+        ("POST", "/api/source-uploads"),
         ("POST", "/api/runs/demo%2Ftrain%400/cancel"),
         ("GET", "/api/outputs?run=demo"),
     )
@@ -1174,10 +1562,7 @@ def test_control_api_quotes_and_admits_under_the_shared_ceiling(
         assert db.execute("SELECT sha256,body FROM source_archives").fetchall() == [
             (sha256(archive).hexdigest(), archive)
         ]
-        assert (
-            launcher.pending_source_archive(sha256(archive).hexdigest(), "primary", "source.tar")
-            == archive
-        )
+        assert launcher.staged_source_archive(sha256(archive).hexdigest()) == archive
         mark = log.stat().st_size
         status = control_request(signer, "GET", "/api/status")
         queries = log.read_bytes()[mark:].decode()

@@ -56,7 +56,8 @@ experiments, executes jobs as **workers** on joined owned machines or rented
 compute, and acts as a stateless HTTP CLI against Etude Server (S3 and R2 bucket
 reads and syncs are in base too). The **server** (`etude-sdk[server]` and
 Postgres, local or external) runs as two processes: `etude server run` serves
-the browser UI, evidence ingest and API with zero cloud or bucket keys, and
+the browser UI, evidence ingest and API (no cloud provider keys; optional
+object-only bucket env keys for presigned direct source uploads), and
 `etude server provisioner` runs the scheduler that dispatches work to joined
 owned machines and rented GPUs (including Google Colab).
 

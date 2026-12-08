@@ -20,6 +20,7 @@ from psycopg import Connection
 from psycopg.rows import TupleRow
 
 from etude.aws import Credentials
+from etude.cache import Content
 from etude.errors import LauncherError, sanitize
 from etude.launch.commands import ProviderKind
 from etude.launch.errors import Refused
@@ -61,6 +62,7 @@ from etude.server.keys import (
 )
 from etude.server.postgres import connection_string, server_database
 from etude.server.secrets import read_secret
+from etude.server.sources import read_source, verify_source
 from etude.transport import Send, attribute, observe, send_http
 
 _RUNPOD_KEY = "RUNPOD_API_KEY"
@@ -307,32 +309,55 @@ def _stage(
     runs: Sequence[RunRecord],
 ) -> None:
     # Several runs can share the same immutable archive in this placement.
-    sources: dict[str, str] = {}
+    sources: dict[Content, str] = {}
     for run in runs:
         if run.launch.spec.repo is not None:
             if run.launch.archive is None:
                 raise LauncherError(f"no staged archive for run named {run.id!r}")
-            sources.setdefault(run.launch.archive.sha256, run.id)
+            sources.setdefault(run.launch.archive, run.id)
     if not sources:
         return
     storage = store.storage(storage_name)
     bucket: Bucket | None = None
-    for digest, run_id in sources.items():
-        key = storage.source_key(digest)
-        body = store.pending_source_archive(digest, storage.name, key)
-        if body is None:
+    for content, run_id in sources.items():
+        if store.has_source_upload(content.sha256, storage):
             continue
         if bucket is None:
             bucket = open_bucket(
                 storage.bucket, storage.provider, region=storage.region, read=read_secret
             )
         with attribute(run=run_id, purpose="source"):
-            try:
-                bucket.put(key, body, once=True)
-            except AlreadyThere:
-                pass  # The immutable object may have arrived before a lost reply.
-        if not store.record_source_upload(digest, storage, key):
+            _upload_source(store, storage, bucket, content)
+        if not store.record_source_upload(content, storage):
             raise Stale(f"storage {storage.name!r} changed during source upload")
+
+
+def _upload_source(
+    store: PostgresLauncherStore, storage: Storage, bucket: Bucket, content: Content
+) -> None:
+    key = storage.source_key(content.sha256)
+    body = store.staged_source_archive(content.sha256)
+    if body is None:
+        if verify_source(bucket, key, content):
+            return
+        # A queued run can outlive a destination change. Reuse its verified bytes.
+        for origin in store.source_upload_locations(content.sha256):
+            if origin == storage:
+                continue
+            source = open_bucket(
+                origin.bucket, origin.provider, region=origin.region, read=read_secret
+            )
+            if (body := read_source(source, origin, content.sha256)) is not None:
+                break
+    if body is None:
+        raise LauncherError(f"source archive {content.sha256} is missing from staging and storage")
+    try:
+        bucket.put(key, body, once=True)
+    except AlreadyThere:
+        if not verify_source(bucket, key, content):
+            raise LauncherError(
+                f"source archive {content.sha256} disappeared during upload"
+            ) from None
 
 
 def rent_requested(

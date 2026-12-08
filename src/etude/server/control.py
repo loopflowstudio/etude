@@ -23,6 +23,7 @@ from psycopg.rows import DictRow, TupleRow, dict_row
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
 
+from etude.cache import Content
 from etude.errors import EtudeError, LauncherError
 from etude.experiment_declaration import ExperimentDeclaration
 from etude.identity import SAFE_NAME
@@ -97,8 +98,10 @@ from etude.server.schema import check
 from etude.spec import Input, Job, Record, Resources
 
 _LEASE = timedelta(minutes=5)
-_RUNS = """SELECT r.*, e.uid, e.experiment, CASE WHEN a.sha256 IS NOT NULL
-        THEN jsonb_build_object('sha256',a.sha256,'size_bytes',a.size_bytes) END AS archive
+_RUNS = """SELECT r.*, e.uid, e.experiment,
+    CASE WHEN COALESCE(r.source_archive_size_bytes,a.size_bytes) IS NOT NULL
+        THEN jsonb_build_object('sha256',r.source_archive_sha256,
+            'size_bytes',COALESCE(r.source_archive_size_bytes,a.size_bytes)) END AS archive
     FROM launcher_runs r JOIN runs e ON e.uid = r.run_uid
     LEFT JOIN source_archives a ON a.sha256=r.source_archive_sha256"""
 _SESSIONS = """SELECT w.*, COALESCE(m.pool, m.ondemand) AS supply
@@ -232,12 +235,13 @@ class _Order:
     account: Provider | None
 
 
-def order_archive(order: LaunchOrder) -> bytes | None:
+def order_archive(order: LaunchOrder) -> bytes | Content | None:
     """The launch's source archive, checked against its runs' one repository and revision."""
     sources = {(run.job.repo, run.job.revision) for run in order.runs if run.job.repo is not None}
-    if not sources and order.source_archive is None:
+    digest, size = order.source_archive_sha256, order.source_archive_size_bytes
+    if not sources and order.source_archive is None and digest is None:
         return None
-    if len(sources) != 1 or order.source_archive is None:
+    if len(sources) != 1 or (order.source_archive is None and digest is None):
         raise ValueError("one source archive must match the launch's repository and revision")
     ((_, revision),) = sources
     if revision is None:
@@ -245,6 +249,10 @@ def order_archive(order: LaunchOrder) -> bytes | None:
     validate_commit(revision)
     if any(run.source is not None and run.source.commit != run.job.revision for run in order.runs):
         raise ValueError("source metadata must match the job revision")
+    if digest is not None and size is not None:
+        return Content(sha256=digest, size_bytes=size)
+    if order.source_archive is None:
+        raise ValueError("a staged source needs both its digest and size")
     try:
         return b64decode(order.source_archive, validate=True)
     except Base64Error:
@@ -1001,7 +1009,51 @@ class PostgresLauncherStore(LauncherStore):
             offer_observed_at=offer_at,
         )
 
-    def submit_request(self, order: LaunchOrder) -> LaunchAdmission | SpendingRefused:
+    def source_receipts(
+        self, content: Content, pool: str | None, rent: str | None, *, storage: str | None = None
+    ) -> dict[Storage, bool]:
+        """Snapshot the destinations and whether each has a verified receipt of this size."""
+        if storage is None:
+            target = Scheduler(self, {}, clock=self._clock).target(pool, rent)
+            destinations = self._target_storages(target)
+        else:
+            named = self._record(Storage, "SELECT * FROM storages WHERE name=%s", storage)
+            if named is None:
+                raise EtudeError("storage_not_found", 404)
+            destinations = (named,)
+        return {
+            dest: self.has_source_upload(content.sha256, dest, size_bytes=content.size_bytes)
+            for dest in destinations
+        }
+
+    def _target_storages(self, target: Target, *, lock: bool = False) -> tuple[Storage, ...]:
+        # Lock configuration only for admission, after the object checks have finished.
+        pool = rent = None
+        if target.pool is not None:
+            query = "SELECT * FROM pools WHERE name=%s" + (" FOR SHARE" if lock else "")
+            owned = self._require(self._record(Pool, query, target.pool), "pool", target.pool)
+            if owned.off:
+                raise LauncherError(f"pool {owned.name!r} is turned off")
+            pool = owned.storage
+        if target.rent is not None:
+            query = """SELECT COALESCE(o.body->>'storage',p.storage)
+                FROM ondemands o JOIN providers p ON p.name=o.provider WHERE o.name=%s"""
+            row = self._db.execute(query + (" FOR SHARE OF o,p" if lock else ""), (target.rent,))
+            found = row.fetchone()
+            if found is None:
+                raise LauncherError(f"no on-demand named {target.rent!r}")
+            rent = found[0]
+        names = tuple(dict.fromkeys(name for name in (pool, rent) if name is not None))
+        if not names:
+            return ()
+        query = "SELECT * FROM storages WHERE name=ANY(%s) ORDER BY name"
+        storages = self._records(Storage, query + (" FOR SHARE" if lock else ""), list(names))
+        by_name = {storage.name: storage for storage in storages}
+        return tuple(by_name[name] for name in names)
+
+    def submit_request(
+        self, order: LaunchOrder, *, verified: Sequence[Storage] = ()
+    ) -> LaunchAdmission | SpendingRefused:
         """Admit work in one transaction, without asking a provider or bucket."""
         archive = order_archive(order)
         with self._db.transaction():
@@ -1034,9 +1086,15 @@ class PostgresLauncherStore(LauncherStore):
                     )
                 )
                 return error
-            digest = None if archive is None else self._stage_source_archive(archive)
+            if isinstance(archive, Content):
+                self._confirm_source_uploads(archive, target, verified)
+                content = archive
+            elif archive is not None:
+                content = self._stage_source_archive(archive)
+            else:
+                content = None
             for run, request in zip(prepared.records, launch.requests, strict=True):
-                source = digest if run.launch.spec.repo is not None else None
+                source = content if run.launch.spec.repo is not None else None
                 if request.resume_version is None:
                     self._insert_run(run, source)
                 else:
@@ -1300,7 +1358,7 @@ class PostgresLauncherStore(LauncherStore):
             )
         )
 
-    def _insert_run(self, run: RunRecord, archive: str | None) -> None:
+    def _insert_run(self, run: RunRecord, archive: Content | None) -> None:
         submission = run.launch
         if self._owner is None or run.uid is None or submission.created_at is None:
             raise LauncherError(f"run {run.id!r} needs an owner, UID and admission timestamp")
@@ -1310,8 +1368,8 @@ class PostgresLauncherStore(LauncherStore):
         )
         self._db.execute(
             """INSERT INTO launcher_runs(id,run_uid,job,spec,seed,pool,rent,created_at,autorun,
-                   queued,params,source,smoke,source_archive_sha256)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,true,%s,%s,%s,%s)""",
+                   queued,params,source,smoke,source_archive_sha256,source_archive_size_bytes)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,true,%s,%s,%s,%s,%s)""",
             (
                 run.id,
                 run.uid,
@@ -1325,11 +1383,12 @@ class PostgresLauncherStore(LauncherStore):
                 Jsonb(submission.params),
                 _json(submission.source),
                 _json(submission.smoke),
-                archive,
+                None if archive is None else archive.sha256,
+                None if archive is None else archive.size_bytes,
             ),
         )
 
-    def _resume_run(self, run: RunRecord, archive: str | None) -> None:
+    def _resume_run(self, run: RunRecord, archive: Content | None) -> None:
         submission = run.launch
         previous = self.attempts(run=run.id)
         if len(previous) != submission.resume_after or any(a.outcome is None for a in previous):
@@ -1347,7 +1406,8 @@ class PostgresLauncherStore(LauncherStore):
             resume_after=submission.resume_after,
             params=Jsonb(submission.params),
             smoke=_json(submission.smoke),
-            source_archive_sha256=archive,
+            source_archive_sha256=None if archive is None else archive.sha256,
+            source_archive_size_bytes=None if archive is None else archive.size_bytes,
         )
 
     def cancel(self, run: RunRecord, at: datetime) -> None:
@@ -1556,13 +1616,12 @@ class PostgresLauncherStore(LauncherStore):
             if row is None or row[0] is not None:
                 raise Stale(f"run {run!r} no longer takes attempts")
             requests[run] = None if row[2] is None else Resources.model_validate(row[2])
-            if storage is not None and (digest := row[1]) is not None:
-                uploaded = self._db.execute(
-                    """SELECT FROM source_uploads WHERE sha256=%s AND storage=%s AND key=%s""",
-                    (digest, storage.name, storage.source_key(digest)),
-                ).fetchone()
-                if uploaded is None:
-                    raise Stale(f"source destination for run {run!r} changed before placement")
+            if (
+                storage is not None
+                and (digest := row[1]) is not None
+                and not self.has_source_upload(digest, storage)
+            ):
+                raise Stale(f"source destination for run {run!r} changed before placement")
         for attempt in attempts:
             if attempt.machine != machine.name or attempt.session != session.id:
                 raise ValueError("an allocation must belong to its placement's machine and session")
@@ -2226,15 +2285,15 @@ class PostgresLauncherStore(LauncherStore):
             )
         return streams
 
-    def _stage_source_archive(self, body: bytes) -> str:
-        digest = sha256(body).hexdigest()
+    def _stage_source_archive(self, body: bytes) -> Content:
+        content = Content.of(body)
         # Hold the row lock until admission commits, even when the bytes already exist.
         self._db.execute(
             """INSERT INTO source_archives(sha256,body) VALUES (%s,%s)
                ON CONFLICT(sha256) DO UPDATE SET created_at=excluded.created_at""",
-            (digest, body),
+            (content.sha256, body),
         )
-        return digest
+        return content
 
     def prune_source_archives(self, *, limit: int) -> int:
         """Delete staged bytes no unfinished run needs, leaving digests and receipts."""
@@ -2254,16 +2313,71 @@ class PostgresLauncherStore(LauncherStore):
                 ([digest for (digest,) in candidates], *RETRY_CAUSES),
             ).rowcount
 
-    def pending_source_archive(self, digest: str, storage: str, key: str) -> bytes | None:
+    def staged_source_archive(self, digest: str) -> bytes | None:
         row = self._db.execute(
-            """SELECT a.body FROM source_archives a WHERE a.sha256=%s AND NOT EXISTS (
-                   SELECT FROM source_uploads u WHERE u.sha256=a.sha256 AND u.storage=%s AND u.key=%s
-               )""",
-            (digest, storage, key),
+            "SELECT body FROM source_archives WHERE sha256=%s", (digest,)
         ).fetchone()
         return None if row is None else bytes(row[0])
 
-    def record_source_upload(self, digest: str, storage: Storage, key: str) -> bool:
+    def has_source_upload(
+        self, digest: str, storage: Storage, *, size_bytes: int | None = None
+    ) -> bool:
+        """Legacy receipts allow placement but need a HEAD before a digest-only admission."""
+        row = self._db.execute(
+            "SELECT size_bytes FROM source_uploads WHERE sha256=%s AND storage=%s AND key=%s",
+            (digest, storage.name, storage.source_key(digest)),
+        ).fetchone()
+        if row is None:
+            return False
+        if size_bytes is None:
+            return True
+        if row[0] is None:
+            return False
+        if row[0] != size_bytes:
+            raise EtudeError("source_archive_size_mismatch", 422, detail=storage.name)
+        return True
+
+    def source_upload_locations(self, digest: str) -> tuple[Storage, ...]:
+        return self._records(
+            Storage,
+            """SELECT s.* FROM source_uploads u JOIN storages s ON s.name=u.storage
+               WHERE u.sha256=%s AND u.key=s.prefix || '/sources/' || u.sha256 || '.tar'
+               ORDER BY s.name""",
+            digest,
+        )
+
+    def _confirm_source_uploads(
+        self, content: Content, target: Target, verified: Sequence[Storage]
+    ) -> None:
+        storages = self._target_storages(target, lock=True)
+        if not storages:
+            raise EtudeError("source_archive_not_staged", 422, detail="target needs inline source")
+        # Two hybrid targets can list the same buckets in opposite order. Upsert
+        # their receipt rows in one order so concurrent launches don't deadlock.
+        for storage in sorted(storages, key=lambda storage: storage.name):
+            if self.has_source_upload(content.sha256, storage, size_bytes=content.size_bytes):
+                continue
+            if storage not in verified:
+                raise EtudeError("source_archive_not_staged", 422, detail=storage.name)
+            self._save_source_upload(content, storage)
+
+    def _save_source_upload(self, content: Content, storage: Storage) -> None:
+        if not self._db.execute(
+            """INSERT INTO source_uploads(sha256,storage,key,uploaded_at,size_bytes)
+               VALUES (%s,%s,%s,%s,%s) ON CONFLICT(sha256,storage,key)
+               DO UPDATE SET size_bytes=excluded.size_bytes
+               WHERE source_uploads.size_bytes IS NULL OR source_uploads.size_bytes=excluded.size_bytes""",
+            (
+                content.sha256,
+                storage.name,
+                storage.source_key(content.sha256),
+                self._clock(),
+                content.size_bytes,
+            ),
+        ).rowcount:
+            raise EtudeError("source_archive_size_mismatch", 422, detail=storage.name)
+
+    def record_source_upload(self, content: Content, storage: Storage) -> bool:
         """Retain the receipt only if its destination still names the uploaded location."""
         with self._db.transaction():
             current = self._record(
@@ -2271,11 +2385,7 @@ class PostgresLauncherStore(LauncherStore):
             )
             if current != storage:
                 return False
-            self._db.execute(
-                """INSERT INTO source_uploads(sha256,storage,key,uploaded_at) VALUES (%s,%s,%s,%s)
-                   ON CONFLICT(sha256,storage,key) DO NOTHING""",
-                (digest, storage.name, key, self._clock()),
-            )
+            self._save_source_upload(content, storage)
             return True
 
     def request_terminate(self, machine: str, at: datetime) -> TerminationRequest:

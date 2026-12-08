@@ -1,19 +1,20 @@
 # Etude Server
 
 ```text
-thin CLI (admin/member key) ──ControlGrant + source archive──▶ server run (Web; zero cloud/bucket keys) ──▶ Postgres
-                                                              ▲  ▲  ▲                                      ▲  │
-                                                              │  │  │                                      │  │
-provisioner (no HTTP; sole Scheduler + secrets / etude.aws) ──┼──┼──┼── writes wrapped sessions.outbox ────┘  │
-  │   PostgresJournal (+ BucketStorage for S3/R2 data plane)  │  │  │   & outbox_sha256, uploads sources,     │
-  │                                                           │  │  │   mints rental join tokens, rents       │
-  └─provider API + guardian + bootstrap.py────────────────────┼──┼──┼── clouds, refreshes offers & bills ◀────┘
-        │ (ETUDE_SERVER_URL + ETUDE_JOIN_TOKEN +              │  │  │
-        │  ETUDE_GUARDIAN + package & bootstrap.log URLs)     │  │  │
-        ▼                                                     │  │  │
-owned host (`etude machine join`) or cloud rental (`--ephemeral`)│  │
-  ├─Bearer etudejoin_…──────────▶ POST /api/machines/join ────┘  │  │ (owned: machine.json; rental: in-memory)
-  ├─MachineGrant (pinned name)──▶ PUT /api/machines/{name} ──────┘  │ (MachineHardware + SessionReport + outbox digest; changed Outbox back)
+thin CLI (admin/member key) ──POST /api/source-uploads──▶ server run (Web; no provider keys;
+  │   (storage-backed miss: raw binary PUT to S3/R2)       env-only object bucket keys for presigning) ──▶ Postgres
+  └───────────────────────────POST /api/launch──────────▶   ▲  ▲  ▲                                         ▲  │
+                                                            │  │  │                                         │  │
+provisioner (no HTTP; sole Scheduler + secrets / etude.aws)─┼──┼──┼── writes wrapped sessions.outbox ───────┘  │
+  │   PostgresJournal (+ BucketStorage for S3/R2 data plane)│  │  │   & outbox_sha256, stages inline sources,  │
+  │                                                         │  │  │   mints rental join tokens, rents          │
+  └─provider API + guardian + bootstrap.py──────────────────┼──┼──┼── clouds, refreshes offers & bills ◀───────┘
+        │ (ETUDE_SERVER_URL + ETUDE_JOIN_TOKEN +            │  │  │
+        │  ETUDE_GUARDIAN + package & bootstrap.log URLs)   │  │  │
+        ▼                                                   │  │  │
+owned host (`etude machine join`) or cloud rental (`--ephemeral`) │
+  ├─Bearer etudejoin_…──────────▶ POST /api/machines/join ──┘  │  │ (owned: machine.json; rental: in-memory)
+  ├─MachineGrant (pinned name)──▶ PUT /api/machines/{name} ────┘  │ (MachineHardware + SessionReport + outbox digest; changed Outbox back)
   ├─MachineGrant────────────────▶ GET /api/machines/{name}/sources/{sha256} (storage-less owned pools)
   ├─local Courier (storage-backed)──▶ S3/R2 data plane (sources, restore, checkpoints, out/, outputs/, attempts/<id>.json)
   └─isolated `etude worker DIRECTORY` (ETUDE_SERVER_*/JOIN_TOKEN stripped; AttemptGrant in session/.server/<attempt>.json)
@@ -21,8 +22,11 @@ owned host (`etude machine join`) or cloud rental (`--ephemeral`)│  │
 ```
 
 ```bash
-# Process 1 — internet-facing Web/API/UI (zero cloud or bucket secrets)
+# Process 1 — internet-facing Web/API/UI (zero cloud provider keys or R2_API_TOKEN)
 export ETUDE_SERVER_ENCRYPTION_KEY="$(uv run --extra server etude server encryption-key generate)"
+# For storage-backed targets, export object credentials in the Web environment.
+# export R2_ACCOUNT_ID=... R2_ACCESS_KEY_ID=... R2_SECRET_ACCESS_KEY=...
+# or: export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...
 uv run --extra server etude server upgrade
 admin_key="$(uv run --extra server etude server key create --owner alice --role admin)"
 member_key="$(uv run --extra server etude server key create --owner bob)"
@@ -38,13 +42,15 @@ export ETUDE_SECRETS_DIR=/run/secrets/etude
 uv run --extra server etude server provisioner
 ```
 
-Run Process 1 with `etude-sdk[server]` and only `ETUDE_SERVER_DATABASE_URL`
-(or `--database-url`) and `ETUDE_SERVER_ENCRYPTION_KEY`. Run Process 2 in a
-separate container or host with `etude-sdk[server]` (which includes Google
-Colab), the same database URL and encryption key (for wrapping session outboxes
-and signing worker `AttemptGrant`s for `ETUDE_SERVER_URL`), and mounted
-cloud/bucket secret files or AWS credentials. With both database options
-omitted, `etude server upgrade` creates and migrates `$ETUDE_HOME/postgres`
+Both processes use `etude-sdk[server]`, the same database URL
+(`ETUDE_SERVER_DATABASE_URL` or `--database-url`) and encryption key.
+For bucket-backed launches, give Web the object credentials shown above.
+Include `AWS_SESSION_TOKEN` for temporary AWS credentials. Web reads these
+from its environment. AWS profiles, CLI and instance credentials are available
+only to the provisioner. Storage-less pools need no Web bucket credentials.
+
+With both database options omitted, `etude server upgrade` creates and
+migrates `$ETUDE_HOME/postgres`
 using `pgserver` with Python 3.12 on macOS and Linux x86_64, and subsequent
 server commands attach over a private Unix socket. Save the server's
 `etudeenc_` encryption key and pass each `admin` or `member` issuer key as
@@ -70,13 +76,13 @@ and machine enrollment.
   database URL and configure a trusted CA. Use a libpq build that can
   enforce TLS 1.3 and verify the negotiated group against the actual endpoint
   if you require hybrid key agreement. See [libpq's TLS configuration](https://www.postgresql.org/docs/current/libpq-ssl.html).
-- Isolate the two server processes. Run `etude server run` (`etude-sdk[server]`)
-  as the internet-facing HTTP process with only `ETUDE_SERVER_DATABASE_URL` and
-  `ETUDE_SERVER_ENCRYPTION_KEY` in its environment—never cloud provider keys or
-  S3/R2 credentials. Run `etude server provisioner` (`etude-sdk[server]`) on a
-  private network with no HTTP listener, and supply cloud/bucket secrets through
-  mounted files (`ETUDE_SECRETS_DIR` or `*_FILE`) or `etude.aws` credential
-  sources.
+- Isolate the two processes on separate hosts or containers. Keep GPU provider
+  credentials and `R2_API_TOKEN` on the private provisioner, which has no HTTP
+  listener. Supply its secrets through mounted files (`ETUDE_SECRETS_DIR` or
+  `*_FILE`) or the supported AWS credential sources.
+- On AWS S3, grant Web `s3:GetObject` and `s3:PutObject` for the source keys and
+  `s3:ListBucket` on the source bucket so a missing source returns `404` rather
+  than `403` to `HEAD`. See [S3 permissions for HeadObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html).
 - If the authentication proxy uses WorkOS or issues its own session cookies,
   use at least 256 bits of entropy for deployment-generated secrets. Set session
   cookies `HttpOnly`, `Secure` and `SameSite=Strict`. Browser control buttons
@@ -105,7 +111,7 @@ from the commit that passed CI. The image bundles the locked SDK for rentals.
 
 | App | Config | Role | Secrets held in Fly |
 | --- | --- | --- | --- |
-| `etude-server-web` (`server.etude.gg`) | `deploy/server/fly.web.toml` | Private Web/API/UI; `[deploy] release_command = "etude server upgrade"` | `ETUDE_SERVER_DATABASE_URL`, `ETUDE_SERVER_ENCRYPTION_KEY` |
+| `etude-server-web` (`server.etude.gg`) | `deploy/server/fly.web.toml` | Private Web/API/UI; `[deploy] release_command = "etude server upgrade"` | `ETUDE_SERVER_DATABASE_URL`, `ETUDE_SERVER_ENCRYPTION_KEY`, object-only S3/R2 bucket env keys (never `R2_API_TOKEN` or provider keys) |
 | `etude-server-public` (`lab.manabot.gg`) | `deploy/server/fly.public.toml` | Read-only public portal (`ETUDE_SERVER_PUBLIC=1`) | Read-only `ETUDE_SERVER_DATABASE_URL` |
 | `etude-server-provisioner` | `deploy/server/fly.provisioner.toml` | Headless `etude server provisioner` (no HTTP listener) | `ETUDE_SERVER_DATABASE_URL`, `ETUDE_SERVER_ENCRYPTION_KEY`, cloud and bucket secrets |
 
@@ -142,11 +148,10 @@ credentials.
 - The **web server** (`etude server run`, `etude-sdk[server]`) uses Postgres to
   serve run state, curves, console tails, DuckDB reports, `/machines`, evidence
   ingest, `ControlGrant` control-plane routes, and `MachineGrant` heartbeats
-  and source-archive downloads. It holds zero cloud provider or bucket
-  credentials, places nothing, settles nothing, and makes zero outbound cloud or
-  bucket API calls: it relays observations into Postgres and unwraps
-  provisioner-written session outboxes back to joined hosts. Shared deployments
-  put the UI behind an authentication proxy or on a private network.
+  and source-archive downloads. For storage-backed targets Web checks and signs
+  uploads outside Postgres transactions. It can also relay a bucket archive
+  to an assigned machine in a storage-less pool. Shared deployments put the UI behind an
+  authentication proxy or on a private network.
 - The **provisioner** (`etude server provisioner`, `etude-sdk[server]`,
   including Google Colab) runs headless with no HTTP listener. It is the sole
   composition point for the one `etude.launch.scheduler.loop.Scheduler` backed
@@ -157,8 +162,9 @@ credentials.
   `OwnedMachine` pools and all six cloud provider drivers (`runpod`, `vast`,
   `lambda`, `lium`, `ec2`, `colab`) through `Executor(machines, journal)` with
   `PostgresJournal` (plus optional `BucketStorage` for the S3/R2 data plane),
-  uploads Postgres-staged source archives to the target bucket before starting
-  storage-backed sessions, mints single-use session-scoped join tokens for cloud
+  reuses direct-uploaded source receipts in `source_uploads` (uploading
+  Postgres-staged inline archives only when not already in the target bucket),
+  mints single-use session-scoped join tokens for cloud
   rentals (refusing to rent if `ETUDE_SERVER_URL` is unset), pairs each rental
   with its TLS 1.3 floor and independent stdlib deadline guardian, refreshes
   cached on-demand offers, settles exits, retries, cancellations, terminations
@@ -291,7 +297,7 @@ The server retains the submitted bytes and validates the fields it understands.
 | `POST /api/files` | Bounded binary run files, including `run.json`, outcomes, sealed metrics, checkpoint descriptors and evaluation Parquet tables and indexes. Headers give the run-relative key, SHA256 and modification time. |
 | `POST /api/machines/join` | `MachineJoinRequest` JSON (`name`, `ephemeral: bool = False`) up to 64 KiB, authorized by `Authorization: Bearer etudejoin_…`. Checks scope before burning (`403 join_token_scope_refused` if `ephemeral` disagrees with whether `join_tokens.session` is set). For owned-host join tokens (`session IS NULL`), binds `join_tokens.pool` onto `machines.pool` and rejects rentals (`409 machine_name_in_use`). For rental session tokens (`session IS NOT NULL`), verifies the session is open on `machines.kind='rented'` (`401 join_token_expired` otherwise) without altering `kind`, `ondemand` or `pool`. Returns a fresh `MachineCredential` with `Cache-Control: no-store`. |
 | `PUT /api/machines/{name}` | `MachineHeartbeat` JSON up to 64 KiB with labels, hardware, optional utilization telemetry, an optional clean-stop marker, and `sessions` mapping session IDs to `SessionReport` (including `outbox`, the SHA256 digest last applied). Accepts `kind='joined'` machines for `admin` or pinned `machine` keys, and accepts `kind='rented'` machines only when authenticated by a `role='machine'` key pinned to `name` (`admin` keys get `409 machine_name_in_use`; `member` keys get `403 server_key_role_refused`). Stores reports, stamps `sessions.outbox_sent_at` on first outbox delivery, and returns `MachineReply` (up to 4 MiB) with changed `Outbox` bodies in `sessions` and unchanged open session IDs in `unchanged`. |
-| `GET /api/machines/{name}/sources/{sha256}` | `MachineGrant` (`admin` or pinned `machine` key; `member` gets `403 server_key_role_refused`) with empty body. Streams `source_archives.body` only while `{name}` holds an open attempt referencing `sha256` (`403` otherwise, `404` if absent). |
+| `GET /api/machines/{name}/sources/{sha256}` | `MachineGrant` (`admin` or pinned `machine` key; `member` gets `403 server_key_role_refused`) with empty body. Streams `source_archives.body` (or, for hybrid `pool` + `rent` runs whose archive was uploaded directly to a bucket, fetches and SHA256-verifies it from a storage recorded in `source_uploads`) only while `{name}` holds an open attempt referencing `sha256` (`403` otherwise, `404` if absent). |
 
 A one-time join token is `"etudejoin_" + base64url(os.urandom(48))` (384 bits);
 Postgres stores only `"sha384:" + sha384(raw).hexdigest()` in `join_tokens` with
@@ -440,25 +446,35 @@ and clients below the server's minimum version floor receive
 Quote and launch requests accept `pool`, `rent`, or both (resolving
 `default_target` when omitted), enforcing `max_hours` for pools and `max_usd`
 plus any spending ceiling for rentals. The request limits are 64 MiB for
-`/api/launch`, 1 MiB for `/api/quote` and 64 KiB for configuration and machine
-writes. Cancel, off/on and terminate take an empty body. The launch cap covers
-the entire JSON request, including the base64-encoded source archive. Oversized
-requests return `413 payload_too_large`. For launch and quote, the client
-reports the request size and limit in MiB before uploading.
+`/api/launch`, 1 MiB for `/api/quote` and 64 KiB for `/api/source-uploads`,
+configuration and machine writes. Cancel, off/on and terminate take an empty
+body. Oversized requests return `413 payload_too_large`. For launch and quote,
+the client reports the archive or request size and limit in MiB before
+uploading.
 
 Every run in an admission names the same experiment as the request. A launch
 with repository-backed jobs supplies one archive and one frozen repository and
 revision for those jobs. Jobs that run in an empty directory need no archive.
-Web stages the opaque bytes in Postgres (`source_archives`). The provisioner
-uploads staged archives to the target bucket before renting (or serves them to
-joined hosts through Web's `GET /api/machines/{name}/sources/{sha256}` route).
+For storage-backed launches, the client sends the archive digest, length and
+target to `POST /api/source-uploads`. For each missing copy, Web signs a
+15-minute PUT covering `Content-Length`, `If-None-Match: *` and
+`x-amz-checksum-sha256`. The client uploads the gzip bytes directly to that
+bucket. A 412 means another writer reached the same key first.
+
+Admission verifies the digest and length against a receipt or bucket HEAD
+before saving the receipt and queuing the runs. A storage-less target returns
+`uploads: []`. There, and on older servers without the route, the client
+sends the archive inline. A storage-less pool paired with a rental uses the
+rental bucket. Web verifies the bytes before relaying them to a machine with
+an open attempt for that digest. Bucket failures return
+`503 source_storage_unavailable` and a sanitized diagnostic on Web's stderr.
+An expired request returns `408 server_request_timeout`.
 
 <!-- implementation-reference -->
 ```python
-from base64 import b64encode
 from decimal import Decimal
 
-from etude.launch.source import resolve, source_archive
+from etude.launch.client import ServerClient
 from etude.push import ServerSigner, control_request
 from etude.spec import Job, RunRequest
 
@@ -489,38 +505,18 @@ control_request(
 )
 control_request(signer, "PUT", "/api/limits/exp-demo", body={"max_usd": "5.00"})
 
-repo = "."
-commit = resolve(repo, "HEAD")
 job = Job(
     command="uv run train.py",
     max_hours=1,
     max_usd=Decimal(3),
     experiment="exp-demo",
-    repo=repo,
-    revision=commit,
+    repo=".",
+    revision="HEAD",
 )
-runs = [RunRequest(job=job, id="exp-demo/base@0", seed=0).model_dump(mode="json")]
-quote = control_request(
-    signer,
-    "POST",
-    "/api/quote",
-    body={"experiment": "exp-demo", "rent": "gpu-l4", "runs": runs},
-)
-# {"experiment": "exp-demo", "ask_usd": "3.00", "offer_observed_at": "...", ...}
-
-archive = source_archive(repo, commit)
-admitted = control_request(
-    signer,
-    "POST",
-    "/api/launch",
-    body={
-        "experiment": "exp-demo",
-        "rent": "gpu-l4",
-        "runs": runs,
-        "source_archive": b64encode(archive).decode("ascii"),
-    },
-)
-# {"runs": [{"uid": "...", "address": "exp-demo/base@0", "state": "queued"}], ...}
+run = RunRequest(job=job, id="exp-demo/base@0", seed=0)
+client = ServerClient(signer)
+quote = client.quote([run], rent="gpu-l4")
+addresses = client.launch(run, rent="gpu-l4")
 ```
 
 | Route | Auth & Kind | Purpose & key error states |
@@ -533,13 +529,14 @@ admitted = control_request(
 | `PUT /api/limits/{experiment}` | `ControlGrant` (`admin`, ask) | Store or update the shared spending ceiling (`max_usd`) for `experiment`. |
 | `DELETE /api/limits/{experiment}` | `ControlGrant` (`admin`, ask) | Remove the spending ceiling (`404 limit_not_found`). |
 | `POST /api/quote` | `ControlGrant` (`admin`/`member`, read) | Dry-run placement on `pool`, `rent`, or both using cached offers (`offer_observed_at`) and current pool availability. A missing offer returns `409 ondemand_offer_unavailable`; insufficient capacity or funding returns `409 quote_unavailable`. |
-| `POST /api/launch` | `ControlGrant` (`admin`/`member`, ask) | Queue structured runs on `pool`, `rent`, or both (with optional `declaration`, per-run `resume=True`, and base64 `source_archive` staged in `source_archives`). Requests over 64 MiB return `413 payload_too_large`. Admission checks any ceiling under a per-experiment lock and returns `409 experiment_limit_exceeded` if exceeded. A `member` passing `resume=True` for another owner's run returns `403 run_owner_mismatch`. |
+| `POST /api/source-uploads` | `ControlGrant` (`admin`/`member`, ask) | Plan direct-to-bucket staging for a compressed source archive (`sha256`, `size_bytes` up to 64 MiB, and `pool`/`rent` or `storage`). Returns `SourceUploadPlan` with `uploads: []` for storage-less pools. Each storage entry has `present: true` on a `source_uploads` / bucket `HEAD` cache hit, or a 15-minute presigned `PUT` `upload_url` and signed `headers` on a miss. Returns `422 invalid_request` for an unknown target, `422 source_archive_size_mismatch` or `422 source_archive_digest_mismatch` on a conflict, and `503 source_storage_unavailable` when Web lacks object-only bucket keys for a storage-backed target. |
+| `POST /api/launch` | `ControlGrant` (`admin`/`member`, ask) | Queue structured runs on `pool`, `rent`, or both (with optional `declaration`, per-run `resume=True`, and either `source_archive_sha256` + `source_archive_size_bytes` for bucket-staged archives or inline base64 `source_archive` staged in `source_archives`). Digest-referenced launches verify staging via `source_uploads` or an out-of-transaction bucket `HEAD`, returning `422 source_archive_not_staged`, `422 source_archive_size_mismatch`, `422 source_archive_digest_mismatch` or `503 source_storage_unavailable` on failure. Requests over 64 MiB return `413 payload_too_large`. Admission checks any ceiling under a per-experiment lock and returns `409 experiment_limit_exceeded` if exceeded. A `member` passing `resume=True` for another owner's run returns `403 run_owner_mismatch`. |
 | `POST /api/observation` | `ControlGrant` (`admin`/`member`, read) | Return run standings for an experiment, with retained console updates after the supplied stream positions. |
 | `POST /api/ondemands/{name}/rent` | `ControlGrant` (`admin`, ask) | Store a `rental_requests` row (`hours`, optional `max_usd`) and return its `RentalRequest`; `404 ondemand_not_found`. The provisioner takes each request once and settles it with the kept machine or a refusal; `GET /api/status` lists waiting requests and those refused in the last day. A request taken by a provisioner that then stopped is refused, never retried. |
 | `GET /api/status` | `ControlGrant` (`admin`/`member`, read) | Return `default_target`, `pools` (with member machines & `off`), `machines` (joined + active rentals), `storages`, `providers`, `ondemands` (with cached `offer`, `offer_observed_at` and nullable `wait`), `spending`, `runs`, `rentals`, `observed_at`, the last completed pass, and up to 20 sanitized diagnostics ordered by `last_seen_at`. |
 | `GET /api/runs` | `ControlGrant` (`admin`/`member`, read) | Filtered `RunStandings` (`experiment`, `job`, `done`, or repeated `run`) returning `Standing` (`RunRecord` + `Status`). `finishing=1` includes pending machine shutdowns for the named runs or for all work when no runs are named. |
 | `GET /api/logs` | `ControlGrant` (`admin`/`member`, read) | One `LogSnapshot` for a `run`, a `machine`, or the runs filtered by `experiment` and/or `job`. Uses retained journal streams, joined-job consoles and diagnostics. |
-| `GET /api/outputs` | `ControlGrant` (`admin`/`member`, read) | `RunFiles` for one `run`: its latest attempt, session, machine and the `Storage` it delivered to (`null` in a storage-less pool). `etude fetch` then reads the attempt's outputs or `out` members from that bucket with the laptop's own storage credentials and checks each digest; Web holds no bucket key. `404 run_not_found`, `409 run_not_started`. |
+| `GET /api/outputs` | `ControlGrant` (`admin`/`member`, read) | `RunFiles` for one `run`: its latest attempt, session, machine and the `Storage` it delivered to (`null` in a storage-less pool). Web returns only the location; `etude fetch` reads the attempt's outputs or `out` members directly from that bucket with the laptop's own storage credentials and checks each digest. `404 run_not_found`, `409 run_not_started`. |
 | `GET /api/usage` | `ControlGrant` (`admin`/`member`, read) | Filtered `Usage` (`run`, `machine`) from retained Postgres `transfers`. See [Postgres retention](#postgres-retention). |
 | `GET /api/limits` | `ControlGrant` (`admin`/`member`, read) | Stored spending ceilings and committed totals (optionally filtered by `experiment`). |
 | `GET /api/machines` | `ControlGrant` (`admin`/`member`, read) | Full machine status list (`all=0\|1`) covering joined hosts and active/ended rentals. |
@@ -706,12 +703,10 @@ stdlib deadline guardians. It uses supply placement `locks` and versioned
   without recording provider deletion. A final heartbeat closes dispatch,
   and `confirm_ended` or `record_refusal` revokes the key and burns any unused
   tokens in the same transaction.
-- **Source archive staging** keeps archives in Postgres (`source_archives`)
-  while unfinished runs reference them. For rentals
-  and storage-backed pools, the provisioner uploads the archive to the target
-  bucket before starting; runs sharing it reuse the same upload receipt. For
-  storage-less joined pools, the host downloads the archive directly from Web
-  via `GET /api/machines/{name}/sources/{sha256}` and caches it by SHA256.
+- **Source archive staging**: The provisioner reuses a bucket upload receipt
+  during placement. It uploads legacy inline bytes when the target needs a
+  copy. A storage-less joined host fetches its archive from Web and caches it
+  by SHA256.
 - **Claim before create**: uncertain create errors leave the session claimed
   and recover via `find(session.id)` on the next pass rather than creating a
   duplicate machine.
@@ -739,10 +734,12 @@ Each pass, including `--once`, can delete up to 64 staged archives and 1,000
 transfer observations. Each table is swept again on the next pass after a full
 batch or after five minutes otherwise. Locked rows are skipped.
 
-- A staged archive expires once no unfinished run references its digest. The
-  run keeps `source_archive_sha256`, and its `launch.archive` reads `None`
-  after pruning. Resume stages fresh bytes. The upload receipt survives, so a
-  relaunch can reuse the bucket object.
+- A staged archive in `source_archives` expires once no unfinished run
+  references its digest. The run keeps `source_archive_sha256` and
+  `source_archive_size_bytes`, so its archive metadata stays readable after
+  pruning (and for direct-uploaded runs that never wrote `source_archives`).
+  Resume stages fresh bytes or reuses the bucket object via its surviving
+  `source_uploads` receipt.
 - A transfer expires when its `observed_at` is at least
   `--transfer-retention-hours` old (default 720 hours, or 30 days). An
   unfinished run keeps all its transfers, as does a finished run whose latest
@@ -779,8 +776,8 @@ Hosted reports stage Parquet from Postgres for sandboxed DuckDB reads.
 | `pools` | Owned-machine pool definitions (nullable `capacity` jsonb, `off`, optional `storage`, timing allowances; legacy `slots` column defaults to `1` during expand-before-contract) |
 | `ondemands` | Cloud rental templates, machine/hourly limits, optional `capacity`, cached `offer` and `offer_observed_at`, and latest pass's `wait` |
 | `limits` | Shared per-experiment dollar ceilings (`max_usd`) |
-| `source_archives`, `source_uploads` | Bounded launch archives keyed by SHA256, with upload receipts per storage and object key |
-| `launcher_runs` | Scheduler submissions linked 1:1 to the owner and identity in `runs(uid)`, with a target supply, optional staged archive and cancellation time |
+| `source_archives`, `source_uploads` | Inline launch archive bytes keyed by SHA256 (storage-less pools and legacy clients), and bucket upload receipts (`size_bytes`, storage, object key) |
+| `launcher_runs` | Scheduler submissions linked 1:1 to the owner and identity in `runs(uid)`, with a target supply, optional archive digest and byte length, and cancellation time |
 | `sessions` | Internal per-start execution sessions with provider IDs, offer `hardware` persisted at `plan()`, the storage selected at placement, AES-256-GCM wrapped `outbox`, `outbox_sha256`, `outbox_sent_at`, `report`/`reported_at`, claim/start/refusal/end timestamps and `terminate_requested_at` |
 | `rentals` | Paid cloud rental windows keyed by `machine`, with the rate, dollar cap, deadline and billed totals |
 | `launcher_attempts` | Scheduler `RunAttempt` lifecycle (`resources` jsonb, `cost_weight` numeric `> 0` default `1`), fenced atomically with `SELECT ... FROM machines ... FOR UPDATE` in `_place()` and separate from evidence ingest in `attempts` |
@@ -872,8 +869,10 @@ Each connection takes one request slot through response or disconnect. The
 server returns `503` when all slots are occupied (`--request-limit`, default
 8). `--request-timeout` defaults to 60 seconds for socket idle I/O and caps
 each evidence body read and control-plane request, returning `408` on expiry.
-Raise it for slow uplinks. A 64 MiB upload in 60 seconds needs roughly
-9 Mbit/s. Browser pages
+Raise it for slow uplinks when sending inline archives (storage-less pools or
+older clients) or large evidence files (a 64 MiB inline upload in 60 seconds
+needs roughly 9 Mbit/s; direct-to-bucket source uploads bypass Web's request
+timeout and scale with archive size). Browser pages
 use the deployment's authentication proxy or private network. Responses carry
 `nosniff` and `SAMEORIGIN`, with HSTS for HTTPS. Control pages use the
 `same-origin` referrer policy so native form submissions carry an origin.

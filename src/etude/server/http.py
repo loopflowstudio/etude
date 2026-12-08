@@ -21,6 +21,7 @@ from psycopg import OperationalError
 from psycopg.errors import CheckViolation, DataError, QueryCanceled
 from pydantic import TypeAdapter, ValidationError
 
+from etude.cache import Content
 from etude.call import validation_message
 from etude.deadline import limit_time, remaining
 from etude.errors import EtudeError, LauncherError, explain, sanitize
@@ -33,6 +34,7 @@ from etude.launch.schemas import (
     ObservationRequest,
     QuoteRequest,
     RentalOrder,
+    SourceUploadRequest,
 )
 from etude.page import read_font_asset
 from etude.push import (
@@ -56,7 +58,7 @@ from etude.push import (
     sdk_version,
     split_run_key,
 )
-from etude.server.control import PostgresLauncherStore, SpendingRefused
+from etude.server.control import PostgresLauncherStore, SpendingRefused, order_archive
 from etude.server.pages import (
     REPORT_ROUTE,
     Pages,
@@ -73,6 +75,7 @@ from etude.server.public_api import (
     public_reports,
 )
 from etude.server.reports import inject_lineage
+from etude.server.sources import open_source_bucket, plan_source_upload, verify_source
 from etude.server.store import ServerStore, Snapshot
 from etude.spec import Record
 from etude.storage_timeout import StorageUnavailable
@@ -95,6 +98,7 @@ _PUBLIC_CACHE = "public, max-age=30, stale-while-revalidate=300"
 _FONT_CACHE = "public, max-age=31536000, immutable"
 _FONT_ROUTE = re.compile(r"/static/fonts/([^/]+)")
 _MACHINE_SOURCE_ROUTE = re.compile(r"/api/machines/([^/]+)/sources/([0-9a-f]{64})")
+_SOURCE_UPLOAD_REQUEST_BYTES = 64 * 1024
 _CANCEL_ROUTE = re.compile(r"/runs/([^/]+)/cancel")
 _TERMINATE_ROUTE = re.compile(r"/machines/([^/]+)/terminate")
 _TURN_ROUTE = re.compile(r"/machines/([^/]+)/(off|on)")
@@ -293,13 +297,18 @@ class _ServerHandler(BaseHTTPRequestHandler):
             if grant.name != machine:
                 raise EtudeError("server_grant_refused", 403)
             self._check_client_version(grant)
-            body = self.server.store.machine_source(grant, digest)
+            with limit_time(self.server.request_timeout):
+                body = self.server.store.machine_source(grant, digest)
         except EtudeError as error:
             return self._reply(error.status, error.code)
+        except (TimeoutError, QueryCanceled):
+            return self._reply(408, "server_request_timeout")
         except _DISCONNECTED:
             raise
         except Exception as error:
             print(explain(error), file=sys.stderr, flush=True)
+            if isinstance(error, StorageUnavailable):
+                return self._reply(503, "source_storage_unavailable")
             return self._reply(503, "Etude Server unavailable.")
         self._reply(200, body, "application/octet-stream")
 
@@ -523,6 +532,10 @@ class _ServerHandler(BaseHTTPRequestHandler):
             return self._control_request("POST", "quote", limit=MAX_QUOTE_REQUEST_BYTES)
         if path == "/api/launch":
             return self._control_request("POST", "launch", limit=MAX_LAUNCH_REQUEST_BYTES)
+        if path == "/api/source-uploads":
+            return self._control_request(
+                "POST", "source_uploads", limit=_SOURCE_UPLOAD_REQUEST_BYTES
+            )
         if path == "/api/observation":
             return self._control_request("POST", "observe", limit=MAX_QUOTE_REQUEST_BYTES)
         if match := _RENT_ROUTE.fullmatch(path):
@@ -686,34 +699,13 @@ class _ServerHandler(BaseHTTPRequestHandler):
             return self._reply(404)
         try:
             with limit_time(self.server.request_timeout):
-                store = self.server.store
-                token = self._bearer("missing_server_grant", invalid="invalid_server_grant")
-                audience = self.server.origin or self.server.listen_origin
-                grant = ControlGrant.verify(token, store.issuer_key, audience)
-                if (grant.method, grant.path) != (method, self.path):
-                    raise EtudeError("server_grant_refused", 403)
-                # Quotes and observations carry structured questions, so they POST a read.
-                read = method == "GET" or action in ("quote", "observe")
-                admin = not read and action not in ("launch", "cancel_run")
-                self._check_client_version(grant, admin=admin)
-                size = 0
-                if limit or "Content-Length" in self.headers or "Transfer-Encoding" in self.headers:
-                    size = self._content_length(limit, too_large="payload_too_large")
-                data = self._read_body(size) if size else b""
-                if len(data) != size:
-                    raise EtudeError("incomplete_server_request", 422)
-                if sha256(data).hexdigest() != grant.sha256:
-                    raise EtudeError("server_grant_refused", 403)
-                with store.control(grant=grant, read=read, admin=admin) as control:
-                    if limit and self.headers.get_content_type() != "application/json":
-                        raise EtudeError("expected_json", 415)
-                    result = self._control(control, action, name, data)
+                result = self._dispatch_control(method, action, name, limit)
                 if isinstance(result, SpendingRefused):
                     raise result
                 if isinstance(result, LaunchAdmission):
                     # After commit: the launch may have declared the experiment's report.
                     for experiment in sorted({run.experiment for run in result.runs}):
-                        store.redraw_experiment(experiment)
+                        self.server.store.redraw_experiment(experiment)
         except SpendingRefused as error:
             details = error.limit.model_dump(mode="json", exclude={"estimated", "set_at"})
             return self._reply(
@@ -741,10 +733,72 @@ class _ServerHandler(BaseHTTPRequestHandler):
             raise
         except Exception as error:
             print(explain(error), file=sys.stderr, flush=True)
-            return self._reply(503, '{"code":"server_unavailable"}', "application/json")
+            code = (
+                "source_storage_unavailable"
+                if isinstance(error, StorageUnavailable)
+                else "server_unavailable"
+            )
+            return self._control_error(503, code, None)
         self._reply(
             200, result.model_dump_json() if result is not None else "{}", "application/json"
         )
+
+    def _dispatch_control(
+        self, method: ControlMethod, action: str, name: str, limit: int
+    ) -> Record | SpendingRefused | None:
+        store = self.server.store
+        token = self._bearer("missing_server_grant", invalid="invalid_server_grant")
+        audience = self.server.origin or self.server.listen_origin
+        grant = ControlGrant.verify(token, store.issuer_key, audience)
+        if (grant.method, grant.path) != (method, self.path):
+            raise EtudeError("server_grant_refused", 403)
+        # Structured reads can carry a POST body.
+        read = method == "GET" or action in ("quote", "observe", "source_uploads")
+        admin = not read and action not in ("launch", "cancel_run")
+        self._check_client_version(grant, admin=admin)
+        size = 0
+        if limit or "Content-Length" in self.headers or "Transfer-Encoding" in self.headers:
+            size = self._content_length(limit, too_large="payload_too_large")
+        data = self._read_body(size) if size else b""
+        if len(data) != size:
+            raise EtudeError("incomplete_server_request", 422)
+        if sha256(data).hexdigest() != grant.sha256:
+            raise EtudeError("server_grant_refused", 403)
+        with store.control(grant=grant, read=read, admin=admin) as control:
+            if limit and self.headers.get_content_type() != "application/json":
+                raise EtudeError("expected_json", 415)
+            request: SourceUploadRequest | LaunchOrder
+            if action == "source_uploads":
+                request = SourceUploadRequest.model_validate_json(data)
+                content = Content(sha256=request.sha256, size_bytes=request.size_bytes)
+                receipts = control.source_receipts(
+                    content, request.pool, request.rent, storage=request.storage
+                )
+            elif action == "launch":
+                request = LaunchOrder.model_validate_json(data, extra="forbid")
+                if request.source_archive_sha256 is None:
+                    return control.submit_request(request)
+                archive = order_archive(request)
+                assert isinstance(archive, Content)
+                content = archive
+                receipts = control.source_receipts(content, request.pool, request.rent)
+                unchecked = [storage for storage, confirmed in receipts.items() if not confirmed]
+                if not unchecked:
+                    return control.submit_request(request)
+            else:
+                return self._control(control, action, name, data)
+
+        # Bucket I/O starts after releasing the connection. Admission locks and
+        # rechecks the destinations before saving the receipts.
+        if isinstance(request, SourceUploadRequest):
+            return plan_source_upload(content, receipts)
+        for storage in unchecked:
+            if not verify_source(
+                open_source_bucket(storage), storage.source_key(content.sha256), content
+            ):
+                raise EtudeError("source_archive_not_staged", 422, detail=storage.name)
+        with store.control(grant=grant) as control:
+            return control.submit_request(request, verified=unchecked)
 
     def _upgrade_hint(self) -> str | None:
         current = sdk_version()
@@ -853,8 +907,6 @@ class _ServerHandler(BaseHTTPRequestHandler):
                 return control.quote_request(
                     QuoteRequest.model_validate_json(data, extra="forbid"), now
                 )
-            case "launch":
-                return control.submit_request(LaunchOrder.model_validate_json(data, extra="forbid"))
         body = json.loads(data)
         if not SAFE_NAME.fullmatch(name) or not isinstance(body, dict):
             raise ValueError("invalid named configuration")
