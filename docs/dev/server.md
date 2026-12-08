@@ -92,6 +92,9 @@ and machine enrollment.
   Run `etude server provisioner` (`etude-sdk[server]`) on a private network with
   no HTTP listener, and supply cloud/bucket secrets through mounted files
   (`ETUDE_SECRETS_DIR` or `*_FILE`) or `etude.aws` credential sources.
+- On AWS S3, grant Web `s3:GetObject` and `s3:PutObject` for the source keys and
+  `s3:ListBucket` on the source bucket so a missing source returns `404` rather
+  than `403` to `HEAD`. See [S3 permissions for HeadObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html).
 - If the authentication proxy uses WorkOS or issues its own session cookies,
   use at least 256 bits of entropy for deployment-generated secrets. Set session
   cookies `HttpOnly`, `Secure` and `SameSite=Strict`. Browser control buttons
@@ -480,7 +483,7 @@ staged). The client then sends a tiny digest-only `POST /api/launch` with
 `source_archive_sha256` and `source_archive_size_bytes` (omitting
 `source_archive`), which Web verifies against `source_uploads` or an out-of-transaction
 bucket `HEAD` before recording `source_uploads` and admitting the runs without
-writing `source_archives`. For storage-less pools (`inline: true`) and older
+writing `source_archives`. For storage-less pools (`uploads: []`) and older
 `v0.7.0` servers (where `POST /api/source-uploads` is absent), the client sends
 inline base64 `source_archive` in `POST /api/launch` (omitting the new digest
 and size fields) and Web stages those bytes in Postgres (`source_archives`) for
@@ -490,10 +493,11 @@ and size fields) and Web stages those bytes in Postgres (`source_archives`) for
 ```python
 from decimal import Decimal
 
+from etude.cache import Content
 from etude.launch.source import resolve, source_archive
 from etude.push import ServerSigner, control_request
 from etude.s3 import AlreadyThere, put
-from etude.spec import Content, Job, RunRequest
+from etude.spec import Job, RunRequest
 
 signer = ServerSigner.configured()
 assert signer is not None
@@ -549,7 +553,7 @@ plan = control_request(
     "/api/source-uploads",
     body={"sha256": content.sha256, "size_bytes": content.size_bytes, "rent": "gpu-l4"},
 )
-# {"sha256": "...", "size_bytes": 18432, "inline": False,
+# {"sha256": "...", "size_bytes": 18432,
 #  "uploads": [{"storage": "primary", "key": "etude/sources/....tar", "present": False,
 #               "upload_url": "https://...", "headers": {...}, "expires_at": "..."}]}
 for target in plan["uploads"]:
@@ -584,7 +588,7 @@ admitted = control_request(
 | `PUT /api/limits/{experiment}` | `ControlGrant` (`admin`, ask) | Store or update the shared spending ceiling (`max_usd`) for `experiment`. |
 | `DELETE /api/limits/{experiment}` | `ControlGrant` (`admin`, ask) | Remove the spending ceiling (`404 limit_not_found`). |
 | `POST /api/quote` | `ControlGrant` (`admin`/`member`, read) | Dry-run placement on `pool`, `rent`, or both using cached offers (`offer_observed_at`) and current pool availability. A missing offer returns `409 ondemand_offer_unavailable`; insufficient capacity or funding returns `409 quote_unavailable`. |
-| `POST /api/source-uploads` | `ControlGrant` (`admin`/`member`, ask) | Plan direct-to-bucket staging for a compressed source archive (`sha256`, `size_bytes` up to 64 MiB, and `pool`/`rent` or `storage`). Returns `SourceUploadPlan`: `inline: true` for storage-less pools, or per-storage entries with `present: true` on a `source_uploads` / bucket `HEAD` cache hit or a 15-minute presigned `PUT` `upload_url` and signed `headers` on a miss. Returns `422 invalid_request` for an unknown target, `422 source_archive_size_mismatch` or `422 source_archive_digest_mismatch` on a conflict, and `503 source_storage_unavailable` when Web lacks object-only bucket keys for a storage-backed target. |
+| `POST /api/source-uploads` | `ControlGrant` (`admin`/`member`, ask) | Plan direct-to-bucket staging for a compressed source archive (`sha256`, `size_bytes` up to 64 MiB, and `pool`/`rent` or `storage`). Returns `SourceUploadPlan` with `uploads: []` for storage-less pools. Each storage entry has `present: true` on a `source_uploads` / bucket `HEAD` cache hit, or a 15-minute presigned `PUT` `upload_url` and signed `headers` on a miss. Returns `422 invalid_request` for an unknown target, `422 source_archive_size_mismatch` or `422 source_archive_digest_mismatch` on a conflict, and `503 source_storage_unavailable` when Web lacks object-only bucket keys for a storage-backed target. |
 | `POST /api/launch` | `ControlGrant` (`admin`/`member`, ask) | Queue structured runs on `pool`, `rent`, or both (with optional `declaration`, per-run `resume=True`, and either `source_archive_sha256` + `source_archive_size_bytes` for bucket-staged archives or inline base64 `source_archive` staged in `source_archives`). Digest-referenced launches verify staging via `source_uploads` or an out-of-transaction bucket `HEAD`, returning `422 source_archive_not_staged`, `422 source_archive_size_mismatch`, `422 source_archive_digest_mismatch` or `503 source_storage_unavailable` on failure. Requests over 64 MiB return `413 payload_too_large`. Admission checks any ceiling under a per-experiment lock and returns `409 experiment_limit_exceeded` if exceeded. A `member` passing `resume=True` for another owner's run returns `403 run_owner_mismatch`. |
 | `POST /api/observation` | `ControlGrant` (`admin`/`member`, read) | Return run standings for an experiment, with retained console updates after the supplied stream positions. |
 | `POST /api/ondemands/{name}/rent` | `ControlGrant` (`admin`, ask) | Store a `rental_requests` row (`hours`, optional `max_usd`) and return its `RentalRequest`; `404 ondemand_not_found`. The provisioner takes each request once and settles it with the kept machine or a refusal; `GET /api/status` lists waiting requests and those refused in the last day. A request taken by a provisioner that then stopped is refused, never retried. |
