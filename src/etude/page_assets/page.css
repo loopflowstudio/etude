@@ -1642,26 +1642,27 @@ nav[aria-label="Run tabs"] a[aria-current] { border-color: var(--accent); color:
 }
 .ledger-headline { font-weight: 600; color: var(--ink); font-size: 14px; line-height: 20px; }
 .tier-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 8px;
-  border-radius: var(--radius-xs);
-  font-size: 12px;
-  line-height: 16px;
-  font-weight: 600;
-  border: 1px solid var(--border-strong);
-  color: var(--ink);
-  background: var(--surface-muted);
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 500;
+  color: var(--ink-2);
 }
-.tier-badge[data-tier="milestone"] {
-  background: var(--velvet);
-  color: var(--velvet-ink);
-  border-color: var(--velvet);
+.tier-badge[data-tier="paper"] {
+  color: var(--accent-ink);
 }
-.tier-badge[data-tier="digest"] {
-  background: var(--surface);
-  color: var(--ink);
-  border-color: var(--border-strong);
+.authorship-label {
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--ink-2);
+}
+.authorship-label[data-authorship="agent"] {
+  color: var(--ink-2);
+  font-style: italic;
+}
+.aside-authorship {
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--ink-2);
 }
 .article-parents {
   font-size: 13px;

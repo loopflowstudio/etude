@@ -59,7 +59,7 @@ from etude.push import (
     split_run_key,
 )
 from etude.records import BUILT_IN_NAMES, RunOutcome, RunRecord, RunWriter
-from etude.report import Report, ReportTier
+from etude.report import Report, ReportTier, normalize_report_tier, resolve_report_authorship
 from etude.run import DeclarationCache, LocatedRun, RunListing
 from etude.server.control import (
     PLACEMENT_WAITS_SQL,
@@ -1375,11 +1375,12 @@ class Snapshot:
         for parent_name, parent_info in index.items():
             for child in parent_info.sources:
                 parents[child].append(parent_name)
-        tier_rank = {"milestone": 0, "digest": 1, "experiment": 2}
+        tier_rank = {"paper": 0, "experiment": 1}
         needle = query.strip().lower() if query else None
         rev_needle = revisit.strip().lower() if revisit else None
         tag_want = tag.strip().lower() if tag else None
-        tier_want = tier.strip().lower() if tier else None
+        raw_tier_want = tier.strip().lower() if tier else None
+        tier_want = str(normalize_report_tier(raw_tier_want)) if raw_tier_want else None
         verdict_want = verdict.strip().lower() if verdict else None
         summarizes_want = summarizes.strip() if summarizes else None
         items: list[ReportCatalogEntry] = []
@@ -1390,7 +1391,10 @@ class Snapshot:
                 continue
             if has_revisit and not info.revisit:
                 continue
-            if tier_want is not None and info.tier.lower() != tier_want:
+            resolved_tier: ReportTier = (
+                "paper" if normalize_report_tier(info.tier) == "paper" else "experiment"
+            )
+            if tier_want is not None and resolved_tier != tier_want:
                 continue
             if verdict_want is not None and (info.verdict or "").lower() != verdict_want:
                 continue
@@ -1419,18 +1423,13 @@ class Snapshot:
                 ).lower()
                 if needle not in haystack:
                     continue
-            if info.tier == "milestone":
-                normalized_tier: ReportTier = "milestone"
-            elif info.tier == "digest":
-                normalized_tier = "digest"
-            else:
-                normalized_tier = "experiment"
             items.append(
                 ReportCatalogEntry(
                     experiment=name,
                     title=display_title,
                     summary=info.summary,
-                    tier=normalized_tier,
+                    tier=resolved_tier,
+                    authorship=resolve_report_authorship(resolved_tier, None),
                     verdict=info.verdict,
                     tags=info.tags,
                     sources=info.sources,
@@ -1459,10 +1458,14 @@ class Snapshot:
 
         def link(slug: str) -> JsonValue:
             info = index.get(slug)
+            resolved_tier: ReportTier = (
+                "paper" if info and normalize_report_tier(info.tier) == "paper" else "experiment"
+            )
             return {
                 "experiment": slug,
                 "title": (info.title if info and info.title else slug),
-                "tier": info.tier if info else "experiment",
+                "tier": resolved_tier,
+                "authorship": resolve_report_authorship(resolved_tier, None),
                 "verdict": info.verdict if info else None,
                 "summary": info.summary if info else None,
                 "headline": info.headline if info else None,
@@ -1470,10 +1473,13 @@ class Snapshot:
             }
 
         sources = [link(slug) for slug in current.sources]
-        tier_rank = {"milestone": 0, "digest": 1, "experiment": 2}
+        tier_rank = {"paper": 0, "experiment": 1}
         parent_slugs = sorted(
             (name for name, info in index.items() if experiment in info.sources),
-            key=lambda name: (tier_rank.get(index[name].tier, 2), name),
+            key=lambda name: (
+                tier_rank.get(str(normalize_report_tier(index[name].tier)), 1),
+                name,
+            ),
         )
         summarized_by = [link(slug) for slug in parent_slugs]
         return sources, summarized_by

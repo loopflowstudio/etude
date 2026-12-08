@@ -1077,7 +1077,7 @@ def list_reports(
     ] = None,
     tier: Annotated[
         str | None,
-        typer.Option(help="filter by tier (milestone, digest, experiment)"),
+        typer.Option(help="filter by tier (paper, experiment)"),
     ] = None,
     verdict: Annotated[
         str | None,
@@ -1088,7 +1088,7 @@ def list_reports(
     tag: Annotated[str | None, typer.Option(help="filter by tag")] = None,
     summarizes: Annotated[
         str | None,
-        typer.Option(help="find digests or milestones that synthesize this experiment"),
+        typer.Option(help="find research papers that synthesize this experiment"),
     ] = None,
     revisit: Annotated[
         str | None,

@@ -420,7 +420,7 @@ def test_server_structured_report_queries_cli_and_public_colab_api(
             assert st_priv_rep == 404
             assert st_priv_page == 404
 
-            # 7. Synthesis tiers (digest + milestone) and live bidirectional lineage.
+            # 7. Two-level tiers (paper + experiment) with legacy milestone/digest normalization and authorship.
             digest_exp = "search_digest"
             digest_decl = ExperimentDeclaration(
                 experiment=digest_exp,
@@ -428,7 +428,7 @@ def test_server_structured_report_queries_cli_and_public_colab_api(
                 report=Report(
                     title="Search & World Sampling Digest",
                     summary="Looser beta beat value-guided cutoffs across every deal split.",
-                    tier="digest",
+                    tier="paper",
                     verdict="promoted",
                     tags=("search",),
                     sources=(exp,),
@@ -442,32 +442,47 @@ def test_server_structured_report_queries_cli_and_public_colab_api(
             milestone_decl = ExperimentDeclaration(
                 experiment=milestone_exp,
                 declared_at=datetime.now(UTC),
-                report=Report(
-                    title="TLA Milestone Retrospective",
-                    summary="Everything we learned scaling from Elemental to TLA-v3.",
-                    tier="milestone",
-                    tags=("tla",),
-                    sources=(digest_exp,),
-                    body=(Markdown(text="## State of play\n\nThree batches moved the needle."),),
+                report=Report.model_validate(
+                    {
+                        "title": "TLA Milestone Retrospective",
+                        "summary": "Everything we learned scaling from Elemental to TLA-v3.",
+                        "tier": "milestone",
+                        "tags": ("tla",),
+                        "sources": (digest_exp,),
+                        "body": (
+                            Markdown(text="## State of play\n\nThree batches moved the needle."),
+                        ),
+                    }
                 ),
             )
+            assert milestone_decl.report is not None
+            assert milestone_decl.report.tier == "paper"
+            assert milestone_decl.report.resolved_authorship() == "human-edited"
             post_experiment(signer, milestone_decl.capture(), seconds=10.0)
             store.report(milestone_exp, refresh=True)
 
-            # Catalog sorts milestones -> digests -> experiments and computes reverse backlinks.
+            # Catalog sorts papers before experiments, defaults authorship cleanly, and computes backlinks.
             assert cli_main(["reports", "--server", pub_origin, "--json"]) == 0
             all_cat = ReportCatalog.model_validate_json(capsys.readouterr().out)
-            assert [r.experiment for r in all_cat.reports] == [milestone_exp, digest_exp, exp]
-            assert [r.tier for r in all_cat.reports] == ["milestone", "digest", "experiment"]
-            assert all_cat.reports[0].sources == (digest_exp,)
-            assert all_cat.reports[1].sources == (exp,)
-            assert all_cat.reports[1].summarized_by == (milestone_exp,)
+            assert [r.experiment for r in all_cat.reports] == [digest_exp, milestone_exp, exp]
+            assert [r.tier for r in all_cat.reports] == ["paper", "paper", "experiment"]
+            assert [r.authorship for r in all_cat.reports] == [
+                "human-edited",
+                "human-edited",
+                "agent",
+            ]
+            assert all_cat.reports[0].sources == (exp,)
+            assert all_cat.reports[0].summarized_by == (milestone_exp,)
+            assert all_cat.reports[1].sources == (digest_exp,)
             assert all_cat.reports[2].summarized_by == (digest_exp,)
 
-            # Filter by --tier and --summarizes.
+            # Filter by --tier (including legacy digest alias) and --summarizes.
+            assert cli_main(["reports", "--server", pub_origin, "--tier", "paper", "--json"]) == 0
+            papers = ReportCatalog.model_validate_json(capsys.readouterr().out)
+            assert [r.experiment for r in papers.reports] == [digest_exp, milestone_exp]
             assert cli_main(["reports", "--server", pub_origin, "--tier", "digest", "--json"]) == 0
-            digests = ReportCatalog.model_validate_json(capsys.readouterr().out)
-            assert [r.experiment for r in digests.reports] == [digest_exp]
+            legacy_papers = ReportCatalog.model_validate_json(capsys.readouterr().out)
+            assert [r.experiment for r in legacy_papers.reports] == [digest_exp, milestone_exp]
             assert cli_main(["reports", "--server", pub_origin, "--summarizes", exp, "--json"]) == 0
             parents = ReportCatalog.model_validate_json(capsys.readouterr().out)
             assert [r.experiment for r in parents.reports] == [digest_exp]
@@ -480,12 +495,13 @@ def test_server_structured_report_queries_cli_and_public_colab_api(
             assert "Search & World Sampling Digest" in child_html
             child_view = open_experiment(exp, server=pub_origin)
             assert child_view.page.article is not None
+            assert child_view.page.article.authorship == "agent"
             assert [p.experiment for p in child_view.page.article.summarized_by] == [digest_exp]
 
-            # Ledger renders tier badges, synthesis counts, and parent backlinks.
+            # Ledger renders two-level labels, synthesis counts, and parent backlinks.
             st_idx2, _, idx_html2 = _fetch(f"{pub_origin}/reports")
             assert st_idx2 == 200
-            assert "Milestone" in idx_html2 and "Digest" in idx_html2
+            assert "Research paper" in idx_html2 and "Agent-generated" in idx_html2
             assert "Synthesizes 1 experiment" in idx_html2
             assert "Part of" in idx_html2
         finally:

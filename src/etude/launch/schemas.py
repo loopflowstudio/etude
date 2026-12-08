@@ -570,7 +570,8 @@ class ReportCatalogEntry(Record):
     experiment: str
     title: str
     summary: str | None = None
-    tier: Literal["milestone", "digest", "experiment"] = "experiment"
+    tier: Literal["paper", "experiment"] = "experiment"
+    authorship: Literal["agent", "human-edited", "human"] | None = None
     verdict: str | None = None
     tags: tuple[str, ...] = ()
     sources: tuple[str, ...] = ()
@@ -585,6 +586,13 @@ class ReportCatalogEntry(Record):
     runs_label: str | None = None
     report_url: str
     colab_url: str | None = None
+
+    @field_validator("tier", mode="before")
+    @classmethod
+    def _normalize_tier(cls, value: object) -> object:
+        if isinstance(value, str) and value.strip().lower() in {"milestone", "digest"}:
+            return "paper"
+        return value
 
 
 class ReportCatalog(Record):

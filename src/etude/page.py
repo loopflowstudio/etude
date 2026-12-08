@@ -27,7 +27,7 @@ from pathlib import Path
 from statistics import fmean
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import JsonValue
+from pydantic import JsonValue, field_validator
 
 from etude.errors import EtudeError
 from etude.eval.records import (
@@ -60,12 +60,14 @@ from etude.report import (
     Pace,
     Ranking,
     Report,
+    ReportAuthorship,
     ReportTier,
     Score,
     Scorecard,
     Series,
     Snippet,
     Verdict,
+    normalize_report_tier,
 )
 from etude.run import LocatedRun, RunListing, under
 from etude.storage import DirectoryStorage, S3Storage, Storage
@@ -339,15 +341,21 @@ class ArticleBlock(Record):
 
 
 class RelatedReport(Record):
-    """Summary link to a synthesized source experiment or parent digest/milestone."""
+    """Summary link to a synthesized source experiment or parent research paper."""
 
     experiment: str
     title: str
     tier: ReportTier = "experiment"
+    authorship: ReportAuthorship | None = None
     verdict: Verdict | None = None
     summary: str | None = None
     headline: str | None = None
     report_url: str
+
+    @field_validator("tier", mode="before")
+    @classmethod
+    def _normalize_tier(cls, value: object) -> object:
+        return normalize_report_tier(value)
 
 
 class Article(Record):
@@ -356,6 +364,7 @@ class Article(Record):
     title: str
     summary: str | None = None
     tier: ReportTier = "experiment"
+    authorship: ReportAuthorship = "agent"
     verdict: Verdict | None = None
     tags: tuple[str, ...] = ()
     sources: tuple[RelatedReport, ...] = ()
@@ -365,6 +374,11 @@ class Article(Record):
     toc: tuple[Heading, ...] = ()
     lead: ArticleBlock | None = None
     blocks: tuple[ArticleBlock, ...] = ()
+
+    @field_validator("tier", mode="before")
+    @classmethod
+    def _normalize_tier(cls, value: object) -> object:
+        return normalize_report_tier(value)
 
 
 @dataclass(frozen=True)
@@ -1083,6 +1097,7 @@ def _build_article(experiment: str, report: Report) -> Article | None:
         title=report.resolved_title(experiment),
         summary=report.resolved_summary(),
         tier=report.tier,
+        authorship=report.resolved_authorship(),
         verdict=report.verdict,
         tags=report.tags,
         sources=tuple(

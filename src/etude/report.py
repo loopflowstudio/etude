@@ -41,7 +41,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Annotated, Literal, Self
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from etude.markdown import (
     exclude_sections,
@@ -78,8 +78,25 @@ __all__ = (
 )
 
 type Verdict = Literal["open", "promoted", "rejected", "inconclusive", "kept", "deferred"]
-type ReportTier = Literal["milestone", "digest", "experiment"]
+type ReportTier = Literal["paper", "experiment"]
+type ReportAuthorship = Literal["agent", "human-edited", "human"]
 type FilterValue = str | int | float | bool
+
+
+def normalize_report_tier(value: object) -> object:
+    """Collapse legacy milestone/digest spellings into the canonical two-level tier."""
+    if isinstance(value, str) and value.strip().lower() in {"milestone", "digest"}:
+        return "paper"
+    return value
+
+
+def resolve_report_authorship(
+    tier: ReportTier, authorship: ReportAuthorship | None
+) -> ReportAuthorship:
+    """Default experiment reports to agent-generated and papers to human-rewritten."""
+    if authorship is not None:
+        return authorship
+    return "human-edited" if tier == "paper" else "agent"
 
 
 class Include(Record):
@@ -539,6 +556,7 @@ class Report(Record):
     title: str | None = None
     summary: str | None = None
     tier: ReportTier = "experiment"
+    authorship: ReportAuthorship | None = None
     verdict: Verdict | None = None
     tags: tuple[str, ...] = ()
     sources: tuple[str, ...] = ()
@@ -558,6 +576,11 @@ class Report(Record):
     perf: tuple[MetricPanel, ...] = PERF
     ml: tuple[MetricPanel, ...] = ML
 
+    @field_validator("tier", mode="before")
+    @classmethod
+    def _normalize_tier(cls, value: object) -> object:
+        return normalize_report_tier(value)
+
     @model_validator(mode="after")
     def _clean_metadata(self) -> Self:
         tags = tuple(dict.fromkeys(t.strip() for t in self.tags if t.strip()))
@@ -570,6 +593,10 @@ class Report(Record):
         if revisit != self.revisit:
             object.__setattr__(self, "revisit", revisit)
         return self
+
+    def resolved_authorship(self) -> ReportAuthorship:
+        """Authorship level: explicit `authorship`, else `human-edited` for papers and `agent` for experiments."""
+        return resolve_report_authorship(self.tier, self.authorship)
 
     def has_narrative(self) -> bool:
         """Whether this report declares editorial prose, a lead figure, or synthesized sources."""
