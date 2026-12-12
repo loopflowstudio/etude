@@ -12,12 +12,14 @@ import pytest
 
 from etude.cli import main
 from etude.page import (
+    MAX_OTHER_METRICS,
     Drawn,
     PanelSelection,
     Point,
     build_page,
     render,
     run_chart_data,
+    run_metrics_selection,
 )
 from etude.reconciler.experiment import read_experiment
 from etude.reconciler.report import build_report_page
@@ -25,6 +27,7 @@ from etude.records import Clock
 from etude.report import (
     Anchors,
     Curve,
+    Flame,
     Matches,
     Matrix,
     Ranking,
@@ -32,10 +35,10 @@ from etude.report import (
     Score,
     Series,
 )
-from etude.run import sync
+from etude.run import RunListing, sync
 from etude.s3 import BucketProvider, open_bucket
 from etude.storage import DirectoryStorage, storage_from_uri
-from etude.train.read import read_all
+from etude.train.read import read, read_all, read_located
 from tests.experiments import experiment_file
 from tests.run.storage import MeasuredStorage, MemoryBucket
 from tests.train.tracking import open_run
@@ -535,3 +538,51 @@ def report() -> Report:
     assert warm_x[-1] >= 790.0
     assert base_x[0] < 100.0
     assert base_x[-1] >= 790.0
+
+
+def test_wide_ungrouped_metrics_are_bounded_in_reports_and_run_charts(tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    shallow = [f"scalar_{i:02d}" for i in range(10)]
+    deep = [f"deck_schedule/pairs/g{i}/g{j}" for i in range(12) for j in range(12)]
+    with open_run(
+        experiment="wide", run="job@0", job="job", seed=0, clocks=["updates"], directory=runs
+    ) as run:
+        for step in (1, 2):
+            row: dict[str, float] = {"declared/loss": 1.0 / step, "time/step": 0.5}
+            row.update({k: float(step) for k in deep})
+            row.update({k: float(step) for k in shallow})
+            run.log(row, updates=step)
+
+    storage = DirectoryStorage(runs)
+    # Direct training reads still expose every recorded metric.
+    full = read(storage, "wide", "job@0")
+    assert len(full.metrics()) == 2 + len(shallow) + len(deep)
+
+    # Default reports keep Flame timers ("time/step") plus at most MAX_OTHER_METRICS
+    # ungrouped metrics, preferring shallower keys over deep grids.
+    page = build_page("wide", None, storage)
+    assert len(page.training.metrics) == 1 + MAX_OTHER_METRICS
+    assert {"time/step", "declared/loss", *shallow} <= set(page.training.metrics)
+    assert any(
+        f"Showing {MAX_OTHER_METRICS} of {1 + len(shallow) + len(deep)} ungrouped metrics" in note
+        for note in page.notes
+    )
+
+    # Explicit panel keys and Flame prefixes are always retained on top of the ungrouped budget.
+    report = Report(
+        ml=(Series(title="Loss", keys=("declared/loss",)),),
+        perf=(Flame(title="Time", prefix="time/"),),
+        other_metrics=True,
+    )
+    listing = RunListing.read(storage)
+    (located,) = listing.declarations
+    selection = run_metrics_selection(report, include_other=True)
+    projected = read_located(storage, located, listing.keys, selection=selection, whole_blocks=True)
+    # Block headers were filtered before Pydantic model construction.
+    assert len(projected.metrics()) == 2 + MAX_OTHER_METRICS
+    assert {"declared/loss", "time/step", *shallow} <= set(projected.metrics())
+
+    charts = run_chart_data(storage, projected, report, "updates", selection=selection)
+    payload = json.loads(charts.payload)
+    assert len(payload["training"]["metrics"]) == 2 + MAX_OTHER_METRICS
+    assert any("ungrouped metrics" in note for note in payload["notes"])

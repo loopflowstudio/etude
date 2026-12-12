@@ -27,6 +27,7 @@ import numpy as np
 
 from etude.checkpoints import CheckpointRecord
 from etude.records import BUILT_IN_CLOCKS, BUILT_IN_NAMES, HOURS_SINCE_START, Clock, Record
+from etude.train.block import MetricSelection
 from etude.train.read import Buckets, Floats, RunData, lines
 
 BUCKETS = 120
@@ -403,6 +404,7 @@ def training(
     prefixes: Sequence[str] = (),
     scoped: bool = True,
     offsets: Mapping[str, Mapping[str, float]] = {},
+    selection: MetricSelection | None = None,
 ) -> Training:
     """What the page draws from these runs; `prefixes` name the timer trees to sum."""
     clocks: dict[str, Clock] = {}
@@ -411,7 +413,14 @@ def training(
             clocks.setdefault(declared.name, declared)
     clocks.update({clock.name: clock for clock in BUILT_IN_CLOCKS})
     run_clocks = {run.key: {c.name for c in run.clocks} for run in data}
-    run_metrics = {run.key: dict.fromkeys(run.metrics()) for run in data}
+    if selection is None:
+        run_metrics = {run.key: dict.fromkeys(run.metrics()) for run in data}
+    else:
+        run_metrics = {}
+        for run in data:
+            logged = run.metrics()
+            allowed = selection.select_names(logged)
+            run_metrics[run.key] = dict.fromkeys(m for m in logged if m in allowed)
     metrics = tuple(dict.fromkeys(metric for names in run_metrics.values() for metric in names))
     jobs = _jobs(data, scoped=scoped)
     by_key = {run.key: run for run in data}

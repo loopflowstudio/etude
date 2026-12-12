@@ -26,6 +26,7 @@ from etude.train.block import (
     ArrayLocation,
     Columns,
     Header,
+    MetricSelection,
     Number,
     Reduction,
     decode,
@@ -93,10 +94,30 @@ class StoredBlock:
         return decode(self.storage.get(self.key) if self.body is None else self.body)
 
 
-def fetch(storage: Storage, prefix: str, key: str) -> StoredBlock:
+def filter_description(
+    description: BlockDescription, selection: MetricSelection
+) -> BlockDescription:
+    """Retain only columns permitted by `selection` in an already-loaded block description."""
+    filtered = selection.filter_header(description.header)
+    kept = {c.name for c in filtered.series}
+    overview = description.overview
+    if overview is not None:
+        overview = overview.model_copy(
+            update={"series": {k: v for k, v in overview.series.items() if k in kept}}
+        )
+    return description.model_copy(update={"header": filtered, "overview": overview})
+
+
+def fetch(
+    storage: Storage,
+    prefix: str,
+    key: str,
+    *,
+    selection: MetricSelection | None = None,
+) -> StoredBlock:
     """A small block no manifest describes, in one request, header and arrays together."""
     body = storage.get(prefix + key)
-    described, start = header(body)
+    described, start = header(body, selection=selection)
     description = BlockDescription(key=key, header=described, start=start)
     return StoredBlock(storage, prefix + key, description, body)
 
@@ -108,6 +129,7 @@ def describe(
     *,
     metrics: frozenset[str] | None = None,
     prefixes: tuple[str, ...] = (),
+    selection: MetricSelection | None = None,
 ) -> BlockDescription:
     """Read one block's header, retaining only requested numeric columns if given.
 
@@ -117,25 +139,9 @@ def describe(
     offset/CRC intact. Peak metadata is one full block plus the retained
     columns of previous blocks.
     """
-    described, start = header(storage.get(prefix + key))
-    if metrics is not None:
-        series = tuple(
-            c
-            for c in described.series
-            if c.kind == "metric" and (c.name in metrics or c.name.startswith(prefixes))
-        )
-        names = {c.name for c in series}
-        described = described.model_copy(
-            update={
-                "series": series,
-                "rollups": tuple(
-                    level.model_copy(
-                        update={"series": tuple(c for c in level.series if c.name in names)}
-                    )
-                    for level in described.rollups
-                ),
-            }
-        )
+    if selection is None and metrics is not None:
+        selection = MetricSelection(declared=metrics, prefixes=prefixes, other_limit=0)
+    described, start = header(storage.get(prefix + key), selection=selection)
     return BlockDescription(key=key, header=described, start=start)
 
 
