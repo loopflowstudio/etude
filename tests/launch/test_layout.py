@@ -49,8 +49,7 @@ def test_folder_rules() -> None:
                     "etude.train",
                 )
             ), path
-            if "websockets.sync.client" in imports:
-                assert module == "etude.launch.provisioner.providers.colab.http", path
+            assert "websockets.sync.client" not in imports, path
         if module in {"etude.storage", "etude.s3", "etude.aws", "etude.transport", "etude.tls"}:
             assert not any(
                 name == "etude.launch" or name.startswith("etude.launch.") for name in imports
@@ -62,10 +61,12 @@ def test_folder_rules() -> None:
                 if isinstance(node, ast.Attribute):
                     assert node.attr != "urlopen", path
         assert "etude" not in imports, path
-        if module != "etude.cli" and not module.startswith("etude.server."):
-            assert not any(
-                name == "etude.server" or name.startswith("etude.server.") for name in imports
-            ), path
+        assert not any(
+            name == "etude.server" or name.startswith("etude.server.") for name in imports
+        ), path
+        assert not module.startswith("etude.server"), path
+        assert not module.startswith("etude.launch.scheduler"), path
+        assert not module.startswith("etude.launch.provisioner.providers"), path
         if module == "etude.page":
             assert not any(
                 name == package or name.startswith(package + ".")
@@ -122,25 +123,6 @@ def test_folder_rules() -> None:
             pending.extend(edges.get(name, ()))
         return seen
 
-    for module in (
-        "etude.server.http",
-        "etude.server.store",
-        "etude.server.pages",
-        "etude.server.machines",
-        "etude.server.control",
-    ):
-        assert not any(
-            name == forbidden or name.startswith(forbidden + ".")
-            for name in reachable(module)
-            for forbidden in (
-                "etude.server.secrets",
-                "etude.server.provisioner",
-                "etude.server.up",
-                "etude.launch.provisioner.providers",
-                "websockets",
-            )
-        ), module
-
     assert not any(
         name == forbidden or name.startswith(forbidden + ".")
         for name in reachable("etude.launch.client")
@@ -163,24 +145,8 @@ def test_folder_rules() -> None:
             ), module
         if module.startswith("etude.launch.storage."):
             assert "etude.launch.provisioner.machines" not in reachable(module), module
-    for provider in providers:
-        for module in modules:
-            if module.startswith(f"etude.launch.provisioner.providers.{provider}."):
-                assert not any(
-                    name.startswith(f"etude.launch.provisioner.providers.{other}.")
-                    for name in reachable(module)
-                    for other in providers - {provider}
-                ), module
-    for entry in (
-        "etude.launch.provisioner.providers.runpod.pod",
-        "etude.launch.provisioner.providers.watchdog",
-        "etude.launch.provisioner.providers.vast.instance",
-        "etude.launch.provisioner.providers.bootstrap",
-        "etude.launch.provisioner.providers.package",
-        "etude.launch.environment",
-    ):
-        for module in reachable(entry):
-            assert module in modules or module.split(".")[0] in sys.stdlib_module_names, module
+    for module in reachable("etude.launch.environment"):
+        assert module in modules or module.split(".")[0] in sys.stdlib_module_names, module
 
 
 def test_launch_levels_import_only_downward() -> None:
