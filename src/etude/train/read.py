@@ -74,9 +74,17 @@ from etude.train.block import (
     ArrayLocation,
     ClockColumn,
     Columns,
+    MetricSelection,
     SeriesColumn,
 )
-from etude.train.manifest import BlockDescription, Manifest, StoredBlock, describe, fetch
+from etude.train.manifest import (
+    BlockDescription,
+    Manifest,
+    StoredBlock,
+    describe,
+    fetch,
+    filter_description,
+)
 from etude.train.records import RowTable, TablePoint
 
 __all__ = (
@@ -891,6 +899,7 @@ def read_all(
     *,
     metrics: frozenset[str] | None = None,
     prefixes: tuple[str, ...] = (),
+    selection: MetricSelection | None = None,
     keys: Sequence[str] | None = None,
     declarations: Sequence[LocatedRun] | None = None,
 ) -> list[RunData]:
@@ -914,7 +923,12 @@ def read_all(
         if experiment in (None, file.experiment):
             data.append(
                 read_located(
-                    listing.storage, located, listing.keys, metrics=metrics, prefixes=prefixes
+                    listing.storage,
+                    located,
+                    listing.keys,
+                    metrics=metrics,
+                    prefixes=prefixes,
+                    selection=selection,
                 )
             )
     return sorted(data, key=lambda one: (one.experiment, one.name))
@@ -927,6 +941,7 @@ def read_located(
     *,
     metrics: frozenset[str] | None = None,
     prefixes: tuple[str, ...] = (),
+    selection: MetricSelection | None = None,
     whole_blocks: bool = False,
 ) -> RunData:
     """Read a declaration's copies from a sorted listing. A whole-run chart
@@ -940,6 +955,7 @@ def read_located(
         declaration=run,
         metrics=metrics,
         prefixes=prefixes,
+        selection=selection,
         whole_blocks=whole_blocks,
     )
 
@@ -1051,16 +1067,25 @@ class _Selected:
         storage: Storage,
         metrics: frozenset[str] | None,
         prefixes: tuple[str, ...],
+        selection: MetricSelection | None,
         *,
         whole: bool,
     ) -> StoredBlock:
-        # The live chart needs all columns. Small recent blocks also cost less
-        # to fetch whole when there is no manifest or metric selection.
-        if whole or (self.description is None and self.file.level < 2 and metrics is None):
-            return fetch(storage, self.folder, self.file.key)
-        description = self.description or describe(
-            storage, self.folder, self.file.key, metrics=metrics, prefixes=prefixes
-        )
+        if selection is None and metrics is not None:
+            selection = MetricSelection(declared=metrics, prefixes=prefixes, other_limit=0)
+        unbounded_read = selection is None or selection.other_limit != 0
+        # The live chart needs all selected columns. Small recent blocks also cost less
+        # to fetch whole when there is no manifest or narrow metric filter.
+        if whole or (self.description is None and self.file.level < 2 and unbounded_read):
+            return fetch(storage, self.folder, self.file.key, selection=selection)
+        if self.description is not None:
+            description = (
+                filter_description(self.description, selection)
+                if selection is not None
+                else self.description
+            )
+        else:
+            description = describe(storage, self.folder, self.file.key, selection=selection)
         return StoredBlock(storage, self.folder + self.file.key, description)
 
 
@@ -1133,6 +1158,7 @@ def _read(
     declaration: LocatedRun | None,
     metrics: frozenset[str] | None = None,
     prefixes: tuple[str, ...] = (),
+    selection: MetricSelection | None = None,
     whole_blocks: bool = False,
 ) -> RunData:
     """The run's records from `listing`, the source's sorted keys; its blocks once used."""
@@ -1181,6 +1207,7 @@ def _read(
         writers,
         metrics,
         prefixes,
+        selection,
         whole_blocks,
         partial=declaration is not None and declaration.partial,
     )
@@ -1215,18 +1242,21 @@ def _blocks(
     writers: Sequence[RunWriter],
     metrics: frozenset[str] | None,
     prefixes: tuple[str, ...],
+    selection: MetricSelection | None,
     whole_blocks: bool,
     *,
     partial: bool,
 ) -> tuple[StoredBlock, ...]:
     """The run's metric blocks in write order, listing again when compaction removed one."""
+    use_indexes = (
+        metrics is None and (selection is None or selection.other_limit != 0) and not whole_blocks
+    )
     for retry in range(3):
         try:
-            selected = _selected(
-                storage, keys, indexes=metrics is None and not whole_blocks, partial=partial
-            )
+            selected = _selected(storage, keys, indexes=use_indexes, partial=partial)
             blocks = [
-                block.read(storage, metrics, prefixes, whole=whole_blocks) for block in selected
+                block.read(storage, metrics, prefixes, selection, whole=whole_blocks)
+                for block in selected
             ]
             break
         except FileNotFoundError:

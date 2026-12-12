@@ -71,6 +71,7 @@ from etude.report import (
 )
 from etude.run import LocatedRun, RunListing, under
 from etude.storage import DirectoryStorage, S3Storage, Storage
+from etude.train.block import MetricSelection
 from etude.train.read import RunData, read_all, read_located
 from etude.train.report import BUCKETS, Trace, Training, shift_clocks, training
 
@@ -85,6 +86,9 @@ if TYPE_CHECKING:
 
 
 DEFAULT_REPORT = Report(other_metrics=True)
+# Bound unpanelled metrics embedded in HTML reports and live run charts so wide
+# combinatorial logs cannot exhaust server or browser memory.
+MAX_OTHER_METRICS = 64
 
 
 class Placement(Record):
@@ -710,8 +714,7 @@ def _included_training(
     source: RunListing,
     includes: Sequence[Include],
     *,
-    metrics: frozenset[str] | None,
-    prefixes: tuple[str, ...],
+    selection: MetricSelection,
 ) -> list[RunData]:
     """Read training runs named by `Report.include`."""
     extra: list[RunData] = []
@@ -731,8 +734,7 @@ def _included_training(
                     source.storage,
                     d,
                     source.keys,
-                    metrics=metrics,
-                    prefixes=prefixes,
+                    selection=selection,
                 )
             )
     return extra
@@ -785,9 +787,8 @@ def build_page(
     report = (declaration.report if declaration else None) or DEFAULT_REPORT
     origin = declaration.origin if declaration else None
     wanted = declaration.tournaments if declaration else ()
-    metrics_filter = None if report.other_metrics else frozenset(report.keys())
-    flames = _flames(report)
-    data = read_all(listing, experiment, metrics=metrics_filter, prefixes=flames)
+    selection = run_metrics_selection(report, include_other=report.other_metrics)
+    data = read_all(listing, experiment, selection=selection)
     if not data and not report.has_narrative():
         held = sorted({run.file.experiment for run in listing.declarations})
         raise ValueError(
@@ -798,7 +799,7 @@ def build_page(
     has_evals = (
         len(trained) < len(data) or bool(wanted) or any(inc.tournaments for inc in report.include)
     )
-    included = _included_training(listing, report.include, metrics=metrics_filter, prefixes=flames)
+    included = _included_training(listing, report.include, selection=selection)
     existing = {run.key for run in trained}
     trained.extend(run for run in included if run.key not in existing)
     offsets = _start_offsets(listing, trained) if report.displace_starts else {}
@@ -830,6 +831,7 @@ def build_page(
         evals,
         offsets=offsets,
         scoped=listing.scoped,
+        selection=selection,
     )
     if not report.other_metrics and any(run.rows for run in trained) and page.headline() is None:
         # Named reports discard ungrouped columns. Retain only the first drawable summary.
@@ -886,6 +888,26 @@ def _flames(report: Report) -> tuple[str, ...]:
         dict.fromkeys(
             panel.prefix for panel in report.all_metric_panels() if isinstance(panel, Flame)
         )
+    )
+
+
+def run_metrics_selection(report: Report, *, include_other: bool = True) -> MetricSelection:
+    """Bounded metric selector for reports and live run projections."""
+    return MetricSelection(
+        declared=frozenset(report.keys()),
+        prefixes=_flames(report),
+        other_limit=MAX_OTHER_METRICS if include_other else 0,
+    )
+
+
+def _omitted_metrics_note(selection: MetricSelection | None) -> tuple[str, ...]:
+    if selection is None or not selection.omitted_other:
+        return ()
+    shown = len(selection.kept_other)
+    total = shown + len(selection.omitted_other)
+    return (
+        f"Showing {shown} of {total} ungrouped metrics; declare Series panels in report()"
+        " or read all metrics with etude.train.read.",
     )
 
 
@@ -1003,12 +1025,22 @@ def _overview(page: Page) -> Page:
     return page.model_copy(update={"report": report, "training": preview})
 
 
-def run_chart_data(storage: Storage, data: RunData, report: Report, clock: str) -> RunCharts:
+def run_chart_data(
+    storage: Storage,
+    data: RunData,
+    report: Report,
+    clock: str,
+    *,
+    selection: MetricSelection | None = None,
+) -> RunCharts:
     """Project the full run and the card from one reading of its bucketed curves."""
-    # A run page draws every recorded metric, as charts.js does for run charts,
+    # A run page draws every recorded metric (up to MAX_OTHER_METRICS ungrouped),
     # so its overview and headline also fall back to metrics no panel names.
     report = report.model_copy(update={"other_metrics": True})
-    page = _assemble(data.experiment, storage, report, None, (), [data], _Evals())
+    effective = selection or run_metrics_selection(report, include_other=True)
+    page = _assemble(
+        data.experiment, storage, report, None, (), [data], _Evals(), selection=effective
+    )
     job = (data.file.job_name or data.file.job) if data.file else None
     return RunCharts(
         _payload(page.model_dump(mode="json") | {"run_charts": True}),
@@ -1127,8 +1159,11 @@ def _assemble(
     *,
     offsets: Mapping[str, Mapping[str, float]] = {},
     scoped: bool = True,
+    selection: MetricSelection | None = None,
 ) -> Page:
-    measured = training(trained, prefixes=_flames(report), offsets=offsets, scoped=scoped)
+    measured = training(
+        trained, prefixes=_flames(report), offsets=offsets, scoped=scoped, selection=selection
+    )
     if "ml" not in report.model_fields_set:
         # Defaults offer the RL metrics that exist; explicit panels still
         # diagnose missing keys, including a misspelt metric name.
@@ -1147,7 +1182,7 @@ def _assemble(
         source=_source_name(storage),
         report=report,
         origin=origin,
-        notes=(*notes, *_without_hours(trained), *evals.notes),
+        notes=(*notes, *_omitted_metrics_note(selection), *_without_hours(trained), *evals.notes),
         training=measured,
         scores=evals.scores or report.scores(),
         selections=evals.selections,

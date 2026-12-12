@@ -26,6 +26,7 @@ some rows carries the row numbers where it is present.
 
 from __future__ import annotations
 
+import json
 import zlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -432,12 +433,106 @@ def encode(columns: Columns) -> bytes:
     return body + zlib.crc32(body).to_bytes(4, "little") + END
 
 
-def header(block: bytes) -> tuple[Header, int]:
+class MetricSelection:
+    """Bounded metric selector shared across blocks of a report or live chart.
+
+    Always retains `declared` keys and names starting with any of `prefixes`,
+    plus up to `other_limit` ungrouped metrics (preferring shallower path depth
+    on overflow so flat scalars win over combinatorial grids).
+    """
+
+    def __init__(
+        self,
+        *,
+        declared: frozenset[str] = frozenset(),
+        prefixes: tuple[str, ...] = (),
+        other_limit: int | None = None,
+    ) -> None:
+        self.declared = declared
+        self.prefixes = prefixes
+        self.other_limit = other_limit
+        self.kept_other: set[str] = set()
+        self.omitted_other: set[str] = set()
+
+    def select_names(self, names: Sequence[str]) -> frozenset[str]:
+        kept: set[str] = set()
+        candidates: list[tuple[int, int, str]] = []
+        for index, name in enumerate(names):
+            if name in self.declared or (self.prefixes and name.startswith(self.prefixes)):
+                kept.add(name)
+            elif self.other_limit is None:
+                kept.add(name)
+            elif self.other_limit == 0:
+                continue
+            elif name in self.kept_other:
+                kept.add(name)
+            elif name not in self.omitted_other:
+                candidates.append((name.count("/"), index, name))
+        if candidates:
+            assert self.other_limit is not None
+            candidates.sort()
+            for _, _, name in candidates:
+                if len(self.kept_other) < self.other_limit:
+                    self.kept_other.add(name)
+                    kept.add(name)
+                else:
+                    self.omitted_other.add(name)
+        return frozenset(kept)
+
+    def filter_header(self, described: Header) -> Header:
+        kept = self.select_names([c.name for c in described.series if c.kind == "metric"])
+        series = tuple(c for c in described.series if c.kind == "metric" and c.name in kept)
+        return described.model_copy(
+            update={
+                "series": series,
+                "rollups": tuple(
+                    level.model_copy(
+                        update={"series": tuple(c for c in level.series if c.name in kept)}
+                    )
+                    for level in described.rollups
+                ),
+            }
+        )
+
+
+def header(block: bytes, *, selection: MetricSelection | None = None) -> tuple[Header, int]:
     """A block's header and the position its arrays are measured from."""
     if block[:8] != MAGIC or int.from_bytes(block[8:12], "little") != VERSION:
         raise EtudeError("block_not_recognised", 422)
     length = int.from_bytes(block[12:16], "little")
-    described = Header.model_validate_json(block[16 : 16 + length])
+    raw_bytes = block[16 : 16 + length]
+    if selection is None:
+        described = Header.model_validate_json(raw_bytes)
+    else:
+        raw = json.loads(raw_bytes)
+        if isinstance(raw, dict) and isinstance(raw.get("series"), list):
+            # Filter raw JSON before Pydantic validation so wide blocks never materialize
+            # thousands of discarded column models in memory.
+            kept = selection.select_names(
+                [
+                    entry["name"]
+                    for entry in raw["series"]
+                    if isinstance(entry, dict)
+                    and entry.get("kind") == "metric"
+                    and isinstance(entry.get("name"), str)
+                ]
+            )
+            raw["series"] = [
+                entry
+                for entry in raw["series"]
+                if isinstance(entry, dict)
+                and entry.get("kind") == "metric"
+                and entry.get("name") in kept
+            ]
+            if isinstance(raw.get("rollups"), list):
+                for level in raw["rollups"]:
+                    if isinstance(level, dict) and isinstance(level.get("series"), list):
+                        level["series"] = [
+                            entry
+                            for entry in level["series"]
+                            if isinstance(entry, dict) and entry.get("name") in kept
+                        ]
+        described = Header.model_validate(raw)
     return described, 16 + length + (-(16 + length) % ALIGN)
 
 
