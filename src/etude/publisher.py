@@ -32,6 +32,7 @@ from etude.push import (
     ServerGrantTarget,
     ServerSigner,
     SupersededAttempt,
+    describe_payload_limit,
     evaluation_file,
     evaluation_table,
     member_folder,
@@ -347,9 +348,8 @@ class AttemptPublisher:
             body = stream.read(MAX_FILE_BYTES + 1) if info.st_size <= MAX_FILE_BYTES else None
         try:
             if body is None or len(body) > MAX_FILE_BYTES:
-                raise EvidenceRefused(
-                    f"exceeds the Etude Server's {MAX_FILE_BYTES // 2**20} MiB file limit"
-                )
+                size = info.st_size if body is None else len(body)
+                raise EvidenceRefused(f"file is {describe_payload_limit(size, MAX_FILE_BYTES)}")
             if key == "outcome.json" and root_outcome is not None and body != root_outcome:
                 return False  # A later bucket delivery owns the rewritten outcome.
             if key == "run.json":

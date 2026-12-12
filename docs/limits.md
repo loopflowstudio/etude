@@ -110,8 +110,8 @@ failure recovery requires.
   Postgres. Renting cloud machines requires `ETUDE_SERVER_URL` to be set on the
   provisioner to an HTTPS origin reachable from rented machines (unset refuses
   before any provider call; an unreachable origin fails join and deletes the
-  rental). A dispatch whose heartbeat reply would exceed 4 MiB is also refused
-  before any provider call. Storage-backed launches upload each missing
+  rental). Before calling a provider, the provisioner refuses any dispatch whose
+  heartbeat reply would exceed 32 MiB. Storage-backed launches upload each missing
   archive directly to its bucket using a signed PUT. Storage-less targets and
   older servers accept inline archives. Postgres retains inline bytes while
   an unfinished run needs them.
@@ -174,13 +174,15 @@ failure recovery requires.
   the later of the recorded session end and the end of the last published
   billing hour. Settlement stops billing polls for that rental, so rows
   published after settlement are omitted.
-- `etude launch` caps the gzip-compressed source archive at 64 MiB.
+- `etude launch` caps the gzip-compressed source archive at 64 MiB and
+  `etude launch --quote` accepts up to 16 MiB of JSON.
   Storage-backed targets upload raw binary `.tar.gz` bytes directly to S3 or R2
   up to the full 64 MiB archive limit (no base64 expansion or Web proxy hop).
   Storage-less pools and older servers base64-encode the archive inside the
   64 MiB `POST /api/launch` JSON limit, leaving less than 48 MiB for compressed
   source alongside run metadata. The client checks each payload before sending
   it and reports `413 payload_too_large` (for example,
+  `etude: payload_too_large: quote request is 16.1 MiB (limit 16 MiB)` or
   `etude: payload_too_large: source archive is 64.1 MiB (limit 64 MiB)`).
   Mark unneeded files `export-ignore` in `.gitattributes` to omit them.
   Submissions exceeding the experiment spending limit are rejected atomically

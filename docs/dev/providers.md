@@ -4,7 +4,7 @@ This reference is for maintainers changing provider acquisition; authors start w
 
 ```text
 provisioner (Executor + PostgresJournal + BucketStorage)
-  │  1. seal Outbox(packet, Work.resources, grants, StorageDelivery) in Postgres sessions.outbox (<= 4 MiB)
+  │  1. seal Outbox(packet, Work.resources, grants, StorageDelivery) in Postgres sessions.outbox (<= 32 MiB)
   │  2. Startup.prepare(): mint one-time session join token, sign package + bootstrap.log URLs
   │  3. provider API create(Boot.env: ETUDE_SERVER_URL, ETUDE_JOIN_TOKEN, ETUDE_GUARDIAN, ...)
   ▼
@@ -691,7 +691,7 @@ Before getting an offer or acquiring a machine, the provisioner requires a
 non-loopback HTTPS `ETUDE_SERVER_URL` reachable by the rental. This does not
 prevent reconciliation or deletion of existing rentals. To dispatch work, it
 stages `StorageDelivery`, seals the `Outbox` into Postgres `sessions.outbox`
-(refusing heartbeat replies that would exceed 4 MiB), and starts the provider's
+(refusing heartbeat replies that would exceed 32 MiB), and starts the provider's
 boot path.
 `Startup.prepare()` stores the private client package in the on-demand's
 storage under `PREFIX/programs/DIGEST.zip` once per digest, signs

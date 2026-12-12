@@ -72,7 +72,8 @@ from etude.push import (
     put_heartbeat,
 )
 
-_EXCHANGE_SECONDS = 5
+_JOIN_EXCHANGE_SECONDS = 5
+_HEARTBEAT_EXCHANGE_SECONDS = 30
 _SOURCE_SECONDS = 60
 _SHUTDOWN_SECONDS = 5
 _PROBE_SECONDS = 5
@@ -116,7 +117,7 @@ def _enroll(path: Path | None, token: str, name: str | None) -> Membership:
         while True:
             remaining()
             try:
-                response = post_machine_join(origin, token, request, seconds=_EXCHANGE_SECONDS)
+                response = post_machine_join(origin, token, request, seconds=_JOIN_EXCHANGE_SECONDS)
             except OSError as error:
                 left = remaining()
                 if left is None:
@@ -136,7 +137,7 @@ def _enroll(path: Path | None, token: str, name: str | None) -> Membership:
     # Open a private file before spending the token. Replace the prior record only on success.
     with NamedTemporaryFile(dir=path.parent, prefix=".machine-", delete_on_close=False) as staged:
         try:
-            response = post_machine_join(origin, token, request, seconds=_EXCHANGE_SECONDS)
+            response = post_machine_join(origin, token, request, seconds=_JOIN_EXCHANGE_SECONDS)
         except EtudeError as error:
             if error.code != "join_token_used":
                 raise
@@ -326,7 +327,7 @@ class _Host:
             else:
                 self._usage_position = end  # no valid records to acknowledge
         reply = MachineReply.model_validate_json(
-            put_heartbeat(self._signer, self._name, body, seconds=_EXCHANGE_SECONDS),
+            put_heartbeat(self._signer, self._name, body, seconds=_HEARTBEAT_EXCHANGE_SECONDS),
             extra="ignore",
         )
         if session is not None and reply.usage_accepted == session:
