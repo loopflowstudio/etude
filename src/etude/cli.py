@@ -399,6 +399,14 @@ app.add_typer(queue_app, name="queue")
 inquiry_app = launch_cli._app(help="Manage research areas, inquiries, and compute/agent budgets.")
 app.add_typer(inquiry_app, name="inquiry")
 
+finding_app = launch_cli._app(
+    help="Record and review scoped scientific findings citing experiments."
+)
+app.add_typer(finding_app, name="finding")
+
+paper_app = launch_cli._app(help="Track outside literature and its transfer limits per inquiry.")
+app.add_typer(paper_app, name="paper")
+
 
 @queue_app.command("add")
 @kind(Kind.ask)
@@ -580,6 +588,10 @@ def inquiry_set(
     slug: Annotated[str, typer.Argument(help="inquiry slug")],
     title: Annotated[str, typer.Option(help="display title")],
     statement: Annotated[str, typer.Option(help="research question statement")] = "",
+    scope: Annotated[str, typer.Option(help="applicable regime or scope")] = "",
+    useful_evidence: Annotated[
+        str, typer.Option("--useful-evidence", help="what evidence would answer this inquiry")
+    ] = "",
     body_file: Annotated[
         Path | None, typer.Option("--body-file", help="Markdown file for the living research doc")
     ] = None,
@@ -587,7 +599,11 @@ def inquiry_set(
         Literal["agent", "human"] | None,
         typer.Option("--body-authorship", help="authorship of the living doc (agent, human)"),
     ] = None,
-    parent: Annotated[str | None, typer.Option(help="broader inquiry slug")] = None,
+    parent: Annotated[str | None, typer.Option(help="primary broader inquiry slug")] = None,
+    refines: Annotated[
+        list[str] | None,
+        typer.Option("--refines", help="broader inquiry slug(s) this inquiry refines (repeatable)"),
+    ] = None,
     status: Annotated[
         Literal["active", "answered", "parked"], typer.Option(help="inquiry status")
     ] = "active",
@@ -600,7 +616,7 @@ def inquiry_set(
     ] = None,
     as_json: Annotated[bool, typer.Option("--json", help="print structured JSON")] = False,
 ) -> None:
-    """Create or update a research inquiry, its budgets, and optional living document."""
+    """Create or update a research inquiry, its DAG parents, budgets, and optional living document."""
     # Entry points load only the command being run.
     from decimal import Decimal
 
@@ -611,9 +627,12 @@ def inquiry_set(
         slug,
         title=title,
         statement=statement,
+        scope=scope,
+        useful_evidence=useful_evidence,
         body=body_text,
         body_authorship=body_authorship,
         parent=parent,
+        refines=refines,
         status=status,
         owner=owner,
         compute_budget_usd=Decimal(compute_usd) if compute_usd is not None else None,
@@ -668,11 +687,18 @@ def inquiry_show(
         print(target.model_dump_json())
         return
     print(f"{target.title} ({target.slug}) [{target.status}]")
+    if target.refines:
+        print(f"refines: {', '.join(target.refines)}")
     if target.statement:
         print(target.statement)
+    if target.scope:
+        print(f"scope: {target.scope}")
+    if target.useful_evidence:
+        print(f"useful evidence: {target.useful_evidence}")
     print(
         f"gpu=${target.compute_spent_usd:.2f}  agent=${target.agent_spent_usd:.2f}  "
-        f"exps={target.experiment_count}  doc={target.body_authorship}"
+        f"exps={target.experiment_count}  findings={target.finding_count}  "
+        f"papers={target.paper_count}  doc={target.body_authorship}"
     )
     if target.body:
         print()
@@ -777,6 +803,211 @@ def inquiry_spend(
         print(
             f"spend#{receipt.id}  ${receipt.usd:.4f}  {receipt.inquiry or receipt.queue_entry_id or '—'}"
         )
+
+
+@finding_app.command("list")
+@kind(Kind.read)
+def finding_list(
+    inquiry: Annotated[str | None, typer.Option(help="filter by inquiry slug")] = None,
+    experiment: Annotated[str | None, typer.Option(help="filter by cited experiment slug")] = None,
+    standing: Annotated[str | None, typer.Option(help="filter by standing")] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="print structured JSON")] = False,
+) -> None:
+    """List scoped scientific findings from Etude Server."""
+    # Entry points load only the command being run.
+    from etude.launch.client import server
+
+    listed = server().findings(inquiry=inquiry, experiment=experiment, standing=standing)
+    if as_json:
+        print(listed.model_dump_json())
+        return
+    if not listed.findings:
+        print("no findings")
+    for item in listed.findings:
+        review = f"reviewed:{item.reviewed_by}" if item.reviewed_by else "unreviewed"
+        print(f"{item.id}  [{item.standing}/{item.result}]  {item.authorship}  {review}")
+        print(f"  {item.statement}")
+        if item.inquiries:
+            print(f"  inquiries: {', '.join(item.inquiries)}")
+        if item.evidence:
+            cites = ", ".join(f"{e.experiment} ({e.stance})" for e in item.evidence)
+            print(f"  evidence:  {cites}")
+    launch_cli._print_read_time(listed.generated_at)
+
+
+@finding_app.command("set")
+@kind(Kind.ask)
+def finding_set(
+    finding_id: Annotated[str, typer.Argument(help="finding slug")],
+    statement: Annotated[str, typer.Option(help="falsifiable scientific claim")],
+    standing: Annotated[
+        Literal[
+            "hypothesis",
+            "reported",
+            "supported",
+            "qualified",
+            "inconclusive",
+            "refuted",
+            "superseded",
+        ],
+        typer.Option(help="epistemic standing"),
+    ] = "reported",
+    result: Annotated[
+        Literal["positive", "negative", "inconclusive", "mixed"],
+        typer.Option(help="empirical outcome direction"),
+    ] = "inconclusive",
+    scope: Annotated[str, typer.Option(help="regime/model scope where this holds")] = "",
+    limitations: Annotated[str, typer.Option(help="known confounds or limits")] = "",
+    uncertainty: Annotated[str, typer.Option(help="intervals, seeds, or sample counts")] = "",
+    revisit: Annotated[
+        list[str] | None, typer.Option("--revisit", help="condition that reopens this finding")
+    ] = None,
+    inquiry: Annotated[
+        list[str] | None, typer.Option("--inquiry", help="inquiry slug this finding informs")
+    ] = None,
+    supports: Annotated[
+        list[str] | None, typer.Option("--supports", help="experiment slug supporting this finding")
+    ] = None,
+    qualifies: Annotated[
+        list[str] | None,
+        typer.Option("--qualifies", help="experiment slug qualifying this finding"),
+    ] = None,
+    refutes: Annotated[
+        list[str] | None, typer.Option("--refutes", help="experiment slug refuting this finding")
+    ] = None,
+    authorship: Annotated[
+        Literal["agent", "human"] | None,
+        typer.Option(help="authorship (members always record agent)"),
+    ] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="print structured JSON")] = False,
+) -> None:
+    """Create or update a scoped finding citing experiments."""
+    # Entry points load only the command being run.
+    from etude.launch.client import server
+    from etude.launch.schemas import FindingEvidence
+
+    evidence: list[FindingEvidence] = [
+        *(FindingEvidence(experiment=exp, stance="supports") for exp in (supports or ())),
+        *(FindingEvidence(experiment=exp, stance="qualifies") for exp in (qualifies or ())),
+        *(FindingEvidence(experiment=exp, stance="refutes") for exp in (refutes or ())),
+    ]
+    view = server().set_finding(
+        finding_id,
+        statement=statement,
+        standing=standing,
+        result=result,
+        scope=scope,
+        limitations=limitations,
+        uncertainty=uncertainty,
+        revisit_when=revisit or (),
+        authorship=authorship,
+        inquiries=inquiry or (),
+        evidence=evidence,
+    )
+    if as_json:
+        print(view.model_dump_json())
+    else:
+        print(f"{view.id}  [{view.standing}/{view.result}]  {view.authorship}")
+
+
+@finding_app.command("review")
+@kind(Kind.ask)
+def finding_review(
+    finding_id: Annotated[str, typer.Argument(help="finding slug")],
+    as_json: Annotated[bool, typer.Option("--json", help="print structured JSON")] = False,
+) -> None:
+    """Mark a finding human-reviewed (admin key required)."""
+    # Entry points load only the command being run.
+    from etude.launch.client import server
+
+    view = server().review_finding(finding_id)
+    if as_json:
+        print(view.model_dump_json())
+    else:
+        print(f"{view.id}  reviewed by {view.reviewed_by}")
+
+
+@paper_app.command("list")
+@kind(Kind.read)
+def paper_list(
+    inquiry: Annotated[str | None, typer.Option(help="filter by inquiry slug")] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="print structured JSON")] = False,
+) -> None:
+    """List outside literature tracked on Etude Server."""
+    # Entry points load only the command being run.
+    from etude.launch.client import server
+
+    listed = server().papers(inquiry=inquiry)
+    if as_json:
+        print(listed.model_dump_json())
+        return
+    if not listed.papers:
+        print("no papers")
+    for item in listed.papers:
+        yr = f" ({item.year})" if item.year else ""
+        print(f"{item.id}  {item.title}{yr}  [{item.identity_kind}:{item.identity_value}]")
+        for pl in item.placements:
+            print(f"  -> {pl.inquiry}: {pl.reports}")
+            if pl.transfer_limit:
+                print(f"     transfer limit: {pl.transfer_limit}")
+    launch_cli._print_read_time(listed.generated_at)
+
+
+@paper_app.command("set")
+@kind(Kind.ask)
+def paper_set(
+    paper_id: Annotated[str, typer.Argument(help="paper slug")],
+    title: Annotated[str, typer.Option(help="paper title")],
+    kind_: Annotated[
+        Literal["arxiv", "doi", "url"], typer.Option("--kind", help="identifier kind")
+    ],
+    identity: Annotated[str, typer.Option("--id", help="arXiv id, DOI, or canonical URL")],
+    author: Annotated[list[str] | None, typer.Option("--author", help="author name")] = None,
+    year: Annotated[int | None, typer.Option(help="publication year")] = None,
+    venue: Annotated[str, typer.Option(help="journal or conference venue")] = "",
+    url: Annotated[str, typer.Option(help="canonical link")] = "",
+    as_json: Annotated[bool, typer.Option("--json", help="print structured JSON")] = False,
+) -> None:
+    """Register or update an outside paper on Etude Server."""
+    # Entry points load only the command being run.
+    from etude.launch.client import server
+
+    view = server().set_paper(
+        paper_id,
+        identity_kind=kind_,
+        identity_value=identity,
+        title=title,
+        authors=author or (),
+        year=year,
+        venue=venue,
+        url=url,
+    )
+    if as_json:
+        print(view.model_dump_json())
+    else:
+        print(f"{view.id}  {view.title}")
+
+
+@paper_app.command("place")
+@kind(Kind.ask)
+def paper_place(
+    paper_id: Annotated[str, typer.Argument(help="paper slug")],
+    inquiry: Annotated[str, typer.Argument(help="inquiry slug")],
+    reports: Annotated[str, typer.Option(help="what the outside paper claims")] = "",
+    transfer_limit: Annotated[
+        str, typer.Option("--transfer-limit", help="why results may not transfer here")
+    ] = "",
+    as_json: Annotated[bool, typer.Option("--json", help="print structured JSON")] = False,
+) -> None:
+    """Attach an outside paper to a research inquiry with explicit transfer limits."""
+    # Entry points load only the command being run.
+    from etude.launch.client import server
+
+    view = server().place_paper(paper_id, inquiry, reports=reports, transfer_limit=transfer_limit)
+    if as_json:
+        print(view.model_dump_json())
+    else:
+        print(f"{view.id}  placed on  {inquiry}")
 
 
 ladder_app = launch_cli._app(help="Inspect open-invite ladder standings from retained runs.")

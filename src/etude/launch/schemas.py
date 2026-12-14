@@ -680,6 +680,12 @@ class ReportCatalog(Record):
 
 type InquiryStatus = Literal["active", "answered", "parked"]
 type QueueStatus = Literal["queued", "running", "done", "dropped"]
+type FindingStanding = Literal[
+    "hypothesis", "reported", "supported", "qualified", "inconclusive", "refuted", "superseded"
+]
+type FindingResult = Literal["positive", "negative", "inconclusive", "mixed"]
+type EvidenceStance = Literal["supports", "qualifies", "refutes"]
+type PaperIdentityKind = Literal["arxiv", "doi", "url"]
 
 
 class InquiryView(Record):
@@ -688,10 +694,13 @@ class InquiryView(Record):
     slug: str
     title: str
     statement: str = ""
+    scope: str = ""
+    useful_evidence: str = ""
     body: str = ""
     body_authorship: Literal["agent", "human"] = "agent"
     body_updated_at: datetime | None = None
     parent: str | None = None
+    refines: tuple[str, ...] = ()
     status: InquiryStatus = "active"
     owner: str | None = None
     compute_budget_usd: Decimal | None = None
@@ -702,6 +711,8 @@ class InquiryView(Record):
     running_count: int = 0
     experiment_count: int = 0
     milestone_count: int = 0
+    finding_count: int = 0
+    paper_count: int = 0
     updated_at: datetime
 
     @property
@@ -761,3 +772,72 @@ class AgentSpendReceipt(Record):
     tokens: int | None = None
     note: str = ""
     recorded_at: datetime
+
+
+class FindingEvidence(Record):
+    model_config = ConfigDict(extra="ignore")
+
+    experiment: str
+    stance: EvidenceStance = "supports"
+    locator: str = ""
+    note: str = ""
+
+
+class FindingView(Record):
+    model_config = ConfigDict(extra="ignore")
+
+    id: str
+    statement: str
+    standing: FindingStanding = "reported"
+    result: FindingResult = "inconclusive"
+    scope: str = ""
+    limitations: str = ""
+    uncertainty: str = ""
+    revisit_when: tuple[str, ...] = ()
+    authorship: Literal["agent", "human"] = "agent"
+    created_by: str = ""
+    reviewed_by: str | None = None
+    reviewed_at: datetime | None = None
+    inquiries: tuple[str, ...] = ()
+    evidence: tuple[FindingEvidence, ...] = ()
+    created_at: datetime
+    updated_at: datetime
+
+
+class FindingList(Record):
+    model_config = ConfigDict(extra="ignore")
+
+    generated_at: datetime
+    findings: tuple[FindingView, ...] = ()
+
+
+class PaperPlacement(Record):
+    model_config = ConfigDict(extra="ignore")
+
+    inquiry: str
+    reports: str = ""
+    transfer_limit: str = ""
+
+
+class PaperView(Record):
+    model_config = ConfigDict(extra="ignore")
+
+    id: str
+    identity_kind: PaperIdentityKind
+    identity_value: str
+    title: str
+    authors: tuple[str, ...] = ()
+    year: int | None = None
+    venue: str = ""
+    url: str = ""
+    placements: tuple[PaperPlacement, ...] = ()
+    created_by: str = ""
+    created_at: datetime
+    updated_at: datetime
+
+
+class PaperList(Record):
+    model_config = ConfigDict(extra="ignore")
+
+    generated_at: datetime
+    papers: tuple[PaperView, ...] = ()

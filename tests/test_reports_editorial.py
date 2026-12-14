@@ -13,6 +13,13 @@ from pathlib import Path
 import pytest
 
 from etude.experiment_declaration import ExperimentDeclaration
+from etude.launch.schemas import (
+    FindingEvidence,
+    FindingView,
+    InquiryView,
+    PaperPlacement,
+    PaperView,
+)
 from etude.markdown import (
     exclude_sections,
     extract_lead_paragraph,
@@ -276,3 +283,47 @@ def test_report_two_tier_normalization_and_authorship_defaults() -> None:
     assert experiment.tier == "experiment"
     assert experiment.resolved_authorship() == "agent"
     assert experiment.published_at is None
+
+
+def test_finding_paper_and_inquiry_dag_schemas() -> None:
+    now = datetime(2026, 12, 14, tzinfo=UTC)
+    inq = InquiryView(
+        slug="belief-guided-search",
+        title="Belief-guided search",
+        parent="search-and-exit",
+        refines=("search-and-exit", "belief-modeling"),
+        scope="Closed-decklist Limited",
+        useful_evidence="Matched-compute H2H over uniform determinization",
+        finding_count=1,
+        paper_count=1,
+        updated_at=now,
+    )
+    assert inq.refines == ("search-and-exit", "belief-modeling")
+    finding = FindingView(
+        id="mirror-beats-puct",
+        statement="Magnetic-mirror search beats PUCT at matched CPU latency.",
+        standing="supported",
+        result="positive",
+        inquiries=("search-and-exit",),
+        evidence=(FindingEvidence(experiment="search_beta_and_heuristic", stance="supports"),),
+        created_at=now,
+        updated_at=now,
+    )
+    assert finding.authorship == "agent"
+    assert finding.reviewed_by is None
+    paper = PaperView(
+        id="ataraxos",
+        identity_kind="arxiv",
+        identity_value="2511.07312",
+        title="Ataraxos",
+        placements=(
+            PaperPlacement(
+                inquiry="self-play-recipe",
+                reports="Damped self-play with top-quartile filtering.",
+                transfer_limit="Stratego has fixed board and setup.",
+            ),
+        ),
+        created_at=now,
+        updated_at=now,
+    )
+    assert paper.placements[0].inquiry == "self-play-recipe"
