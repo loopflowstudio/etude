@@ -55,6 +55,11 @@ from etude.launch.schemas import (
     AgentSpendReceipt,
     ControlQuote,
     ControlStatus,
+    FindingEvidence,
+    FindingList,
+    FindingResult,
+    FindingStanding,
+    FindingView,
     InquiryList,
     InquiryStatus,
     InquiryView,
@@ -63,6 +68,9 @@ from etude.launch.schemas import (
     Limits,
     MachineStatuses,
     ObservationRequest,
+    PaperIdentityKind,
+    PaperList,
+    PaperView,
     QueueBoard,
     QueueEntry,
     QueueStatus,
@@ -490,9 +498,12 @@ class ServerClient:
         *,
         title: str,
         statement: str = "",
+        scope: str = "",
+        useful_evidence: str = "",
         body: str | None = None,
         body_authorship: Literal["agent", "human"] | None = None,
         parent: str | None = None,
+        refines: Sequence[str] | None = None,
         status: InquiryStatus = "active",
         owner: str | None = None,
         compute_budget_usd: Decimal | None = None,
@@ -501,6 +512,8 @@ class ServerClient:
         body_payload: dict[str, object] = {
             "title": title,
             "statement": statement,
+            "scope": scope,
+            "useful_evidence": useful_evidence,
             "parent": parent,
             "status": status,
             "owner": owner,
@@ -509,6 +522,8 @@ class ServerClient:
             ),
             "agent_budget_usd": str(agent_budget_usd) if agent_budget_usd is not None else None,
         }
+        if refines is not None:
+            body_payload["refines"] = list(refines)
         if body is not None:
             body_payload["body"] = body
         if body_authorship is not None:
@@ -557,6 +572,122 @@ class ServerClient:
                 self.signer,
                 "DELETE",
                 f"/api/inquiries/{quote_path(slug, safe='')}/experiments/{quote_path(experiment, safe='')}",
+            )
+        )
+
+    def findings(
+        self,
+        *,
+        inquiry: str | None = None,
+        experiment: str | None = None,
+        standing: str | None = None,
+    ) -> FindingList:
+        return self._read(
+            FindingList, "findings", inquiry=inquiry, experiment=experiment, standing=standing
+        )
+
+    def set_finding(
+        self,
+        finding_id: str,
+        *,
+        statement: str,
+        standing: FindingStanding = "reported",
+        result: FindingResult = "inconclusive",
+        scope: str = "",
+        limitations: str = "",
+        uncertainty: str = "",
+        revisit_when: Sequence[str] = (),
+        authorship: Literal["agent", "human"] | None = None,
+        inquiries: Sequence[str] = (),
+        evidence: Sequence[FindingEvidence] = (),
+    ) -> FindingView:
+        payload: dict[str, object] = {
+            "statement": statement,
+            "standing": standing,
+            "result": result,
+            "scope": scope,
+            "limitations": limitations,
+            "uncertainty": uncertainty,
+            "revisit_when": list(revisit_when),
+            "inquiries": list(inquiries),
+            "evidence": [ev.model_dump(mode="json") for ev in evidence],
+        }
+        if authorship is not None:
+            payload["authorship"] = authorship
+        return FindingView.model_validate(
+            control_request(
+                self.signer,
+                "PUT",
+                f"/api/findings/{quote_path(finding_id, safe='')}",
+                body=payload,
+            )
+        )
+
+    def review_finding(self, finding_id: str) -> FindingView:
+        return FindingView.model_validate(
+            control_request(
+                self.signer,
+                "POST",
+                f"/api/findings/{quote_path(finding_id, safe='')}/review",
+            )
+        )
+
+    def papers(self, *, inquiry: str | None = None) -> PaperList:
+        return self._read(PaperList, "papers", inquiry=inquiry)
+
+    def set_paper(
+        self,
+        paper_id: str,
+        *,
+        identity_kind: PaperIdentityKind,
+        identity_value: str,
+        title: str,
+        authors: Sequence[str] = (),
+        year: int | None = None,
+        venue: str = "",
+        url: str = "",
+    ) -> PaperView:
+        payload: dict[str, object] = {
+            "identity_kind": identity_kind,
+            "identity_value": identity_value,
+            "title": title,
+            "authors": list(authors),
+            "year": year,
+            "venue": venue,
+            "url": url,
+        }
+        return PaperView.model_validate(
+            control_request(
+                self.signer,
+                "PUT",
+                f"/api/papers/{quote_path(paper_id, safe='')}",
+                body=payload,
+            )
+        )
+
+    def place_paper(
+        self,
+        paper_id: str,
+        inquiry: str,
+        *,
+        reports: str = "",
+        transfer_limit: str = "",
+    ) -> PaperView:
+        return PaperView.model_validate(
+            control_request(
+                self.signer,
+                "PUT",
+                f"/api/papers/{quote_path(paper_id, safe='')}/inquiries/{quote_path(inquiry, safe='')}",
+                body={"reports": reports, "transfer_limit": transfer_limit},
+            )
+        )
+
+    def unplace_paper(self, paper_id: str, inquiry: str) -> PaperView:
+        return PaperView.model_validate(
+            control_request(
+                self.signer,
+                "DELETE",
+                f"/api/papers/{quote_path(paper_id, safe='')}/inquiries/{quote_path(inquiry, safe='')}",
             )
         )
 
