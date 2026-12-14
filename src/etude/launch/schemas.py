@@ -631,9 +631,11 @@ class ReportCatalogEntry(Record):
     experiment: str
     title: str
     summary: str | None = None
-    tier: Literal["paper", "experiment"] = "experiment"
-    authorship: Literal["agent", "human-edited", "human"] | None = None
+    tier: Literal["milestone", "experiment"] = "experiment"
+    authorship: Literal["agent", "human"] | None = None
+    published_at: datetime | None = None
     verdict: str | None = None
+    inquiries: tuple[str, ...] = ()
     tags: tuple[str, ...] = ()
     sources: tuple[str, ...] = ()
     summarized_by: tuple[str, ...] = ()
@@ -651,8 +653,21 @@ class ReportCatalogEntry(Record):
     @field_validator("tier", mode="before")
     @classmethod
     def _normalize_tier(cls, value: object) -> object:
-        if isinstance(value, str) and value.strip().lower() in {"milestone", "digest"}:
-            return "paper"
+        if isinstance(value, str) and value.strip().lower() in {"milestone", "digest", "paper"}:
+            return "milestone"
+        return value
+
+    @field_validator("authorship", mode="before")
+    @classmethod
+    def _normalize_authorship(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            cleaned = value.strip().lower()
+            if cleaned == "human":
+                return "human"
+            if cleaned in {"agent", "human-edited"}:
+                return "agent"
         return value
 
 
@@ -673,6 +688,9 @@ class InquiryView(Record):
     slug: str
     title: str
     statement: str = ""
+    body: str = ""
+    body_authorship: Literal["agent", "human"] = "agent"
+    body_updated_at: datetime | None = None
     parent: str | None = None
     status: InquiryStatus = "active"
     owner: str | None = None
@@ -682,6 +700,8 @@ class InquiryView(Record):
     agent_spent_usd: Decimal = Decimal("0.00")
     queued_count: int = 0
     running_count: int = 0
+    experiment_count: int = 0
+    milestone_count: int = 0
     updated_at: datetime
 
     @property

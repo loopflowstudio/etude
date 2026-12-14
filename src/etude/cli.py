@@ -580,6 +580,13 @@ def inquiry_set(
     slug: Annotated[str, typer.Argument(help="inquiry slug")],
     title: Annotated[str, typer.Option(help="display title")],
     statement: Annotated[str, typer.Option(help="research question statement")] = "",
+    body_file: Annotated[
+        Path | None, typer.Option("--body-file", help="Markdown file for the living research doc")
+    ] = None,
+    body_authorship: Annotated[
+        Literal["agent", "human"] | None,
+        typer.Option("--body-authorship", help="authorship of the living doc (agent, human)"),
+    ] = None,
     parent: Annotated[str | None, typer.Option(help="broader inquiry slug")] = None,
     status: Annotated[
         Literal["active", "answered", "parked"], typer.Option(help="inquiry status")
@@ -593,16 +600,19 @@ def inquiry_set(
     ] = None,
     as_json: Annotated[bool, typer.Option("--json", help="print structured JSON")] = False,
 ) -> None:
-    """Create or update a research inquiry and its compute/agent budgets."""
+    """Create or update a research inquiry, its budgets, and optional living document."""
     # Entry points load only the command being run.
     from decimal import Decimal
 
     from etude.launch.client import server
 
+    body_text = body_file.read_text(encoding="utf-8") if body_file is not None else None
     view = server().set_inquiry(
         slug,
         title=title,
         statement=statement,
+        body=body_text,
+        body_authorship=body_authorship,
         parent=parent,
         status=status,
         owner=owner,
@@ -613,6 +623,61 @@ def inquiry_set(
         print(view.model_dump_json())
     else:
         print(f"{view.slug}  {view.status}  {view.title}")
+
+
+@inquiry_app.command("write")
+@kind(Kind.ask)
+def inquiry_write(
+    slug: Annotated[str, typer.Argument(help="inquiry slug")],
+    body_file: Annotated[
+        Path, typer.Option("--body-file", help="Markdown file for the living research doc")
+    ],
+    authorship: Annotated[
+        Literal["agent", "human"] | None,
+        typer.Option(help="document authorship (agent, human; members always record agent)"),
+    ] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="print structured JSON")] = False,
+) -> None:
+    """Update an inquiry's living Markdown document without touching budgets or metadata."""
+    # Entry points load only the command being run.
+    from etude.launch.client import server
+
+    body_text = body_file.read_text(encoding="utf-8")
+    view = server().write_inquiry_document(slug, body_text, authorship=authorship)
+    if as_json:
+        print(view.model_dump_json())
+    else:
+        print(f"{view.slug}  updated  {view.body_authorship}  ({len(view.body)} chars)")
+
+
+@inquiry_app.command("show")
+@kind(Kind.read)
+def inquiry_show(
+    slug: Annotated[str, typer.Argument(help="inquiry slug")],
+    as_json: Annotated[bool, typer.Option("--json", help="print structured JSON")] = False,
+) -> None:
+    """Show one research inquiry and its living document from Etude Server."""
+    # Entry points load only the command being run.
+    from etude.launch.client import server
+
+    listed = server().inquiries()
+    target = next((inq for inq in listed.inquiries if inq.slug == slug), None)
+    if target is None:
+        raise EtudeError("inquiry_not_found", 404, detail=f"unknown inquiry {slug!r}")
+    if as_json:
+        print(target.model_dump_json())
+        return
+    print(f"{target.title} ({target.slug}) [{target.status}]")
+    if target.statement:
+        print(target.statement)
+    print(
+        f"gpu=${target.compute_spent_usd:.2f}  agent=${target.agent_spent_usd:.2f}  "
+        f"exps={target.experiment_count}  doc={target.body_authorship}"
+    )
+    if target.body:
+        print()
+        print(target.body.rstrip())
+    launch_cli._print_read_time(listed.generated_at)
 
 
 @inquiry_app.command("list")
@@ -631,11 +696,54 @@ def inquiry_list(
     if not listed.inquiries:
         print("no inquiries")
     for inq in listed.inquiries:
-        print(
-            f"{inq.slug}  {inq.status}  gpu=${inq.compute_spent_usd:.2f}  "
-            f"agent=${inq.agent_spent_usd:.2f}  {inq.title}"
-        )
+        counts = f"exps={inq.experiment_count}" if inq.experiment_count else ""
+        parts = [
+            inq.slug,
+            inq.status,
+            f"gpu=${inq.compute_spent_usd:.2f}",
+            f"agent=${inq.agent_spent_usd:.2f}",
+        ]
+        if counts:
+            parts.append(counts)
+        parts.append(inq.title)
+        print("  ".join(parts))
     launch_cli._print_read_time(listed.generated_at)
+
+
+@inquiry_app.command("link")
+@kind(Kind.ask)
+def inquiry_link(
+    slug: Annotated[str, typer.Argument(help="inquiry slug")],
+    experiment: Annotated[str, typer.Argument(help="experiment slug")],
+    as_json: Annotated[bool, typer.Option("--json", help="print structured JSON")] = False,
+) -> None:
+    """Attach an experiment or milestone report to a research inquiry."""
+    # Entry points load only the command being run.
+    from etude.launch.client import server
+
+    view = server().link_inquiry_experiment(slug, experiment)
+    if as_json:
+        print(view.model_dump_json())
+    else:
+        print(f"{view.slug}  linked  {experiment}  (exps={view.experiment_count})")
+
+
+@inquiry_app.command("unlink")
+@kind(Kind.ask)
+def inquiry_unlink(
+    slug: Annotated[str, typer.Argument(help="inquiry slug")],
+    experiment: Annotated[str, typer.Argument(help="experiment slug")],
+    as_json: Annotated[bool, typer.Option("--json", help="print structured JSON")] = False,
+) -> None:
+    """Detach an experiment or milestone report from a research inquiry."""
+    # Entry points load only the command being run.
+    from etude.launch.client import server
+
+    view = server().unlink_inquiry_experiment(slug, experiment)
+    if as_json:
+        print(view.model_dump_json())
+    else:
+        print(f"{view.slug}  unlinked  {experiment}  (exps={view.experiment_count})")
 
 
 @inquiry_app.command("spend")
@@ -819,10 +927,22 @@ def list_reports(
         str | None,
         typer.Option("--query", "-q", help="match text across title, summary, tags, and revisit"),
     ] = None,
+    inquiry: Annotated[
+        str | None,
+        typer.Option(help="filter by research inquiry slug"),
+    ] = None,
     tier: Annotated[
         str | None,
-        typer.Option(help="filter by tier (paper, experiment)"),
+        typer.Option(help="filter by tier (milestone, experiment)"),
     ] = None,
+    authorship: Annotated[
+        str | None,
+        typer.Option(help="filter by authorship (agent, human)"),
+    ] = None,
+    published: Annotated[
+        bool,
+        typer.Option("--published", help="only show published point-in-time milestones"),
+    ] = False,
     verdict: Annotated[
         str | None,
         typer.Option(
@@ -832,7 +952,7 @@ def list_reports(
     tag: Annotated[str | None, typer.Option(help="filter by tag")] = None,
     summarizes: Annotated[
         str | None,
-        typer.Option(help="find research papers that synthesize this experiment"),
+        typer.Option(help="find milestones that synthesize this experiment"),
     ] = None,
     revisit: Annotated[
         str | None,
@@ -871,7 +991,10 @@ def list_reports(
             for name, value in (
                 ("experiment", experiment),
                 ("query", query),
+                ("inquiry", inquiry),
                 ("tier", tier),
+                ("authorship", authorship),
+                ("published", "1" if published else None),
                 ("verdict", verdict),
                 ("tag", tag),
                 ("summarizes", summarizes),
@@ -908,7 +1031,10 @@ def list_reports(
         catalog = query_signed_reports(
             experiment=experiment,
             query=query,
+            inquiry=inquiry,
             tier=tier,
+            authorship=authorship,
+            published=published,
             verdict=verdict,
             tag=tag,
             summarizes=summarizes,
@@ -928,10 +1054,14 @@ def list_reports(
         bits = [entry.experiment]
         if entry.tier != "experiment":
             bits.append(f"({entry.tier})")
+        if entry.authorship == "human":
+            bits.append("[human]")
         if entry.verdict:
             bits.append(f"[{entry.verdict}]")
         if entry.headline:
             bits.append(entry.headline)
+        if entry.inquiries:
+            bits.append("inquiries=" + ",".join(entry.inquiries))
         if entry.tags:
             bits.append("tags=" + ",".join(entry.tags))
         print("  ".join(bits))

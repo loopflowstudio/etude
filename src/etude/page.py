@@ -21,6 +21,7 @@ from collections import Counter, defaultdict
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from functools import cache
 from html import escape
 from pathlib import Path
@@ -67,6 +68,7 @@ from etude.report import (
     Series,
     Snippet,
     Verdict,
+    normalize_report_authorship,
     normalize_report_tier,
 )
 from etude.run import LocatedRun, RunListing, under
@@ -344,8 +346,16 @@ class ArticleBlock(Record):
     caption: str | None = None
 
 
+class RelatedInquiry(Record):
+    """Summary link to a research inquiry that an experiment or milestone informs."""
+
+    slug: str
+    title: str
+    url: str
+
+
 class RelatedReport(Record):
-    """Summary link to a synthesized source experiment or parent research paper."""
+    """Summary link to a synthesized source experiment or parent milestone."""
 
     experiment: str
     title: str
@@ -361,6 +371,11 @@ class RelatedReport(Record):
     def _normalize_tier(cls, value: object) -> object:
         return normalize_report_tier(value)
 
+    @field_validator("authorship", mode="before")
+    @classmethod
+    def _normalize_authorship(cls, value: object) -> object:
+        return normalize_report_authorship(value)
+
 
 class Article(Record):
     """Pre-rendered editorial article built from `Report.lead` and `Report.body`."""
@@ -369,7 +384,9 @@ class Article(Record):
     summary: str | None = None
     tier: ReportTier = "experiment"
     authorship: ReportAuthorship = "agent"
+    published_at: datetime | None = None
     verdict: Verdict | None = None
+    inquiries: tuple[RelatedInquiry, ...] = ()
     tags: tuple[str, ...] = ()
     sources: tuple[RelatedReport, ...] = ()
     summarized_by: tuple[RelatedReport, ...] = ()
@@ -383,6 +400,12 @@ class Article(Record):
     @classmethod
     def _normalize_tier(cls, value: object) -> object:
         return normalize_report_tier(value)
+
+    @field_validator("authorship", mode="before")
+    @classmethod
+    def _normalize_authorship(cls, value: object) -> object:
+        normalized = normalize_report_authorship(value)
+        return "agent" if normalized is None else normalized
 
 
 @dataclass(frozen=True)
@@ -1130,7 +1153,12 @@ def _build_article(experiment: str, report: Report) -> Article | None:
         summary=report.resolved_summary(),
         tier=report.tier,
         authorship=report.resolved_authorship(),
+        published_at=report.published_at,
         verdict=report.verdict,
+        inquiries=tuple(
+            RelatedInquiry(slug=slug, title=slug, url=f"/inquiries/{slug}")
+            for slug in report.inquiries
+        ),
         tags=report.tags,
         sources=tuple(
             RelatedReport(

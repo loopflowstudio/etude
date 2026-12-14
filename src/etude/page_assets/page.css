@@ -1647,6 +1647,7 @@ nav[aria-label="Run tabs"] a[aria-current] { border-color: var(--accent); color:
   font-weight: 500;
   color: var(--ink-2);
 }
+.tier-badge[data-tier="milestone"],
 .tier-badge[data-tier="paper"] {
   color: var(--accent-ink);
 }

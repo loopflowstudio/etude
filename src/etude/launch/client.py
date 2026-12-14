@@ -23,6 +23,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
+from typing import Literal
 from urllib.parse import quote as quote_path
 from urllib.parse import urlencode
 
@@ -151,7 +152,10 @@ class ServerClient:
         *,
         experiment: str | None = None,
         query: str | None = None,
+        inquiry: str | None = None,
         tier: str | None = None,
+        authorship: str | None = None,
+        published: bool = False,
         verdict: str | None = None,
         tag: str | None = None,
         summarizes: str | None = None,
@@ -159,13 +163,16 @@ class ServerClient:
         has_revisit: bool = False,
         written: bool = False,
     ) -> ReportCatalog:
-        """Query structured experiment reports, tiers, and revisit triggers from Etude Server."""
+        """Query structured experiment reports, tiers, inquiries, and revisit triggers."""
         return self._read(
             ReportCatalog,
             "reports",
             experiment=experiment,
             query=query,
+            inquiry=inquiry,
             tier=tier,
+            authorship=authorship,
+            published="1" if published else None,
             verdict=verdict,
             tag=tag,
             summarizes=summarizes,
@@ -483,13 +490,15 @@ class ServerClient:
         *,
         title: str,
         statement: str = "",
+        body: str | None = None,
+        body_authorship: Literal["agent", "human"] | None = None,
         parent: str | None = None,
         status: InquiryStatus = "active",
         owner: str | None = None,
         compute_budget_usd: Decimal | None = None,
         agent_budget_usd: Decimal | None = None,
     ) -> InquiryView:
-        body: dict[str, object] = {
+        body_payload: dict[str, object] = {
             "title": title,
             "statement": statement,
             "parent": parent,
@@ -500,9 +509,54 @@ class ServerClient:
             ),
             "agent_budget_usd": str(agent_budget_usd) if agent_budget_usd is not None else None,
         }
+        if body is not None:
+            body_payload["body"] = body
+        if body_authorship is not None:
+            body_payload["body_authorship"] = body_authorship
         return InquiryView.model_validate(
             control_request(
-                self.signer, "PUT", f"/api/inquiries/{quote_path(slug, safe='')}", body=body
+                self.signer,
+                "PUT",
+                f"/api/inquiries/{quote_path(slug, safe='')}",
+                body=body_payload,
+            )
+        )
+
+    def write_inquiry_document(
+        self,
+        slug: str,
+        body: str,
+        *,
+        authorship: Literal["agent", "human"] | None = None,
+    ) -> InquiryView:
+        """Update an inquiry's living Markdown research document."""
+        payload: dict[str, object] = {"body": body}
+        if authorship is not None:
+            payload["authorship"] = authorship
+        return InquiryView.model_validate(
+            control_request(
+                self.signer,
+                "PUT",
+                f"/api/inquiries/{quote_path(slug, safe='')}/document",
+                body=payload,
+            )
+        )
+
+    def link_inquiry_experiment(self, slug: str, experiment: str) -> InquiryView:
+        return InquiryView.model_validate(
+            control_request(
+                self.signer,
+                "PUT",
+                f"/api/inquiries/{quote_path(slug, safe='')}/experiments/{quote_path(experiment, safe='')}",
+            )
+        )
+
+    def unlink_inquiry_experiment(self, slug: str, experiment: str) -> InquiryView:
+        return InquiryView.model_validate(
+            control_request(
+                self.signer,
+                "DELETE",
+                f"/api/inquiries/{quote_path(slug, safe='')}/experiments/{quote_path(experiment, safe='')}",
             )
         )
 
@@ -730,7 +784,10 @@ def reports(
     *,
     experiment: str | None = None,
     query: str | None = None,
+    inquiry: str | None = None,
     tier: str | None = None,
+    authorship: str | None = None,
+    published: bool = False,
     verdict: str | None = None,
     tag: str | None = None,
     summarizes: str | None = None,
@@ -738,11 +795,14 @@ def reports(
     has_revisit: bool = False,
     written: bool = False,
 ) -> ReportCatalog:
-    """Query structured reports, tiers, verdicts, tags, and revisit triggers from Etude Server."""
+    """Query structured reports, tiers, inquiries, verdicts, tags, and revisit triggers."""
     return server().reports(
         experiment=experiment,
         query=query,
+        inquiry=inquiry,
         tier=tier,
+        authorship=authorship,
+        published=published,
         verdict=verdict,
         tag=tag,
         summarizes=summarizes,

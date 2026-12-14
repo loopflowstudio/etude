@@ -38,6 +38,7 @@ from __future__ import annotations
 import inspect
 import textwrap
 from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Annotated, Literal, Self
 
@@ -78,25 +79,60 @@ __all__ = (
 )
 
 type Verdict = Literal["open", "promoted", "rejected", "inconclusive", "kept", "deferred"]
-type ReportTier = Literal["paper", "experiment"]
-type ReportAuthorship = Literal["agent", "human-edited", "human"]
+type ReportTier = Literal["milestone", "experiment"]
+type ReportAuthorship = Literal["agent", "human"]
 type FilterValue = str | int | float | bool
 
 
 def normalize_report_tier(value: object) -> object:
-    """Collapse legacy milestone/digest spellings into the canonical two-level tier."""
-    if isinstance(value, str) and value.strip().lower() in {"milestone", "digest"}:
-        return "paper"
+    """Collapse legacy paper/digest spellings into the canonical two-level tier."""
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned in {"milestone", "digest", "paper"}:
+            return "milestone"
+        if cleaned == "experiment":
+            return "experiment"
+    return value
+
+
+def normalize_report_authorship(value: object) -> object:
+    """Normalize stored authorship without ever inferring human editing."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned == "human":
+            return "human"
+        if cleaned in {"agent", "human-edited"}:
+            return "agent"
     return value
 
 
 def resolve_report_authorship(
-    tier: ReportTier, authorship: ReportAuthorship | None
+    authorship: ReportAuthorship | None,
 ) -> ReportAuthorship:
-    """Default experiment reports to agent-generated and papers to human-rewritten."""
-    if authorship is not None:
-        return authorship
-    return "human-edited" if tier == "paper" else "agent"
+    """Default every report to agent-written unless explicitly marked human."""
+    return "human" if authorship == "human" else "agent"
+
+
+def normalize_published_at(value: object) -> object:
+    """Normalize an optional ISO date or datetime into a UTC-aware datetime."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.astimezone(UTC) if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    if isinstance(value, date):
+        return datetime(value.year, value.month, value.day, tzinfo=UTC)
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if len(cleaned) == 10 and cleaned[4] == "-" and cleaned[7] == "-":
+            parsed_date = date.fromisoformat(cleaned)
+            return datetime(parsed_date.year, parsed_date.month, parsed_date.day, tzinfo=UTC)
+        parsed = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+        return parsed.astimezone(UTC) if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+    return value
 
 
 class Include(Record):
@@ -557,7 +593,9 @@ class Report(Record):
     summary: str | None = None
     tier: ReportTier = "experiment"
     authorship: ReportAuthorship | None = None
+    published_at: datetime | None = None
     verdict: Verdict | None = None
+    inquiries: tuple[str, ...] = ()
     tags: tuple[str, ...] = ()
     sources: tuple[str, ...] = ()
     revisit: tuple[str, ...] = ()
@@ -581,11 +619,24 @@ class Report(Record):
     def _normalize_tier(cls, value: object) -> object:
         return normalize_report_tier(value)
 
+    @field_validator("authorship", mode="before")
+    @classmethod
+    def _normalize_authorship(cls, value: object) -> object:
+        return normalize_report_authorship(value)
+
+    @field_validator("published_at", mode="before")
+    @classmethod
+    def _normalize_published_at(cls, value: object) -> object:
+        return normalize_published_at(value)
+
     @model_validator(mode="after")
     def _clean_metadata(self) -> Self:
+        inquiries = tuple(dict.fromkeys(i.strip() for i in self.inquiries if i.strip()))
         tags = tuple(dict.fromkeys(t.strip() for t in self.tags if t.strip()))
         sources = tuple(dict.fromkeys(s.strip() for s in self.sources if s.strip()))
         revisit = tuple(dict.fromkeys(item.strip() for item in self.revisit if item.strip()))
+        if inquiries != self.inquiries:
+            object.__setattr__(self, "inquiries", inquiries)
         if tags != self.tags:
             object.__setattr__(self, "tags", tags)
         if sources != self.sources:
@@ -595,8 +646,8 @@ class Report(Record):
         return self
 
     def resolved_authorship(self) -> ReportAuthorship:
-        """Authorship level: explicit `authorship`, else `human-edited` for papers and `agent` for experiments."""
-        return resolve_report_authorship(self.tier, self.authorship)
+        """Authorship level: `human` only when explicitly set, otherwise `agent`."""
+        return resolve_report_authorship(self.authorship)
 
     def has_narrative(self) -> bool:
         """Whether this report declares editorial prose, a lead figure, or synthesized sources."""
