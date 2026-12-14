@@ -390,32 +390,47 @@ function renderArticle(vis) {
   }
   const sources = liveLineage?.sources?.length ? liveLineage.sources : (A.sources || []);
   const summarizedBy = liveLineage?.summarized_by?.length ? liveLineage.summarized_by : (A.summarized_by || []);
+  const inquiries = liveLineage?.inquiries?.length ? liveLineage.inquiries : (A.inquiries || []);
 
-  const normalizeTier = t => (t === "milestone" || t === "digest" || t === "paper") ? "paper" : "experiment";
+  const normalizeTier = t => (t === "milestone" || t === "digest" || t === "paper") ? "milestone" : "experiment";
+  const normalizeAuth = a => (a === "human") ? "human" : "agent";
   const tier = normalizeTier(liveLineage?.tier || A.tier);
-  const authorship = liveLineage?.authorship || A.authorship || (tier === "paper" ? "human-edited" : "agent");
-  const authorshipLabel = authorship === "human-edited"
-    ? "Drafted by agents, rewritten by humans"
-    : authorship === "human"
-      ? "Written by humans"
-      : "Agent-generated";
+  const authorship = normalizeAuth(liveLineage?.authorship || A.authorship);
+  const publishedAt = liveLineage?.published_at !== undefined ? liveLineage.published_at : (A.published_at || null);
+  const publishedDay = publishedAt ? String(publishedAt).slice(0, 10) : null;
+  const authorshipLabel = authorship === "human" ? "Written by humans" : "Agent-written";
+  const tierLabel = tier === "milestone"
+    ? (publishedDay ? `Published ${publishedDay}` : "Draft milestone")
+    : "Experiment note";
 
   // Header
   const head = node("header", "article-head");
-  if (summarizedBy.length) {
+  if (inquiries.length || summarizedBy.length) {
     const crumbs = node("div", "article-parents");
-    crumbs.appendChild(node("span", "lbl", "Part of "));
-    summarizedBy.forEach((parent, i) => {
-      if (i > 0) crumbs.append(" · ");
-      const a = node("a", null, parent.title || parent.experiment);
-      a.href = parent.report_url || `/reports/${encodeURIComponent(parent.experiment)}`;
-      crumbs.appendChild(a);
-    });
+    if (inquiries.length) {
+      crumbs.appendChild(node("span", "lbl", "Research area "));
+      inquiries.forEach((inq, i) => {
+        if (i > 0) crumbs.append(" · ");
+        const a = node("a", "inquiry-link", inq.title || inq.slug);
+        a.href = inq.url || `/inquiries/${encodeURIComponent(inq.slug)}`;
+        crumbs.appendChild(a);
+      });
+    }
+    if (inquiries.length && summarizedBy.length) crumbs.append("  ·  ");
+    if (summarizedBy.length) {
+      crumbs.appendChild(node("span", "lbl", "Part of "));
+      summarizedBy.forEach((parent, i) => {
+        if (i > 0) crumbs.append(" · ");
+        const a = node("a", null, parent.title || parent.experiment);
+        a.href = parent.report_url || `/reports/${encodeURIComponent(parent.experiment)}`;
+        crumbs.appendChild(a);
+      });
+    }
     head.appendChild(crumbs);
   }
   head.appendChild(node("h1", "article-title", A.title));
   const meta = node("div", "article-meta");
-  const tb = node("span", "tier-badge", tier === "paper" ? "Research paper" : "Experiment report");
+  const tb = node("span", "tier-badge", tierLabel);
   tb.setAttribute("data-tier", tier);
   meta.appendChild(tb);
   const authEl = node("span", "authorship-label", authorshipLabel);
@@ -673,11 +688,11 @@ function renderArticle(vis) {
       a.href = item.report_url || `/reports/${encodeURIComponent(item.experiment)}`;
       top.appendChild(a);
       const itemTier = normalizeTier(item.tier);
-      const itemAuth = item.authorship || (itemTier === "paper" ? "human-edited" : "agent");
+      const itemAuth = normalizeAuth(item.authorship);
       const tb = node(
         "span",
         "tier-badge",
-        itemTier === "paper" ? "Research paper" : itemAuth === "agent" ? "Agent-generated" : "Experiment report",
+        itemTier === "milestone" ? "Milestone" : itemAuth === "agent" ? "Agent-written" : "Experiment note",
       );
       tb.setAttribute("data-tier", itemTier);
       top.appendChild(tb);
@@ -729,11 +744,9 @@ function renderArticle(vis) {
     node(
       "p",
       "aside-authorship",
-      authorship === "human-edited"
-        ? "Drafted by agents from experiment reports, then rewritten by humans."
-        : authorship === "human"
-          ? "Written by humans."
-          : "Agent-generated from training and evaluation evidence.",
+      authorship === "human"
+        ? "Written by humans."
+        : "Agent-written from training and evaluation evidence.",
     ),
   );
   expCard.appendChild(node("p", null, TRAINED ? `${T.jobs.length} jobs · ${T.runs.length} runs` : "Evaluation only"));

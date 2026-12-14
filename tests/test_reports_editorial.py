@@ -249,14 +249,30 @@ def test_publish_notebook_to_github_creates_and_updates() -> None:
 
 
 def test_report_two_tier_normalization_and_authorship_defaults() -> None:
-    legacy = Report.model_validate({"title": "Retrospective", "tier": "milestone"})
-    assert legacy.tier == "paper"
-    assert legacy.resolved_authorship() == "human-edited"
+    legacy_paper = Report.model_validate({"title": "Retrospective", "tier": "paper"})
+    assert legacy_paper.tier == "milestone"
+    assert legacy_paper.resolved_authorship() == "agent"
 
-    digest = Report.model_validate({"title": "Batch digest", "tier": "digest"})
-    assert digest.tier == "paper"
-    assert digest.resolved_authorship() == "human-edited"
+    digest = Report.model_validate(
+        {"title": "Batch digest", "tier": "digest", "authorship": "human-edited"}
+    )
+    assert digest.tier == "milestone"
+    assert digest.resolved_authorship() == "agent"
+
+    human = Report(
+        title="Manabot V1 Milestone",
+        tier="milestone",
+        authorship="human",
+        published_at="2026-12-14",  # type: ignore[arg-type]
+        inquiries=("credit-assignment", " belief-modeling ", "credit-assignment"),
+    )
+    assert human.tier == "milestone"
+    assert human.resolved_authorship() == "human"
+    assert human.published_at is not None
+    assert human.published_at.date().isoformat() == "2026-12-14"
+    assert human.inquiries == ("credit-assignment", "belief-modeling")
 
     experiment = Report(title="Single sweep")
     assert experiment.tier == "experiment"
     assert experiment.resolved_authorship() == "agent"
+    assert experiment.published_at is None
